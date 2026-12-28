@@ -1,0 +1,77 @@
+/// Runs a command that can't be trusted to stop, or to leave this machine any memory.
+namespace vial_fuzz;
+
+@derive(Copy)
+priv struct Limits {
+    priv seconds: u64,
+    priv megabytes: u64,
+}
+
+@derive(Copy, Eq)
+priv enum End {
+    Exited { code: u8 },
+    Signalled { number: u8 },
+    /// Still running at the time limit.
+    TimedOut,
+    /// Its processes together went over the memory limit.
+    OutOfMemory,
+}
+
+priv struct Run {
+    priv end: End,
+    /// Both streams. Empty for a run that was stopped.
+    priv output: str,
+}
+
+/// How long a run goes between looks at its memory.
+priv const LOOK_EVERY_NS: u64 = 200_000_000
+
+/// The resident memory of process group `group`, from `ps -axo pgid=,rss=`, which counts in kibibytes.
+priv fn group_megabytes(listing: str, group: u32) -> u64 {
+    let kibibytes: u64 = 0
+    for line in listing.lines() {
+        let columns = std.text.split_whitespace(line)
+        if columns.len() == 2 && columns[0] == "$group" { kibibytes += std.num.parse_u64(columns[1]) ?? 0 }
+    }
+    kibibytes / 1024
+}
+
+priv fn list_processes() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let ps = std.sys.command("ps")
+    for a in ["-axo", "pgid=,rss="] { std.sys.arg(mut ps, a) }
+    std.sys.Process.run_status(ps)?.stdout
+}
+
+/// Waits for `child` to exit by itself. Answers which limit it reached if it went over one instead.
+priv fn watch(mut child: std.sys.IoChild, limits: Limits) -> Option<End>
+    needs { std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + limits.seconds * 1_000_000_000
+    while child.wait_within(LOOK_EVERY_NS)? is .None {
+        if std.sys.Clock.now() >= deadline { return .Some(.TimedOut) }
+        if group_megabytes(list_processes()?, child.pid()) > limits.megabytes { return .Some(.OutOfMemory) }
+    }
+    .None
+}
+
+/// Runs `command` in a process group of its own and kills the whole group at either limit.
+priv fn run_bounded(command: std.sys.Command, limits: Limits) -> Run
+    needs { std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options)?
+    let stopped = watch(mut child, limits) catch { e => { child.abort(); fail e } }
+    if stopped is .Some(end) {
+        child.abort()
+        return Run { end, output: "" }
+    }
+    let out = child.close()?
+    let end: End = match out.status {
+        .Code { code } => .Exited { code },
+        .Signal { number } => .Signalled { number },
+        .Unknown => .Signalled { number: 0 },
+    }
+    Run { end, output: out.stdout }
+}

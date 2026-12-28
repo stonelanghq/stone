@@ -1,0 +1,104 @@
+/// Turns a working program into one the compiler hasn't seen.
+namespace vial_fuzz;
+
+/// Words worth trying anywhere: the grammar's joints and the numbers at the edges of a type.
+priv const WORDS: [str; 44] = [
+    "(", ")", "{", "}", "[", "]", "<", ">", ",", ".", ":", "=", "&", "?", "??", "->", "=>", "..", "|", "-",
+    "_", "0", "255", "18446744073709551615", "-9223372036854775808", "1e999", "\"\"", "Self",
+    "u8", "u64", "f64", "str", "bool", "view", "mut", "move", "match", "loop", "return", "fail", "is", "linear", "fork", "provide",
+]
+
+/// Repeating or nesting a piece more often than this only makes the run slower.
+priv const MAX_TOKENS: u64 = 60_000
+
+/// `from..to` in a list of tokens.
+@derive(Copy)
+priv struct Piece {
+    priv from: u64,
+    priv to: u64,
+}
+
+priv fn Piece.len(p: Piece) -> u64 { p.to - p.from }
+
+/// A short run of tokens, or a whole bracketed group if it lands on one. `tokens` can't be empty.
+priv fn pick_piece(tokens: Vec<str>, mut rng: std.rand.Rng) -> Piece {
+    let from = rng.below(tokens.len())
+    if group_end(tokens, from) is .Some(to) { return Piece { from, to } }
+    Piece { from, to: std.num.min(from + 1 + rng.below(12), tokens.len()) }
+}
+
+/// The first word at or after a random place, or the last token if none follows.
+priv fn pick_word(tokens: Vec<str>, mut rng: std.rand.Rng) -> u64 {
+    let last = tokens.len() - 1
+    for at in rng.below(tokens.len())..last { if is_word_byte(tokens[at].byte(0)) { return at } }
+    last
+}
+
+/// Up to 2,048 copies, small numbers as often as large ones, within what's left of `MAX_TOKENS`.
+priv fn pick_copies(tokens: Vec<str>, piece: u64, mut rng: std.rand.Rng) -> u64 {
+    let room = MAX_TOKENS.saturating_sub(tokens.len()) / std.num.max(piece, 1)
+    std.num.min(1u64 << rng.below(12), room)
+}
+
+/// `tokens` with `with` in place of `piece`.
+priv fn replace_piece(tokens: Vec<str>, piece: Piece, with: Vec<str>) -> Vec<str> {
+    let out = tokens.slice(0, piece.from)
+    out.append_cloned(with)
+    out.append_cloned(tokens.slice(piece.to, tokens.len()))
+    out
+}
+
+priv fn repeat_tokens(tokens: Vec<str>, copies: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..copies { out.append_cloned(tokens) }
+    out
+}
+
+/// Puts a group inside itself over and over: `a(b(c))` around its `(c)` becomes `a(b(b(b(c))))`.
+priv fn nest_group(tokens: Vec<str>, mut rng: std.rand.Rng) -> Vec<str> {
+    let outer = pick_piece(tokens, mut rng)
+    if outer.len() < 3 { return tokens.clone() }
+    let inside = tokens.slice(outer.from + 1, outer.to - 1)
+    let inner = pick_piece(inside, mut rng)
+    let copies = pick_copies(tokens, outer.len(), mut rng)
+    let nested = repeat_tokens(tokens.slice(outer.from, outer.from + 1 + inner.from), copies)
+    nested.append_cloned(inside.slice(inner.from, inner.to))
+    nested.append_move(repeat_tokens(tokens.slice(outer.from + 1 + inner.to, outer.to), copies))
+    replace_piece(tokens, outer, nested)
+}
+
+priv fn mutate_once(tokens: Vec<str>, donor: Vec<str>, mut rng: std.rand.Rng) -> Vec<str> {
+    let piece = pick_piece(tokens, mut rng)
+    let one = Piece { from: piece.from, to: piece.from + 1 }
+    match rng.below(10) {
+        0 => replace_piece(tokens, piece, []),
+        1 => {
+            let copies = 1 + pick_copies(tokens, piece.len(), mut rng)
+            replace_piece(tokens, piece, repeat_tokens(tokens.slice(piece.from, piece.to), copies))
+        },
+        // Another word from the same program is often a type or a name that fits here, so the result gets
+        // past the parser.
+        2 | 6 | 7 => {
+            let at = pick_word(tokens, mut rng)
+            replace_piece(tokens, Piece { from: at, to: at + 1 }, [tokens[pick_word(tokens, mut rng)].clone()])
+        },
+        3 => replace_piece(tokens, one, [WORDS[rng.below(WORDS.len())].clone()]),
+        4 | 5 => {
+            let graft = pick_piece(donor, mut rng)
+            replace_piece(tokens, if rng.below(2) == 0 { piece } else { one }, donor.slice(graft.from, graft.to))
+        },
+        _ => nest_group(tokens, mut rng),
+    }
+}
+
+/// `source` after one mutation, or up to four in half the programs. Some borrow pieces from `donor`.
+/// Neither may be empty.
+priv fn mutate(source: str, donor: str, mut rng: std.rand.Rng) -> str {
+    let tokens = split_tokens(source)
+    let spare = split_tokens(donor)
+    for _ in 0..1 + rng.below(2) * rng.below(4) {
+        tokens = mutate_once(tokens, spare, mut rng)
+        if tokens.is_empty() { return "" }
+    }
+    std.text.join(tokens, "")
+}
