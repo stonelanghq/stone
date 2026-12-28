@@ -36,9 +36,10 @@ test "check --proof counts a call's requires, and places what's left in the sour
         let lib = "pub fn share(a: u64, b: u64) -> u64 requires b > 0 { a / b }\n"
         let both = "pub fn both(a: u64) -> u64 {\n    share(a, 2) + 1\n}\n"
         let report = proof_of([("lib.blood", lib), ("use.blood", both)], "use.blood")?
-        assert [(p.line, p.kind.clone()) for p in report.open] == [(4u64, "call"), (4u64, "overflow")]
-        // The division, which `requires b > 0` proves, is in the other file.
-        assert (report.named_promises, report.promises, report.by_blood) == (2u64, 3u64, 1u64)
+        assert [(p.line, p.kind.clone()) for p in report.open] == [(4u64, "overflow")]
+        // The call owes `b > 0`. The division, which that clause proves, is in the other file.
+        assert (report.named_promises, report.promises) == (2u64, 3u64)
+        assert (report.by_blood, report.by_vial) == (1u64, 1u64)
     }
 }
 
@@ -252,9 +253,10 @@ test "an array passed as a slice makes no promise, and an indexed row passed on 
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let first = "priv fn first(v: [u64]) -> u64 { v.len }\n\n"
         assert proof_of([("a.blood", "${first}pub fn pass(a: [u64; 4]) -> u64 { first(a) }\n")], "a.blood")?.promises == 0
-        // Blood checks this index twice and proves it, and leaves open that the row fits the slice.
+        // Blood checks this index twice, and once more that the row fits the slice. All three are proven, and the
+        // source has one index.
         let row = proof_of([("a.blood", "${first}pub fn pass(rows: [[u64; 4]; 4], i: u64) -> u64 { first(rows[i & 3]) }\n")], "a.blood")?
-        assert (row.promises, row.proven) == (2u64, 1u64)
+        assert (row.promises, row.by_vial + row.by_blood) == (1u64, 1u64)
     }
 }
 
@@ -327,4 +329,62 @@ test "an update of one element makes one promise, and writing the index twice ma
         let twice = proof_of([("a.blood", "pub fn flip(mut xs: [u8; 8], i: u64) { xs[i] = xs[i] ^ 1 }\n")], "a.blood")?
         assert (twice.promises, twice.proven) == (2u64, 1u64)
     }
+}
+
+test "a private helper is proven from what its callers pass, and a public one could be called by anyone" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let helper = "fn get(v: [u64; 4], i: u64) -> u64 { v[i] }\n"
+        let caller = "\npub fn last(v: [u64; 4]) -> u64 { get(v, 3) }\n"
+        assert proof_of([("a.blood", "priv $helper$caller")], "a.blood")?.open == []
+        assert [p.kind.clone() for p in proof_of([("a.blood", "pub $helper$caller")], "a.blood")?.open] == ["bounds"]
+    }
+}
+
+test "a function that unseen code can call isn't proven from the calls that were seen" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let get = "priv fn get(v: [u64; 4], i: u64) -> u64 { v[i] }\n\npub fn last(v: [u64; 4]) -> u64 { get(v, 3) }\n"
+        assert proof_of([("a.blood", get.clone())], "a.blood")?.open == []
+        // Unseen callers of `get`: a generic nothing uses, and a file of the same namespace nobody named.
+        let generic = "\npub fn any<T>(_kind: T, v: [u64; 4], i: u64) -> u64 { get(v, i) }\n"
+        assert [p.line for p in proof_of([("a.blood", "$get$generic")], "a.blood")?.open] == [3u64]
+        assert [p.line for p in proof_of([("a.blood", move get), ("b.blood", "pub fn other(v: [u64; 4], i: u64) -> u64 { get(v, i) }\n")], "a.blood")?.open] == [3u64]
+        // And public code anyone can call: a generic, and a method.
+        let at = "pub fn at<T>(_kind: T, v: [u64; 4], i: u64) -> u64 { v[i] }\n\npub fn last(v: [u64; 4]) -> u64 { at(true, v, 3) }\n"
+        assert [p.line for p in proof_of([("a.blood", at)], "a.blood")?.open] == [3u64]
+        let method = "pub struct P { pub x: u64 }\n\npub trait Get { fn get(a: Self, v: [u64; 4], i: u64) -> u64; }\n\nimpl Get for P {\n    fn get(_a: P, v: [u64; 4], i: u64) -> u64 { v[i] }\n}\n\npub fn last(a: P, v: [u64; 4]) -> u64 { a.get(v, 3) }\n"
+        assert [p.line for p in proof_of([("a.blood", method)], "a.blood")?.open] == [8u64]
+    }
+}
+
+test "a number behind a constant counts as that number" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let at = "\n\npub fn at(v: [u8; 14], i: u64) -> u8 { if i >= HEADER { return 0 }; v[i] }\n"
+        assert proof_of([("a.blood", "const HEADER: u64 = 6 + 8$at")], "a.blood")?.open == []
+        assert [p.kind.clone() for p in proof_of([("a.blood", "const HEADER: u64 = 6 + 9$at")], "a.blood")?.open] == ["bounds"]
+    }
+}
+
+/// Whether something unseen can start `app.helper`, in a program where another function calls it.
+priv fn helper_is_open(caller_has_name: bool) -> bool fails { std.Malformed } {
+    let program = blood.runner.sim_t_prog([])
+    let names: Map<blood.link.UnitId, blood_core.DefName> = Map.new()
+    for (unit, label) in [(blood.link.vial_unit(1, "app.helper", .None)?, "helper"), (blood.link.vial_unit(2, "app.caller", .Some(1))?, "caller")] {
+        let id = blood.link.unit_id_of(unit)
+        if label == "helper" || caller_has_name { names.insert(id, blood_core.DefName { pkg: "", ns: "app", label: label.clone() }) }
+        program.units.push(blood.query.FinalUnit { id, content: unit.id, unit: unit.clone() })
+    }
+    let input = ProofInput {}
+    // The person named the helper, and nothing they didn't name refers to it.
+    let helper = blood_core.DefName { pkg: "", ns: "app", label: "helper" }
+    let _ = input.named.insert(helper.clone())
+    input.callers.ids.insert(helper, blood_core.DefId { hi: 0, lo: 1 })
+    let refused = input.add(program, names, .Compact)
+    assert refused is .None
+    input.link()
+    input.program[0].member.outside
+}
+
+test "a function with no name might call anything it refers to" {
+    assert !helper_is_open(true)?
+    assert helper_is_open(false)?
 }
