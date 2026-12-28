@@ -2,7 +2,7 @@
 
 Every speed claim in Vial needs a benchmark run anyone can repeat, and no pull request may slow a gated suite past its limit. `tools/vial/bench/` checks that. It runs Vial's gated suites through Blood's own `blood-dev bench-run`, compares them with a saved baseline, and writes the result as Markdown for the pull request.
 
-To compare Vial with a Blood release instead, see [Vial against Blood](performance.md).
+To compare Vial with Blood instead, see [Vial against Blood](performance.md).
 
 ## Gated suites
 
