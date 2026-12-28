@@ -36,14 +36,14 @@ The run stops with exit code `3` if the 1-minute load average is above 0.5. `--m
 
 - **Vial / Blood** is Vial's median cycles over Blood's. The worst rows for Vial come first.
 - **Instructions** is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
-- **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree. Everything else is `level`.
+- **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
 
 Each round runs both programs, and the order swaps every round. Two kinds of rows are left out, listed above the table with the reason, and make the run exit with `1`:
 
 - The two builds print different answers.
 - Twice the repeats take less than 1.7 times the instructions. The compiler skipped the loop, so the row only measures its setup. The command-line tools read their input once and aren't checked.
 
-Noise still gets through. On a busy machine, a compiler compared with itself was `ahead` on one row of 84 and `behind` on another. Before you trust a small lead, compare one toolchain with itself, and run the row again.
+Read the verdict, not a single ratio. On a busy machine, two copies of the same compiler were 37% apart on a `level` row with the same number of instructions. To see how noisy yours is, compare one toolchain with itself.
 
 ## Workloads
 
