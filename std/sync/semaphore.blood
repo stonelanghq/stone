@@ -260,7 +260,8 @@ priv fn sem_wait_timed_native(s: Semaphore, n: u64, timeout_ns: u64, start: u64)
 }
 
 /// Blocks until `n` permits are available and acquires them (`n == 0` returns immediately). Traps
-/// if the semaphore is or becomes poisoned.
+/// if the semaphore is or becomes poisoned. Cancelling the caller's scope does not end the wait; see
+/// [[Semaphore.acquire_cancel]].
 ///
 /// Parks via [[std.rt.park_point]] on contention so `PoolTasks` releases its runnable token.
 /// Under native `Tasks.Deterministic`, `fork` runs inline; use `PoolTasks` or `Tasks.Deterministic`
@@ -271,6 +272,36 @@ priv fn sem_wait_timed_native(s: Semaphore, n: u64, timeout_ns: u64, start: u64)
 pub fn Semaphore.acquire(s: Semaphore, n: u64) {
     if s.try_acquire(n) { return }
     let _ = sem_acquire_slow(s, n, 0u64, 0u64);
+}
+
+@cold
+priv fn sem_acquire_cancel_slow(s: Semaphore, n: u64) -> bool {
+    let seq_addr = atomic_addr_of(s.seq)
+    let slice: Option<u64> = if std.rt.fibers_active() { .None } else { .Some(SEM_WRAP_SLICE_NS) }
+    let _ = s.waiters.fetch_add(1, .SeqCst)
+    defer {
+        let _ = s.waiters.fetch_sub(1, .SeqCst)
+    }
+    loop {
+        let seq = s.seq.load(.Acquire)
+        fence(.SeqCst)
+        if s.try_acquire(n) { break true }
+        // A cancel adds one to `seq`, which reads as one more wake.
+        if !std.rt.park_cancel(seq_addr, seq, slice) { break false }
+    }
+}
+
+/// [[Semaphore.acquire]] that a cancelled scope can end: returns `true` once it holds `n` permits,
+/// or `false`, holding none, once the calling thread's task scope (or an enclosing one) is
+/// cancelled. Use it inside `std.tasks.with_timeout` and `std.tasks.race`.
+///
+/// Available permits win over a cancelled scope. Outside a scope, or natively inside a `defer`
+/// (which masks cancellation), it waits as long as `acquire` does. On WASM, which cannot block, it
+/// answers at once. Traps if the semaphore is or becomes poisoned.
+pub fn Semaphore.acquire_cancel(s: Semaphore, n: u64) -> bool {
+    if s.try_acquire(n) { return true }
+    if std.os.target() is .Wasm { return false }
+    sem_acquire_cancel_slow(s, n)
 }
 
 /// Blocks up to `timeout` until `n` permits are available and acquires them, returning `true` on

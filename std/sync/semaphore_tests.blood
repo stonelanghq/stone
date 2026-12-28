@@ -639,6 +639,7 @@ priv fn sem_t_poisoned_op_child(op: u64) {
     else if op == 7u64 { let _ = s.with_permit(0u64, || -> u64 { 1u64 }); }
     else if op == 8u64 { let _ = s.try_with_permit(0u64, || -> u64 { 1u64 }); }
     else if op == 9u64 { let _ = s.acquire_timeout(1u64, std.time.nanos(0u64)); }
+    else if op == 10u64 { let _ = s.acquire_cancel(1); }
     else { let _ = s.acquire_timeout(1u64, std.time.millis(10)); }
 }
 
@@ -751,35 +752,30 @@ test "Semaphore: unwind repair wakes parked waiters and poisons all subsequent o
         std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poisoned_peer_child(false, true) });
         std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poisoned_peer_child(true, true) });
         std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poison_aba_child() });
-        for op in 0u64..11u64 {
+        for op in 0u64..12u64 {
             std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { sem_t_poisoned_op_child(op) });
         }
     }
 }
 
-// ---- skipped repros: a blocked `acquire` ignores cancellation ----
-
-@skip("known concurrency gap: Semaphore.acquire ignores with_timeout cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
-test "repro: with_timeout cancels a blocked Semaphore.acquire without hanging" {
+@timeout(ms: 10000)
+test "with_timeout ends a blocked Semaphore.acquire_cancel without taking a permit" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let sem = Semaphore.new(0u64);
     let timed_out: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
-            with_timeout(std.time.millis(50)) { sem.acquire(1u64); }
+            with_timeout(std.time.millis(50)) { let _ = sem.acquire_cancel(1); }
             false
         } catch { std.tasks.Timeout {} => true }
     };
     assert timed_out && sem.available_permits() == 0u64;
 }
 
-@skip("known concurrency gap: Semaphore.acquire ignores scope cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
-test "repro: scope cancellation wakes a forked Semaphore.acquire" {
+@timeout(ms: 10000)
+test "scope cancellation wakes a forked Semaphore.acquire_cancel, which reports no permit" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let sem = Semaphore.new(0u64);
+    let acquired = Atomic.new<bool>(true)
     let ready = WaitFlag.new();
     defer ready.close();
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -787,16 +783,53 @@ test "repro: scope cancellation wakes a forked Semaphore.acquire" {
             let tok = std.tasks.scope_token();
             let t = fork {
                 ready.notify_all();
-                sem.acquire(1u64);
+                acquired.store(sem.acquire_cancel(1), .Release)
             };
             let _ = ready.wait_timeout(1_000_000_000u64);
             sem_t_sleep_ms(10u64);
             tok.cancel();
-            // Today the waiter stays parked and this join never returns.
             let _ = std.tasks.Task.join(move t);
         }
     }
+    assert !acquired.load(.Acquire)
     assert sem.available_permits() == 0u64;
+    assert sem.waiters.load(.Acquire) == 0
+}
+
+@timeout(ms: 10000)
+test "Semaphore.acquire_cancel takes permits released while it waits, and free ones after a cancel" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 2 { return }
+    let sem = Semaphore.new(0)
+    let acquired = Atomic.new<bool>(false)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t = fork { acquired.store(sem.acquire_cancel(3), .Release) }
+            sem_t_sleep_ms(10)
+            sem.release(2)
+            sem_t_sleep_ms(10)
+            sem.release(2)
+            let _ = std.tasks.Task.join(move t)
+            assert acquired.load(.Acquire)
+            assert sem.available_permits() == 1
+            std.tasks.scope_token().cancel()
+            assert sem.acquire_cancel(1)
+            assert !sem.acquire_cancel(1)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sem_t_acquire_cancel_zero_alloc(s: Semaphore) -> bool { s.acquire_cancel(1) }
+
+test "Semaphore.acquire_cancel allocates nothing, with a permit free or a cancelled scope" {
+    let sem = Semaphore.new(1)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            std.tasks.scope_token().cancel()
+            assert sem_t_acquire_cancel_zero_alloc(sem)
+            assert !sem_t_acquire_cancel_zero_alloc(sem)
+        }
+    }
 }
 
 test "Semaphore timed-wait budget terminates on stalled, zero, and backward clocks" {
@@ -864,4 +897,25 @@ test "Semaphore timed-wait budget terminates on stalled, zero, and backward cloc
     assert mxs1 == SEM_WRAP_SLICE_NS
     let (mx2, mxs2, _) = sem_wait_next_step(mx1, 0, std.u64.MAX)
     assert mxs2 == 0 && wait_budget_rem(mx2) == 0
+}
+
+test "Semaphore: VM fibers end acquire_cancel at the with_timeout deadline or on a release" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let s = Semaphore.new(0)
+        let t0 = std.tasks.fiber_now()
+        let timed_out = try {
+            with_timeout(std.time.millis(50)) { let _ = s.acquire_cancel(1) }
+            false
+        } catch { std.tasks.Timeout {} => true }
+        assert timed_out
+        assert std.tasks.fiber_now() - t0 == 50_000_000
+        scope {
+            let t = fork { std.tasks.fiber_sleep(10_000_000); s.release(1) }
+            assert s.acquire_cancel(1)
+            let _ = std.tasks.Task.join(move t)
+        }
+        assert s.available_permits() == 0
+    }
 }
