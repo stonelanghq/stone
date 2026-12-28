@@ -14,11 +14,17 @@ priv const MIN_ROUNDS: u64 = 10
 /// Differences smaller than this share are level, whichever way they point.
 priv const LEVEL_BAND: f64 = 0.03
 
+/// How much twice the repeats must multiply a row's instructions by. Setup only runs once, so even
+/// an honest row stays under 2; one whose loop the compiler hoisted stays at 1.
+priv const MIN_DOUBLED_WORK: f64 = 1.7
+
 /// One row of the scoreboard: a program, its arguments and the package folders it builds from.
 priv struct Workload {
     priv id: str,
     priv packages: Vec<str>,
     priv entry: str,
+    /// Stands for `{repeats}` in `args`; `None` when the program works through its input once.
+    priv repeats: Option<u64>,
     priv args: Vec<str>,
 }
 
@@ -48,6 +54,11 @@ priv struct Score {
     priv vial: Vec<Sample>,
 }
 
+priv enum Verdict {
+    Timed { score: Score },
+    Excluded { reason: str },
+}
+
 @derive(Copy, Eq, std.Name)
 priv enum Standing {
     Ahead,
@@ -55,19 +66,27 @@ priv enum Standing {
     Behind,
 }
 
-/// Reads the tab-separated workload table: id, comma-separated package folders, entry,
+priv fn parse_repeats(text: str) -> Option<u64> fails { Error } {
+    if text == "-" { return .None }
+    .Some(std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow => fail Error { code: 2, message: "workloads.tsv has repeats that aren't a number: ${text}" },
+    })
+}
+
+/// Reads the tab-separated workload table: id, comma-separated package folders, entry, repeats,
 /// then the arguments.
 priv fn parse_workloads(text: str) -> Vec<Workload> fails { Error } {
     let workloads: Vec<Workload> = []
     for line in text.lines() {
         if line.is_empty() || line.starts_with("#") { continue }
         let columns = line.split("\t")
-        if columns.len() < 3 { fail Error { code: 2, message: "workloads.tsv needs an id, packages and an entry: ${line}" } }
+        if columns.len() < 4 { fail Error { code: 2, message: "workloads.tsv needs an id, packages, an entry and repeats: ${line}" } }
         workloads.push(Workload {
             id: columns[0].clone(),
             packages: columns[1].split(","),
             entry: columns[2].clone(),
-            args: columns.slice(3, columns.len()),
+            repeats: parse_repeats(columns[3])?,
+            args: columns.slice(4, columns.len()),
         })
     }
     workloads
@@ -150,17 +169,18 @@ priv fn write_inputs(repo: str, bench: Workbench, toolchain: Toolchain) needs { 
     let _ = run_checked(command_of([generator, "inputs", bench.inputs.clone()]))?
 }
 
-/// `workload`'s command line for the program `toolchain` built.
-priv fn workload_argv(bench: Workbench, toolchain: Toolchain, workload: Workload) -> Vec<str> {
-    let argv = [binary_path(bench, toolchain, workload.entry)]
-    for argument in workload.args { argv.push(argument.replace("{inputs}", bench.inputs)) }
+/// The command line for the program `toolchain` built, with `workload`'s repeats times `factor`.
+priv fn workload_argv(bench: Workbench, toolchain: Toolchain, workload: Workload, factor: u64) -> Vec<str> {
+    let argv: Vec<str> = [binary_path(bench, toolchain, workload.entry)]
+    let repeats = "${(workload.repeats ?? 1) * factor}"
+    for argument in workload.args { argv.push(argument.replace("{inputs}", bench.inputs).replace("{repeats}", repeats)) }
     argv
 }
 
 /// Whether both programs print the same thing: a faster wrong answer is no win.
 priv fn same_output(bench: Workbench, blood: Toolchain, vial: Toolchain, workload: Workload) -> bool needs { std.sys.Process } fails { Error } {
-    let from_blood = run_checked(command_of(workload_argv(bench, blood, workload)))?
-    let from_vial = run_checked(command_of(workload_argv(bench, vial, workload)))?
+    let from_blood = run_checked(command_of(workload_argv(bench, blood, workload, 1)))?
+    let from_vial = run_checked(command_of(workload_argv(bench, vial, workload, 1)))?
     from_blood.stdout == from_vial.stdout
 }
 
@@ -191,8 +211,8 @@ priv fn measure(argv: Vec<str>) -> Sample needs { std.sys.Process } fails { Erro
 /// Runs both programs once a round, swapping which goes first so drift falls on both.
 priv fn score(bench: Workbench, blood: Toolchain, vial: Toolchain, workload: Workload, rounds: u64) -> Score needs { std.sys.Process } fails { Error } {
     let result = Score { id: workload.id.clone(), blood: [], vial: [] }
-    let blood_argv = workload_argv(bench, blood, workload)
-    let vial_argv = workload_argv(bench, vial, workload)
+    let blood_argv = workload_argv(bench, blood, workload, 1)
+    let vial_argv = workload_argv(bench, vial, workload, 1)
     for round in 0..rounds {
         if round % 2 == 0 {
             result.blood.push(measure(blood_argv)?)
@@ -203,6 +223,25 @@ priv fn score(bench: Workbench, blood: Toolchain, vial: Toolchain, workload: Wor
         }
     }
     result
+}
+
+/// Why `toolchain`'s program isn't measuring its loop, when twice the repeats don't cost it about
+/// twice the instructions `samples` took.
+priv fn skipped_work(bench: Workbench, toolchain: Toolchain, workload: Workload, samples: Vec<Sample>) -> Option<str> needs { std.sys.Process } fails { Error } {
+    if workload.repeats is .None { return .None }
+    let doubled = measure(workload_argv(bench, toolchain, workload, 2))?.instructions.to_f64()
+    let growth = doubled / median_instructions(samples)
+    if growth >= MIN_DOUBLED_WORK { return .None }
+    .Some("twice the repeats take only ${two_decimals(growth)} times the instructions in ${toolchain.name}'s build")
+}
+
+/// Times `workload`, or says why its numbers would mean nothing.
+priv fn judge(bench: Workbench, blood: Toolchain, vial: Toolchain, workload: Workload, rounds: u64) -> Verdict needs { std.sys.Process } fails { Error } {
+    if !same_output(bench, blood, vial, workload)? { return .Excluded { reason: "the two builds print different answers" } }
+    let result = score(bench, blood, vial, workload, rounds)?
+    if skipped_work(bench, blood, workload, result.blood)? is .Some(reason) { return .Excluded { reason } }
+    if skipped_work(bench, vial, workload, result.vial)? is .Some(reason) { return .Excluded { reason } }
+    .Timed { score: result }
 }
 
 priv fn median(move values: Vec<u64>) -> f64 requires !values.is_empty() {
@@ -286,7 +325,7 @@ priv fn open_workbench(repo: str) -> Workbench needs { std.sys.Fs, std.sys.Proce
 }
 
 /// Builds the workloads with the compilers in `blood` and `vial`, times them and writes the table.
-/// A workload whose outputs differ is left out of it and fails the run at the end.
+/// A workload whose numbers would mean nothing is left out of it and fails the run at the end.
 priv fn run_versus(options: Options, blood: str, vial: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let table = read_text(std.path.join(options.repo, "$PROGRAMS_FOLDER/workloads.tsv"))?
     let workloads = select_workloads(parse_workloads(table)?, options.rows)?
@@ -296,19 +335,18 @@ priv fn run_versus(options: Options, blood: str, vial: str) needs { std.sys.Env,
     if workloads.any({ workload => reads_inputs(workload) }) { write_inputs(options.repo, bench, toolchains[0])? }
     let rounds = options.runs ?? MIN_ROUNDS
     let scores: Vec<Score> = []
-    let differing: Vec<str> = []
+    let excluded: Vec<str> = []
     for workload in workloads {
-        if same_output(bench, toolchains[0], toolchains[1], workload)? {
-            scores.push(score(bench, toolchains[0], toolchains[1], workload, rounds)?)
-        } else {
-            differing.push(workload.id.clone())
+        match judge(bench, toolchains[0], toolchains[1], workload, rounds)? {
+            .Timed { score } => scores.push(score),
+            .Excluded { reason } => excluded.push("${workload.id}: ${reason}"),
         }
     }
     if !scores.is_empty() {
         let markdown = render_scoreboard(move scores, rounds)
         if options.markdown_out is .Some(path) { write_file(path, markdown)? } else { write_stdout(markdown)? }
     }
-    if !differing.is_empty() {
-        fail Error { code: 1, message: "not timed, because Vial's build prints something else: ${std.text.join(differing, ", ")}" }
+    if !excluded.is_empty() {
+        fail Error { code: 1, message: "left out:\n${std.text.join(excluded, "\n")}" }
     }
 }
