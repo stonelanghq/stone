@@ -1,0 +1,15 @@
+# CI
+
+`vial-ci` holds the parts of Vial's CI that need logic. Its source is in
+[`tools/vial/ci/`](../../tools/vial/ci/).
+
+| Command | What it does |
+| --- | --- |
+| `vial-ci upstream BASE HEAD` | Counts the lines a change edits in Anomaly's files. Vial's own paths are listed in `VIAL_PATHS` ([`upstream.blood`](../../tools/vial/ci/src/upstream.blood)). |
+
+Build and try it from the repository root:
+
+```sh
+(cd tools/vial/ci && blood test && blood build -o /tmp/vial-ci)
+/tmp/vial-ci upstream origin/main HEAD
+```
