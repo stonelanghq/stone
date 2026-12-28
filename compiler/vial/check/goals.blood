@@ -1,0 +1,137 @@
+/// What has to be shown for each promise, in terms of the values an operation reads.
+namespace blood.vial
+
+/// What to show for one promise.
+pub struct Needs {
+    pub goals: Vec<Fact>
+    /// Whether a check that passes means that all of them hold. Some goals ask for more than the check
+    /// does, because the checker's numbers can't say it exactly, and then passing it teaches nothing.
+    pub exact: bool
+}
+
+priv fn exactly(goals: Option<Vec<Fact>>) -> Option<Needs> { .Some(Needs { goals: goals?.clone(), exact: true }) }
+priv fn enough(goals: Option<Vec<Fact>>) -> Option<Needs> { .Some(Needs { goals: goals?.clone(), exact: false }) }
+
+/// `None` in place of a goal means that the checker's numbers can't say it. Nothing shows that, so
+/// the promise stays open.
+priv fn one(move goal: Option<Fact>) -> Option<Vec<Fact>> { all([move goal]) }
+
+priv fn all(move goals: Vec<Option<Fact>>) -> Option<Vec<Fact>> {
+    let out: Vec<Fact> = []
+    for goal in goals { if goal is .Some(fact) { out.push(fact.clone()) } else { return .None } }
+    .Some(out)
+}
+
+/// What nothing can show, except that a place is never reached.
+pub fn never() -> Fact { Fact { sum: Sum.number(-1) } }
+
+/// `0 <= index`, and `index + width <= length`
+priv fn inside(index: Sum, width: i64, length: Sum) -> Option<Vec<Fact>> {
+    all([at_least(index, Sum.number(0)), at_least(length, sum_of(index, 1, Sum.number(width))?)])
+}
+
+/// `0 <= start <= end <= length`
+priv fn cut(start: Sum, end: Sum, length: Sum) -> Option<Vec<Fact>> {
+    all([at_least(start, Sum.number(0)), at_least(end, start), at_least(length, end)])
+}
+
+priv fn State.length_at(mut s: State, place: compiler.BirPlace) -> Option<Sum> {
+    let value = s.read(place)
+    s.values.length(value)
+}
+
+/// The goals of the index in register `index` into the sequence at `base`.
+pub fn State.index_goals(mut s: State, base: compiler.BirPlace, index: u32) -> Option<Needs> {
+    exactly(inside(s.number(index)?, 1, s.length_at(base)?))
+}
+
+/// That `size` fits in `held`. The top of a 64-bit unsigned type is past the checker's numbers, so
+/// there it asks for half as much.
+priv fn fitting(held: Held, size: Sum) -> Option<Needs> {
+    let goals = all(fits(held, size))
+    if held is .Number { signed: false, bits: 64 } { enough(goals) } else { exactly(goals) }
+}
+
+/// A product of two unsigned numbers fits if each fits in half the width. The checker's sums can't
+/// say more about a product of two unknowns.
+priv fn half_goals(held: Held, a: Sum, b: Sum) -> Option<Vec<Fact>> {
+    let .Number { signed: false, bits } = held else { return .None }
+    let top = Sum.number((1i64 << (bits / 2).to_i64()) - 1)
+    all([at_least(top, a), at_least(top, b)])
+}
+
+priv fn State.binary_goals(mut s: State, op: compiler.BirBinOp, lhs: u32, rhs: u32) -> Option<Needs> {
+    let a = s.number(lhs)?
+    let b = s.number(rhs)?
+    let (held, _) = held_by(s.around.types, s.reg_type(lhs))
+    match op {
+        .IntAddChecked | .IntAddNoWrap => fitting(held, sum_of(a, 1, b)?)
+        // Taking away an unsigned number can't pass the top, so only the bottom is left to show.
+        .IntSubChecked | .IntSubNoWrap => if s.is_unsigned(lhs) { exactly(one(at_least(a, b))) } else { fitting(held, sum_of(a, -1, b)?) }
+        .IntMulChecked | .IntMulNoWrap => match product(a, b) {
+            .Some(sum) => fitting(held, sum)
+            .None => enough(half_goals(held, a, b))
+        }
+        // Above zero also rules out the one signed quotient that doesn't fit.
+        .IntDivChecked | .IntRemChecked | .IntDivNonZero | .IntRemNonZero =>
+            if s.is_unsigned(rhs) { exactly(.Some([Fact { sum: b, claim: .NotZero }])) } else { enough(one(at_least(b, Sum.number(1)))) }
+        .ShlChecked | .ShrChecked | .ShlInRange | .ShrInRange => {
+            let .Number { bits, .. } = held else { return .None }
+            exactly(inside(b, 1, Sum.number(bits.to_i64())))
+        }
+        _ => .None
+    }
+}
+
+/// How many elements of memory a vector load or store covers: bytes, or whole lanes of a slice of
+/// lanes. `ty` is the vector's type.
+priv fn State.lane_span(s: State, kind: compiler.LaneOpKind, ty: u32) -> Option<i64> {
+    if ty.to_u64() >= s.around.types.len() { return .None }
+    let .Simd { lane, width } = s.around.types[ty.to_u64()] else { return .None }
+    match kind {
+        .Load | .Store => .Some(width.to_i64() * (compiler.bit_width(lane) / 8).to_i64())
+        .LoadSlice | .StoreSlice => .Some(width.to_i64())
+        _ => .None
+    }
+}
+
+priv fn State.lane_goals(mut s: State, kind: compiler.LaneOpKind, ty: u32, args: Vec<u32>, place: Option<compiler.BirPlace>) -> Option<Vec<Fact>> {
+    let span = s.lane_span(kind, ty)?
+    if args.len() < 2 { return .None }
+    let length = if place is .Some(to) { s.length_at(to) } else { s.length(args[0]) }
+    inside(s.number(args[1])?, span, length?)
+}
+
+/// The goals of an operation's own condition.
+pub fn State.op_goals(mut s: State, op: compiler.BirOp) -> Option<Needs> {
+    match op {
+        .Binary { op: bin, lhs, rhs, .. } => s.binary_goals(bin, lhs, rhs)
+        .Unary { op: .IntNegChecked | .IntNegNoWrap, src, .. } => {
+            let (held, _) = held_by(s.around.types, s.reg_type(src))
+            fitting(held, sum_of(Sum.number(0), -1, s.number(src)?)?)
+        }
+        _ => exactly(s.range_goals(op))
+    }
+}
+
+/// The goals of an operation that checks a range.
+priv fn State.range_goals(mut s: State, op: compiler.BirOp) -> Option<Vec<Fact>> {
+    match op {
+        .StrByte { src, index, .. } => inside(s.number(index)?, 1, s.length(src)?)
+        .LoadLe { src, index, is_u64, .. } => inside(s.number(index)?, if is_u64 { 8 } else { 4 }, s.length(src)?)
+        .StoreLe { place, index, width, .. } => {
+            let bytes = match width { .U16 => 2i64, .U32 => 4, .U64 => 8 }
+            inside(s.number(index)?, bytes, s.length_at(place)?)
+        }
+        .BufGet { source: .Place { place }, index, .. } | .BufSet { place, index, .. } | .CheckBounds { place, index } =>
+            inside(s.number(index)?, 1, s.length_at(place)?)
+        .StrSlice { src, start, end, .. } | .SliceSub { src, start, end, .. } => cut(s.number(start)?, s.number(end)?, s.length(src)?)
+        .BufSlice { place, start, end, .. } | .BufStrView { place, from: start, to: end, .. } =>
+            cut(s.number(start)?, s.number(end)?, s.length_at(place)?)
+        .BufIntoStr { src, len, .. } => cut(Sum.number(0), s.number(len)?, s.length(src)?)
+        .BufPop { place, .. } => one(at_least(s.length_at(place)?, Sum.number(1)))
+        .LaneOp { kind, ty, args, place, .. } => s.lane_goals(kind, ty, args, place)
+        .RtTrap => .Some([never()])
+        _ => .None
+    }
+}

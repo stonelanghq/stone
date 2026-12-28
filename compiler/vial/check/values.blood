@@ -1,0 +1,185 @@
+/// What registers and slots hold, as numbered values. A value never changes: writing a slot gives the
+/// slot another value. So what's known about a value stays true for as long as its branch runs.
+namespace blood.vial
+
+/// What a type's values are to the checker.
+@derive(Copy, Eq)
+pub enum Held {
+    /// An integer, or `bool` as a number from 0 to 1.
+    Number { signed: bool, bits: u64 }
+    /// Something with a length.
+    Sequence
+    Other
+}
+
+pub struct Value {
+    /// `Other` until the value is first seen in a register, for a field that was only named.
+    pub held: Held
+    /// The number, or the length of the sequence. A value nothing is known about stands for itself.
+    pub size: Sum
+    /// The fields named so far.
+    pub fields: Vec<(u64, u32)> = []
+    /// What's also true whenever the size is the given number.
+    pub when: Vec<(i64, Fact)> = []
+}
+
+pub struct Values {
+    pub list: Vec<Value> = []
+    /// The values whose `when` grew, in order, so that leaving a branch can take it back.
+    noted: Vec<u32> = []
+}
+
+/// Notes that `fact` is true whenever `id` is `number`.
+pub fn Values.note(mut v: Values, id: u32, number: i64, move fact: Fact) {
+    v.list[id.to_u64()].when.push((number, move fact))
+    v.noted.push(id)
+}
+
+pub fn Values.notes(v: Values) -> u64 { v.noted.len() }
+
+/// Takes back every note but the first `kept`.
+pub fn Values.forget_notes(mut v: Values, kept: u64) {
+    while v.noted.len() > kept {
+        let id = v.noted.pop() ?? break
+        let left = v.list[id.to_u64()].when.len() - 1
+        v.list[id.to_u64()].when.truncate(left)
+    }
+}
+
+/// No sequence is this long: `compiler/prove/README.md` lists who upholds it.
+pub const LENGTH_LIMIT: i64 = 1 << 48
+/// A size with more parts than this gets a value of its own, so sums can't grow with the program.
+priv const PARTS_LIMIT: u64 = 8
+/// The field that stands for which variant an enum value is.
+pub const TAG_FIELD: u64 = std.u64.MAX
+
+/// The field that stands for one field of one variant.
+pub fn payload_field(variant: u32, field: u64) -> Option<u64> {
+    if field > 0xffff_ffff { .None } else { .Some(((variant.to_u64() + 1) << 32) | field) }
+}
+
+priv fn type_node(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<view compiler.BirTypeNode> {
+    if ty.to_u64() < types.len() { .Some(types[ty.to_u64()]) } else { .None }
+}
+
+/// What `ty` holds, and an array's length. A view holds what it views.
+pub fn held_by(types: Vec<compiler.BirTypeNode>, ty: u32) -> (Held, Option<i64>) {
+    let .Some(outer) = type_node(types, ty) else { return (.Other, .None) }
+    let seen: Option<view compiler.BirTypeNode> = if outer is .View { elem } { type_node(types, elem) } else { .Some(outer) }
+    let .Some(node) = seen else { return (.Other, .None) }
+    match node {
+        .Bool => (.Number { signed: false, bits: 1 }, .None)
+        .Scalar { scalar } => if compiler.is_float(scalar) { (.Other, .None) } else {
+            (.Number { signed: compiler.is_signed_int(scalar), bits: compiler.bit_width(scalar) }, .None)
+        }
+        .Array { len, .. } => (.Sequence, .Some(len.to_i64()))
+        .Slice | .Str | .Buf => (.Sequence, .None)
+        .Unit | .Struct | .Enum | .Tuple | .Fn | .Closure | .Simd | .View | .Mut | .RuntimeCell => (.Other, .None)
+    }
+}
+
+/// A new value nothing is known about.
+pub fn Values.unknown(mut v: Values, held: Held) -> u32 {
+    let id = v.list.len().to_u32()
+    v.list.push(Value { held, size: Sum.of(id) })
+    id
+}
+
+/// A new value of size `size`.
+pub fn Values.sized(mut v: Values, held: Held, size: Sum) -> u32 {
+    if size.parts.len() > PARTS_LIMIT { return v.unknown(held) }
+    v.list.push(Value { held, size: size.clone() })
+    (v.list.len() - 1).to_u32()
+}
+
+/// A new value of type `ty`.
+pub fn Values.of_type(mut v: Values, types: Vec<compiler.BirTypeNode>, ty: u32) -> u32 {
+    match held_by(types, ty) {
+        (held, .Some(length)) => v.sized(held, Sum.number(length))
+        (held, .None) => v.unknown(held)
+    }
+}
+
+pub fn Values.at(v: Values, id: u32) -> Option<view Value> {
+    if id.to_u64() < v.list.len() { .Some(v.list[id.to_u64()]) } else { .None }
+}
+
+/// The number `id` is, if it's a number.
+pub fn Values.number(v: Values, id: u32) -> Option<Sum> {
+    let value = v.at(id)?
+    if value.held is .Number { .. } { .Some(value.size.clone()) } else { .None }
+}
+
+/// The length of `id`, if it has one.
+pub fn Values.length(v: Values, id: u32) -> Option<Sum> {
+    let value = v.at(id)?
+    if value.held is .Sequence { .Some(value.size.clone()) } else { .None }
+}
+
+/// The value of one field of `id`. Naming a field twice gives the same value.
+pub fn Values.field(mut v: Values, id: u32, field: u64) -> u32 {
+    for (at, value) in v.list[id.to_u64()].fields { if at == field { return value } }
+    let value = v.unknown(.Other)
+    v.list[id.to_u64()].fields.push((field, value))
+    value
+}
+
+/// A value like `id`, except that following `path` from it gives `to`.
+pub fn Values.with(mut v: Values, id: u32, path: Vec<u64>, to: u32) -> u32 {
+    if path.is_empty() { return to }
+    let rest: Vec<u64> = [path[i] for i in 1..path.len()]
+    let inner = v.field(id, path[0])
+    let changed = v.with(inner, rest, to)
+    let fields = [(at, if at == path[0] { changed } else { value }) for (at, value) in v.list[id.to_u64()].fields]
+    v.made_of(fields)
+}
+
+/// A new value with these fields.
+pub fn Values.made_of(mut v: Values, move fields: Vec<(u64, u32)>) -> u32 {
+    let id = v.unknown(.Other)
+    v.list[id.to_u64()].fields = move fields
+    id
+}
+
+/// Records that `id` turned out to be of type `ty`, when it was only named before.
+pub fn Values.seen_as(mut v: Values, types: Vec<compiler.BirTypeNode>, id: u32, ty: u32) {
+    let at = id.to_u64()
+    if !(v.list[at].held is .Other) { return }
+    let (held, length) = held_by(types, ty)
+    v.list[at].held = held
+    if length is .Some(n) { v.list[at].size = Sum.number(n) }
+}
+
+/// The largest value of an integer type that the checker can write down.
+priv fn largest(signed: bool, bits: u64) -> i64 {
+    let value_bits = if signed { bits - 1 } else { bits }
+    if value_bits >= 63 { std.i64.MAX } else { (1i64 << value_bits.to_i64()) - 1 }
+}
+
+/// That `a` is at least `b`, unless the numbers are too large for the checker.
+pub fn at_least(a: Sum, b: Sum) -> Option<Fact> {
+    let sum = (try a.minus(b)).ok()?
+    .Some(Fact { sum: move sum })
+}
+
+/// What an operation must show for its result `size` to fit the type.
+pub fn fits(held: Held, size: Sum) -> Vec<Option<Fact>> {
+    let .Number { signed, bits } = held else { return [] }
+    let low = if signed { -largest(true, bits) - 1 } else { 0i64 }
+    [at_least(size, Sum.number(low)), at_least(Sum.number(largest(signed, bits)), size)]
+}
+
+/// The low and the high end of what its type allows the value `id` to be. For a value that's a sum of
+/// others they say nothing, because no sum mentions `id`. That a sum fits its type is only so where
+/// the operation that made it has run, and there it's a fact like any other.
+pub fn Values.ends(v: Values, id: u32) -> Vec<Option<Fact>> {
+    let .Some(value) = v.at(id) else { return [] }
+    let size = Sum.of(id)
+    match value.held {
+        // A 64-bit unsigned value can pass the checker's largest number, so its top stays unsaid.
+        .Number { signed: false, bits: 64 } => [at_least(size, Sum.number(0))]
+        .Number => fits(value.held, size)
+        .Sequence => [at_least(size, Sum.number(0)), at_least(Sum.number(LENGTH_LIMIT - 1), size)]
+        .Other => []
+    }
+}
