@@ -101,14 +101,14 @@ The agent adds a line and runs it again. Wuffs has shipped image decoders this w
 
 ### Where proofs live
 
-The stated facts live in the source. The detailed proof, called a certificate, lives in Blood's store and is never committed. A certificate names BIR instructions, and any compiler release can change those. If certificates were in git, each upgrade would throw away work that agents did by hand. Stated facts survive, and the compiler rebuilds certificates from them.
+The stated facts live in the source. The detailed proof, called a certificate, lives in Blood's store and is never committed. A certificate names BIR instructions, and any compiler release can change those. In git they'd go stale at every upgrade and fill diffs nobody can review, and the checker verifies each one again anyway. Stated facts survive upgrades, and the compiler rebuilds certificates from them.
 
 | Command | Finds proofs | Checks proofs |
 |---|---|---|
 | `blood check --proof` | Yes, where the store has none | Yes |
 | `blood build --proof` | Never. A missing certificate means the check stays | Yes |
 
-A fresh clone therefore runs the finder once. CI can keep the store between runs to avoid even that.
+A fresh clone therefore runs the finder once. CI keeps its store between runs, so it skips even that.
 
 ## Certificates and the checker
 
