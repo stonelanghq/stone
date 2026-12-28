@@ -89,19 +89,39 @@ pub fn std.os.replace_preserves_mode(target_os: u8, durability: std.os.Durabilit
     replace_preserves_mode_os(os_from_tag(target_os), durability)
 }
 
-/// Writes `bytes` to staging descriptor `fd`, applies `keep_mode` when present, and flushes
+/// Gives the file open as `raw_fd` the owner, group and `0o777` permission bits of `old`, the file
+/// it's about to replace. An owner or group this process may not assign stays its own, and then the
+/// group gets only what everyone already had, so a replacement never opens a file to anyone new.
+priv fn keep_access(raw_fd: i32, old: std.sys.FileAccess) needs { std.os.Libc } fails { std.os.Errno } {
+    let mode = (old.mode & 0o777).to_u32()
+    let kept = if keep_group(raw_fd, old.owner)? { mode } else { mode & (0o707 | ((mode & 0o7) << 3)) }
+    std.os.fchmod(raw_fd, kept)?
+}
+
+/// Hands the file open as `raw_fd` to `owner` as far as this process may, and answers whether it
+/// now has `owner`'s group. With no owner known there is none to miss, so that answers `true`.
+priv fn keep_group(raw_fd: i32, owner: Option<std.sys.FileOwner>) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(old) = owner else { return true }
+    let st = std.sys.zero_stat()
+    let code = fstat_code(raw_fd, mut st)
+    if code != 0 { fail std.os.Errno { code } }
+    let now = file_owner(st)
+    if now == old || (try fchown_raw(raw_fd, old.uid, old.gid)) is .Ok { return true }
+    // Only root may give a file away, but its owner may still pick any group it belongs to.
+    now.gid == old.gid || (try fchown_raw(raw_fd, now.uid, old.gid)) is .Ok
+}
+
+/// Writes `bytes` to staging descriptor `fd`, applies `keep`'s access when present, and flushes
 /// when `synced`. Returns `Some(errno)` on failure so the caller can close and unlink the temp.
 priv fn stage_fd_bytes(
     fd: std.os.Fd,
     bytes: [u8],
     synced: bool,
-    keep_mode: Option<u32>,
+    keep: Option<std.sys.FileAccess>,
 ) -> Option<i32> needs { std.os.Libc } {
     try {
         std.os.write_all(fd, bytes)?
-        if keep_mode is .Some(mode) {
-            std.os.fchmod(fd.borrow().raw_fd(), mode)?
-        }
+        if keep is .Some(old) { keep_access(fd.borrow().raw_fd(), old)? }
         if synced {
             std.os.sync(fd)?
         }
@@ -113,8 +133,10 @@ priv fn stage_fd_bytes(
 
 /// Replaces the file at `path` with `bytes` atomically, with `durability`: writes a new
 /// `.<leaf>.blood-tmp-<pid>-<n>` beside it (`O_EXCL`, mode `0600`, so two writers never share
-/// one and partial writes are never group/world-readable), preserves an existing regular target's
-/// `0o777` permission bits via `fchmod` (leaving new files `0600`), then renames it over `path`.
+/// one and partial writes are never group/world-readable), gives it an existing regular target's
+/// owner, group and `0o777` permission bits (leaving new files `0600`), then renames it over
+/// `path`. When this process may not assign the old group, the new file's group gets only the bits
+/// everyone had. ACLs, extended attributes and other hard links stay with the old file.
 /// A failure before the `rename` leaves `path` as it was and no temp file behind; a `Synced`
 /// failure after it (flushing the directory) leaves the new bytes there, not yet safe from a
 /// crash. Two processes saving one path each land whole; the last `rename` wins.
@@ -849,17 +871,14 @@ priv layer HostReplaceModeProbe: ReplaceModeProbe needs { std.os.Libc } {
     }
 }
 
-priv fn existing_file_mode_bytes(path: [u8]) -> Option<u32> needs { ReplaceModeProbe } fails { std.os.Errno } {
+/// The regular file at `path`, whose access its replacement keeps, or `None` for anything else.
+priv fn replaced_file(path: [u8]) -> Option<std.sys.FileAccess> needs { ReplaceModeProbe } fails { std.os.Errno } {
     let st: std.sys.CStat = std.sys.zero_stat()
     let code: i32 = ReplaceModeProbe.lstat_code(path, mut st)
     if code == std.os.ENOENT { return .None }
     if code != 0 { fail std.os.Errno { code } }
-    let raw: u16 = std.sys.stat_mode(st)
-    if mode_kind(raw) is std.sys.FileKind.File {
-        Option.Some((raw & 511u16).to_u32())
-    } else {
-        Option.None
-    }
+    let found = file_access(st)
+    if found.kind is .File { .Some(found) } else { .None }
 }
 
 priv fn slash_write_bytes_code(path: [u8]) -> i32 needs { std.os.Libc } {
@@ -879,9 +898,9 @@ priv fn fill_and_replace_bytes(
     dir: [u8],
     bytes: [u8],
     synced: bool,
-    keep_mode: Option<u32>,
+    keep: Option<std.sys.FileAccess>,
 ) needs { std.os.Libc } fails { std.os.Errno } {
-    let write_err: Option<i32> = stage_fd_bytes(fd, bytes, synced, keep_mode)
+    let write_err: Option<i32> = stage_fd_bytes(fd, bytes, synced, keep)
     match write_err {
         .Some(code) => {
             std.os.close_quiet(move fd)
@@ -936,14 +955,14 @@ priv fn replace_file_bytes_with_probe(
         std.os.Durability.Synced {} => true,
         std.os.Durability.RenameOnly {} => false,
     }
-    let keep_mode: Option<u32> = if replace_preserves_mode_os(std.os.target(), durability) {
-        existing_file_mode_bytes(path)?
+    let keep: Option<std.sys.FileAccess> = if replace_preserves_mode_os(std.os.target(), durability) {
+        replaced_file(path)?
     } else {
         Option.None
     }
-    // Keep overwrites staged at 0600 until `stage_fd_bytes` applies `keep_mode`, so an existing
+    // Keep overwrites staged at 0600 until `stage_fd_bytes` applies the old access, so an existing
     // restricted file is never briefly exposed; new files take `create_mode` (masked by POSIX umask).
-    let open_mode: u32 = match keep_mode {
+    let open_mode: u32 = match keep {
         .Some(_) => 384u32,
         .None => create_mode,
     }
@@ -960,7 +979,7 @@ priv fn replace_file_bytes_with_probe(
         }
         match opened {
             .Ok(fd) => {
-                fill_and_replace_bytes(move fd, tmp.view_of(), path, dir, bytes, synced, keep_mode)?
+                fill_and_replace_bytes(move fd, tmp.view_of(), path, dir, bytes, synced, keep)?
                 break
             },
             .Err(error) => if error != std.os.EEXIST { fail std.os.Errno { code: error } },
@@ -971,8 +990,8 @@ priv fn replace_file_bytes_with_probe(
 }
 
 /// Atomically replaces raw OS-byte `path` with `bytes`, using `create_mode` (subject to the
-/// process `umask` on POSIX) when creating a new file and preserving an existing regular target's
-/// `0o777` permission bits (staging overwrites at `0600` before `fchmod`).
+/// process `umask` on POSIX) when creating a new file and keeping an existing regular target's
+/// owner, group and `0o777` permission bits as [[std.os.replace_file]] does.
 pub fn std.os.replace_file_bytes_with_mode(
     path: [u8],
     bytes: [u8],
