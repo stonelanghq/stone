@@ -55,7 +55,8 @@ An operation can carry several. `s[0..n]` needs `n` in range *and* on a UTF-8 bo
 BIR marks overflow, bounds, division and shifts as checked or proved, so proving them removes code. (Owned string slices are the exception: they call `std/rt`, which checks the range again.) "Not yet" kinds are proven and counted, but keep their check until BIR and code generation can say otherwise.
 
 One function, `sites`, lists the promises of an operation, of every index inside the places it names, of its ownership row, and of the way each block ends. The ownership row (`OwnershipOp`) is the second half of a BIR instruction: it fills, replaces, drops or takes memory, and its places can hold indexes that trap. `sites` matches all 128 `BirOp` variants and every `OwnershipOp` with no `_` arm, so a new one from upstream doesn't compile until someone says how it can trap. A constant whose evaluation traps is a promise too: the program stops before `main`.
- A test compares it with `compiler/llvm/runtime/needs.blood`, which lists the traps each operation's code may call. Any trap named there and missing from `sites` fails the test, apart from a short list of reasons (`Cast` declares one it never calls).
+
+A test compares it with `compiler/llvm/runtime/needs.blood`, which lists the traps each operation's code may call. Any trap named there and missing from `sites` fails the test, apart from a short list of reasons (`Cast` declares one it never calls).
 
 **"Can't crash"** means no execution reaches a trap, for any arguments the types and `requires` clauses allow. Three things are outside it and always reported beside it:
 
@@ -85,17 +86,20 @@ Take `fn f(i, flag) { if flag { a[i] }; i }`. Its before is `i < len` and its af
 2. A callee's after and keeps facts can be used only after a good call. A function with no before makes every call good.
 3. The checker marks each fact that relied on the current function's own before, and everything derived from it.
 
-Then one pass over the whole program decides which functions are **settled**, meaning their before holds every time they run. The rule is written the safe way round, so a kind of reference nobody thought of leaves a function unsettled:
+Then one pass over the whole program decides which functions are **settled**, meaning their before holds every time they run. It scans every body and every constant.
 
-1. Start with the functions whose every mention in the program is a plain call, in a body the checker scanned.
-2. Drop one if some call to it isn't good, or is good only by relying on the before of a caller that isn't in the set.
-3. Repeat 2 until nothing changes.
+1. Take out every function that the system, C, the linker or code generation can call: the entry, tests, exports, native roots, every runtime helper bound to the program, and the hooks that generated LLVM IR calls.
+2. Of the rest, start with the functions that have at least one mention, where every mention is a plain call in a body the checker scanned.
+3. Drop one if some call to it isn't good, or is good only by relying on the before of a caller that isn't in the set.
+4. Repeat 3 until nothing changes.
+
+Step 2 is written the safe way round. A kind of reference nobody thought of, in BIR or in a constant, leaves a function unsettled. It can't see calls that only code generation makes, so those are safe only because of the list in step 1. That list is Blood's own: `emit_bundle_base_roots` in `compiler/emit/shard/plan/scan.blood`, plus `RT_IR_CALLED_HOOKS`.
 
 This is sound. Take the first moment a settled function starts with a false before. The call was good, and either it didn't rely on the caller's before, or the caller was settled and that before held. Both ways the proof at the call applies, so the callee's before was true.
 
 **A check is removed only if its proof relied on no before, or its function is settled.**
 
-So none of these can be settled:
+None of these can be settled:
 
 | Function | Why |
 |---|---|
@@ -104,7 +108,9 @@ So none of these can be settled:
 | Any function used as a value, also inside a constant | The call goes through a pointer |
 | Forked jobs and their cleanup | The scheduler calls them |
 | Service and layer operations | Their callers are wired at link time |
+| Runtime helpers and hooks | Code generation calls them by name, even when a plain call exists too |
 | Drop, clone and other calls the compiler inserts | No call appears in BIR |
+| A function nothing mentions | Something unseen must be calling it, or nobody is |
 | Anything a body outside the scan could call | An unseen caller could break the before |
 
 ### Recursion
@@ -206,7 +212,7 @@ A test fails if the total passes 3,000. The core imports BIR's definitions and n
 - Each step of a valid certificate is altered in turn. The checker must refuse all of them, as `compiler/prove/witness_tests.blood` does now.
 - Random small functions run in the BIR interpreter. A trap at a proven operation is a bug in the core.
 - **Audit builds** keep every proven check and report any that fires. They run on the image package's fuzz tests before a single check is removed.
-- `program` gets the `f(100, false)` case above, a caller added after its callee was cached, and one case per row of the table of functions that can't be settled.
+- `program` gets the `f(100, false)` case above, a caller added after its callee was cached, and one case per row of the table of functions that can't be settled. Two of those are easy to miss: an `@export` nothing mentions, and a runtime helper that also has a plain call.
 - `slots` gets one case per `OwnershipOp`, each showing a stale length that must be forgotten, and a closure that holds `mut` state passed to an ordinary call.
 
 ## Finding proofs
@@ -264,10 +270,11 @@ proof: 340 of 372 promises proven (91.3%), 32 left in 9 functions
 
 (The numbers show the format. They aren't results.)
 
-- **The total** is every promise of every function reached, `std` included, plus the conditions a person wrote: each `assert`, `ensures` and `where` constructor, and each `requires` at each call. A crash in `std.bytes.load_u32_be` is a crash in QOI, so its promise counts. Inferred facts never add to the total, so a better finder can't change it.
+- **The total** is every promise of every function reached, most of `std` included, plus the conditions a person wrote: each `assert`, `ensures` and `where` constructor, and each `requires` at each call. A crash in `std.bytes.load_u32_be` is a crash in QOI, so its promise counts. Inferred facts never add to the total, so a better finder can't change it.
+- **`std/rt` is left out of the total.** It's trusted already, and its out-of-memory traps and C calls would hold every program that allocates below 100%.
 - **A generic function counts once per instance**, because each instance is its own code and its own proof.
 - **Proven** means the checker or Blood's prover accepted it, and it either relied on no before or its function is settled.
-- **Removed** is a separate number, printed by `build --proof` and counted from the code that was written out. It's lower: some kinds keep their check, and precompiled `std` functions keep all of theirs.
+- **Removed** is a separate number, printed by `build --proof` and counted from the code that was written out. It's lower: some kinds keep their check, and precompiled `std` functions keep every check that Blood's own prover didn't already remove.
 - The share is rounded down, and it prints 100% only for "can't crash" as defined above. While C code, unsafe code or a named function with no body is reachable, it stops at 99.9% and lists them.
 - Ownership and `needs` don't add to it. Breaking either already fails the build, so counting them would only inflate the number.
 - Wrapping operations aren't promises, even when Blood's prover tightens them.
