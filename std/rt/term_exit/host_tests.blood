@@ -443,22 +443,25 @@ test "term_host TermExitBridge dispatches without exit.c linkage" {
     assert ok
 }
 
-priv fn th_test_fd_open(fd: i32) -> bool needs { std.os.Libc } {
+/// Whether `fd` is an open pipe, all this file opens. Other descriptors come and go meanwhile: on
+/// Linux the pool's rescue thread reads `/proc` and cgroup files, and may be given a closed pipe's
+/// number.
+priv fn th_test_pipe_open(fd: i32) -> bool needs { std.os.Libc } {
     if fd < 0i32 || std.os.target_os() >= 2u8 { return false }
-    let open: bool = try {
-        let _ = std.os.Libc.fcntl(fd, TH_F_GETFD, 0i32)?
-        true
+    let st: std.sys.CStat = std.sys.zero_stat()
+    try {
+        let _ = std.os.Libc.fstat(fd, mut st)?
+        (std.sys.stat_mode(st) & 0o170000u16) == 0o010000u16
     } catch {
-        std.os.Errno { code } => code != std.os.EBADF,
+        std.os.Errno { .. } => false,
     }
-    open
 }
 
-priv fn th_test_count_open_fds() -> u64 needs { std.os.Libc } {
+priv fn th_test_count_open_pipes() -> u64 needs { std.os.Libc } {
     if std.os.target_os() >= 2u8 { return 0u64 }
     let n: u64 = 0u64
     for fd: i32 in 0i32..1024i32 {
-        if th_test_fd_open(fd) { n += 1u64 }
+        if th_test_pipe_open(fd) { n += 1u64 }
     }
     n
 }
@@ -590,7 +593,7 @@ test "term_wake_open and term_wake_close serialize concurrent Libc callers and r
         }
         let warm: u32 = std.rt.atomic_swap_at<u32>(st, 0u32, std.sync.Ordering.AcqRel)
         let init_ok: bool = ew == 0i32 && base != 0u64 && warm == 1u32
-        let fds_before: u64 = th_test_count_open_fds()
+        let fds_before: u64 = th_test_count_open_pipes()
 
         // 1. 48 barrier rounds over raw OS pthreads (adapting to however many up to 4 could be
         //    spawned, with bounded abortable waits so low `pids.max` runners never hang).
@@ -686,8 +689,8 @@ test "term_wake_open and term_wake_close serialize concurrent Libc callers and r
             let still_closing: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_USER_WAKE_STATE, std.sync.Ordering.Acquire)
             let _ = std.rt.atomic_fetch_sub_at<u32>(base + TH_OFF_USER_WAKE_IN_FLIGHT, 1u32, std.sync.Ordering.SeqCst)
             let fin_ok: u32 = term_wake_close_finish()
-            let r2_closed: bool = try { let _ = std.os.Libc.fcntl(r2, TH_F_GETFD, 0i32)?; false } catch { std.os.Errno { .. } => true }
-            let w2_closed: bool = try { let _ = std.os.Libc.fcntl(w2, TH_F_GETFD, 0i32)?; false } catch { std.os.Errno { .. } => true }
+            let r2_closed: bool = !th_test_pipe_open(r2)
+            let w2_closed: bool = !th_test_pipe_open(w2)
             let c2: i32 = std.os.term_wake_close()
             phase_c_ok = e1 == 0i32 && b1 == TH_WAKE_CLOSING && st1 == TH_WAKE_CLOSING
                 && e2 == 0i32 && std.os.TermWakeHandle.to_u64(h2) == th_next_gen(std.os.TermWakeHandle.to_u64(h1))
@@ -695,7 +698,7 @@ test "term_wake_open and term_wake_close serialize concurrent Libc callers and r
                 && fin_ok == TH_WAKE_FINISHED && r2_closed && w2_closed && c2 == 0i32
         }
 
-        let fds_after: u64 = th_test_count_open_fds()
+        let fds_after: u64 = th_test_count_open_pipes()
         let clean: bool = base != 0u64
             && th_get_fd_acq(base, TH_OFF_USER_WAKE_R) == -1i32
             && th_get_fd_acq(base, TH_OFF_USER_WAKE_W) == -1i32
@@ -805,16 +808,16 @@ test "th_watch_size rejects repeat and concurrent calls without leaking fds" {
         if false { let _ = th_test_watch_pthread_entry(0u64) }
         defer { th_unwatch_size(base) }
         let pool_quiet: bool = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64) == 0u64
-        let fds_before: u64 = th_test_count_open_fds()
+        let fds_before: u64 = th_test_count_open_pipes()
         let e1: i32 = th_watch_size(base)
-        let fds_open1: u64 = th_test_count_open_fds()
+        let fds_open1: u64 = th_test_count_open_pipes()
         let r1: i32 = th_get_fd(base, TH_OFF_WAKE_R)
         let w1: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_W, std.sync.Ordering.Acquire)
         let st1: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_STATE, std.sync.Ordering.Acquire)
         let e2: i32 = th_watch_size(base)
-        let fds_open2: u64 = th_test_count_open_fds()
+        let fds_open2: u64 = th_test_count_open_pipes()
         let phase1: bool = e1 == 0i32 && r1 >= 0i32 && w1 != 0u32 && st1 == TH_WAKE_OPEN
-            && th_test_fd_open(r1) && th_test_fd_open(th_decode_fd(w1))
+            && th_test_pipe_open(r1) && th_test_pipe_open(th_decode_fd(w1))
             && (!pool_quiet || fds_open1 == fds_before + 2u64)
             && e2 == std.os.EBUSY
             && th_get_fd(base, TH_OFF_WAKE_R) == r1
@@ -827,8 +830,8 @@ test "th_watch_size rejects repeat and concurrent calls without leaking fds" {
             && std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_W, std.sync.Ordering.Acquire) == 0u32
             && std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_STATE, std.sync.Ordering.Acquire) == TH_WAKE_CLOSED
             && th_load_u32(base, TH_OFF_WINCH_SET) == 0u32
-            && (!pool_quiet || (!th_test_fd_open(r1) && !th_test_fd_open(th_decode_fd(w1))))
-            && (!pool_quiet || th_test_count_open_fds() == fds_before)
+            && (!pool_quiet || (!th_test_pipe_open(r1) && !th_test_pipe_open(th_decode_fd(w1))))
+            && (!pool_quiet || th_test_count_open_pipes() == fds_before)
         // Concurrent contention: 8 barriered rounds over raw OS pthreads race the same CLOSED
         // state; exactly one wins each round and the rest see EBUSY.
         let race_spawned: bool = true
@@ -868,9 +871,9 @@ test "th_watch_size rejects repeat and concurrent calls without leaking fds" {
                 let st_race: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_STATE, std.sync.Ordering.Acquire)
                 if ok_count != 1u32 || busy_count != spawned - 1u32 || bad_count != 0u32
                     || r_race < 0i32 || w_race == 0u32
-                    || !th_test_fd_open(r_race) || !th_test_fd_open(th_decode_fd(w_race))
+                    || !th_test_pipe_open(r_race) || !th_test_pipe_open(th_decode_fd(w_race))
                     || st_race != TH_WAKE_OPEN
-                    || (pool_quiet && th_test_count_open_fds() != fds_before + 2u64) {
+                    || (pool_quiet && th_test_count_open_pipes() != fds_before + 2u64) {
                     race_rounds_ok = false
                 }
                 th_unwatch_size(base)
@@ -878,8 +881,8 @@ test "th_watch_size rejects repeat and concurrent calls without leaking fds" {
                     || std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_W, std.sync.Ordering.Acquire) != 0u32
                     || std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_STATE, std.sync.Ordering.Acquire) != TH_WAKE_CLOSED
                     || th_load_u32(base, TH_OFF_WINCH_SET) != 0u32
-                    || (pool_quiet && (th_test_fd_open(r_race) || th_test_fd_open(th_decode_fd(w_race))))
-                    || (pool_quiet && th_test_count_open_fds() != fds_before) {
+                    || (pool_quiet && (th_test_pipe_open(r_race) || th_test_pipe_open(th_decode_fd(w_race))))
+                    || (pool_quiet && th_test_count_open_pipes() != fds_before) {
                     race_rounds_ok = false
                 }
                 std.rt.atomic_store_at<u32>(st + TH_T_GO, open_step + 1u32, std.sync.Ordering.Release)
@@ -907,15 +910,15 @@ test "th_watch_size rejects repeat and concurrent calls without leaking fds" {
         let r3: i32 = th_get_fd(base, TH_OFF_WAKE_R)
         let w3: u32 = std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_W, std.sync.Ordering.Acquire)
         let open3: bool = e3 == 0i32 && r3 >= 0i32 && w3 != 0u32
-            && th_test_fd_open(r3) && th_test_fd_open(th_decode_fd(w3))
+            && th_test_pipe_open(r3) && th_test_pipe_open(th_decode_fd(w3))
             && std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_STATE, std.sync.Ordering.Acquire) == TH_WAKE_OPEN
-            && (!pool_quiet || th_test_count_open_fds() == fds_before + 2u64)
+            && (!pool_quiet || th_test_count_open_pipes() == fds_before + 2u64)
         th_unwatch_size(base)
         let closed3: bool = th_get_fd(base, TH_OFF_WAKE_R) == -1i32
             && std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_W, std.sync.Ordering.Acquire) == 0u32
             && std.rt.atomic_load_at<u32>(base + TH_OFF_WAKE_STATE, std.sync.Ordering.Acquire) == TH_WAKE_CLOSED
-            && (!pool_quiet || (!th_test_fd_open(r3) && !th_test_fd_open(th_decode_fd(w3))))
-            && (!pool_quiet || th_test_count_open_fds() == fds_before)
+            && (!pool_quiet || (!th_test_pipe_open(r3) && !th_test_pipe_open(th_decode_fd(w3))))
+            && (!pool_quiet || th_test_count_open_pipes() == fds_before)
         // Parked BUSY / CLOSING states reject open and stay untouched by unwatch.
         std.rt.atomic_store_at<u32>(base + TH_OFF_WAKE_STATE, TH_WAKE_BUSY, std.sync.Ordering.Release)
         let e_busy: i32 = th_watch_size(base)
