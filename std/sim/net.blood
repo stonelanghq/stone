@@ -35,7 +35,9 @@ pub fn Endpoint.of(addr: u32, port: u16) -> Endpoint { Endpoint { addr, port } }
 /// Loopback (`127.0.0.1`) endpoint on `port` (`0` matches any loopback port).
 pub fn Endpoint.loopback(port: u16) -> Endpoint { Endpoint { addr: SIMNET_LOOPBACK, port } }
 
-/// One directional partition rule blocking traffic from `from` to `to`.
+/// One directional partition rule blocking traffic from `from` to `to`. Healing it delivers the TCP
+/// bytes and end of stream sent meanwhile, in order, as retransmission would; datagrams and resets
+/// sent meanwhile are lost.
 @derive(std.Eq, std.Show, Copy)
 pub struct Partition {
     from: Endpoint,
@@ -210,6 +212,8 @@ pub struct NetState {
     priv sockets: Vec<Option<SimSocket>>,
     priv first_free: u64 = 0,
     priv in_flight: Vec<InFlightChunk>,
+    /// TCP chunks that came due across a partition, oldest first, until [[simnet_release_held]].
+    priv held: Vec<InFlightChunk>,
     priv min_deliver_at_ns: u64 = std.u64.MAX,
     priv partitions: Vec<Partition>,
     priv poll_regs: Vec<SimPollReg>,
@@ -229,6 +233,7 @@ priv fn simnet_empty() -> NetState {
     NetState {
         sockets: [],
         in_flight: [],
+        held: [],
         partitions: [],
         poll_regs: [],
         edge_marks: [],
@@ -766,7 +771,8 @@ priv fn simnet_role_shutdown(
     }
 }
 
-/// Delivers all in-flight chunks whose `deliver_at_ns <= now_ns` in FIFO sequence order.
+/// Delivers all in-flight chunks whose `deliver_at_ns <= now_ns` in FIFO sequence order. Across a
+/// partition, TCP bytes and end of stream move to `held` and everything else is lost.
 priv fn simnet_deliver_due(mut st: NetState, now_ns: u64) {
     if st.in_flight.len() == 0 || now_ns < st.min_deliver_at_ns { return }
     let keep: Vec<InFlightChunk> = [];
@@ -790,6 +796,7 @@ priv fn simnet_deliver_due(mut st: NetState, now_ns: u64) {
             && !(chunk.kind is .ConnectComplete)
             && simnet_is_partitioned(st, chunk.src_addr, chunk.src_port, chunk.dst_addr, chunk.dst_port)
         {
+            if chunk.kind is .Data | .Eof { st.held.push(move chunk) }
             continue
         }
         if !simnet_slot_matches(st, chunk.dst_fd, chunk.dst_gen) { continue }
@@ -810,6 +817,27 @@ priv fn simnet_deliver_due(mut st: NetState, now_ns: u64) {
             st.sockets[idx] = .Some(move updated)
         }
     }
+}
+
+/// Puts held chunks whose path has healed back in flight, ahead of anything sent after them.
+priv fn simnet_release_held(mut st: NetState) {
+    if st.held.len() == 0 { return }
+    let released: Vec<InFlightChunk> = []
+    for chunk in move std.mem.take(mut st.held) {
+        if simnet_is_partitioned(st, chunk.src_addr, chunk.src_port, chunk.dst_addr, chunk.dst_port) {
+            st.held.push(move chunk)
+        } else {
+            st.min_deliver_at_ns = std.num.min(st.min_deliver_at_ns, chunk.deliver_at_ns)
+            released.push(move chunk)
+        }
+    }
+    released.append_move(move std.mem.take(mut st.in_flight))
+    st.in_flight = move released
+}
+
+/// Forgets the held chunks addressed to `(fd, gen)`.
+priv fn simnet_drop_held(mut st: NetState, fd: i32, gen: u64) {
+    st.held.retain { chunk => chunk.dst_fd != fd || chunk.dst_gen != gen }
 }
 
 priv fn simnet_next_delivery(st: NetState) -> Option<u64> {
@@ -1883,9 +1911,10 @@ priv fn simnet_empty_plan() -> SendPlan {
 }
 
 priv fn simnet_emit_reset(mut st: NetState, plan: SendPlan, now_ns: u64) {
-    if plan.dst_fd < 0
-        || (!plan.is_v6 && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port))
-    {
+    if plan.dst_fd < 0 { return }
+    if !plan.is_v6 && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port) {
+        // The reset is lost, and it discards what its sender still had to retransmit.
+        simnet_drop_held(mut st, plan.dst_fd, plan.dst_gen)
         return
     }
     simnet_enqueue_or_deliver_tagged(
@@ -1950,18 +1979,18 @@ priv fn simnet_send_chunk_op(
         }
         fail e
     }
-    let drop_wire = !plan.is_v6
+    let blocked = !plan.is_v6
         && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port)
-    if plan.moved > 0 && !drop_wire && plan.dst_fd >= 0 {
+    if plan.moved > 0 && plan.dst_fd >= 0 {
         if !simnet_slot_matches(st, plan.dst_fd, plan.dst_gen) {
-            // Peer closed while partitioned; detach only once a reply can return.
+            // Peer closed while partitioned; detach only once a round trip can complete.
             let reply_blocked = !plan.is_v6
                 && simnet_is_partitioned(st, plan.dst_addr, plan.dst_port, plan.src_addr, plan.src_port)
-            if !reply_blocked {
+            if !blocked && !reply_blocked {
                 simnet_detach_peer(mut st, SimPeer { fd, gen }, SimPeer { fd: plan.dst_fd, gen: plan.dst_gen }, false)
                 fail std.sys.io(.BrokenPipe, "")
             }
-        } else if plan.deliver_at <= now_ns {
+        } else if !blocked && plan.deliver_at <= now_ns {
             // `simnet_deliver_due` already drained every chunk <= `now_ns` above, and
             // `plan.deliver_at` is clamped to `conn.last_tx_deliver_ns`, so a due chunk
             // can copy straight from the borrowed buffer without cloning or touching `in_flight`.
@@ -2062,9 +2091,7 @@ priv fn simnet_shutdown_write_op(mut st: NetState, fd: i32, now_ns: u64, delay_n
     let next_role = simnet_role_shutdown(move role, now_ns, delay_ns, mut plan, mut err)
     st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
     if err is .Some(e) { fail e }
-    if plan.dst_fd >= 0
-        && (plan.is_v6 || !simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port))
-    {
+    if plan.dst_fd >= 0 {
         simnet_enqueue_or_deliver_tagged(
             mut st,
             plan.dst_fd,
@@ -2132,7 +2159,7 @@ priv fn simnet_close_op(mut st: NetState, fd: i32, now_ns: u64) fails { std.sys.
                 if !pair_blocked {
                     simnet_detach_peer(mut st, p, self_peer, false)
                 }
-                if !conn.write_shut && !conn.reset && !partitioned {
+                if !conn.write_shut && !conn.reset {
                     let deliver_at: u64 = if conn.last_tx_deliver_ns > now_ns {
                         conn.last_tx_deliver_ns
                     } else {
@@ -2280,6 +2307,7 @@ priv fn simnet_untrack_closed_fd_op(mut st: NetState, fd: i32, closed_gen: u64) 
         st.in_flight = move keep_flight;
         st.min_deliver_at_ns = next_min
     }
+    simnet_drop_held(mut st, fd, closed_gen)
 }
 
 priv fn simnet_untrack_edge_op(mut st: NetState, poller_id: u64, fd: i32) {
@@ -2423,6 +2451,7 @@ priv fn simnet_remove_partition(mut st: NetState, from: Endpoint, to: Endpoint) 
     let keep: Vec<Partition> = [];
     for p in st.partitions { if p != rule { keep.push(p) } }
     st.partitions = move keep
+    simnet_release_held(mut st)
 }
 
 /// Control & state service for an in-memory simulated IPv4/IPv6 network.
@@ -2648,6 +2677,7 @@ pub layer SimNetStore(): NetCtrl {
     fn heal_all() {
         std.sync.Shared.with_mutex<NetState, ()>(state, |mut st: NetState| {
             st.partitions.truncate(0)
+            simnet_release_held(mut st)
         })
     }
     fn is_partitioned(src_addr: u32, src_port: u16, dst_addr: u32, dst_port: u16) -> bool {
