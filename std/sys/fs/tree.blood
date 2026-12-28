@@ -754,16 +754,45 @@ priv fn read_code(path: str, mut into: std.bytes.Bytes) -> i32 needs { std.os.Li
     }
 }
 
-/// Saves `bytes` to `path` for `std.sys.Fs.write`: a pipe or device is written in place, and anything
-/// else is replaced as [[std.os.save_atomic_bytes]] does.
+/// Saves `bytes` to the file `path` leads to, for `std.sys.Fs.write`: symlinks are followed, a
+/// pipe or device is written in place, and anything else is replaced as
+/// [[std.os.save_atomic_bytes]] does.
 priv fn write_file_bytes(path: [u8], bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    provide { HostReplaceModeProbe } { write_file_bytes_with_probe(path, bytes)? }
+}
+
+priv fn write_file_bytes_with_probe(path: [u8], bytes: [u8]) needs { std.os.Libc, ReplaceModeProbe } fails { std.os.Errno } {
     require_replaceable(path)?
-    let found = provide { HostReplaceModeProbe } { entry_at(path)? }
-    if found is .Some(entry) && entry.kind is .Other {
+    let found = entry_at(path)?
+    if found is .Some(entry) && entry.kind is .Symlink {
+        write_through_link(path, bytes)?
+    } else if found is .Some(entry) && entry.kind is .Other {
         write_in_place(path, bytes)?
     } else {
         replace_entry(path, bytes, .Synced, 0o600, kept_access(found))?
     }
+}
+
+/// Saves `bytes` to the file the symlink at `path` leads to, creating it when it's missing.
+///
+/// The kernel follows the link first: it refuses one this process may not follow (Linux's
+/// `fs.protected_symlinks` in `/tmp`), and it can follow one whose text names nothing (Linux's
+/// `/dev/stdout`). Replacing the file takes its name too, which only the link's text gives. Unless
+/// that names the very file the kernel reached, the link has changed since, and this fails `EINVAL`.
+///
+/// So does a link the kernel made up, as in Linux's `/proc/self/fd`: it stands for a file someone
+/// has open, like the one `>>` sent standard output to. Replacing that by name would drop what it
+/// holds and leave its other writers with a deleted file.
+priv fn write_through_link(path: [u8], bytes: [u8]) needs { std.os.Libc, ReplaceModeProbe } fails { std.os.Errno } {
+    let reached = std.sys.zero_stat()
+    let code = ReplaceModeProbe.stat_code(path, mut reached)
+    if code == std.os.ENOENT { code = ReplaceModeProbe.create_code(path, mut reached) }
+    if code != 0 { fail std.os.Errno { code } }
+    if mode_kind(std.sys.stat_mode(reached)) is .Other { return write_in_place(path, bytes)? }
+    let end = link_end(path)?
+    let named = std.os.lstat_bytes(end.view_of())?
+    if stat_number(named) != stat_number(reached) { fail std.os.Errno { code: std.os.EINVAL } }
+    replace_entry(end.view_of(), bytes, .Synced, 0o600, kept_access(.Some(file_access(named))))?
 }
 
 /// Writes to the pipe or device at `path`; a socket can't be opened. Fails `EINVAL` when a regular
@@ -776,6 +805,22 @@ priv fn write_in_place(path: [u8], bytes: [u8]) needs { std.os.Libc } fails { st
     if code != 0 { fail std.os.Errno { code } }
     if !(mode_kind(std.sys.stat_mode(st)) is .Other) { fail std.os.Errno { code: std.os.EINVAL } }
     std.os.write_all(fd, bytes)?
+}
+
+/// Follows the symlink at `path` to the first name that isn't one. Fails `ELOOP` past [[std.path.MAX_SYMLINKS]] links.
+priv fn link_end(path: [u8]) -> std.path.OsPath needs { std.os.Libc, ReplaceModeProbe } fails { std.os.Errno } {
+    let flavor = std.path.host_flavor()
+    let at = std.path.OsPath.from_bytes(path)
+    for _ in 0..std.path.MAX_SYMLINKS {
+        let .Some(dir) = at.parent_in(flavor) else { fail std.os.Errno { code: std.os.EINVAL } }
+        let code = ReplaceModeProbe.named_link_code(dir)
+        if code != 0 { fail std.os.Errno { code } }
+        at = std.path.OsPath.from_bytes(dir).join_in(flavor, read_link_bytes(at.view_of())?)
+        require_replaceable(at.view_of())?
+        let next = entry_at(at.view_of())?
+        if !(next is .Some(entry) && entry.kind is .Symlink) { return at }
+    }
+    fail std.os.Errno { code: std.os.ELOOP }
 }
 
 /// Removes the file, link or empty directory at `path`: `0`, or the `errno` it failed with.
@@ -874,14 +919,45 @@ pub fn std.os.temp_name_bytes_in(
     std.path.OsPath.from_bytes(dir).join_in(flavor, name.view_of())
 }
 
-/// Mode-probe seam for `replace_file_bytes_with_probe`, returning `0` on success or an `errno`.
+/// Probe seam for `replace_file_bytes_with_probe` and `write_file_bytes_with_probe`, returning `0`
+/// on success or an `errno`. `create_code` opens `path`, creating the file it leads to, and
+/// `named_link_code` fails for a `dir` whose links the kernel makes up.
 priv service ReplaceModeProbe {
     fn lstat_code(path: [u8], mut st: std.sys.CStat) -> i32;
+    fn stat_code(path: [u8], mut st: std.sys.CStat) -> i32;
+    fn create_code(path: [u8], mut st: std.sys.CStat) -> i32;
+    fn named_link_code(_dir: [u8]) -> i32 { 0 }
 }
 
 priv layer HostReplaceModeProbe: ReplaceModeProbe needs { std.os.Libc } {
     fn lstat_code(path: [u8], mut st: std.sys.CStat) -> i32 {
         std.os.lstat_bytes_code(path, mut st)
+    }
+    fn stat_code(path: [u8], mut st: std.sys.CStat) -> i32 {
+        try {
+            st = std.os.stat_bytes(path)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+    fn create_code(path: [u8], mut st: std.sys.CStat) -> i32 {
+        try {
+            // Not blocking, so a pipe that has just taken the name can't hang the open.
+            let fd = std.os.open_bytes(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_NONBLOCK, 0o600)?
+            defer std.os.close_quiet(move fd)
+            fstat_code(fd.borrow().raw_fd(), mut st)
+        } catch {
+            std.os.Errno { code } => code,
+        }
+    }
+    fn named_link_code(dir: [u8]) -> i32 {
+        if !std.os.linux() { return 0 }
+        try {
+            if dir_is_kernfs(dir)? { std.os.EINVAL } else { 0 }
+        } catch {
+            std.os.Errno { code } => code,
+        }
     }
 }
 
@@ -1090,6 +1166,19 @@ priv fn remove_code_bytes(path: [u8]) -> i32 needs { std.os.Libc } {
     } else {
         unlink_err
     }
+}
+
+/// The raw target of the symlink at `path`, failing `ENAMETOOLONG` where following it would.
+priv fn read_link_bytes(path: [u8]) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    // Paths are UTF-8 on these hosts, so the text reader loses nothing.
+    if std.os.target() is .Windows | .Wasm { return std.bytes.of_str(read_link_text(strict_win_path_str(path)?)?) }
+    // Linux's `PATH_MAX`, past which the kernel follows no link (macOS stops at 1024).
+    let buf = [0u8; 4096]
+    let n = with_cpath_bytes<u64>(path, |p: RawCPath| -> u64 {
+        readlinkat_cpath_raw(std.os.AT_FDCWD, p, mut buf)?
+    })?
+    if n == buf.len() { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    std.slice.to_vec(buf[0..n])
 }
 
 /// Upper bound on `readlink(2)` buffer growth so a pathological filesystem cannot OOM the caller.

@@ -55,9 +55,9 @@ printf 'enabled = true\n' | btoml --tagged
   stops at the first error; files already rewritten stay updated). Final-component symbolic link
   operands with non-UTF-8 paths or resolution-chain targets fail closed without modifying files. By
   contrast, **`-o` / `--output`** writes directly to special device targets (including symlinks to
-  them) and otherwise replaces the destination path via `Fs.write_os` (preserving an existing
-  regular file's ordinary `0777` POSIX bits, and requesting POSIX mode `0600` subject to umask when
-  creating a new file or replacing a symlink entry directly rather than following it).
+  them) and otherwise saves to the file the path leads to via `Fs.write_os`, following symlinks
+  (preserving an existing regular file's ordinary `0777` POSIX bits, and requesting POSIX mode
+  `0600` subject to umask when creating a new file).
 - **`btoml fmt`** normalizes spacing, headers, indentation, blank lines, and trailing newlines
   while preserving every comment and exact scalar value. `--check` exits `0` when already
   formatted and `1` when changes are needed without modifying files.
