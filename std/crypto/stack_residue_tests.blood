@@ -1,0 +1,169 @@
+/// Searches dead stack frames for key words after ChaCha20-Poly1305 and Poly1305 return.
+///
+/// Kept apart from `chacha20_poly1305_tests.blood`, which also runs under `--engine vm`, because
+/// reading raw stack memory needs a native run. Unoptimized builds keep every local on the stack,
+/// so only `blood test --release` judges the cipher.
+namespace std.crypto;
+
+/// Bytes searched below the frame that calls [[stack_holds_any]].
+priv const RESIDUE_SPAN: u64 = 24576
+/// Message lengths that reach every path: no text, one, two and four blocks, one folded batch, a
+/// full first batch, block tails, and whole batches.
+priv const RESIDUE_LENGTHS: [u64; 13] = [0, 20, 64, 65, 192, 193, 447, 448, 512, 700, 1000, 1420, 4096]
+
+priv fn residue_anchor_addr(anchor: Vec<u8>) -> u64 = @intrinsic("atomic_addr");
+priv fn residue_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+
+@inline(never)
+priv fn clear_stack_below() {
+    let area: [u64; 4096] = [0; 4096]
+    std.mem.volatile_zero_slice(mut area)
+}
+
+/// Runs `op` 4 KiB down, so its dead frames stay clear of the frames the search itself uses.
+@inline(never)
+priv fn run_below_gap(op: () -> ()) {
+    let gap: [u8; 4096] = [0; 4096]
+    std.mem.volatile_zero(mut gap)
+    op()
+    std.mem.volatile_zero(mut gap)
+}
+
+/// Whether a word of `masked`, each stored XOR `mask` so the search can't find its own copy, is on
+/// the stack at least 2 KiB below this frame.
+@inline(never)
+priv fn stack_holds_any(masked: Vec<u32>, mask: u32) -> bool {
+    let anchor: Vec<u8> = []
+    let base: u64 = (residue_anchor_addr(anchor) - RESIDUE_SPAN).black_box()
+    let window: u32 = 0
+    for off in 0..RESIDUE_SPAN - 2048 {
+        window = (window >> 8) | (residue_load_u8(base, off).to_u32() << 24)
+        if masked.contains(window ^ mask) { return true }
+    }
+    false
+}
+
+priv fn one_time_key(key: [u8; 32], nonce: [u8; 12]) -> [u8; 32] {
+    let state: [u32; 16] = [0; 16]
+    cc_state(key, nonce, mut state)
+    let out: [u8; 32] = [0; 32]
+    cc_one_time_key(state, mut out)
+    out
+}
+
+/// The words to search for: the cipher key, its one-time key, and the clamped `r` limbs.
+priv struct KeyWords { masked: Vec<u32>, mask: u32 }
+
+priv fn KeyWords.of_message(key: [u8; 32], nonce: [u8; 12]) -> KeyWords {
+    let one_time = one_time_key(key, nonce)
+    let mask: u32 = 0x5a5a_5a5au32.black_box()
+    let masked: Vec<u32> = []
+    for i in 0..8 {
+        masked.push(std.bytes.load_u32_le(key, i * 4) ^ mask)
+        masked.push(std.bytes.load_u32_le(one_time, i * 4) ^ mask)
+    }
+    let (r0, r1, s1) = cc_poly_init_raw(one_time)
+    for limb in [r0, r1, s1] {
+        masked.push((limb & 0xffff_ffff).to_u32() ^ mask)
+        masked.push((limb >> 32).to_u32() ^ mask)
+    }
+    KeyWords { masked: move masked, mask }
+}
+
+priv fn KeyWords.left_by(words: KeyWords, op: () -> ()) -> bool {
+    clear_stack_below()
+    run_below_gap(op)
+    stack_holds_any(words.masked, words.mask)
+}
+
+/// Records that `std.dbg` showed it, which release builds never do.
+priv struct ShowProbe { shown: Atomic<bool> }
+
+impl std.Show for ShowProbe {
+    fn show(x: Self, mut s: str) {
+        x.shown.store(true, .Relaxed)
+        s.push("build probe")
+    }
+}
+
+/// Whether a leftover word is the cipher's doing: not in the VM, which has no such stack, nor under
+/// ASan, which moves locals, nor in an unoptimized build.
+priv fn can_judge_stack() -> bool {
+    if std.perf.steps() != 0 || std.rt.rt_asan_enabled() { return false }
+    let probe = std.dbg(ShowProbe { shown: Atomic.new<bool>(false) }, std.dbg_site())
+    !probe.shown.load(.Relaxed)
+}
+
+@inline(never)
+priv fn copy_without_wiping(key: [u8; 32]) {
+    let copy: [u8; 32] = key
+    copy[31] = copy[31].black_box()
+    let _ = fold_bytes(copy).black_box()
+}
+
+@inline(never)
+priv fn fold_bytes(bytes: [u8]) -> u8 {
+    let acc: u8 = 0
+    for b in bytes { acc = acc ^ b }
+    acc
+}
+
+test "the stack search finds a key that was copied and never wiped" {
+    let key: [u8; 32] = [0x71; 32]
+    let words = KeyWords.of_message(key, [3; 12])
+    if !can_judge_stack() { return }
+    assert words.left_by({ => copy_without_wiping(key) })
+    assert !words.left_by({ => () })
+}
+
+test "poly1305_mac leaves no word of its one-time key on the stack" {
+    let key: [u8; 32] = [0x71; 32]
+    let nonce: [u8; 12] = [3; 12]
+    let words = KeyWords.of_message(key, nonce)
+    if !can_judge_stack() { return }
+    let one_time = one_time_key(key, nonce)
+    let msg: Vec<u8> = Vec.filled(4096, 0x5c)
+    let tag: [u8; 16] = [0; 16]
+    for n in RESIDUE_LENGTHS {
+        assert !words.left_by({ => poly1305_mac(one_time, msg.view_of()[0..n], mut tag) })
+    }
+}
+
+test "sealing with ChaCha20-Poly1305 leaves no key word on the stack" {
+    let key: [u8; 32] = [0x71; 32]
+    let nonce: [u8; 12] = [3; 12]
+    let words = KeyWords.of_message(key, nonce)
+    if !can_judge_stack() { return }
+    let plain: Vec<u8> = Vec.filled(4096, 0x5c)
+    let sealed: Vec<u8> = Vec.filled(4112, 0)
+    let out = std.bytes.Bytes.with_capacity(4112)
+    for n in RESIDUE_LENGTHS {
+        let text: [u8] = plain.view_of()[0..n]
+        for aad in ["", "header"] {
+            assert !words.left_by({ => chacha20_poly1305_seal_into(key, nonce, aad, text, mut sealed.items.slice_mut(0, n + 16)) ?? () })
+            out.clear()
+            assert !words.left_by({ => chacha20_poly1305_seal(key, nonce, aad, text, mut out) ?? () })
+            out.clear()
+            assert !words.left_by({ => chacha20_poly1305_seal_spans(key, nonce, aad, text[0..n / 2], text[n / 2..n], "", mut out) ?? () })
+        }
+    }
+}
+
+test "opening with ChaCha20-Poly1305 leaves no key word on the stack, even for a bad tag" {
+    let key: [u8; 32] = [0x71; 32]
+    let nonce: [u8; 12] = [3; 12]
+    let words = KeyWords.of_message(key, nonce)
+    if !can_judge_stack() { return }
+    let plain: Vec<u8> = Vec.filled(4096, 0x5c)
+    let opened: Vec<u8> = Vec.filled(4096, 0)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    for n in RESIDUE_LENGTHS {
+        let sealed = std.bytes.Bytes.new()
+        chacha20_poly1305_seal(key, nonce, "", plain.view_of()[0..n], mut sealed)?
+        for aad in ["", "wrong"] {
+            assert !words.left_by({ => chacha20_poly1305_open_into(key, nonce, aad, sealed.view_of(), mut opened.items.slice_mut(0, n)) ?? () })
+            out.clear()
+            assert !words.left_by({ => chacha20_poly1305_open(key, nonce, aad, sealed.view_of(), mut out) ?? () })
+        }
+    }
+}

@@ -25,10 +25,12 @@
 ///
 /// All explicit stack byte buffers holding one-time keys, keystream tails, or expected tags are
 /// wiped with `std.mem.volatile_zero`; indexed word and limb arrays are cleared via
-/// `std.mem.volatile_zero_slice`. Clearing the flat `CcBatch` SIMD fields, CPU registers, LLVM backend
-/// spill slots, and unoptimized (`--dev` / `-O0`) copy temporaries is best-effort.
+/// `std.mem.volatile_zero_slice`. In release builds [[cc_wipe_frames]] also clears the LLVM backend
+/// spill slots the AEAD and [[poly1305_mac]] leave below their caller. Clearing the spill slots of
+/// standalone ChaCha20, the flat `CcBatch` SIMD fields, CPU registers, and unoptimized (`--dev` /
+/// `-O0`) copy temporaries is best-effort.
 ///
-/// Tests: `chacha20_poly1305_tests.blood` (RFC 8439, Wycheproof).
+/// Tests: `chacha20_poly1305_tests.blood` (RFC 8439, Wycheproof) and `stack_residue_tests.blood`.
 namespace std.crypto;
 
 /// ChaCha20 and AEAD_CHACHA20_POLY1305 key length in bytes (RFC 8439 §2.3, §2.8).
@@ -62,6 +64,12 @@ priv const CC_POLY_4WAY_MIN: u64 = 384
 /// Highest starting counter where all 8 lanes (`counter..=counter + 7`) stay within `u32` without
 /// wrapping into block 0.
 priv const CC_BATCH_MAX_CTR: u32 = 0xffff_fff8u32
+/// Stack words for [[cc_wipe_frames]] to clear, each more than the deepest release-build call tree
+/// on arm64 and x86-64: the short AEAD when no span is over 64 bytes, any short AEAD or lone MAC,
+/// and the stitched or multi-span AEAD.
+priv const CC_FRAME_WORDS_INLINE: u64 = 96
+priv const CC_FRAME_WORDS_SHORT: u64 = 160
+priv const CC_FRAME_WORDS_MAX: u64 = 352
 
 priv fn cc_u64x4_from(a: [u64; 4]) -> simd<u64, 4> = @intrinsic("simd_from_array");
 priv fn cc_u64x4_splat(x: u64) -> simd<u64, 4> = @intrinsic("simd_splat");
@@ -1168,15 +1176,26 @@ priv fn cc_poly_finish(key: [u8; 32], h: [u64; 3], mut tag: [u8]) requires tag.l
     cc_poly_finish_raw(h[0], h[1], h[2], std.bytes.load_u64_le(key, 16), std.bytes.load_u64_le(key, 24), mut tag)
 }
 
+/// Zeroes the `words * 8` bytes of stack directly below the caller's frame. The backend spills
+/// one-time key words into slots no source variable names, so the caller runs the code that holds
+/// them out of line and then lays this frame over the ones it left.
+@inline(never)
+priv fn cc_wipe_frames(words: u64) requires words <= CC_FRAME_WORDS_MAX {
+    let area: [u64; 352] = [0; 352]
+    std.mem.volatile_zero_slice(mut area[area.len - words..area.len])
+}
+
 /// Poly1305 (§2.5): the tag of `msg` under the one-time key `key`.
 pub fn poly1305_mac(key: [u8; 32], msg: [u8], mut tag: [u8]) requires tag.len == 16 {
+    cc_poly1305(key, msg, mut tag)
+    cc_wipe_frames(CC_FRAME_WORDS_SHORT)
+}
+
+@inline(never)
+priv fn cc_poly1305(key: [u8; 32], msg: [u8], mut tag: [u8]) requires tag.len == 16 {
     let (r0, r1, s1) = cc_poly_init_raw(key)
     let (h0, h1, h2) = cc_poly_feed_raw(r0, r1, s1, 0, 0, 0, msg, false)
-    let p0 = std.bytes.load_u64_le(key, 16); let p1 = std.bytes.load_u64_le(key, 24)
-    cc_poly_finish_raw(h0, h1, h2, p0, p1, mut tag)
-    let sz = 0u64.black_box()
-    r0 = sz; r1 = sz; s1 = sz; h0 = sz; h1 = sz; h2 = sz; p0 = sz; p1 = sz
-    let _sk = (r0 | r1 | s1 | h0 | h1 | h2 | p0 | p1).black_box()
+    cc_poly_finish_raw(h0, h1, h2, std.bytes.load_u64_le(key, 16), std.bytes.load_u64_le(key, 24), mut tag)
 }
 
 /// The one-time Poly1305 key, written over `pk`: the first 32 bytes of keystream block 0 (§2.6),
@@ -1191,6 +1210,7 @@ priv fn cc_one_time_key(s: [u32; 16], mut pk: [u8; 32]) {
 
 /// Computes the AEAD Poly1305 tag over `aad` and `cipher` directly in a streaming pass (§2.8,
 /// zero temporary MAC buffer copy or allocation), wiping the one-time key and limbs before return.
+@inline(never)
 priv fn cc_aead_tag(s: [u32; 16], aad: [u8], cipher: [u8], mut tag: [u8; 16]) {
     let pk: [u8; 32] = [0; 32]
     let r: [u64; 3] = [0; 3]
@@ -1290,9 +1310,9 @@ priv fn cc_aead_tail_row_mac(
     mac_slice: [u8],
     full32: bool,
     tail_len: u64,
-    mut blk: [u8; 192],
+    mut blk: [u8],
 ) -> (u64, u64, u64)
-    requires tail_len > 0 && tail_len <= 192 && mac_slice.len >= (if full32 { 512 } else { 448 }) {
+    requires tail_len > 0 && tail_len <= 192 && blk.len == 192 && mac_slice.len >= (if full32 { 512 } else { 448 }) {
     let _hi = std.bytes.load_u64_le(mac_slice, if full32 { 504 } else { 440 })
     let b0 = std.simd.u32x4.from_array([s[0], s[1], s[2], s[3]])
     let b1 = std.simd.u32x4.from_array([s[4], s[5], s[6], s[7]])
@@ -1395,13 +1415,18 @@ priv fn cc_aead_short_mac(pk: [u8], aad: [u8], mac_in: [u8], n: u64, mut tag: [u
     if n > 0 { let (c0, c1, c2) = cc_poly_feed_short(r0, r1, s1, h0, h1, h2, mac_in); h0 = c0; h1 = c1; h2 = c2 }
     let (f0, f1, f2) = cc_poly_step_raw(r0, r1, s1, h0, h1, h2, aad.len, n, 1)
     cc_poly_finish_raw(f0, f1, f2, p0, p1, mut tag)
-    let sz = 0u64.black_box()
-    r0 = sz; r1 = sz; s1 = sz; p0 = sz; p1 = sz; h0 = sz; h1 = sz; h2 = sz; f0 = sz; f1 = sz; f2 = sz
-    let _sk = (r0 | r1 | s1 | p0 | p1 | h0 | h1 | h2 | f0 | f1 | f2).black_box()
+}
+
+/// How much stack [[cc_aead_short]] uses: [[cc_poly_feed_short]] leaves its frame only for a span
+/// over 64 bytes.
+@inline
+priv fn cc_short_frame_words(aad_len: u64, n: u64) -> u64 {
+    if aad_len <= 64 && n <= 64 { CC_FRAME_WORDS_INLINE } else { CC_FRAME_WORDS_SHORT }
 }
 
 /// Single-pass short AEAD (`0..=192` bytes, optional seal-only 1-byte `suffix`): uses 1-block
 /// row-SIMD for `n == 0`, 2-block for `1..=64` B, and 4-block interleaved for `65..=192` B.
+@inline(never)
 @overflow(wrap)
 priv fn cc_aead_short(
     key: [u8; 32], nonce: [u8; 12], aad: [u8], src: [u8], suffix: [u8], is_seal: bool, mut dst: [u8], mut tag: [u8; 16],
@@ -1433,6 +1458,7 @@ priv fn cc_aead_short(
 /// single loop over [[cc_batch_words_mac]] (covering full 512-byte batches and padded 4–8 block
 /// SIMD tails `193..=512` B, where 512 occurs for `tail_src == 511` plus 1-byte `suffix`) plus
 /// [[cc_aead_tail_row_mac]] for 1–3 block tails (`1..=192` B).
+@inline(never)
 @overflow(wrap)
 priv fn cc_aead_stitched_slice(
     s: [u32; 16],
@@ -1447,8 +1473,9 @@ priv fn cc_aead_stitched_slice(
     let pk: [u8; 32] = [0; 32]
     let r: [u64; 3] = [0; 3]
     let h: [u64; 3] = [0; 3]
+    // One keystream block for every path keeps this frame small for `cc_wipe_frames` to clear.
+    let blk: [u8; 512] = [0; 512]
     if src.len < 448 {
-        let blk: [u8; 512] = [0; 512]
         cc_batch0_store_ks(s, mut blk)
         cc_xor_exact(src, blk[64..64 + src.len], mut dst[0..src.len])
         if suffix.len == 1 { dst[src.len] = suffix[0] ^ blk[64 + src.len] }
@@ -1481,7 +1508,6 @@ priv fn cc_aead_stitched_slice(
                 cc_batch_xor_512(xb, src[pos..pos + 512], 0, mut dst[pos..pos + 512], 0)
                 pos += 512
             } else {
-                let blk: [u8; 512] = [0; 512]
                 cc_batch_store_ks(xb, mut blk)
                 if tail_src > 0 { cc_xor_exact(src[pos..src.len], blk[0..tail_src], mut dst[pos..src.len]) }
                 if suffix.len == 1 { dst[src.len] = suffix[0] ^ blk[tail_src] }
@@ -1504,22 +1530,18 @@ priv fn cc_aead_stitched_slice(
             let full32 = batches > 0
             let mac_len: u64 = if full32 { 512 } else { 448 }
             let mac_src = if is_seal { dst[mac_at..mac_at + mac_len] } else { src[mac_at..mac_at + mac_len] }
-            let tblk: [u8; 192] = [0; 192]
             let (nh0, nh1, nh2) = cc_aead_tail_row_mac(
                 s, 8 + (8 * batches).to_u32(), r0, r1, s1, h0, h1, h2,
-                mac_src, full32, tail, mut tblk,
+                mac_src, full32, tail, mut blk[0..192],
             )
             h0 = nh0; h1 = nh1; h2 = nh2
             mac_at = pos
-            if tail_src > 0 { cc_xor_exact(src[pos..src.len], tblk[0..tail_src], mut dst[pos..src.len]) }
-            if suffix.len == 1 { dst[src.len] = suffix[0] ^ tblk[tail_src] }
-            std.mem.volatile_zero(mut tblk)
+            if tail_src > 0 { cc_xor_exact(src[pos..src.len], blk[0..tail_src], mut dst[pos..src.len]) }
+            if suffix.len == 1 { dst[src.len] = suffix[0] ^ blk[tail_src] }
+            std.mem.volatile_zero(mut blk[0..192])
         }
         let (th0, th1, th2) = cc_poly_feed_short(r0, r1, s1, h0, h1, h2, if is_seal { dst[mac_at..n] } else { src[mac_at..n] })
         h[0] = th0; h[1] = th1; h[2] = th2
-        let sz = 0u64.black_box()
-        h0 = sz; h1 = sz; h2 = sz; r0 = sz; r1 = sz; s1 = sz
-        let _sk = (h0 | h1 | h2 | r0 | r1 | s1).black_box()
     }
     cc_poly_step(r, mut h, aad.len, n, 1)
     // Inline [[cc_poly_finish]] here so its `black_box` mask does not force a cross-CGU call without LTO.
@@ -1582,8 +1604,10 @@ priv fn cc_aead_slice(
         cc_state(key, nonce, mut s)
         cc_aead_stitched_slice(s, aad, src, suffix, encrypt, mut out, mut tag)
         std.mem.volatile_zero_slice(mut s)
+        cc_wipe_frames(CC_FRAME_WORDS_MAX)
     } else {
         cc_aead_short(key, nonce, aad, src, suffix, encrypt, mut out, mut tag)
+        cc_wipe_frames(cc_short_frame_words(aad.len, src.len + suffix.len))
     }
 }
 
@@ -1618,6 +1642,7 @@ pub fn chacha20_poly1305_seal_spans(
     cc_xor_spans(s, 1, s0, s1, s2, mut out)?
     let tag: [u8; 16] = [0; 16]
     cc_aead_tag(s, aad, out.view_of()[at..at + total_len], mut tag)
+    cc_wipe_frames(CC_FRAME_WORDS_MAX)
     out.push_bytes(tag)
     std.mem.volatile_zero(mut tag)
 }
@@ -1692,6 +1717,7 @@ pub fn chacha20_poly1305_open(
     }
     let tmp: [u8; 128] = [0; 128]
     cc_aead_short(key, nonce, aad, sealed[0..n], b"", false, mut tmp, mut tag)
+    cc_wipe_frames(cc_short_frame_words(aad.len, n))
     let matches: bool = ct_eq16(tag, sealed[n..sealed.len])
     std.mem.volatile_zero(mut tag)
     if !matches {
