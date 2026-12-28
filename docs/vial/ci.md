@@ -6,6 +6,7 @@
 | Command | What it does |
 | --- | --- |
 | `vial-ci upstream BASE HEAD` | Counts the lines a change edits in Anomaly's files. Vial's own paths are listed in `VIAL_PATHS` ([`upstream.blood`](../../tools/vial/ci/src/upstream.blood)). |
+| `vial-ci shard FOLDER... --index I --total N` | Prints the `blood test` targets for one of `N` jobs, balanced by number of test files. |
 
 Build and try it from the repository root:
 
