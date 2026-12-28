@@ -20,31 +20,12 @@ priv fn darwin_sigaction_retry(num: i32, act: std.Option<std.os.DarwinSigaction>
     }
 }
 
-/// Decrements refcounts for every bit in `bumped` (under the signal table lock). On `1 -> 0`,
-/// probes the current disposition first and restores the saved Darwin `sigaction`
-/// (`sa_handler`, `sa_mask`, `sa_flags`) only if our `SIG_IGN` (mask 0, flags 0) is still
-/// installed, preserving any custom handler the application installed mid-window.
+/// Counts a watcher out of every signal in `bumped` (under the signal table lock).
 priv fn darwin_release_locked(tbl: u64, bumped: u8) needs { std.sys.ProcSys } {
     if !(std.os.target() is .MacOs) { return () };
     for i in 0..WATCHED_BITS {
-        if (bumped & (1u64 << i).to_u8()) != 0 {
-            let c: u32 = sig_count_get(tbl, i);
-            if c > 0u32 {
-                sig_count_set(tbl, i, c - 1u32);
-                if c == 1u32 {
-                    let num: i32 = signal_number_at(i);
-                    let cur: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 };
-                    if darwin_sigaction_retry(num, std.Option.None, mut cur) == 0
-                        && cur.handler == std.os.SIG_IGN
-                        && cur.mask == 0u32
-                        && cur.flags == 0
-                    {
-                        let restore: std.os.DarwinSigaction = sig_saved_darwin_get(tbl, i);
-                        let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 };
-                        let _ = darwin_sigaction_retry(num, std.Option.Some { value: restore }, mut dummy)
-                    }
-                }
-            }
+        if (bumped & (1u64 << i).to_u8()) != 0 && sig_count_get(tbl, i) > 0 {
+            watcher_drop_signal(tbl, i)
         }
     }
 }
@@ -111,9 +92,8 @@ priv fn darwin_register_signal_retry(kq: i32, num: i32) -> i32 needs { std.os.Kq
 
 /// A Darwin watcher: a `kqueue` marked close-on-exec, one `EVFILT_SIGNAL` knote registered FIRST
 /// per watched signal (so no signal is lost between disposition flip and knote registration), and
-/// refcounted `SIG_IGN` via `sigaction(2)` (installed only on `0 -> 1`, restored with full
-/// `{ sa_handler, sa_mask, sa_flags }` only on `1 -> 0`). Any failure rolls back the refcounts it
-/// incremented and closes the queue.
+/// refcounted `SIG_IGN` (`std/rt/disposition.blood`). Any failure rolls back the refcounts
+/// it incremented and closes the queue.
 priv fn darwin_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.os.KqueueSys, std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
     if !(std.os.target() is .MacOs) { fail std.sys.io_of(std.os.ENOSYS, "") };
     let kq: i32 = darwin_kqueue_retry()?;
@@ -127,7 +107,6 @@ priv fn darwin_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher n
     sig_table_lock(tbl);
     defer sig_table_unlock(tbl);
     let bumped: u8 = 0u8;
-    let ign: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0 };
     for i in 0..WATCHED_BITS {
         let bit: u8 = (1u64 << i).to_u8();
         if (mask & bit) != 0 {
@@ -138,18 +117,15 @@ priv fn darwin_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher n
                 std.os.close_quiet(move std.os.from_raw(kq));
                 fail std.sys.io_of(reg, "")
             };
-            let c: u32 = sig_count_get(tbl, i);
-            if c == 0u32 {
-                let old: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0 };
-                let err: i32 = darwin_sigaction_retry(num, std.Option.Some { value: ign }, mut old);
-                if err != 0 {
+            try {
+                watcher_hold_signal(tbl, i)?
+            } catch {
+                std.os.Errno { code } => {
                     darwin_release_locked(tbl, bumped);
                     std.os.close_quiet(move std.os.from_raw(kq));
-                    fail std.sys.io_of(err, "")
-                };
-                sig_saved_darwin_set(tbl, i, old)
+                    fail std.sys.io_of(code, "")
+                },
             };
-            sig_count_set(tbl, i, c + 1u32);
             bumped = bumped | bit
         }
     };
@@ -274,9 +250,7 @@ priv fn signal_wait_spent(start: u64, credited: u64) -> u64 {
     if start == 0 || now < start { credited } else { now - start }
 }
 
-/// Closes a Darwin watcher's queue and decrements its signal refcounts, restoring the full saved
-/// `sigaction` only when the last watcher for a signal closes (`1 -> 0`) and our `SIG_IGN` is
-/// still in place.
+/// Closes a Darwin watcher's queue and counts it out of its signals.
 priv fn darwin_close(move fd: std.Option<std.os.Fd>, mask: u8) needs { std.os.Libc, std.sys.ProcSys } {
     match fd {
         std.Option.Some { value: f } => std.os.close_quiet(move f),

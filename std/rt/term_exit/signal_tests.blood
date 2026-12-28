@@ -76,3 +76,47 @@ test "term_exit: disarmed or crash-claimed SIGTSTP reinstall stops without setti
         assert te_ld_i32(st_c, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32
     }
 }
+
+test "term_exit: a pending signal is left to a latch that holds it" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { TermExitSigSys, std.sys.ProcSys } {
+        let saved = sigaction_swap(std.os.SIGTERM, std.os.SIG_DFL, 0)
+        let (st, err) = te_ensure_state()
+        assert err == 0
+        assert terminal_hold_signal(std.os.SIGTERM, rt_load_u64(st, TE_OFF_ON_SIGNAL_ADDR)) == 0
+        let latch = run_sigterm_install()
+        let before = te_sigset_empty()
+        let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_BLOCK, te_sigset_single(std.os.SIGTERM), mut before)
+        let _ = TermExitSigSys.raise(std.os.SIGTERM)
+
+        let latched = te_drain_pending_fatal(st, false, 0)
+        run_sigterm_restore(latch)
+        let unlatched = te_drain_pending_fatal(st, false, 0)
+
+        // Ignoring a pending signal discards it, so unblocking can't end the test.
+        terminal_drop_signal(std.os.SIGTERM)
+        let _ = sigaction_swap(std.os.SIGTERM, std.os.SIG_IGN, 0)
+        let blocked = te_sigset_empty()
+        let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_SETMASK, before, mut blocked)
+        if saved is .Some(old) { sigaction_restore(std.os.SIGTERM, old) }
+        assert latched == 0
+        assert unlatched == std.os.SIGTERM
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn te_scope_zero_alloc_probe(st: u64) -> i32 needs { TermExitSigSys } { te_scope(st) }
+
+test "term_exit: the first terminal takes over its signals without allocating under its lock" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { LatchTestSys, TermExitSigSys, std.sys.ProcSys } {
+        let status = latch_child_status({ =>
+            // Back to a process that hasn't used the terminal or a signal yet.
+            atomic_store_at<u64>(root_at(ROOT_TERM_STATE), 0, .Release)
+            atomic_store_at<u64>(root_at(ROOT_SIGNALS_TABLE), 0, .Release)
+            let (st, err) = te_ensure_state()
+            TermExitSigSys.exit_now(if err == 0 && te_scope_zero_alloc_probe(st) == 0 { 0 } else { 1 })
+        })
+        assert status == 0
+    }
+}
