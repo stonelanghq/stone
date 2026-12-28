@@ -1,0 +1,145 @@
+/// `if x < 0.0 { x } else { 0.0 }` answers `0.0` for `x = -0.0` at `-O3` too. Each strict comparison
+/// is emitted, picked on by hand-written IR, built by the host's clang, and run.
+namespace compiler
+
+priv const CZ_SYM: u64 = 0xA601
+
+/// `fn(x: scalar, y: scalar) -> bool { x op y }`, inlined into its caller.
+priv fn cz_scalar_unit(target: str, scalar: BirScalar, op: BirBinOp) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [ty_scalar(scalar), BirTypeNode.Bool]
+    m.refs = [tcallee(CZ_SYM)]
+    let f = ir_probe_fn(0, [
+        BirParam { name: "x", slot: 0, ty: 0, convention: ParamConvention.Read },
+        BirParam { name: "y", slot: 1, ty: 0, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 0, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "y", ty: 0, kind: BirSlotKind.ParamValue },
+    ], 1, [0, 0, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 0, op, lhs: 0, rhs: 1 }),
+    ], 2)
+    f.always_inline = true
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    ir_probe_unit(BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }, [])?
+}
+
+/// `fn(x: V, y: V) -> V { select(x op y, x, y) }` over `V = simd<scalar, width>`.
+priv fn cz_simd_unit(target: str, scalar: BirScalar, width: u32, op: BirBinOp) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [ty_scalar(scalar), BirTypeNode.Simd { lane: scalar, width }, BirTypeNode.Bool, BirTypeNode.Array { elem: 2, len: width }]
+    m.refs = [tcallee(CZ_SYM)]
+    let f = ir_probe_fn(0, [
+        BirParam { name: "x", slot: 0, ty: 1, convention: ParamConvention.Read },
+        BirParam { name: "y", slot: 1, ty: 1, convention: ParamConvention.Read },
+    ], [
+        BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 1, name: "y", ty: 1, kind: BirSlotKind.ParamBorrow },
+    ], 1, [1, 1, 3, 1], [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.LaneBinary { dst: 2, ty: 1, op, lhs: 0, rhs: 1 }),
+        ir_probe_inst(BirOp.LaneOp { dst: Option.Some(3), ty: 1, kind: LaneOpKind.Select, args: [2, 0, 1], place: Option.None, bounds: Bounds.Proved }),
+    ], 3)
+    f.always_inline = true
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    ir_probe_unit(BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }, [])?
+}
+
+/// `main` over a `@pick` of type `T(T)` whose constant is `zero`: its exit code counts the `inputs`,
+/// zeros of either sign, that `@pick` answers with other bits than `zero`'s. No zero is less or
+/// greater than another, so a strict pick always answers its constant.
+priv fn cz_main_ir(ty: str, bits_ty: str, inputs: [str], zero: str) -> str {
+    let out = "define i32 @main() {\n  %n_0 = add i32 0, 0\n"
+    for i in 0..inputs.len {
+        let input = inputs[i]
+        let next = i + 1
+        out.push("  %p_$i = call $ty @pick($ty $input)\n  %b_$i = bitcast $ty %p_$i to $bits_ty\n")
+        out.push("  %d_$i = icmp ne $bits_ty %b_$i, bitcast ($ty $zero to $bits_ty)\n")
+        out.push("  %e_$i = zext i1 %d_$i to i32\n  %n_$next = add i32 %n_$i, %e_$i\n")
+    }
+    out.push("  ret i32 %n_${inputs.len}\n}\n")
+    out
+}
+
+/// Builds `ir` at `-O3` for the host and runs it, answering its exit code.
+priv fn cz_run(cc: str, what: str, ir: str) -> u32 needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let dir = std.os.temp_dir("/tmp", "blood-constant-zero")?
+    defer { std.os.remove_all(dir) ?? () }
+    shard_test_write("$dir/u.ll", std.text.replace(ir, " = external hidden constant i8", " = internal constant i8 0"))?
+    dot_run_cc(cc, ["-O3", "-Wno-override-module", "$dir/u.ll", "-o", "$dir/u"], what)?
+    let run = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/u"))? }
+    blood.drive_core.exit_code(run.status)
+}
+
+/// `(op, whether the constant is the left operand, the constant)`, one row for each comparison and
+/// zero that a strict pick can be written with.
+priv const CZ_PICKS: [(BirBinOp, bool, str); 8] = [
+    (BirBinOp.Lt, false, "0.0"), (BirBinOp.Lt, false, "-0.0"),
+    (BirBinOp.Lt, true, "0.0"), (BirBinOp.Lt, true, "-0.0"),
+    (BirBinOp.Gt, false, "0.0"), (BirBinOp.Gt, false, "-0.0"),
+    (BirBinOp.Gt, true, "0.0"), (BirBinOp.Gt, true, "-0.0"),
+]
+
+test "a scalar picked against a constant zero keeps the zero's sign at -O3" {
+    if std.os.windows() { return }
+    let host = ir_judge_host_target()
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let wrong: Vec<str> = []
+        for (scalar, ty, bits_ty) in [(BirScalar.F32, "float", "i32"), (BirScalar.F64, "double", "i64")] {
+            for (op, zero_first, zero) in CZ_PICKS {
+                let operands = if zero_first { "$ty $zero, $ty %x" } else { "$ty %x, $ty $zero" }
+                let ir = emit_fn_unit(cz_scalar_unit(host, scalar, op)?)?
+                ir.push("define $ty @pick($ty %x) noinline {\n  %c = call fastcc i1 ${fn_symbol(tsym(CZ_SYM))}($operands)\n  %r = select i1 %c, $ty %x, $ty $zero\n  ret $ty %r\n}\n")
+                ir.push(cz_main_ir(ty, bits_ty, ["0.0", "-0.0"], zero))
+                let what = "$ty ${simple_binary(op, .Float)} $operands"
+                if cz_run(cc, what, ir)? != 0 { wrong.push(what) }
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "a simd lane picked against a constant zero keeps the zero's sign at -O3" {
+    if std.os.windows() { return }
+    let host = ir_judge_host_target()
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let wrong: Vec<str> = []
+        for (scalar, width, lane) in [(BirScalar.F32, 4u32, "float"), (BirScalar.F64, 2u32, "double")] {
+            let vt = "<$width x $lane>"
+            let mem: str = ""
+            push_simd_mem_ty(mut mem, scalar, width)
+            for (op, zero) in [(BirBinOp.Lt, "0.0"), (BirBinOp.Gt, "-0.0")] {
+                let ir = emit_fn_unit(cz_simd_unit(host, scalar, width, op)?)?
+                let zeros = "splat ($lane $zero)"
+                let sret = render_sret_arg(mem, 16, .Blood, "%out")
+                ir.push("@zeros = internal constant $vt $zeros\n")
+                ir.push("define $vt @pick($vt %x) noinline {\n  %in = alloca $vt, align 16\n  %out = alloca $vt, align 16\n  store $vt %x, ptr %in, align 16\n")
+                ir.push("  call fastcc void ${fn_symbol(tsym(CZ_SYM))}($sret, ptr align 16 %in, ptr align 16 @zeros)\n  %r = load $vt, ptr %out, align 16\n  ret $vt %r\n}\n")
+                ir.push(cz_main_ir(vt, "i128", ["zeroinitializer", "splat ($lane -0.0)"], zeros))
+                let what = "$vt ${simple_binary(op, .Float)} $zero"
+                if cz_run(cc, what, ir)? != 0 { wrong.push(what) }
+            }
+        }
+        assert wrong == []
+    }
+}
+
+test "only strict float comparisons on Apple arm64 hide a constant zero" {
+    for target in ["aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "wasm32-unknown-unknown"] {
+        assert !emit_fn_unit(cz_scalar_unit(target, .F64, .Lt)?)?.contains("llvm.is.constant")
+        assert !emit_fn_unit(cz_simd_unit(target, .F64, 2, .Lt)?)?.contains("llvm.is.constant")
+    }
+    let apple = "aarch64-apple-darwin"
+    assert emit_fn_unit(cz_scalar_unit(apple, .F64, .Gt)?)?.contains("llvm.is.constant.f64")
+    assert emit_fn_unit(cz_simd_unit(apple, .F64, 2, .Gt)?)?.contains("llvm.is.constant.v2f64")
+    for op in [BirBinOp.Le, BirBinOp.Ge, BirBinOp.Eq, BirBinOp.Ne] {
+        assert !emit_fn_unit(cz_scalar_unit(apple, .F64, op)?)?.contains("llvm.is.constant")
+    }
+    assert !emit_fn_unit(cz_scalar_unit(apple, .I64, .Lt)?)?.contains("llvm.is.constant")
+}
