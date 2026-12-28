@@ -7,6 +7,7 @@
 | --- | --- |
 | `vial-ci upstream BASE HEAD` | Counts the lines a change edits in Anomaly's files. Vial's own paths are listed in `VIAL_PATHS` ([`upstream.blood`](../../tools/vial/ci/src/upstream.blood)). |
 | `vial-ci shard FOLDER... --index I --total N` | Prints the `blood test` targets for one of `N` jobs, balanced by number of test files. |
+| `vial-ci verdict KNOWN REPORT` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
 
 Build and try it from the repository root:
 
@@ -14,3 +15,10 @@ Build and try it from the repository root:
 (cd tools/vial/ci && blood test && blood build -o /tmp/vial-ci)
 /tmp/vial-ci upstream origin/main HEAD
 ```
+
+## Known gaps
+
+`blood test` refuses to run a test whose native library is missing. A line in `known-gaps.tsv` excuses
+a refusal only if the test's name starts with the first column and the message contains the second.
+Use the linker's or C compiler's whole message, so a misspelled call into the library isn't excused.
+A test that runs and fails is never excused.
