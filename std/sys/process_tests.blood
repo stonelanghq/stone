@@ -5251,6 +5251,62 @@ test "a stop signal on a multithreaded batch parent kills the child process grou
     }
 }
 
+/// Files two overlapping batches use to order themselves: each batch's child announces itself in
+/// `first` or `second`, and `released` appears once the first batch has returned.
+priv struct BatchMarks {
+    priv first: str,
+    priv second: str,
+    priv released: str,
+}
+
+/// Runs one batch whose child writes its pid to `started` and exits once `until` exists. The child
+/// gives up after about ten seconds, so it never outlives a test that was killed.
+priv fn run_batch_until(started: str, until: str) -> bool {
+    let cmd = sh("echo $$$$ > \"$$1\"; for _ in $$(seq 1000); do [ -e \"$$2\" ] && exit; sleep 0.01; done; exit 1")
+    std.sys.arg(mut cmd, "sh")
+    std.sys.arg(mut cmd, started)
+    std.sys.arg(mut cmd, until)
+    let ran = provide { std.sys.SystemProcess } { try std.sys.run_batch([move cmd], 1) }
+    ran is .Ok(outs) && outs[0].status is .Code { code: 0 }
+}
+
+priv fn overlapped_batches_child(marks: BatchMarks) -> i32 {
+    if std.os.target() is .Windows | .Wasm { return 0 }
+    prep_stop_signals_child(15)
+    let .Ok(worker) = provide { std.sys.Threads.Live } {
+        std.sys.Thread.spawn(marks.clone(), { move m =>
+            let ran = run_batch_until(m.first, m.second)
+            let told = provide { std.sys.SystemFs } { try std.sys.write_text(m.released, "") } is .Ok
+            ran && told
+        })
+    } else { return 78 }
+    // The second batch starts inside the first one and outlives it, so it is the last to put a
+    // signal mask back.
+    let overlapped = wait_pid_file(marks.first) > 1 && run_batch_until(marks.second, marks.released)
+    let joined = std.sys.Thread.join(move worker)
+    if !overlapped || !joined { return 79 }
+    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(std.os.current_pid().to_i32(), std.os.SIGTERM) }
+    77
+}
+
+test "SIGTERM still ends a program whose batches overlapped on two threads" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let td = provide { std.sys.SystemFs, std.sys.SystemEnv } { std.r#test.TempDir.with_prefix("blood_proc_overlap")? }
+    defer { provide { std.sys.SystemFs, std.sys.SystemEnv } { std.r#test.TempDir.close_quiet(move td) } }
+    let root = std.r#test.TempDir.path(td)
+    let marks = BatchMarks {
+        first: std.path.join(root, "first"),
+        second: std.path.join(root, "second"),
+        released: std.path.join(root, "released"),
+    }
+    let pid = provide { TreeProbeSys } { TreeProbeSys.fork() }
+    assert pid >= 0
+    if pid == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(overlapped_batches_child(marks)) } }
+    let (reaped, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(pid)? }
+    assert reaped == pid
+    assert (raw_status & 127) == std.os.SIGTERM
+}
+
 /// Which of two users of `SIGTERM` starts first, and whether the terminal's exit restore is still
 /// armed when they've both had their turn.
 @derive(Copy)
