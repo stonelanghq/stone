@@ -7,6 +7,7 @@
 | --- | --- |
 | `vial-ci upstream BASE HEAD` | Counts the lines a change edits in Anomaly's files. Vial's own paths are listed in `VIAL_PATHS` ([`upstream.blood`](../../tools/vial/ci/src/upstream.blood)). |
 | `vial-ci shard FOLDER... --index I --total N` | Prints the `blood test` targets for one of `N` jobs, balanced by number of test files. |
+| `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
 | `vial-ci verdict KNOWN REPORT` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
 
 Build and try it from the repository root:
