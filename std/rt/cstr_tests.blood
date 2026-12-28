@@ -46,13 +46,13 @@ test "CStr pool pop scans past the 64-run cap only when exhausted" {
     // Park SCAN_CAP (64) 2-slot runs ahead of one 4-slot run, then QUARANTINE_M (16) trailing
     // 2-slot runs so the 4-slot run is eligible by age when not exhausted, yet sits past the cap.
     for i in 0u64..FFI_CSTR_POOL_SCAN_CAP {
-        ffi_cstr_pool_push(tbl, owner_slots, owner_slots + (i << 1u64), 2u64)
+        ffi_cstr_pool_push(tbl, owner_slots, owner_slots + (i << 1u64), 2u64, false)
     }
     let target_slot: u64 = owner_slots + (FFI_CSTR_POOL_SCAN_CAP << 1u64)
-    ffi_cstr_pool_push(tbl, owner_slots, target_slot, 4u64)
+    ffi_cstr_pool_push(tbl, owner_slots, target_slot, 4u64, false)
     let tail_base: u64 = target_slot + 4u64
     for j in 0u64..FFI_CSTR_POOL_QUARANTINE_M {
-        ffi_cstr_pool_push(tbl, owner_slots, tail_base + (j << 1u64), 2u64)
+        ffi_cstr_pool_push(tbl, owner_slots, tail_base + (j << 1u64), 2u64, false)
     }
     assert ffi_cstr_pool_pop(tbl, owner_slots, 4u64, false) == 0u64
     assert ffi_cstr_pool_pop(tbl, owner_slots, 4u64, true) == target_slot
@@ -60,15 +60,15 @@ test "CStr pool pop scans past the 64-run cap only when exhausted" {
     assert ffi_cstr_pool_pop(tbl, owner_slots, 4u64, true) == 0u64
 }
 
-/// Parks `slots` as [[ffi_cstr_retire_slot]] does and answers whether the run kept its pages.
-priv fn cstr_test_park(tbl: u64, owner_slots: u64, first_slot: u64, slots: u64) -> bool {
-    let kept: bool = ffi_cstr_retire_begin(tbl, owner_slots, slots)
-    ffi_cstr_pool_push(tbl, owner_slots, first_slot, slots)
-    ffi_cstr_retire_end(tbl, owner_slots, slots)
+/// Retires one-slot run `slot` of `tbl` as [[ffi_cstr_retire_slot]] does and answers whether it kept
+/// its pages.
+priv fn cstr_test_park(tbl: u64, slot: u64) -> bool {
+    let kept: bool = ffi_cstr_claim_pages(tbl, FFI_CSTR_POOL_MIN_OWNER_SLOTS, 1u64)
+    ffi_cstr_pool_push(tbl, FFI_CSTR_POOL_MIN_OWNER_SLOTS, slot, 1u64, kept)
     kept
 }
 
-test "CStr pool keeps the pages of 512 one-slot runs, counting those still retiring" {
+test "CStr pool keeps the pages of 512 one-slot runs, whatever else is parked" {
     let words: u64 = 1024u64
     let tbl: u64 = cell_alloc_aligned(words << 3u64, 64u64)
     assert tbl != 0u64
@@ -77,40 +77,69 @@ test "CStr pool keeps the pages of 512 one-slot runs, counting those still retir
         rt_store_u64(tbl, k << 3u64, 0u64)
     }
     let owner_slots: u64 = FFI_CSTR_POOL_MIN_OWNER_SLOTS
-    assert !ffi_cstr_retire_begin(tbl, owner_slots, 2u64)
+    assert !ffi_cstr_claim_pages(tbl, owner_slots, 2u64)
     // Without a pool nothing hands the run out again, so its pages must go.
-    assert !ffi_cstr_retire_begin(tbl, owner_slots - 1u64, 1u64)
+    assert !ffi_cstr_claim_pages(tbl, owner_slots - 1u64, 1u64)
     let kept: u64 = 0u64
-    for i in 0u64..510u64 {
-        if cstr_test_park(tbl, owner_slots, owner_slots + i, 1u64) { kept += 1u64 }
+    for i in 0u64..600u64 {
+        if cstr_test_park(tbl, owner_slots + i) { kept += 1u64 }
     }
-    assert kept == 510u64
-    // Three threads retire at once, none parked yet: only two may keep their pages.
-    assert ffi_cstr_retire_begin(tbl, owner_slots, 1u64)
-    assert ffi_cstr_retire_begin(tbl, owner_slots, 1u64)
-    assert !ffi_cstr_retire_begin(tbl, owner_slots, 1u64)
-    for i in 510u64..513u64 {
-        ffi_cstr_pool_push(tbl, owner_slots, owner_slots + i, 1u64)
-        ffi_cstr_retire_end(tbl, owner_slots, 1u64)
+    assert kept == 512u64
+    // Handing out a run that kept its pages makes room for one that retires; any other does not.
+    let kept_again: u64 = 0u64
+    for i in 0u64..600u64 {
+        assert ffi_cstr_pool_pop(tbl, owner_slots, 1u64, false) == owner_slots + i
+        if cstr_test_park(tbl, owner_slots + i) { kept_again += 1u64 }
     }
-    // 513 are parked. Two reuses leave room for one more.
-    assert ffi_cstr_pool_pop(tbl, owner_slots, 1u64, false) == owner_slots
-    assert ffi_cstr_pool_pop(tbl, owner_slots, 1u64, false) == owner_slots + 1u64
-    assert cstr_test_park(tbl, owner_slots, owner_slots, 1u64)
-    assert !cstr_test_park(tbl, owner_slots, owner_slots + 1u64, 1u64)
+    assert kept_again == 512u64
 }
 
-/// Linux empties a page that is given back, and macOS leaves the string in it. A page that was kept
-/// has neither: the string is gone and `mark`, written past it, is still there.
-test "a reused CStr slot kept its page but nothing of the string it held before" {
+/// The page states `mincore(2)` writes, one byte per host page.
+@derive(Copy)
+@repr(C)
+priv struct CStrTestPages { priv bytes: [u8; 16] }
+
+@target(os: "linux", os: "macos")
+priv extern service CStrTestPageSys {
+    fn mincore(addr: u64, len: u64, mut pages: CStrTestPages) -> i32 = "mincore";
+}
+
+/// Whether the retired string at `raw` still has its page: present on Linux, and modified on macOS,
+/// which keeps a page that was given back but calls it clean.
+priv fn cstr_test_page_kept(raw: u64) -> bool needs { CStrTestPageSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    let pages: CStrTestPages = CStrTestPages { bytes: [0u8; 16] }
+    assert CStrTestPageSys.mincore(raw - FFI_CSTR_SLOT_HDR_BYTES, 16384u64, mut pages) == 0i32
+    (pages.bytes[0u64] & (if std.os.target() is .MacOs { 4u8 } else { 1u8 })) != 0u8
+}
+
+test "a retired CStr keeps its page" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let raw: u64 = provide { std.mem.Arena } { std.ffi.CStr.from_str("retired")?.as_ptr() }
+    provide { CStrTestPageSys } { assert cstr_test_page_kept(raw) }
+}
+
+test "short strings keep their pages again after 600 were alive at once" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let burst: Vec<u64> = Vec.new()
+    provide { std.mem.Arena } {
+        for _ in 0u64..600u64 { burst.push(std.ffi.CStr.from_str("burst")?.as_ptr()) }
+    }
+    for _ in 0u64..2000u64 {
+        provide { std.mem.Arena } { let _ = std.ffi.CStr.from_str("later")? }
+    }
+    let kept: u64 = 0u64
+    provide { CStrTestPageSys } {
+        for raw in burst { if cstr_test_page_kept(raw) { kept += 1u64 } }
+    }
+    // Strings of other tests may hold the rest of the 512.
+    assert kept >= 256u64
+}
+
+test "a reused CStr slot holds nothing of the string it held before" {
     if !(std.os.target() is .Linux | .MacOs) { return }
     let secret: str = std.text.repeat("old bytes ", 200u64)
-    let mark: u64 = 8000u64
-    let slot: u64 = provide { std.mem.Arena } {
-        let raw: u64 = std.ffi.CStr.from_str(secret)?.as_ptr()
-        rt_store_u8(raw, mark, 0x5Au8)
-        raw
-    }
+    let slot: u64 = provide { std.mem.Arena } { std.ffi.CStr.from_str(secret)?.as_ptr() }
     // A slot comes back once more than `FFI_CSTR_POOL_QUARANTINE_1` later ones are parked.
     for _ in 0u64..2000u64 {
         provide { std.mem.Arena } {
@@ -121,7 +150,6 @@ test "a reused CStr slot kept its page but nothing of the string it held before"
                     if rt_load_u8(slot, at) != 0u8 { left += 1u64 }
                 }
                 assert left == 0u64
-                assert rt_load_u8(slot, mark) == 0x5Au8
                 return
             }
         }
