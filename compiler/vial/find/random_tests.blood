@@ -1,0 +1,280 @@
+/// Random programs, run in Blood's own interpreter. A check that fires in any run can fail, so no
+/// certificate may get it proven: not the finder's, not a corrupted one, and not one that claims
+/// things at random and has the finder argue from there.
+namespace blood.vial
+
+/// Slots 0 and 1 start as the numbers a function is given, 2 is its buffer, and 3 and 4 are its own.
+priv const RND_SLOT: u32 = 2
+
+/// Builds one function, block by block.
+priv struct Maker {
+    dice: Dice
+    regs: Vec<u32> = []
+    blocks: Vec<(Vec<compiler.BirOp>, compiler.BirTerminator)> = []
+    /// The block that operations go to.
+    at: u64 = 0
+    /// Numbers in registers that are set on every way here.
+    numbers: Vec<u32> = []
+    /// Whether it may call function 1.
+    calls: bool
+}
+
+priv fn Maker.reg(mut m: Maker, ty: u32) -> u32 { m.regs.push(ty); (m.regs.len() - 1).to_u32() }
+priv fn Maker.add(mut m: Maker, move op: compiler.BirOp) { m.blocks[m.at].0.push(op) }
+priv fn Maker.end(mut m: Maker, move term: compiler.BirTerminator) { m.blocks[m.at].1 = term }
+
+/// A new block.
+priv fn Maker.block(mut m: Maker) -> u32 {
+    m.blocks.push(([], pt_return(0)))
+    (m.blocks.len() - 1).to_u32()
+}
+
+/// A number: a constant, a slot, the buffer's length, or one from before.
+priv fn Maker.number(mut m: Maker) -> u32 {
+    if m.numbers.len() > 0 && m.dice.roll(4) == 0 { return m.numbers[m.dice.roll(m.numbers.len())] }
+    let dst = m.reg(PT_U64)
+    let small = [0u64, 1, 1, 2, 3, 4, 7, 8][m.dice.roll(8)]
+    let large = [63u64, 64, 255, 1 << 62, std.i64.MAX.to_u64(), 1 << 63, std.u64.MAX][m.dice.roll(7)]
+    let bits = if m.dice.roll(8) == 0 { large } else { small }
+    let slot = [0u32, 1, 3, 4][m.dice.roll(4)]
+    match m.dice.roll(6) {
+        0 | 1 => m.add(pt_number(dst, bits))
+        2 => m.add(.BufLen { dst, source: .Place { place: pt_slot(RND_SLOT) } })
+        _ => m.add(pt_load(dst, slot))
+    }
+    m.numbers.push(dst)
+    dst
+}
+
+/// Keeps `reg` in a slot.
+priv fn Maker.keep(mut m: Maker, reg: u32) {
+    m.numbers.push(reg)
+    let slot = [3u32, 3, 4, 4, 0][m.dice.roll(5)]
+    m.add(pt_store(slot, reg))
+}
+
+priv fn Maker.condition(mut m: Maker) -> u32 {
+    let (lhs, rhs) = (m.number(), m.number())
+    let dst = m.reg(PT_BOOL)
+    m.add(pt_binary(dst, [compiler.BirBinOp.Lt, .Le, .Gt, .Ge, .Eq, .Ne][m.dice.roll(6)], lhs, rhs))
+    dst
+}
+
+priv fn Maker.arithmetic(mut m: Maker) {
+    let ops: Vec<compiler.BirBinOp> = [
+        .IntAddChecked, .IntAddChecked, .IntSubChecked, .IntSubChecked, .IntMulChecked, .IntAddWrap, .IntSubWrap, .BitAnd,
+        .BitOr, .BitXor, .ShrChecked, .IntDivChecked, .IntRemChecked,
+    ]
+    let (lhs, rhs) = (m.number(), m.number())
+    let dst = m.reg(PT_U64)
+    m.add(pt_binary(dst, ops[m.dice.roll(ops.len())], lhs, rhs))
+    m.keep(dst)
+}
+
+/// Arithmetic in 8 bits, signed or not, on what's left of two numbers.
+priv fn Maker.narrow(mut m: Maker) {
+    let ty = if m.dice.roll(2) == 0 { PT_U8 } else { PT_I8 }
+    let cut: Vec<u32> = []
+    for _ in 0..2 {
+        let src = m.number()
+        let dst = m.reg(ty)
+        m.add(.Cast { dst, src_ty: PT_U64, dst_ty: ty, kind: .IntTrunc, src })
+        cut.push(dst)
+    }
+    let ops: Vec<compiler.BirBinOp> = [.IntAddChecked, .IntSubChecked, .IntMulChecked, .IntDivChecked, .IntRemChecked, .ShrChecked, .BitAnd]
+    let result = m.reg(ty)
+    m.add(.Binary { dst: result, operand_ty: ty, op: ops[m.dice.roll(ops.len())], lhs: cut[0], rhs: cut[1] })
+    if ty == PT_U8 {
+        let wide = m.reg(PT_U64)
+        m.add(.Cast { dst: wide, src_ty: ty, dst_ty: PT_U64, kind: .IntExtendUnsigned, src: result })
+        return m.keep(wide)
+    }
+    let negated = m.reg(ty)
+    m.add(.Unary { dst: negated, ty, op: .IntNegChecked, src: result })
+}
+
+priv fn Maker.branch(mut m: Maker, depth: u64) {
+    let cond = m.condition()
+    let known = m.numbers.len()
+    let (yes, no, after) = (m.block(), m.block(), m.block())
+    m.end(pt_branch(cond, yes, no))
+    for side in [yes, no] {
+        m.at = side.to_u64()
+        m.statements(depth)
+        m.end(.Jump { target: after })
+        m.numbers.truncate(known)
+    }
+    m.at = after.to_u64()
+}
+
+priv fn Maker.while_loop(mut m: Maker, depth: u64) {
+    let known = m.numbers.len()
+    let (head, body, after) = (m.block(), m.block(), m.block())
+    m.end(.Jump { target: head })
+    m.at = head.to_u64()
+    let cond = m.condition()
+    m.end(pt_branch(cond, body, after))
+    m.at = body.to_u64()
+    m.statements(depth)
+    m.end(.Jump { target: head })
+    m.numbers.truncate(known)
+    m.at = after.to_u64()
+}
+
+priv fn Maker.statement(mut m: Maker, depth: u64) {
+    let whole = pt_slot(RND_SLOT)
+    match m.dice.roll(if depth == 0 { 9 } else { 12 }) {
+        0 | 1 => m.arithmetic()
+        2 | 3 | 4 => {
+            let index = m.number()
+            let dst = m.reg(PT_U64)
+            m.add(.LoadPlace { dst, place: sites_index(RND_SLOT, index, .Checked) })
+            m.keep(dst)
+        }
+        5 => { let elem = m.number(); m.add(.BufPush { place: whole, elem }) }
+        6 => { let len = m.number(); m.add(.BufTruncate { place: whole, len }) }
+        7 => if m.calls {
+            let (x, y) = (m.number(), m.number())
+            let dst = m.reg(PT_U64)
+            m.add(.Call { dst, callee: 1, args: [
+                .ByValue { reg: x, convention: .Read }, .ByValue { reg: y, convention: .Read }, .ByPlace { place: whole, convention: .Inout },
+            ] })
+            m.keep(dst)
+        }
+        8 => m.narrow()
+        9 | 10 => m.branch(depth - 1)
+        _ => m.while_loop(depth - 1)
+    }
+}
+
+priv fn Maker.statements(mut m: Maker, depth: u64) { for _ in 0..m.dice.roll(3) + 1 { m.statement(depth) } }
+
+/// Gives every instruction an origin of its own, so that a trap says which one it came from.
+priv fn rnd_origin(block: u64, inst: u64) -> u32 { (block * 1000 + inst).to_u32() }
+
+/// A random function of two numbers and a buffer. The first in a program makes its own buffer.
+priv fn rnd_function(mut dice: Dice, def: u32, first: bool) -> compiler.BirFunction {
+    let m = Maker { dice, calls: first }
+    let _ = m.block()
+    let zero = m.reg(PT_U64)
+    m.add(pt_number(zero, 0))
+    m.add(pt_store(3, zero))
+    m.add(pt_store(4, zero))
+    if first {
+        let count = m.reg(PT_U64)
+        let dst = m.reg(PT_NUMBERS)
+        let size = m.dice.roll(6)
+        m.add(pt_number(count, size))
+        m.add(.BufFilled { dst, count, elem_ty: PT_U64, elem: count })
+        m.add(pt_store(RND_SLOT, dst))
+    }
+    for _ in 0..3 { m.statements(2) }
+    let last = m.number()
+    m.end(pt_return(last))
+    dice = m.dice
+    let own: Vec<u32> = if first { [PT_NUMBERS, PT_U64, PT_U64] } else { [PT_U64, PT_U64] }
+    let params: Vec<(u32, compiler.ParamConvention)> = if first { [(PT_U64, .Read), (PT_U64, .Read)] } else { [(PT_U64, .Read), (PT_U64, .Read), (PT_NUMBERS, .Inout)] }
+    let f = pt_function(params, own, m.regs, PT_U64, m.blocks)
+    f.def = def
+    for b in 0..f.blocks.len() { for i in 0..f.blocks[b].insts.len() { f.blocks[b].insts[i].origin = .Some(rnd_origin(b, i)) } }
+    f
+}
+
+/// Every check that fires when `functions[0]` runs on some small and some huge numbers: the function,
+/// and the instruction's origin.
+priv fn rnd_fired(functions: Vec<compiler.BirFunction>) -> Vec<(u32, u32)> fails { blood.eval.Gap } {
+    let entries = [compiler.BirFunctionEntry { def: f.def, function: f.clone() } for f in functions]
+    let module = compiler.BirModule {
+        entry: 0, uses_arena: false, uses_process: false, structs: [], struct_order: [], enums: [], enum_order: [], consts: [],
+        const_order: [], functions: entries, services: [], names: [], runtime: [], strings: [], refs: [], types: pt_types(), baked: [], bytes: std.buf.new<u8>(),
+    }
+    let fired: Vec<(u32, u32)> = []
+    for x in [0u64, 1, 2, 3, 5, 9, std.u64.MAX] {
+        for y in [0u64, 1, 3, 4, std.u64.MAX] {
+            let heap = blood.eval.heap_new()
+            try { blood.eval.eval_run(module, 0, [.Bits { bits: x }, .Bits { bits: y }], mut heap, blood.eval.EvalRun { budget: blood.eval.Budget { max_steps: 400 } })?; () } catch {
+                blood.eval.Trap { kind, func, site, .. } => if !(kind is .StepBudgetExceeded) && site is .Some(at) && !fired.contains((func, at)) { fired.push((func, at)) }
+                blood.eval.Gap { what } => fail blood.eval.Gap { what }
+            }
+        }
+    }
+    fired
+}
+
+/// How many checks `by` gets proven, and how many of those fired.
+priv fn rnd_proven(program: Vec<Member>, by: Vec<Certificate>, fired: Vec<(u32, u32)>) -> (u64, u64) {
+    let (proven, wrong) = (0u64, 0u64)
+    let outcomes = check_program(program, by)
+    for i in 0..outcomes.len() {
+        for p in outcomes[i].proven {
+            proven += 1
+            if fired.contains((i.to_u32(), rnd_origin(p.block.to_u64(), p.inst.to_u64()))) { wrong += 1 }
+        }
+    }
+    (proven, wrong)
+}
+
+/// Adds a random claim about one or two of `roots`, sometimes only for one value of a third.
+priv fn rnd_claim(mut dice: Dice, mut claims: Claims, roots: Vec<Root>) {
+    let first = claims.names.len().to_u32()
+    for _ in 0..3 { claims.names.push(pt_name(roots[dice.roll(roots.len())])) }
+    let sign: i64 = if dice.roll(2) == 0 { 1 } else { -1 }
+    let parts: Vec<(u32, i64)> = if dice.roll(3) == 0 { [(first, sign)] } else { [(first, sign), (first + 1, -sign)] }
+    let claim = pt_claim(parts, [-3i64, -1, -1, 0, 0, 1, 4][dice.roll(7)])
+    if dice.roll(4) == 0 { claim.when = .Some((first + 2, dice.roll(3).to_i64())) }
+    claim.fact.relied = dice.roll(4) == 0
+    claims.list.push(claim)
+}
+
+/// `by` with a few random claims about `f` added: where ways meet, before it runs, or after it.
+priv fn rnd_bolder(mut dice: Dice, by: Certificate, f: compiler.BirFunction) -> Certificate {
+    let out = by.clone()
+    let given: Vec<Root> = [.Param { at: i.to_u32() } for i in 0..f.params.len()]
+    let back = given.clone()
+    back.append_move([.Result, .Exit { at: 2 }])
+    let here = given.clone()
+    here.append_move([.Slot { id: i.to_u32() } for i in 0..f.slots.len()])
+    here.append_move([.Reg { id: i.to_u32() } for i in 0..f.reg_types.len()])
+    for _ in 0..dice.roll(3) + 1 {
+        match dice.roll(6) {
+            0 => rnd_claim(mut dice, mut out.signature.before, given)
+            1 => rnd_claim(mut dice, mut out.signature.after, back)
+            _ => if !out.entries.is_empty() {
+                let at = dice.roll(out.entries.len())
+                let changed = out.entries[at].1.changed.clone()
+                if dice.roll(6) == 0 { out.entries[at].1.after = dice.roll(f.blocks.len()).to_u32() }
+                if dice.roll(6) == 0 && !changed.is_empty() { out.entries[at].1.changed.truncate(dice.roll(changed.len())) }
+                rnd_claim(mut dice, mut out.entries[at].1.claims, here)
+            }
+        }
+    }
+    out
+}
+
+test "no check that fires when a random program runs is ever proven" {
+    let dice = Dice { state: 3 }
+    let (honest, all_fired, bent, wrong) = (0u64, 0u64, 0u64, 0u64)
+    for _ in 0..30 {
+        let functions: Vec<compiler.BirFunction> = [rnd_function(mut dice, 0, true), rnd_function(mut dice, 1, false)]
+        let program = [pt_member(f, [(1, 1)]) for f in functions]
+        program[0].outside = true
+        let fired = rnd_fired(functions)?
+        all_fired += fired.len()
+        let found = find_certificates(program)
+        let (proven, bad) = rnd_proven(program, found, fired)
+        honest += proven
+        wrong += bad
+        for _ in 0..10 {
+            let bolder = [rnd_bolder(mut dice, found[i], functions[i]) for i in 0..2]
+            let argued = pt_argue(program, bolder)
+            for by in [argued.clone(), [dice.corrupt(by) for by in argued], [dice.corrupt(by) for by in found]] {
+                let (also, worse) = rnd_proven(program, by, fired)
+                bent += also
+                wrong += worse
+            }
+        }
+    }
+    assert wrong == 0
+    // Enough is proven, enough fires, and enough of a corrupted certificate gets through to matter.
+    assert honest > 150 && all_fired > 25 && bent > 1000
+}

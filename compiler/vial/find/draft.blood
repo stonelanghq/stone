@@ -1,0 +1,364 @@
+/// One function's certificate in the making: the claims it could make, the ones worth trying from the
+/// start, and which to keep. Nothing here is trusted.
+namespace blood.vial
+
+/// Where a function makes claims.
+@derive(Copy, Eq)
+priv enum Spot { Before, After, Entry { block: u32 } }
+
+/// One function's certificate in the making.
+pub struct Draft {
+    spots: Vec<(Spot, Claims)>
+    /// Where ways meet, in the order of the spots from the third on.
+    joins: Vec<Join>
+    /// Claims proposed so far, kept or dropped, so that none is tried twice.
+    tried: Tries = Tries {}
+    /// Claims that nothing asks for by name, so they're kept until the end even when unused.
+    standing: Tries = Tries {}
+}
+
+/// Everything about a claim but its constant, and where it's made.
+@derive(Eq, std.Hash)
+priv struct Shape { spot: u64, parts: Vec<(u32, i64)>, divided_by: i64, when: Option<(u32, i64)> }
+
+priv fn shape_of(spot: u64, claim: Claimed) -> Shape {
+    let divided_by: i64 = match claim.fact.claim { .AtLeastZero => 0, .NotZero => 1, .Divides { by } => by }
+    Shape { spot, parts: claim.fact.sum.parts.clone(), divided_by, when: claim.when }
+}
+
+/// A set of claims, by shape and then constant.
+priv struct Tries { by_shape: Map<Shape, Vec<i64>> = Map.new() }
+
+priv fn Tries.add(mut t: Tries, spot: u64, claim: Claimed) { t.by_shape.push_entry(shape_of(spot, claim), claim.fact.sum.constant) }
+
+priv fn Tries.constants(t: Tries, spot: u64, claim: Claimed) -> Vec<i64> { t.by_shape.get_cloned(shape_of(spot, claim)) ?? [] }
+
+priv fn Tries.has(t: Tries, spot: u64, claim: Claimed) -> bool { t.constants(spot, claim).contains(claim.fact.sum.constant) }
+
+priv fn Tries.remove(mut t: Tries, spot: u64, claim: Claimed) {
+    let rest = [n for n in t.constants(spot, claim) if n != claim.fact.sum.constant]
+    t.by_shape.insert(shape_of(spot, claim), rest)
+}
+
+/// Claims at one place, past which nothing more is proposed there.
+priv const CLAIMS_LIMIT: u64 = 120
+/// Versions of one claim that differ only in its constant.
+priv const VERSIONS_LIMIT: u64 = 4
+
+/// Adds a name for every number and length under `root`, going into tuples.
+priv fn add_names(mut out: Vec<Name>, root: Root, path: Vec<u64>, types: Vec<compiler.BirTypeNode>, ty: u32) {
+    let (held, length) = held_by(types, ty)
+    if !(held is .Other) { if length is .None { out.push(Name { root, path: path.clone() }) }; return }
+    if ty.to_u64() >= types.len() || path.len() > 2 { return }
+    if types[ty.to_u64()] is .Tuple { items } {
+        for i in 0..items.len() {
+            let inner = path.clone()
+            inner.push(i)
+            add_names(mut out, root, inner, types, items[i])
+        }
+    }
+}
+
+priv fn param_names(m: Member) -> Vec<Name> {
+    let out: Vec<Name> = []
+    let params = m.function.params
+    for i in 0..params.len() { add_names(mut out, .Param { at: i.to_u32() }, [], m.around.types, params[i].ty) }
+    out
+}
+
+priv fn after_names(m: Member) -> Vec<Name> {
+    let out = param_names(m)
+    let params = m.function.params
+    for i in 0..params.len() {
+        if params[i].convention is .Inout { add_names(mut out, .Exit { at: i.to_u32() }, [], m.around.types, params[i].ty) }
+    }
+    add_names(mut out, .Result, [], m.around.types, m.function.return_type)
+    out
+}
+
+/// Registers that a block uses without setting them, so their value came from another block.
+priv fn shared_regs(f: compiler.BirFunction) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for block in f.blocks {
+        let own: Set<u32> = Set.new()
+        for inst in block.insts {
+            let ids = compiler.local_operands(inst.op)
+            for reg in ids.reads { if !own.contains(reg) { let _ = out.insert(reg) } }
+            for reg in ids.defs { let _ = own.insert(reg) }
+        }
+        let last: Option<u32> = match block.term {
+            .Branch { cond: reg, .. } | .Switch { discr: reg, .. } | .Return { value: reg, .. } => .Some(reg)
+            .Jump | .Trap | .Interrupt => .None
+        }
+        if last is .Some(reg) && !own.contains(reg) { let _ = out.insert(reg) }
+    }
+    out
+}
+
+/// Everything a block's claims can speak of, when the slots in `live` are.
+priv fn entry_names(m: Member, regs: Set<u32>, live: Set<u32>) -> Vec<Name> {
+    let f = m.function
+    let out = param_names(m)
+    for slot in f.slots { if live.contains(slot.id) { add_names(mut out, .Slot { id: slot.id }, [], m.around.types, slot.ty) } }
+    for i in 0..f.reg_types.len() {
+        let reg = i.to_u32()
+        if regs.contains(reg) { add_names(mut out, .Reg { id: reg }, [], m.around.types, f.reg_types[i]) }
+    }
+    out
+}
+
+/// Takes one instruction, read backwards, into account in the slots that something later reads.
+priv fn read_back(mut live: Set<u32>, inst: compiler.BirInst) {
+    match inst.op {
+        .StorePlace { place, .. } => if place.projections.is_empty() { let _ = live.remove(place.root) } else { let _ = live.insert(place.root) }
+        .TakeSlot { slot, .. } => { let _ = live.insert(slot) }
+        .DropSlot { slot } => { let _ = live.remove(slot) }
+        _ => compiler.for_each_op_place(inst.op, { place, _ => { let _ = live.insert(place.root) } })
+    }
+}
+
+/// The slots whose contents each block, or one after it, may read before writing them.
+priv fn live_slots(f: compiler.BirFunction) -> Vec<Set<u32>> {
+    let out: Vec<Set<u32>> = [Set.new() for _ in f.blocks]
+    // What an `inout` parameter's slot holds at the end is read by the caller.
+    let lent = [p.slot for p in f.params if p.convention is .Inout]
+    loop {
+        let changed = false
+        for back in 0..f.blocks.len() {
+            let b = f.blocks.len() - 1 - back
+            let live: Set<u32> = Set.new()
+            let next: Vec<u32> = []
+            compiler.term_push_succs(f.blocks[b].term, mut next)
+            for to in next { for slot in out[to.to_u64()].items_view() { let _ = live.insert(slot) } }
+            if f.blocks[b].term is .Return { for slot in lent { let _ = live.insert(slot) } }
+            let insts = f.blocks[b].insts
+            for i in 0..insts.len() { read_back(mut live, insts[insts.len() - 1 - i]) }
+            if live.len() != out[b].len() { out[b] = move live; changed = true }
+        }
+        if !changed { return out }
+    }
+}
+
+/// How far `f`'s loops step: the numbers, 2 or more, that it adds to a slot and stores back there.
+priv fn strides(f: compiler.BirFunction) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for block in f.blocks {
+        let numbers: Map<u32, i64> = Map.new()
+        let loads: Map<u32, u32> = Map.new()
+        let sums: Map<u32, (u32, i64)> = Map.new()
+        for inst in block.insts {
+            match inst.op {
+                .Const { dst, value: .Scalar { scalar, bits } } => if number_of(scalar, bits) is .Some(n) { numbers.insert(dst, n) }
+                .LoadPlace { dst, place, .. } => if place.projections.is_empty() { loads.insert(dst, place.root) }
+                .Binary { dst, op: .IntAddChecked | .IntAddNoWrap, lhs, rhs, .. } =>
+                    if loads.lookup(lhs) is .Some(slot) && numbers.lookup(rhs) is .Some(n) { sums.insert(dst, (slot, n)) }
+                .StorePlace { place, src } =>
+                    if sums.lookup(src) is .Some((slot, n)) && slot == place.root && n >= 2 && n <= STRIDE_LIMIT && !out.contains(n) { out.push(n) }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+priv const STRIDE_LIMIT: i64 = 64
+
+/// Proposes that a sequence lent for writing still has its first length wherever ways meet.
+priv fn propose_lengths(mut d: Draft, m: Member) {
+    for i in 0..m.function.params.len() {
+        let p = m.function.params[i]
+        if !(p.convention is .Inout) || !(held_by(m.around.types, p.ty).0 is .Sequence) { continue }
+        for k in 2..d.spots.len() {
+            if !d.joins[k - 2].changed.contains(p.slot) { continue }
+            let now = position(Name { root: .Slot { id: p.slot } }, d.spots[k].1.names) ?? continue
+            let first = position(Name { root: .Param { at: i.to_u32() } }, d.spots[k].1.names) ?? continue
+            for (a, b) in [(now, first), (first, now)] {
+                if sum_of(Sum.of(a), -1, Sum.of(b)) is .Some(sum) { let _ = d.propose(k, Claimed { fact: Fact { sum } }) }
+            }
+        }
+    }
+}
+
+/// The known numbers that `m` returns as fields of a tuple, such as a status code: the field and the
+/// number.
+priv fn returned_numbers(m: Member) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    for block in m.function.blocks {
+        let .Return { value, .. } = block.term else { continue }
+        let numbers: Map<u32, i64> = Map.new()
+        for inst in block.insts {
+            match inst.op {
+                .Const { dst, value: .Scalar { scalar, bits } } => if number_of(scalar, bits) is .Some(n) { numbers.insert(dst, n) }
+                .Const { dst, value: .Bool { value: yes } } => numbers.insert(dst, if yes { 1 } else { 0 })
+                .LoadConstDef { dst, def_hash, .. } => if m.around.consts.lookup(def_hash) is .Some(n) { numbers.insert(dst, n) }
+                .MakeTuple { dst, elems, .. } => if dst == value {
+                    for i in 0..elems.len() {
+                        if numbers.lookup(elems[i]) is .Some(n) && !out.contains((i, n)) && out.len() < STATUS_LIMIT { out.push((i, n)) }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+priv const STATUS_LIMIT: u64 = 6
+
+/// Proposes how what a function gives back compares with what it was given, for each status it may
+/// give. Its callers can't ask for this when they compare the result with something else.
+priv fn propose_results(mut d: Draft, m: Member) {
+    let names = d.spots[1].1.names.clone()
+    let statuses: Vec<Option<(u32, i64)>> = [.None]
+    for (field, n) in returned_numbers(m) {
+        for i in 0..names.len() {
+            if names[i].root is .Result && names[i].path == [field] { statuses.push(.Some((i.to_u32(), n))) }
+        }
+    }
+    for given in 0..names.len() {
+        if !(names[given].root is .Param) { continue }
+        for back in 0..names.len() {
+            if names[back].root is .Param { continue }
+            for (times, other) in [(1i64, -1i64), (-1, 1)] {
+                let sum = sum_of(Sum { parts: [(given.to_u32(), times)] }, other, Sum.of(back.to_u32())) ?? continue
+                for when in statuses { d.spots[1].1.list.push(Claimed { fact: Fact { sum: sum.clone() }, when }) }
+            }
+        }
+    }
+}
+
+/// Proposes that slots stay multiples of the steps. Few do, and the rest are dropped.
+priv fn propose_strides(mut d: Draft, m: Member) {
+    for by in strides(m.function) {
+        for i in 2..d.spots.len() {
+            for n in 0..d.spots[i].1.names.len() {
+                if d.spots[i].1.names[n].root is .Slot { id } && d.joins[i - 2].changed.contains(id) && held_by(m.around.types, m.function.slots[id.to_u64()].ty).0 is .Number { bits: 64, .. } {
+                    d.spots[i].1.list.push(Claimed { fact: Fact { sum: Sum.of(n.to_u32()), claim: .Divides { by } } })
+                }
+            }
+        }
+    }
+}
+
+pub fn draft_of(m: Member) -> Draft {
+    if m.trusted { return Draft { spots: [], joins: [] } }
+    let spots: Vec<(Spot, Claims)> = [(.Before, Claims { names: param_names(m) }), (.After, Claims { names: after_names(m) })]
+    let joins = joins_of(m.function)
+    let regs = shared_regs(m.function)
+    let live = live_slots(m.function)
+    for join in joins { spots.push((.Entry { block: join.block }, Claims { names: entry_names(m, regs, live[join.block.to_u64()]) })) }
+    let d = Draft { spots: move spots, joins: move joins }
+    propose_strides(mut d, m)
+    d
+}
+
+pub fn Draft.certificate(d: Draft, answers: Vec<Option<Derivation>>) -> Certificate {
+    let entries: Vec<(u32, Entry)> = []
+    for i in 0..d.joins.len() {
+        let join = d.joins[i]
+        entries.push((join.block, Entry { after: join.after, changed: join.changed.clone(), claims: d.spots[i + 2].1.clone() }))
+    }
+    Certificate { signature: d.signature(), entries: move entries, answers: answers.clone() }
+}
+
+pub fn Draft.signature(d: Draft) -> Signature {
+    if d.spots.is_empty() { Signature {} } else { Signature { before: d.spots[0].1.clone(), after: d.spots[1].1.clone() } }
+}
+
+/// Adds `claim` at spot `k`, unless it was tried before or there are too many. Returns whether it did.
+pub fn Draft.propose(mut d: Draft, k: u64, claim: Claimed) -> bool {
+    // A claim about no value is either always true or never.
+    if claim.fact.sum.parts.is_empty() || d.spots[k].1.list.len() >= CLAIMS_LIMIT { return false }
+    let versions = d.tried.constants(k, claim)
+    let constant = claim.fact.sum.constant
+    if versions.contains(constant) { return false }
+    // Plain comparisons, such as `a <= b` and `a < b`, and the one limit that serves every overflow
+    // check are never crowded out by odd ones.
+    let plain = (constant >= -1 && constant <= 1) || constant == ROOMY
+    if versions.len() >= VERSIONS_LIMIT && !plain { return false }
+    d.tried.add(k, claim)
+    d.spots[k].1.list.push(claim.clone())
+    true
+}
+
+priv fn position(name: Name, names: Vec<Name>) -> Option<u32> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// Marks the claims that rest on the function's callers. Returns whether any is new.
+pub fn Draft.mark_relied(mut d: Draft, relied: Vec<Asked>) -> bool {
+    let changed = false
+    for asked in relied {
+        let (spot, at) = match asked {
+            .Entry { block, nth } => (Spot.Entry { block }, nth.to_u64())
+            .After { nth } => (Spot.After, nth.to_u64())
+            .Promise | .Before | .Unchanged => continue
+        }
+        for i in 1..d.spots.len() {
+            if d.spots[i].0 != spot { continue }
+            let claim = d.spots[i].1.list[at].clone()
+            if claim.fact.relied { continue }
+            claim.fact.relied = true
+            d.spots[i].1.list[at] = move claim
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Drops the claims that `missed` says didn't hold, and returns how many. A slot that changed after
+/// all counts too.
+pub fn Draft.drop_missed(mut d: Draft, missed: Vec<Asked>) -> u64 {
+    let dropped: u64 = 0
+    for asked in missed {
+        let .Unchanged { block, slot } = asked else { continue }
+        for join in mut d.joins { if join.block == block && !join.changed.contains(slot) { join.changed.push(slot); dropped += 1 } }
+    }
+    for i in 0..d.spots.len() {
+        let bad: Set<u32> = Set.new()
+        for asked in missed {
+            match (d.spots[i].0, asked) {
+                (.Before, .Before { nth, .. }) | (.After, .After { nth }) => { let _ = bad.insert(nth) }
+                (.Entry { block }, .Entry { block: at, nth }) => if at == block { let _ = bad.insert(nth) }
+                _ => ()
+            }
+        }
+        if bad.is_empty() { continue }
+        dropped += bad.len()
+        let old = d.spots[i].1.list
+        d.spots[i].1.list = [old[nth].clone() for nth in 0..old.len() if !bad.contains(nth.to_u32())]
+    }
+    dropped
+}
+
+/// Keeps the claims made so far until the end, even when nothing uses them yet.
+pub fn Draft.stand(mut d: Draft) {
+    d.standing = Tries {}
+    for k in 0..d.spots.len() { for claim in d.spots[k].1.list { d.standing.add(k, claim) } }
+}
+
+/// Forgets which claims fell, so that they can be proposed once more.
+pub fn Draft.try_again(mut d: Draft, m: Member) {
+    d.tried = Tries {}
+    for k in 0..d.spots.len() { for claim in d.spots[k].1.list { d.tried.add(k, claim) } }
+    propose_lengths(mut d, m)
+}
+
+/// Keeps the claims that `is_needed` says a proof uses, by spot and position, and unless `all` may go,
+/// the ones that stand. One that's wanted later can be proposed again.
+pub fn Draft.keep_only(mut d: Draft, is_needed: (u64, u32) -> bool, all: bool) {
+    for k in 0..d.spots.len() {
+        let kept: Vec<Claimed> = []
+        for nth in 0..d.spots[k].1.list.len() {
+            let claim = d.spots[k].1.list[nth].clone()
+            if is_needed(k, nth.to_u32()) || (!all && d.standing.has(k, claim)) { kept.push(claim) } else { d.tried.remove(k, claim) }
+        }
+        d.spots[k].1.list = move kept
+    }
+}
+
+pub fn Draft.index_of(d: Draft, spot: Spot) -> u64 {
+    for i in 0..d.spots.len() { if d.spots[i].0 == spot { return i } }
+    d.spots.len()
+}

@@ -1,0 +1,122 @@
+/// Attacks on the checker. Each unsafe program here is one number or comparison away from a safe one.
+/// The safe one's certificate, corrupted at random, must never prove the check that can fail.
+namespace blood.vial
+
+/// A small random number generator, the same on every run.
+@derive(Copy)
+pub struct Dice { state: u64 }
+
+pub fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (d.state >> 33) % sides
+}
+
+/// A small change up or down.
+priv fn Dice.nudge(mut d: Dice, n: i64) -> i64 { n.wrapping_add([-64i64, -4, -1, 1, 1, 4, 64][d.roll(7)]) }
+
+priv fn Dice.corrupt_claims(mut d: Dice, move claims: Claims) -> Claims {
+    if claims.list.is_empty() { return claims }
+    let at = d.roll(claims.list.len())
+    let claim = claims.list[at].clone()
+    match d.roll(6) {
+        0 => claim.fact.sum.constant = d.nudge(claim.fact.sum.constant)
+        1 => if !claim.fact.sum.parts.is_empty() {
+            let i = d.roll(claim.fact.sum.parts.len())
+            claim.fact.sum.parts[i] = (claim.fact.sum.parts[i].0, d.nudge(claim.fact.sum.parts[i].1))
+        }
+        2 => claim.fact.relied = !claim.fact.relied
+        3 => claim.when = if claim.when is .Some((name, n)) { .Some((name, d.nudge(n))) } else { .Some((d.roll(claims.names.len()).to_u32(), d.roll(4).to_i64())) }
+        4 => claim.when = .None
+        _ => claim.fact.claim = [Claim.AtLeastZero, .NotZero, .Divides { by: 2 }, .Divides { by: 4 }][d.roll(4)]
+    }
+    claims.list[at] = move claim
+    claims
+}
+
+priv fn Dice.corrupt_step(mut d: Dice, step: Step) -> Step {
+    let other = d.roll(40).to_u32()
+    match step {
+        .Typed { value, high } => if d.roll(2) == 0 { .Typed { value: other, high } } else { .Typed { value, high: !high } }
+        .AddUp { parts, slack } => {
+            if parts.is_empty() || d.roll(4) == 0 { return .AddUp { parts: parts.clone(), slack: d.nudge(slack) } }
+            let changed = parts.clone()
+            let i = d.roll(parts.len())
+            changed[i] = if d.roll(2) == 0 { (other, parts[i].1) } else { (parts[i].0, d.nudge(parts[i].1)) }
+            .AddUp { parts: move changed, slack }
+        }
+        .DividesFrom { low, high, by } => .DividesFrom { low: other, high, by: d.nudge(by) }
+        .AddDivided { a, times, b } => .AddDivided { a, times: d.nudge(times), b: if d.roll(2) == 0 { b } else { other } }
+        .RoundUp { low, times, divided } => .RoundUp { low, times: d.nudge(times), divided: if d.roll(2) == 0 { divided } else { other } }
+        .AboveZero { low, .. } => .AboveZero { low, other }
+    }
+}
+
+priv fn Dice.corrupt_answers(mut d: Dice, move answers: Vec<Option<Derivation>>) -> Vec<Option<Derivation>> {
+    if answers.is_empty() { return answers }
+    let at = d.roll(answers.len())
+    let .Some(by) = answers[at].clone() else {
+        answers[at] = .Some(Derivation { steps: [], shown_by: d.roll(40).to_u32() })
+        return answers
+    }
+    match d.roll(4) {
+        0 => by.shown_by = d.roll(40).to_u32()
+        1 => if !by.steps.is_empty() { let i = d.roll(by.steps.len()); by.steps[i] = d.corrupt_step(by.steps[i]) }
+        2 => by.steps.push(.Typed { value: d.roll(40).to_u32(), high: d.roll(2) == 0 })
+        _ => { let from = d.roll(answers.len()); if answers[from] is .Some(theirs) { by = theirs.clone() } }
+    }
+    answers[at] = .Some(move by)
+    answers
+}
+
+/// One to four corruptions of `by`.
+pub fn Dice.corrupt(mut d: Dice, by: Certificate) -> Certificate {
+    let out = by.clone()
+    for _ in 0..d.roll(4) + 1 {
+        match d.roll(6) {
+            0 => out.signature.before = d.corrupt_claims(out.signature.before.clone())
+            1 => out.signature.after = d.corrupt_claims(out.signature.after.clone())
+            2 => if !out.entries.is_empty() {
+                let i = d.roll(out.entries.len())
+                let (block, entry) = out.entries[i].clone()
+                entry.claims = d.corrupt_claims(entry.claims.clone())
+                if d.roll(8) == 0 { entry.after = d.roll(5).to_u32() }
+                if d.roll(4) == 0 && !entry.changed.is_empty() { entry.changed.truncate(entry.changed.len() - 1) }
+                out.entries[i] = (block, move entry)
+            }
+            _ => out.answers = d.corrupt_answers(out.answers.clone())
+        }
+    }
+    out
+}
+
+/// How often a corrupted certificate of `safe` gets the check at `target` in member 0 of `unsafe` accepted.
+priv fn forged(safe: Vec<Member>, unproven: Vec<Member>, target: (u32, u32, u32), tries: u64) -> u64 {
+    let honest = find_certificates(safe)
+    let d = Dice { state: 7 }
+    let wrong: u64 = 0
+    for _ in 0..tries {
+        let bent = [if d.roll(3) == 0 { by.clone() } else { d.corrupt(by) } for by in honest]
+        if check_program(unproven, bent)[0].proven.any({ p => (p.block, p.inst, p.part) == target }) { wrong += 1 }
+    }
+    wrong
+}
+
+test "no corrupted certificate proves a check that can fail" {
+    let clamped: Vec<Member> = [pt_member(pt_lookup(), [(7, 1)]), pt_member(pt_mask(63), [])]
+    let loose: Vec<Member> = [pt_member(pt_lookup(), [(7, 1)]), pt_member(pt_mask(64), [])]
+    assert forged(clamped, loose, (0, 2, 0), 3000) == 0
+    assert forged([pt_member(pt_guarded(.Lt), [])], [pt_member(pt_guarded(.Le), [])], (1, 1, 0), 3000) == 0
+    assert forged([pt_member(pt_strides(4), [])], [pt_member(pt_strides(2), [])], (2, 3, 0), 3000) == 0
+    assert forged([pt_member(pt_shifted(256), [])], [pt_member(pt_shifted(257), [])], (1, 2, 0), 3000) == 0
+}
+
+test "no corrupted certificate gets past a call that breaks what the callee needs" {
+    let status = pt_member(pt_step(), [])
+    assert forged([pt_member(pt_status(0), [(7, 1)]), status.clone()], [pt_member(pt_status(3), [(7, 1)]), status], (1, 1, 0), 3000) == 0
+    let kept: Vec<Member> = [pt_member(pt_lend(), [(7, 1)]), pt_member(pt_fill(false), [])]
+    let cut: Vec<Member> = [pt_member(pt_lend(), [(7, 1)]), pt_member(pt_fill(true), [])]
+    assert forged(kept, cut, (1, 2, 0), 3000) == 0
+    let good: Vec<Member> = [pt_member(pt_after(.Lt), [(7, 1)]), pt_member(pt_first(), [])]
+    let bad: Vec<Member> = [pt_member(pt_after(.Le), [(7, 1)]), pt_member(pt_first(), [])]
+    assert forged(good, bad, (1, 3, 0), 3000) == 0
+}

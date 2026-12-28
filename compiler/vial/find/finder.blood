@@ -1,0 +1,241 @@
+/// Answers a walk's goals, and works out what would have helped where it can't.
+namespace blood.vial
+
+/// A claim that would have let a goal through, and where to make it.
+@derive(Eq)
+pub struct Want { pub at: Assumed, pub claim: Claimed }
+
+/// The names some claims were made about, and their values now.
+priv struct Frame {
+    at: Assumed
+    names: Vec<Name>
+    values: Vec<Option<u32>>
+    /// The first name of each value that stands for itself.
+    by_value: Map<u32, u32> = Map.new()
+    /// What the claims say about the values, once that was looked at.
+    made: Option<Vec<Option<Fact>>> = .None
+}
+
+/// One use of a claim: the goal whose proof used claim `nth` of the ones taken as true at `at`.
+@derive(Copy)
+pub struct Use { pub by: Asked, pub at: Assumed, pub nth: u32 }
+
+/// What a finder worked out during one walk.
+pub struct Findings {
+    pub answers: Vec<Option<Derivation>> = []
+    pub wants: Vec<Want> = []
+    pub uses: Vec<Use> = []
+    /// For each goal nothing shows, where its wants start and end in `wants`.
+    pub open: Vec<(Asked, u64, u64)> = []
+}
+
+pub struct Finder {
+    given: view Given
+    /// Whether to work out what would have helped. Without it, a claim that failed once isn't tried
+    /// again: it has to go anyway.
+    asks: bool
+    failed: Set<Asked> = Set.new()
+    /// The function's start, and then the joins and calls that led here.
+    frames: Vec<Frame> = []
+    known: Known = Known {}
+    pub memory: Memory
+    pub found: Findings = Findings {}
+}
+
+/// The name in `f` whose number is `value`.
+priv fn Frame.name_of(f: Frame, value: u32) -> Option<u32> { f.by_value.lookup(value) }
+
+/// The first of `values` that is a plain number or length, by the value it stands for.
+priv fn names_by_value(values: Vec<Option<u32>>, known: Values) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    for i in 0..values.len() {
+        let .Some(id) = values[i] else { continue }
+        let .Some(value) = known.at(id) else { continue }
+        if value.size.constant != 0 || value.size.parts.len() != 1 || value.size.parts[0].1 != 1 { continue }
+        if !out.contains(value.size.parts[0].0) { out.insert(value.size.parts[0].0, i.to_u32()) }
+    }
+    out
+}
+
+priv fn Frame.is_result(f: Frame, name: u32) -> bool { f.names[name.to_u64()].root is .Result | .Exit }
+
+/// `sum` about the names in `f`, if it speaks of nothing else.
+priv fn Frame.in_names(f: Frame, sum: Sum) -> Option<Sum> {
+    let out = Sum.number(sum.constant)
+    let about_call = !(f.at is .Call)
+    for (value, times) in sum.parts {
+        let name = f.name_of(value)?
+        about_call = about_call || f.is_result(name)
+        out = sum_of(out, times, Sum.of(name))?
+    }
+    // What a call's arguments have in common isn't the callee's to say.
+    if about_call { .Some(out) } else { .None }
+}
+
+/// The conditions on `f`'s names that the walk has gone through: numbers they're known to have.
+priv fn Frame.conditions(f: Frame, facts: Vec<Fact>) -> Vec<(u32, i64)> {
+    let out: Vec<(u32, i64)> = []
+    for i in 1..facts.len() {
+        let low = facts[i - 1]
+        let high = facts[i]
+        if !(low.claim is .AtLeastZero && high.claim is .AtLeastZero) || low.sum.parts.len() != 1 || low.sum.parts[0].1 != 1 { continue }
+        if sum_of(low.sum, 1, high.sum) is .Some(both) && both == Sum.number(0) && f.name_of(low.sum.parts[0].0) is .Some(name) {
+            if f.at is .Entry || f.is_result(name) { out.push((name, high.sum.constant)) }
+        }
+    }
+    out
+}
+
+/// What's worth asking for so that `sum` is zero or more. Lengths and most numbers are never below
+/// zero, so nothing but them taken away from too little can't be. And no length reaches a constant
+/// far past the longest one, except to rule out an overflow. There, one round limit serves many
+/// checks, but the exact one is sometimes all that's known.
+priv fn worth_asking(about: Sum) -> Vec<Sum> {
+    let .Ok(sum) = try tightened(about.clone()) else { return [] }
+    let far = sum.constant <= -LENGTH_LIMIT || sum.constant >= LENGTH_LIMIT
+    // Constants this large come from masks and overflow limits, not from positions.
+    let odd = sum.constant < -FARTHEST_STEP || sum.constant > FARTHEST_STEP
+    if sum.parts.any({ part => part.1 > 0 }) { return if odd { [] } else { [sum.clone()] } }
+    if sum.constant <= 0 { return [] }
+    if far { [Sum { parts: sum.parts.clone(), constant: ROOMY }, sum.clone()] } else { [sum.clone()] }
+}
+
+priv const FARTHEST_STEP: i64 = 1 << 24
+
+/// Above any length, and low enough that a few thousand times as much still fits.
+priv const ROOMY: i64 = 1 << 50
+
+/// The claims that were taken as true at `at`.
+priv fn claims_at(given: Given, at: Assumed) -> Option<view Claims> {
+    match at {
+        .Start => .Some(given.signature.before)
+        .Entry { block } => .Some(given.entries.get_view(block)?.claims)
+        .Call { callee } => .Some(given.callees.get_view(callee)?.signature.after)
+    }
+}
+
+/// The positions of the facts that `by` starts from.
+priv fn facts_in(by: Derivation) -> Vec<u32> {
+    let out: Vec<u32> = [by.shown_by]
+    for step in by.steps {
+        match step {
+            .Typed => ()
+            .AddUp { parts, .. } => for (at, _) in parts { out.push(at) }
+            .DividesFrom { low: a, high: b, .. } | .AddDivided { a, b, .. } | .RoundUp { low: a, divided: b, .. }
+            | .AboveZero { low: a, other: b } => { out.push(a); out.push(b) }
+        }
+    }
+    out
+}
+
+/// Notes which claims `by` used. A fact is known by what it says, because the ones with a condition
+/// come up later than their claims.
+priv fn Finder.note_uses(mut guide: Finder, by: Derivation, facts: Vec<Fact>, values: Values, asked: Asked) {
+    for at in facts_in(by) {
+        if at.to_u64() >= facts.len() { continue }
+        let fact = facts[at.to_u64()]
+        for i in 0..guide.frames.len() {
+            let .Some(claims) = claims_at(guide.given, guide.frames[i].at) else { continue }
+            if guide.frames[i].made is .None {
+                let sizes: Vec<Option<Sum>> = [match value { .Some(id) => .Some(values.list[id.to_u64()].size.clone()), .None => .None } for value in guide.frames[i].values]
+                guide.frames[i].made = .Some([(try renamed(c.fact, sizes)).ok() for c in claims.list])
+            }
+            let nth: Option<u64> = match guide.frames[i].made {
+                .Some(made) => for n in 0..made.len() { if made[n] is .Some(f) && f.sum == fact.sum && f.claim == fact.claim { break .Some(n) } } else { .None }
+                .None => .None
+            }
+            if nth is .Some(n) { guide.found.uses.push(Use { by: asked, at: guide.frames[i].at, nth: n.to_u32() }); break }
+        }
+    }
+}
+
+/// The part of `sum` that's about what the call at `f` gave back, about its names, and the rest.
+priv fn Frame.split(f: Frame, sum: Sum) -> (Sum, Sum) {
+    let (back, rest) = (Sum {}, Sum.number(sum.constant))
+    for (value, times) in sum.parts {
+        match f.name_of(value) {
+            .Some(name) if f.is_result(name) => back.parts.push((name, times))
+            _ => rest.parts.push((value, times))
+        }
+    }
+    back.parts.sort_by_key({ part => part.0 })
+    (back, rest)
+}
+
+/// Halves of `sum` that would do together, when it compares what a call gave back with something the
+/// callee never saw. For each number the callee was given: that the result is within it, and that it
+/// is within the rest.
+priv fn Finder.halves(guide: Finder, sum: Sum, facts: Vec<Fact>, values: Values) -> Vec<Want> {
+    let out: Vec<Want> = []
+    for i in 1..guide.frames.len() {
+        let f = guide.frames[i]
+        let (back, rest) = f.split(sum)
+        if back.parts.len() != 1 || rest.parts.is_empty() { continue }
+        let (result, times) = back.parts[0]
+        let conditions = f.conditions(facts)
+        for given in 0..f.names.len() {
+            if !(f.names[given].root is .Param) { continue }
+            let .Some(id) = f.values[given] else { continue }
+            let .Some(known) = values.at(id) else { continue }
+            // `result` is a part `times` over, so `given` stands in for it that often.
+            let .Some(outer) = sum_of(rest, times, known.size) else { continue }
+            // The last place that has a name for all of it, where only the ways that meet there show it.
+            let places = [k for k in 0..guide.frames.len() if !(guide.frames[k].at is .Call) && guide.frames[k].in_names(outer) is .Some(_)]
+            if places.is_empty() { continue }
+            let at = places[places.len() - 1]
+            let .Some(there) = guide.frames[at].in_names(outer) else { continue }
+            let sign: i64 = if times < 0 { -1 } else { 1 }
+            let .Some(inner) = sum_of(Sum { parts: [(given.to_u32(), -sign)] }, sign, Sum.of(result)) else { continue }
+            for want in worth_asking(there) { out.push(Want { at: guide.frames[at].at, claim: Claimed { fact: Fact { sum: want.clone() } } }) }
+            out.push(Want { at: f.at, claim: Claimed { fact: Fact { sum: inner.clone() } } })
+            for when in conditions { out.push(Want { at: f.at, claim: Claimed { fact: Fact { sum: inner.clone() }, when: .Some(when) } }) }
+        }
+    }
+    out
+}
+
+/// How many of the nearest sums are looked at for a way to split them.
+priv const HALVED: u64 = 4
+
+impl Guide for Finder {
+    fn answer(mut guide: Finder, goal: Fact, facts: Vec<Fact>, values: Values, asked: Asked) -> Option<Derivation> {
+        if guide.failed.contains(asked) { guide.found.answers.push(.None); return .None }
+        let found = find_derivation(goal, facts, values, mut guide.known, mut guide.memory)
+        guide.found.answers.push(found.clone())
+        if found is .Some(by) { guide.note_uses(by, facts, values, asked); return found }
+        if !guide.asks {
+            if !(asked is .Promise) { let _ = guide.failed.insert(asked) }
+            guide.found.open.push((asked, 0, 0))
+            return .None
+        }
+        let left = nearest(goal, facts, values, guide.known)
+        let wants: Vec<Want> = []
+        let conditions = [f.conditions(facts) for f in guide.frames]
+        for rest in left {
+            for i in 0..guide.frames.len() {
+                let f = guide.frames[i]
+                let .Some(about) = f.in_names(rest) else { continue }
+                for sum in worth_asking(about) {
+                    wants.push(Want { at: f.at, claim: Claimed { fact: Fact { sum: sum.clone() } } })
+                    for when in conditions[i] {
+                        wants.push(Want { at: f.at, claim: Claimed { fact: Fact { sum: sum.clone() }, when: .Some(when) } })
+                    }
+                }
+            }
+        }
+        for i in 0..std.num.min(left.len(), HALVED) { wants.append_move(guide.halves(left[i], facts, values)) }
+        let first = guide.found.wants.len()
+        guide.found.open.push((asked, first, first + wants.len()))
+        guide.found.wants.append_move(wants)
+        .None
+    }
+
+    fn named(mut guide: Finder, at: Assumed, names: Vec<Name>, values: Vec<Option<u32>>, known: Values) {
+        guide.frames.push(Frame { at, names: names.clone(), values: values.clone(), by_value: names_by_value(values, known) })
+    }
+
+    fn went_back(mut guide: Finder, facts: u64, named: u64) {
+        guide.known.go_back(facts)
+        guide.frames.truncate(named)
+    }
+}
