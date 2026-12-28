@@ -23,4 +23,4 @@ Build and try it from the repository root:
 `blood test` refuses to run a test whose native library is missing. A line in `known-gaps.tsv` excuses
 a refusal only if the test's name starts with the first column and the message contains the second.
 Use the linker's or C compiler's whole message, so a misspelled call into the library isn't excused.
-A test that runs and fails is never excused.
+A test that runs and fails is never excused. Problems also show as annotations on the pull request.
