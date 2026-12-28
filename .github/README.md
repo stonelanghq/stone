@@ -9,7 +9,7 @@
 
 </div>
 
-AI agents write code faster than anyone can review it. Vial's answer: every function carries a proof that it can't crash, can't touch freed memory and can't reach past its permissions. A checker small enough to read in an afternoon verifies all of it, in milliseconds, on every build.
+AI agents write code faster than anyone can review it. Vial's answer: every function will carry a proof that it can't crash, can't touch freed memory and can't reach past its permissions, and a checker small enough to read in an afternoon will verify all of it, in milliseconds, on every build.
 
 Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's programming language. We start from Blood 0.0.25, keep merging Anomaly's work, and build this on top:
 
@@ -18,7 +18,7 @@ Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's program
 - **100% proof coverage.** Every build shows one number: how much of your program is proven. Proven code drops its runtime checks, so safety makes it faster.
 - **Proofs at the speed of a save.** Agents find a proof once, while they write. Every build after that only checks, and only what changed.
 - **A checker you can read.** A few thousand lines verify the proofs for millions.
-- **A compiler that learns your data.** Profile a program, and the next build packs data that's used together side by side. Rust promises to leave your layout alone, so it can't follow.
+- **A compiler that learns your data.** Profile a program, and the next build packs data that's used together side by side: hot fields apart from cold ones, rows turned into columns where that's faster. Rust only reorders fields inside one struct.
 - **Effects that buy speed.** A function that touches nothing and can't fail runs in parallel or reuses an earlier answer.
 - **Every byte earns its place.** A `where` range picks the smallest integer that fits. Collections proven small enough use indexes in place of full pointers.
 - **Memory limits in the signature.** Optional, and proven where possible.
