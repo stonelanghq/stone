@@ -125,6 +125,47 @@ pub fn trap_guard(mut out: str, mut fe: FnEmitter, guard: TrapGuard, kind: str) 
     emit_ir1(mut out, fe, "~0:~r", 0, guard.ok)
 }
 
+/// The lowest set lane of `mask`, or 32 when no lane is set.
+priv fn emit_nibble_trailing_zeros(mut out: str, mut fe: FnEmitter, mask: NibbleMask, d: str) {
+    let n: u64 = fresh_tmp(mut fe)
+    let lo = "%lmm_nib_${mask.lo}"
+    emit_ir1(mut out, fe, "  %ntz_z_~n = icmp eq i64 ~0, 0\n  %ntz_c_~n = call i64 @llvm.cttz.i64(i64 ~0, i1 true)\n  %ntz_s_~n = lshr i64 %ntz_c_~n, 2\n  %ntz_t_~n = trunc i64 %ntz_s_~n to i32\n", n, lo)
+    let past: str = match mask.hi {
+        .None => "32"
+        .Some(hi) => {
+            // 64 for an empty half, so a mask with no lane set comes to 16 + 16.
+            emit_ir1(mut out, fe, "  %ntz_hc_~n = call i64 @llvm.cttz.i64(i64 %lmm_nib_~0, i1 false)\n  %ntz_hs_~n = lshr i64 %ntz_hc_~n, 2\n  %ntz_ht_~n = trunc i64 %ntz_hs_~n to i32\n  %ntz_h_~n = add nuw nsw i32 %ntz_ht_~n, 16\n", n, "$hi")
+            "%ntz_h_$n"
+        }
+    }
+    emit_ir2(mut out, fe, "  ~0 = select i1 %ntz_z_~n, i32 ~1, i32 %ntz_t_~n\n", n, d, past)
+}
+
+/// `u32.leading_zeros` of the lane mask that `mask` stands for.
+priv fn emit_nibble_leading_zeros(mut out: str, mut fe: FnEmitter, mask: NibbleMask, d: str) {
+    let n: u64 = fresh_tmp(mut fe)
+    emit_ir1(mut out, fe, "  %nlz_c_~n = call i64 @llvm.ctlz.i64(i64 ~0, i1 false)\n  %nlz_s_~n = lshr i64 %nlz_c_~n, 2\n  %nlz_t_~n = trunc i64 %nlz_s_~n to i32\n", n, "%lmm_nib_${mask.lo}")
+    // Lanes 16 to 31 are above `lo`'s whether they exist or not.
+    match mask.hi {
+        .None => emit_ir1(mut out, fe, "  ~0 = add nuw nsw i32 %nlz_t_~n, 16\n", n, d)
+        .Some(hi) => emit_ir2(mut out, fe, "  %nlz_z_~n = icmp eq i64 %lmm_nib_~0, 0\n  %nlz_hc_~n = call i64 @llvm.ctlz.i64(i64 %lmm_nib_~0, i1 false)\n  %nlz_hs_~n = lshr i64 %nlz_hc_~n, 2\n  %nlz_ht_~n = trunc i64 %nlz_hs_~n to i32\n  %nlz_l_~n = add nuw nsw i32 %nlz_t_~n, 16\n  ~1 = select i1 %nlz_z_~n, i32 %nlz_l_~n, i32 %nlz_ht_~n\n", n, "$hi", d)
+    }
+}
+
+/// How many lanes of `mask` are set.
+priv fn emit_nibble_popcount(mut out: str, mut fe: FnEmitter, mask: NibbleMask, d: str) {
+    let n: u64 = fresh_tmp(mut fe)
+    emit_ir1(mut out, fe, "  %npc_c_~n = call i64 @llvm.ctpop.i64(i64 ~0)\n", n, "%lmm_nib_${mask.lo}")
+    let bits: str = match mask.hi {
+        .None => "%npc_c_$n"
+        .Some(hi) => {
+            emit_ir1(mut out, fe, "  %npc_h_~n = call i64 @llvm.ctpop.i64(i64 %lmm_nib_~0)\n  %npc_b_~n = add nuw nsw i64 %npc_c_~n, %npc_h_~n\n", n, "$hi")
+            "%npc_b_$n"
+        }
+    }
+    emit_ir2(mut out, fe, "  %npc_s_~n = lshr i64 ~0, 2\n  ~1 = trunc i64 %npc_s_~n to i32\n", n, bits, d)
+}
+
 pub fn emit_unary(mut out: str, mut fe: FnEmitter, op: BirUnaryOp, sc: BirScalar, ty: str, d: str, s: str) {
     match op {
         BirUnaryOp.BoolNot => { out.push("  "); out.push(d); out.push(" = xor i1 "); out.push(s); out.push(", true"); push_inst_end(mut out, fe) }
@@ -138,21 +179,18 @@ pub fn emit_unary(mut out: str, mut fe: FnEmitter, op: BirUnaryOp, sc: BirScalar
             trap_guard(mut out, mut fe, TrapGuard { cond: "%ng_ov_$n", bad: "ng_trap_$n", ok: "ng_ok_$n" }, "integer_overflow")
             emit_ir3(mut out, fe, "  ~0 = sub nsw ~1 0, ~2\n", 0, d, ty, s)
         }
-        BirUnaryOp.TrailingZeros => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(nib) {
-            let n: u64 = fresh_tmp(mut fe)
-            emit_ir2(mut out, fe, "  %ntz_z_~n = icmp eq i64 ~0, 0\n  %ntz_c_~n = call i64 @llvm.cttz.i64(i64 ~0, i1 true)\n  %ntz_s_~n = lshr i64 %ntz_c_~n, 2\n  %ntz_t_~n = trunc i64 %ntz_s_~n to i32\n  ~1 = select i1 %ntz_z_~n, i32 32, i32 %ntz_t_~n\n", n, nib, d)
+        BirUnaryOp.TrailingZeros => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(mask) {
+            emit_nibble_trailing_zeros(mut out, mut fe, mask, d)
         } else {
             emit_ir3(mut out, fe, "  ~0 = call ~1 @llvm.cttz.~1(~1 ~2, i1 false)\n", 0, d, ty, s)
         }
-        BirUnaryOp.LeadingZeros => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(nib) {
-            let n: u64 = fresh_tmp(mut fe)
-            emit_ir2(mut out, fe, "  %nlz_c_~n = call i64 @llvm.ctlz.i64(i64 ~0, i1 false)\n  %nlz_s_~n = lshr i64 %nlz_c_~n, 2\n  %nlz_t_~n = trunc i64 %nlz_s_~n to i32\n  ~1 = add nuw nsw i32 %nlz_t_~n, 16\n", n, nib, d)
+        BirUnaryOp.LeadingZeros => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(mask) {
+            emit_nibble_leading_zeros(mut out, mut fe, mask, d)
         } else {
             emit_ir3(mut out, fe, "  ~0 = call ~1 @llvm.ctlz.~1(~1 ~2, i1 false)\n", 0, d, ty, s)
         }
-        BirUnaryOp.PopCount => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(nib) {
-            let n: u64 = fresh_tmp(mut fe)
-            emit_ir2(mut out, fe, "  %npc_c_~n = call i64 @llvm.ctpop.i64(i64 ~0)\n  %npc_s_~n = lshr i64 %npc_c_~n, 2\n  ~1 = trunc i64 %npc_s_~n to i32\n", n, nib, d)
+        BirUnaryOp.PopCount => if ty == "i32" && nibble_mask_for(fe, s) is Option.Some(mask) {
+            emit_nibble_popcount(mut out, mut fe, mask, d)
         } else {
             emit_ir3(mut out, fe, "  ~0 = call ~1 @llvm.ctpop.~1(~1 ~2)\n", 0, d, ty, s)
         }

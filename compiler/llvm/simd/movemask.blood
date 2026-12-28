@@ -18,9 +18,9 @@ pub enum MovemaskPredMode { Full, ZeroTest, AllOnesTest }
 priv enum MovemaskLower { Full, ZeroTest, AllOnesTest, ScanOnly, Nibble { regs: Vec<u32>, has_zero: bool, has_all: bool } }
 
 /// Which movemask lowering paths [[movemask_lookup]] may take. `Tests` allows only zero/all-ones
-/// predicate tests; `Slots` also follows single-write slot reloads; `Nibble` also allows 16-lane
-/// nibble lowering; `ScanOnly` accepts any width whose uses (including single-write slot reloads)
-/// are empty or only zero/all-ones (16/32/64-bit) equality tests or `cttz`/`ctlz`/`ctpop`.
+/// predicate tests; `Slots` also follows single-write slot reloads; `Nibble` also allows 16- and
+/// 32-lane nibble lowering; `ScanOnly` accepts any width whose uses (including single-write slot
+/// reloads) are empty or only zero/all-ones (16/32/64-bit) equality tests or `cttz`/`ctlz`/`ctpop`.
 /// Callers must ensure `DebugInfo.Off` for `Slots` and `Nibble`; `ScanOnly` keeps the mask value.
 @derive(Copy)
 priv enum MovemaskScope { Tests, Slots, Nibble, ScanOnly }
@@ -434,7 +434,7 @@ priv fn movemask_lookup(cache: MovemaskCache, f: BirFunction, dst: u32, w: u64, 
         .Tests | .Slots | .ScanOnly => false
         .Nibble => true
     }
-    let need_regs = allow_nibble && w == 16
+    let need_regs = allow_nibble && (w == 16 || w == 32)
     if need_regs { regs.push(dst) }
     if stored {
         let ss = cache.store_slot.get(di)
@@ -469,7 +469,8 @@ priv fn movemask_lookup(cache: MovemaskCache, f: BirFunction, dst: u32, w: u64, 
     if uses == std.Flags8.of(MmPred.Zero) { return MovemaskLower.ZeroTest }
     if all_flag is .Some(flag) && uses == std.Flags8.of(flag) { return .AllOnesTest }
     if !need_regs { return MovemaskLower.Full }
-    let allowed_nib = std.Flags8.of(MmPred.Zero).with(MmPred.All16).with(MmPred.Nibble)
+    // A 32-lane mask is two nibble-masks, with no single value to compare against all-ones.
+    let allowed_nib = if w == 16 { std.Flags8.of(MmPred.Zero).with(MmPred.All16).with(MmPred.Nibble) } else { std.Flags8.of(MmPred.Zero).with(MmPred.Nibble) }
     if !allowed_nib.contains_all(uses) || comb.contains(MmPred.Unordered) { return MovemaskLower.Full }
     for i in 0..regs.len() {
         let ri = regs[i].to_u64()
@@ -580,6 +581,18 @@ priv fn emit_neon_nibble_i64(mut out: str, fe: FnEmitter, n: u64, acc: str) -> s
     "%lmm_nib_$n"
 }
 
+/// Lowers a 32-lane mask that is only tested against `0` or scanned: a nibble-mask of each half for
+/// the scans, and into `any`, when it isn't empty, whether either half has a lane set.
+priv fn emit_neon_nibble_halves(mut out: str, mut fe: FnEmitter, n: u64, mv: str, regs: Vec<u32>, any: str) {
+    let ids: [u64; 2] = [fresh_tmp(mut fe), fresh_tmp(mut fe)]
+    for i in 0..2 {
+        emit_ir3(mut out, fe, "  %lmm_n~0_~n = shufflevector <32 x i8> ~1, <32 x i8> poison, <16 x i32> ~2\n", n, "$i", mv, lane_range_mask(i * 16, 16))
+        let _ = emit_neon_nibble_i64(mut out, fe, ids[i], "%lmm_n${i}_$n")
+    }
+    if any != "" { emit_neon_pred_movemask(mut out, fe, n, 32, "<32 x i8>", mv, false, any) }
+    for reg in regs { fe.nibble_masks.insert(reg_ssa(fe, reg), NibbleMask { lo: ids[0], hi: .Some(ids[1]) }) }
+}
+
 /// Folds a `Movemask` whose result is only compared against `0` (`ZeroTest`) or all-ones
 /// (`AllOnesTest`) to one `shrn.8b` + `fmov` reduction via [[emit_neon_nibble_i64]] (no `movi #1`
 /// mask and no `umaxv`/`uminv` horizontal reduction). `or` (`any`) or `and` (`all`) folds 32/64-lane
@@ -614,7 +627,7 @@ priv fn emit_neon_pred_movemask(mut out: str, fe: FnEmitter, n: u64, w: u64, vt:
 
 /// Lowers `LaneOpKind.Movemask` without forming `<W x i1>` wider than the target's native mask
 /// register (preventing LLVM 23 `SROA` `<64 x i1>`/`<32 x i1>` `vpinsrb` scalarization across
-/// structs), folds ARM64 NEON 16/32/64-lane predicate masks and 16-lane scan masks (`== 0`,
+/// structs), folds ARM64 NEON 16/32/64-lane predicate masks and 16/32-lane scan masks (`== 0`,
 /// `== 0xffff`, `trailing_zeros`, `leading_zeros`, `count_ones`) via `shrn.8b` + `fmov` into an
 /// `i64` nibble-mask (falling back to `addp.16b` + `fmov` for exact 16/32/64-bit masks),
 /// lowers wasm32-simd128 16/32/64-lane full masks via `trunc+sext` (zero `i8x16.shl 7`) and
@@ -637,7 +650,7 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
     }
     if (isa is SimdIsa.Neon || isa is SimdIsa.NeonCrypto) && target_is_le_neon(c.target) && (w == 16 || w == 32 || w == 64) {
         let no_debug = fe.debug is DebugInfo.Off
-        let scope = if !no_debug { MovemaskScope.Tests } else if w == 16 { MovemaskScope.Nibble } else { MovemaskScope.Slots }
+        let scope = if !no_debug { MovemaskScope.Tests } else if w <= 32 { MovemaskScope.Nibble } else { MovemaskScope.Slots }
         match movemask_analyze(mut fe, c.f, dst, w, scope) {
             MovemaskLower.ZeroTest => {
                 emit_neon_pred_movemask(mut out, fe, n, w, vt, mv, false, dreg)
@@ -651,6 +664,12 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
                 let all_ssa = for i in 0..regs.len() {
                     if !reg_ssa(fe, regs[i]).starts_with("%") { break false }
                 } else { true }
+                if all_ssa && w == 32 {
+                    emit_neon_nibble_halves(mut out, mut fe, n, mv, regs, if has_zero { dreg } else { "" })
+                    // Every read goes to the halves, but a slot store may still name the mask itself.
+                    if !has_zero { emit_ir1(mut out, fe, "  ~0 = add i32 0, 0\n", n, dreg) }
+                    return
+                }
                 if all_ssa {
                     let _ = emit_neon_nibble_i64(mut out, fe, n, mv)
                     // Populate `dreg` with a predicate-preserving representative so scalar `icmp eq/ne`
@@ -667,7 +686,7 @@ priv fn emit_lane_movemask(mut out: str, mut fe: FnEmitter, c: FnCtx, w: u64, ds
                     }
                     for i in 0..regs.len() {
                         let key = reg_ssa(fe, regs[i])
-                        fe.nibble_masks.insert(move key, n)
+                        fe.nibble_masks.insert(move key, NibbleMask { lo: n, hi: .None })
                     }
                     return
                 }
