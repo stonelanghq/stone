@@ -586,6 +586,66 @@ test "a child started while another thread makes sockets inherits none of them" 
     }
 }
 
+/// The calls that make a socket.
+@derive(Copy)
+priv enum SocketCall { Socket, Connect, Pair, Accept }
+
+/// Makes a socket with `call`, and closes it.
+priv fn make_socket(call: SocketCall, listener: std.os.Fd, path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    match call {
+        .Socket => std.os.close_quiet(std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)),
+        .Connect => std.os.close_quiet(std.os.unix_connect(path)?),
+        .Pair => {
+            let (a, b): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+            std.os.close_quiet(move a)
+            std.os.close_quiet(move b)
+        },
+        .Accept => std.os.close_quiet(std.os.unix_accept(listener)?),
+    }
+}
+
+/// Whether another thread gets a socket from `call` within 200 ms while this one holds the lock
+/// that a child is started under.
+priv fn makes_socket_during_spawn(call: SocketCall, listener: std.os.Fd, path: str) -> bool needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno } {
+    let running: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let go: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let made: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    scope {
+        let maker = fork {
+            running.store(true, .Release)
+            while !go.load(.Acquire) { std.rt.spin_loop_hint() }
+            make_socket(call, listener, path)?
+            made.store(true, .Release)
+        }
+        while !running.load(.Acquire) { std.rt.spin_loop_hint() }
+        let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+        go.store(true, .Release)
+        let deadline: u64 = std.rt.monotonic_ns() + 200_000_000
+        while !made.load(.Acquire) && std.rt.monotonic_ns() < deadline { std.rt.spin_loop_hint() }
+        let during: bool = made.load(.Acquire)
+        std.sys.WatchedSpawn.release(move held)
+        maker.join()?
+        during
+    }
+}
+
+@target(os: "macos")
+@timeout(ms: 30000)
+test "no call makes a socket while a child is being started on macOS" {
+    provide { std.os.Libc, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "b2_spawn_lock")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 8)?
+        defer std.os.close_quiet(move listener)
+        assert !makes_socket_during_spawn(.Socket, listener, path)?
+        assert !makes_socket_during_spawn(.Pair, listener, path)?
+        assert !makes_socket_during_spawn(.Connect, listener, path)?
+        // The connection that call left in the queue is the one to accept.
+        assert !makes_socket_during_spawn(.Accept, listener, path)?
+    }
+}
+
 @timeout(ms: 30000)
 test "children start while another thread waits in accept" {
     if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
@@ -658,6 +718,8 @@ test "accept fails at once on a socket that never listened and on an idle non-bl
         assert accept_code(unlistened) == std.os.EINVAL
         let local: std.os.Fd = std.os.from_raw(std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_STREAM, 0)?)
         defer std.os.close_quiet(move local)
+        // As std marks its own sockets, so that `accept` has to find out whether this one listens.
+        let _ = std.os.Libc.fcntl(local.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC)?
         assert accept_code(local) == std.os.EINVAL
         let idle: std.os.Fd = std.os.tcp_listen(0x7f00_0001, 0, 4)?
         defer std.os.close_quiet(move idle)
