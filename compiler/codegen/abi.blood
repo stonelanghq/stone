@@ -887,9 +887,22 @@ pub fn aggregate_return(m: BirModule, mut memo: AbiMemo, ty: u32) -> RetAbi {
 priv enum InteriorMutWalk { Clean, Defer, Yes }
 
 /// Fail-closed existential predicate over `BirTypeNode` shared by `interior_mut`,
-/// `inline_interior_mut_*`, and `ty_carries_ptr` / `type_carries_pointer`.
+/// `inline_interior_mut_*`, `ty_carries_ptr` / `type_carries_pointer`, and `holds_secret`.
 @derive(Copy, Eq)
-priv enum TypePred { InteriorMut, InlineMut(InlineRuntimeCell), CarriesPtr }
+priv enum TypePred { InteriorMut, InlineMut(InlineRuntimeCell), CarriesPtr, Secret }
+
+/// Whether `pred` asks only about a value's own bytes, so it stops at pointers, boxed enum variants
+/// and zero-length arrays.
+@inline priv fn type_pred_is_inline(pred: TypePred) -> bool { pred is .InlineMut(_) | .Secret }
+
+/// Whether struct `s` answers `pred` by its own marking, whatever its fields hold.
+@inline priv fn type_pred_marks(s: BirStructDef, pred: TypePred) -> bool {
+    match pred {
+        .InteriorMut | .InlineMut(_) => s.interior_mut
+        .Secret => s.secret
+        .CarriesPtr => false
+    }
+}
 
 /// How [[compiler.type_pred_walk]] interacts with per-type `MemoCell` caches.
 @derive(Copy, Eq)
@@ -914,7 +927,7 @@ priv struct PredState {
     priv use_scratch: bool = false,
 }
 
-/// Immediate answer for leaves, indirections, and (for `InlineMut`) zero-length arrays, or
+/// Immediate answer for leaves, indirections, and (for an inline `pred`) zero-length arrays, or
 /// `Option.None` for nodes that must descend into children. Exhaustive over `BirTypeNode`.
 @inline priv fn type_pred_leaf(t: BirTypeNode, pred: TypePred) -> Option<bool> {
     match t {
@@ -925,16 +938,17 @@ priv struct PredState {
         BirTypeNode.RuntimeCell { .. } => match pred {
             .InlineMut(cells) => .Some(cells is InlineRuntimeCell.Include)
             .InteriorMut | .CarriesPtr => .Some(true)
+            .Secret => .Some(false)
         }
         // A `Mut` borrow is the address of the `T` it lends, so it is a pointer for any `T`.
         BirTypeNode.View { .. } | BirTypeNode.Slice { .. } | BirTypeNode.Buf { .. }
         | BirTypeNode.Mut { .. } => match pred {
             .InteriorMut => .None
-            .InlineMut(_) => .Some(false)
+            .InlineMut(_) | .Secret => .Some(false)
             .CarriesPtr => .Some(true)
         }
         BirTypeNode.Array { len: 0u32, .. } =>
-            if pred is .InlineMut(_) { .Some(false) } else { .None }
+            if type_pred_is_inline(pred) { .Some(false) } else { .None }
         BirTypeNode.Array { .. } | BirTypeNode.Tuple { .. } | BirTypeNode.Struct { .. }
         | BirTypeNode.Enum { .. } => .None
     }
@@ -944,6 +958,7 @@ priv struct PredState {
     match pred {
         .InteriorMut => memo_get(memo.has_mut, slot)
         .CarriesPtr => memo_get(memo.carries_ptr, slot)
+        .Secret => .None
         .InlineMut(cells) => {
             if inline_mut_get(memo, slot, cells) is .Some(v) { return .Some(v) }
             if memo_get(memo.has_mut, slot) is .Some(false) { .Some(false) } else { .None }
@@ -970,7 +985,7 @@ priv fn type_pred_flat(m: BirModule, memo: AbiMemo, slot: u64, pred: TypePred) -
         BirTypeNode.Struct { def } => {
             let row = memo_struct_row(memo, def) ?? return .Some(true)
             let s = m.structs[row.to_u64()]
-            if !(pred is .CarriesPtr) && s.interior_mut { return .Some(true) }
+            if type_pred_marks(s, pred) { return .Some(true) }
             for f in s.fields {
                 let k = type_pred_known(m, memo, f.ty, pred)
                 if !(k is .Some(false)) { return k }
@@ -983,7 +998,7 @@ priv fn type_pred_flat(m: BirModule, memo: AbiMemo, slot: u64, pred: TypePred) -
             if e.variants.len() == 0 { return .Some(false) }
             if (pred is .CarriesPtr) && has_cells(e, m) { return .Some(true) }
             for i in 0..e.variants.len() {
-                if (pred is .InlineMut(_)) && is_cell(e, m, i.to_u32()) { continue }
+                if type_pred_is_inline(pred) && is_cell(e, m, i.to_u32()) { continue }
                 for f in e.variants[i].fields {
                     let k = type_pred_known(m, memo, f.ty, pred)
                     if !(k is .Some(false)) { return k }
@@ -1080,7 +1095,7 @@ priv fn type_pred_walk(
             .None => .Yes
             .Some(row) => {
                 let s = m.structs[row.to_u64()]
-                if !(pred is .CarriesPtr) && s.interior_mut { .Yes }
+                if type_pred_marks(s, pred) { .Yes }
                 else if s.fields.len() == 0 { .Clean }
                 else {
                     pred_seen_push(mut st, nt, ty, slot)
@@ -1103,7 +1118,7 @@ priv fn type_pred_walk(
                     pred_seen_push(mut st, nt, ty, slot)
                     let out = InteriorMutWalk.Clean
                     for i in 0..e.variants.len() {
-                        if (pred is .InlineMut(_)) && is_cell(e, m, i.to_u32()) { continue }
+                        if type_pred_is_inline(pred) && is_cell(e, m, i.to_u32()) { continue }
                         match type_pred_walk_fields(m, memo, e.variants[i].fields, pred, mut st) {
                             .Yes => { out = .Yes; break }
                             .Defer => out = .Defer
@@ -1260,6 +1275,18 @@ pub fn inline_interior_mut_in_with(m: BirModule, mut memo: AbiMemo, ty: u32, cel
     std.mem.swap(mut memo.val_parent, mut st.scratch)
     inline_mut_set(mut memo, m.types.len(), ty.to_u64(), cells, yes)
     yes
+}
+
+/// Whether any struct in `m` is `secret`: the one question a module without secrets ever asks.
+pub fn has_secret_struct(m: BirModule, mut memo: AbiMemo) -> bool {
+    if memo.secret_structs is .Unseen { memo.secret_structs = memo_cell(m.structs.any({ s => s.secret })) }
+    memo.secret_structs is .Yes
+}
+
+/// Whether a value of `ty` is a `secret` struct or holds one in its own bytes (through structs,
+/// enums, tuples and arrays, not behind a pointer or handle).
+pub fn holds_secret(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    type_pred_probe(m, memo, ty, .Secret)
 }
 
 /// Whether a `ParamConvention.Read` parameter of `ty` crosses by value, memoised per `BirModule.types`
