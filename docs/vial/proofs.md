@@ -221,13 +221,15 @@ The finder stops after a fixed number of steps, never after a time, so every mac
 Proofs run on a closed program: the functions you name and everything they reach, after generics and service calls are resolved. `blood profile --prove` already builds this. Each generic instance is then a function of its own, with its own signature, and the query engine needs no new product. Extending it would mean teaching its cycle solver, its reachability walk and its version digests about proofs.
 
 - **Certificates** are files next to the store's object receipts, pruned with them. The key is the function's content, its callees' signatures and the finder's version. Nothing trusts them, so a bad file costs a search.
-- **`check --proof`** reuses the certificates it finds. After a one-line edit it searches again only for the edited function, and for its callers if its signature changed. It still checks everything.
-- **`build --proof`** checks every certificate and signature it relies on in that same build. It never accepts a stored verdict.
+- **`check --proof` is the fast path.** After a one-line edit it searches and checks again only for the edited function, and for its callers if its signature changed. For the rest it may report a stored result. It never removes a check.
+- **`build --proof` is the only thing that removes checks.** It checks every certificate and signature in the program again, in that same build, and never accepts a stored result.
+
+So a wrong stored result can make a report wrong until the next release build. It can't make a program unsafe.
 
 | | Today | Target |
 |---|---|---|
 | Cold check of `qoi.blood` and what it uses | 373 ms, 17 ms of it ownership, lowering and proving | At most 5 ms more |
-| Checking all of QOI's certificates | | Under 5 ms |
+| Checking all of QOI's certificates again | Not measured yet | Under 5 ms |
 | Nothing changed | 10 to 20 ms with no proofs | At most 5 ms more |
 | One-line edit | Not measured yet | At most 10 ms more than without proofs |
 | Finding all of QOI's proofs | 1.0 s for the whole command that finds 297, cold | Under 10 s, once |
@@ -279,14 +281,18 @@ That's QOI as it should read after step 2 of [the first target](#first-target-qo
 
 In the week to December 28, `compiler/prove` had 68 commits and `compiler/bir` 61. Vial's code stays in `compiler/vial/` (namespace `blood.vial`), and these are the only edits elsewhere. None are made yet.
 
-| File | Edit | Needed for |
+| File | Edit | Why it has to be there |
 |---|---|---|
-| `compiler/drive/cli_parse.blood` | `--proof[=N]` on `check`, `--proof` on `build` | Counting |
-| `compiler/drive/profile/query_prove.blood`, `types_prove.blood` | Hand the closed program to Vial instead of the old report | Counting |
-| `compiler/drive/cache/roots.blood`, `prune.blood` | Prune certificates with object receipts | Certificates |
-| `compiler/emit/direct.blood` | Run `program`, and fold its decisions into `spec_digest` | Removing checks |
-| `compiler/codegen/unit_input.blood` | One optional field for a function's certificate and decisions | Removing checks |
-| `compiler/prove/verify_bir.blood` | `verify_direct_unit` calls the core before it wraps the unit | Removing checks |
+| `compiler/drive/cli_parse.blood` | `--proof[=N]` on `check`, `--proof` on `build` | Every flag is declared in its one table |
+| `compiler/drive/profile/types_prove.blood` | One field on the request, to say Vial's report is wanted | The request is how a flag reaches the code below |
+| `compiler/drive/profile/query_prove.blood` | Hand each closed program to Vial instead of the old report | It already turns names and files into a closed program |
+| `compiler/drive/cache/roots.blood` | Name the certificate folder | A cache folder that isn't listed is never pruned |
+| `compiler/drive/cache/prune.blood` | Prune that folder | Same |
+| `compiler/emit/direct.blood` | Run `program`, then add its decisions to `spec_digest` | It plans every shard and folds the other whole-program facts |
+| `compiler/codegen/unit_input.blood` | One optional field for a function's certificate and decisions | It's all the gate gets to see of a function |
+| `compiler/prove/verify_bir.blood` | `verify_direct_unit` calls the core before it wraps the unit | Only this file can make the token code generation asks for |
+
+The first three are for counting, the next two for storing certificates, the last three for removing checks.
 
 Removing the "not yet" kinds would add a proved flag to `StrSlice` and `BufStrView`, a proved form of the trap branch, and the matching edits in `compiler/llvm/llvm_rt_views.blood` and `compiler/llvm/body/terminators.blood`.
 
@@ -339,8 +345,9 @@ Order of work, each step reporting the number and both times:
 1. **What Vial's removals buy.** Compare three release builds: every check kept, Blood today, and Blood plus Vial. Only the last difference is Vial's. Count the traps left after LLVM with `blood profile --static`, since LLVM removes many on its own. The case for safety doesn't depend on any of this.
 2. **What a removed `assert` costs.** LLVM may have been using its fact, so taking it out can make code slower.
 3. **Certificate size and check time** for `qoi_sync_index` and `qoi_decode_delta`, the two hardest shapes.
-4. **How many of the 69 need an agent.** I expect at most three.
-5. **Merge cost.** Replay a week of upstream commits against the core and count the breaks.
+4. **The full re-check in a release build**, cold: measured for QOI, then estimated for the whole compiler. If the compiler takes seconds, this page will say seconds. Only the fast path has to be milliseconds.
+5. **How many of the 69 need an agent.** I expect at most three.
+6. **Merge cost.** Replay a week of upstream commits against the core and count the breaks.
 
 ## Choices
 
