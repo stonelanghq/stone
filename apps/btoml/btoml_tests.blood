@@ -1084,7 +1084,7 @@ priv struct InPlaceSpyState {
     priv last_open_how: Option<std.sys.OpenHow> = .None,
     priv stat_fd_calls: u64 = 0,
     priv read_calls: u64 = 0,
-    priv write_os_calls: u64 = 0,
+    priv publishes: u64 = 0,
     priv open_fd_balance: i64 = 0,
     priv reval_fd_balance: Option<i64> = .None,
 }
@@ -1095,7 +1095,7 @@ priv service InPlaceSpy {
     fn last_open_how() -> Option<std.sys.OpenHow>
     fn stat_fd_calls() -> u64
     fn read_calls() -> u64
-    fn write_os_calls() -> u64
+    fn publishes() -> u64
     fn open_fd_balance() -> i64
     fn reval_fd_balance() -> Option<i64>
 }
@@ -1146,7 +1146,7 @@ priv layer InPlaceSpyFs: std.sys.Fs, InPlaceSpy needs { std.sys.Fs } {
             s.last_open_how = .None
             s.stat_fd_calls = 0
             s.read_calls = 0
-            s.write_os_calls = 0
+            s.publishes = 0
             s.open_fd_balance = 0
             s.reval_fd_balance = .None
         }
@@ -1163,8 +1163,8 @@ priv layer InPlaceSpyFs: std.sys.Fs, InPlaceSpy needs { std.sys.Fs } {
     fn read_calls() -> u64 {
         state.with_mutex { s => s.read_calls }
     }
-    fn write_os_calls() -> u64 {
-        state.with_mutex { s => s.write_os_calls }
+    fn publishes() -> u64 {
+        state.with_mutex { s => s.publishes }
     }
     fn open_fd_balance() -> i64 {
         state.with_mutex { s => s.open_fd_balance }
@@ -1252,10 +1252,7 @@ priv layer InPlaceSpyFs: std.sys.Fs, InPlaceSpy needs { std.sys.Fs } {
         fd
     }
     fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
-    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
-        state.with_mutex { s => s.write_os_calls += 1 }
-        std.sys.Fs.write_os(path, bytes)?
-    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
     fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
         let swap: Option<(str, str)> = state.with_mutex { s =>
             if s.read_eof_seen && s.reval_fd_balance is .None {
@@ -1275,7 +1272,10 @@ priv layer InPlaceSpyFs: std.sys.Fs, InPlaceSpy needs { std.sys.Fs } {
     fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
     fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
     fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
-    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        state.with_mutex { s => s.publishes += 1 }
+        std.sys.Fs.rename_os(from, to)?
+    }
     fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
     fn symlink(target: str, link: str) fails { std.sys.IoError } { std.sys.Fs.symlink(target, link)? }
     fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
@@ -1547,24 +1547,24 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         write_file_with_exact_mode(bad_parse, b"broken = [\n", 420)?
     }
     provide { std.sys.SystemEnv, std.sys.SystemFs, InPlaceSpyFs, std.sys.Stdio.Null } {
-        // 1. Direct no-op fmt -i: ReadNonBlock open, zero write_os calls, unchanged FileId.
+        // 1. Direct no-op fmt -i: ReadNonBlock open, zero publishes, unchanged FileId.
         let fid_a0: Option<std.sys.FileId> = std.sys.Fs.stat(file_a)?.file_id()
         InPlaceSpy.reset(.PassThrough)
         assert exec_words(["fmt", "-i", file_a.clone()]) == 0
         assert InPlaceSpy.last_open_how() == .Some(.ReadNonBlock)
         assert InPlaceSpy.stat_fd_calls() == 2 // anchor check + read_regular_bounded_fd
         assert InPlaceSpy.read_calls() > 0
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.stat(file_a)?.file_id() == fid_a0
 
-        // 2. Special file (FileKind.Other on stat_fd) fails before any read or write_os.
+        // 2. Special file (FileKind.Other on stat_fd) fails before any read or publish.
         InPlaceSpy.reset(.FakeSpecialDevice)
         assert exec_words(["--set", "a=9", "-i", file_a.clone()]) == 2
         assert InPlaceSpy.last_open_how() == .Some(.ReadNonBlock)
         assert InPlaceSpy.stat_fd_calls() == 1
         assert InPlaceSpy.read_calls() == 0
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(file_a)? == "a = 1\n"
 
@@ -1572,7 +1572,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         InPlaceSpy.reset(.FakeZeroFileId)
         assert exec_words(["--set", "a=9", "-i", file_a.clone()]) == 2
         assert InPlaceSpy.read_calls() == 0
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(file_a)? == "a = 1\n"
 
@@ -1581,7 +1581,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         InPlaceSpy.reset(.SwapDirectOnStatOs { path: direct_pre.clone(), replacement: direct_pre_repl.clone() })
         assert exec_words(["--set", "p=2", "-i", direct_pre.clone()]) == 2
         assert InPlaceSpy.read_calls() == 0
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(direct_pre)? == "p = 99\n"
         assert std.sys.Fs.stat(direct_pre)?.file_id() == repl_fid
@@ -1593,7 +1593,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         assert InPlaceSpy.triggered()
         assert InPlaceSpy.read_calls() > 0
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(direct_post)? == "d = 77\n"
         assert std.sys.Fs.stat(direct_post)?.file_id() == post_repl_fid
@@ -1602,14 +1602,14 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         let close_fail_fid: Option<std.sys.FileId> = std.sys.Fs.stat(close_fail_file)?.file_id()
         InPlaceSpy.reset(.FailClose)
         assert exec_words(["fmt", "-i", close_fail_file.clone()]) == 2
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.stat(close_fail_file)?.file_id() == close_fail_fid
 
         InPlaceSpy.reset(.FailClose)
         assert exec_words(["--set", "k=2", "-i", close_fail_file.clone()]) == 2
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(close_fail_file)? == "k = 1\n"
         assert std.sys.Fs.stat(close_fail_file)?.file_id() == close_fail_fid
@@ -1617,7 +1617,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         // 7. Parse error on -i closes anchor cleanly with zero writes.
         InPlaceSpy.reset(.PassThrough)
         assert exec_words(["--set", "x=1", "-i", bad_parse.clone()]) == 2
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(bad_parse)? == "broken = [\n"
 
@@ -1625,7 +1625,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         InPlaceSpy.reset(.PassThrough)
         assert exec_words(["--set", "k=2", "-i", close_fail_file.clone()]) == 0
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 1
+        assert InPlaceSpy.publishes() == 1
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(close_fail_file)? == "k = 2\n"
     }
@@ -1668,10 +1668,10 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         let fid_a0: Option<std.sys.FileId> = std.sys.Fs.stat(file_a)?.file_id()
         let fid_b0: Option<std.sys.FileId> = std.sys.Fs.stat(file_b)?.file_id()
 
-        // No-op fmt -i through symlink skips write_os.
+        // No-op fmt -i through symlink publishes nothing.
         InPlaceSpy.reset(.PassThrough)
         assert exec_words(["fmt", "-i", link_ab.clone()]) == 0
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.stat(file_a)?.file_id() == fid_a0
 
@@ -1679,7 +1679,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         InPlaceSpy.reset(.RetargetOnResolve { link: link_ab.clone(), new_target: "b.toml" })
         assert exec_words(["--set", "a=9", "-i", link_ab.clone()]) == 2
         assert InPlaceSpy.read_calls() == 0
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(file_a)? == "a = 1\n"
         assert std.sys.Fs.read_text(file_b)? == "b = 2\n"
@@ -1694,7 +1694,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         assert InPlaceSpy.triggered()
         assert InPlaceSpy.read_calls() > 0
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(file_a)? == "a = 1\n"
         assert std.sys.Fs.read_text(file_b)? == "b = 2\n"
@@ -1708,7 +1708,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         assert exec_words(["--set", "a=9", "-i", link_ab.clone()]) == 2
         assert InPlaceSpy.triggered()
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(file_a)? == "c = 3\n"
         assert std.sys.Fs.stat(file_a)?.file_id() == fid_c0
@@ -1719,7 +1719,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         assert exec_words(["--set", "x=2", "-i", direct_path.clone()]) == 2
         assert InPlaceSpy.triggered()
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.stat(direct_path)?.kind is .Symlink
         assert std.sys.Fs.read_text(victim_path)? == "victim = true\n"
@@ -1731,7 +1731,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         assert exec_words(["--set", "h=2", "-i", hlink_entry.clone()]) == 2
         assert InPlaceSpy.triggered()
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.stat(hlink_entry)?.kind is .File
         assert std.sys.Fs.read_text(hlink_target)? == "h = 1\n"
@@ -1745,7 +1745,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         assert InPlaceSpy.triggered()
         assert InPlaceSpy.read_calls() > 0
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(same_ino_a)? == "s = 1\n"
         assert std.sys.Fs.read_text(same_ino_b)? == "s = 1\n"
@@ -1763,7 +1763,7 @@ test "in-place (-i) validates opened fd before reading, skips writes on no-op, a
         assert InPlaceSpy.triggered()
         assert InPlaceSpy.read_calls() > 0
         assert InPlaceSpy.reval_fd_balance() == .Some(1)
-        assert InPlaceSpy.write_os_calls() == 0
+        assert InPlaceSpy.publishes() == 0
         assert InPlaceSpy.open_fd_balance() == 0
         assert std.sys.Fs.read_text(pdir_a_cfg)? == "p = 1\n"
         assert std.sys.Fs.read_text(pdir_b_cfg)? == "p = 1\n"

@@ -436,6 +436,68 @@ test "Fs.write_atomic creates, overwrites, writes empty, handles long UTF-8 name
     }
 }
 
+/// `Fs.write` saves to the file a chain of links under `root` leads to, while `write_atomic`
+/// replaces the link it's given.
+priv fn check_saving_through_links(root: str) needs { std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError, std.Malformed } {
+    let real = std.path.join(root, "real")
+    let link = std.path.join(root, "link")
+    let chain = std.path.join(root, "sub/chain")
+    std.sys.Fs.write(real, b"old")?
+    std.sys.Fs.symlink("real", link)?
+    std.sys.Fs.create_dir(std.path.join(root, "sub"))?
+    std.sys.Fs.symlink("../link", chain)?
+    std.sys.Fs.write(chain, b"new")?
+    assert std.sys.Fs.read_text(real)? == "new"
+    std.sys.Fs.write_os(std.path.OsPath.from_str(link), b"newer")?
+    assert std.sys.Fs.read_text(real)? == "newer"
+    assert std.sys.Fs.stat(link)?.kind is .Symlink
+    assert std.sys.Fs.stat(chain)?.kind is .Symlink
+
+    let ahead = std.path.join(root, "ahead")
+    std.sys.Fs.symlink("not-yet", ahead)?
+    std.sys.Fs.write(ahead, b"made")?
+    assert std.sys.Fs.read_text(std.path.join(root, "not-yet"))? == "made"
+    assert std.sys.Fs.stat(ahead)?.kind is .Symlink
+
+    let ring = std.path.join(root, "ring")
+    std.sys.Fs.symlink("ring", ring)?
+    assert (try std.sys.Fs.write(ring, b"x")) is .Err(_)
+    let folder = std.path.join(root, "folder")
+    std.sys.Fs.symlink("sub", folder)?
+    assert (try std.sys.Fs.write(folder, b"x")) is .Err(e) && e.kind is .IsDir
+
+    std.sys.Fs.write_atomic(link, b"own")?
+    assert std.sys.Fs.stat(link)?.kind is .File
+    assert std.sys.Fs.read_text(real)? == "newer"
+}
+
+test "Fs.write saves through symlinks to their target on every filesystem layer" {
+    provide { std.sys.MemFs } { check_saving_through_links("/")? }
+    provide { std.sim.SimDisk, std.sys.SimFs } { check_saving_through_links("/")? }
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "fs_save_link")?
+        defer { let _ = try std.os.remove_all(dir) }
+        check_saving_through_links(dir)?
+
+        // The target keeps its own permissions, and a link to a device reaches the device.
+        let real = std.path.join(dir, "real")
+        let link = std.path.join(dir, "to-real")
+        std.sys.Fs.symlink(real, link)?
+        {
+            let fd = std.sys.Fs.open(real, .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 0o640)?
+        }
+        std.sys.Fs.write(link, b"kept")?
+        assert (std.sys.Fs.stat(real)?.mode & 0o777) == 0o640
+        let sink = std.path.join(dir, "sink")
+        std.sys.Fs.symlink("/dev/null", sink)?
+        std.sys.Fs.write(sink, b"dropped")?
+        assert std.sys.Fs.stat(sink)?.kind is .Symlink
+    }
+}
+
 test "saving to a pipe or device never puts a regular file in its place" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, FsPipeSys } {
@@ -4768,11 +4830,138 @@ priv layer EioReplaceModeProbe: ReplaceModeProbe {
     fn lstat_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
         std.os.EIO
     }
+    fn stat_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
+        std.os.EIO
+    }
+    fn create_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
+        std.os.EIO
+    }
+}
+
+/// The host's own entries, behind a kernel that refuses to follow any link to a file or make one
+/// through it.
+priv layer NoFollowReplaceModeProbe: ReplaceModeProbe needs { std.os.Libc } {
+    fn lstat_code(path: [u8], mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_bytes_code(path, mut st)
+    }
+    fn stat_code(path: [u8], mut _st: std.sys.CStat) -> i32 {
+        if (try std.os.stat_bytes(path)) is .Err(e) { e.code } else { std.os.EACCES }
+    }
+    fn create_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
+        std.os.EACCES
+    }
+}
+
+/// The host's own entries, except that every link led to `/` when the kernel followed it.
+priv layer SwappedLinkReplaceModeProbe: ReplaceModeProbe needs { std.os.Libc } {
+    fn lstat_code(path: [u8], mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_bytes_code(path, mut st)
+    }
+    fn stat_code(_path: [u8], mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_bytes_code(b"/", mut st)
+    }
+    fn create_code(_path: [u8], mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_bytes_code(b"/", mut st)
+    }
 }
 
 priv layer EnoentReplaceModeProbe: ReplaceModeProbe {
     fn lstat_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
         std.os.ENOENT
+    }
+    fn stat_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
+        std.os.ENOENT
+    }
+    fn create_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
+        std.os.ENOENT
+    }
+}
+
+test "a link the kernel refuses to follow is not followed by hand" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "fs_refused_link")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let real = std.path.join(dir, "real")
+        let link = std.path.join(dir, "link")
+        std.sys.Fs.write(real, b"untouched")?
+        std.sys.Fs.symlink("real", link)?
+        let refused = provide { NoFollowReplaceModeProbe } { try write_file_bytes_with_probe(link, b"new") }
+        assert refused is .Err(e) && e.code == std.os.EACCES
+        assert std.sys.Fs.read_text(real)? == "untouched"
+        assert std.sys.Fs.stat(link)?.kind is .Symlink
+
+        let ahead = std.path.join(dir, "ahead")
+        std.sys.Fs.symlink("not-yet", ahead)?
+        let not_made = provide { NoFollowReplaceModeProbe } { try write_file_bytes_with_probe(ahead, b"new") }
+        assert not_made is .Err(e) && e.code == std.os.EACCES
+        assert !std.sys.Fs.exists(std.path.join(dir, "not-yet"))?
+    }
+}
+
+/// The host's own entries, as if the kernel had made up every link.
+priv layer MadeUpLinkReplaceModeProbe: ReplaceModeProbe needs { std.os.Libc } {
+    fn lstat_code(path: [u8], mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_bytes_code(path, mut st)
+    }
+    fn stat_code(path: [u8], mut st: std.sys.CStat) -> i32 {
+        provide { HostReplaceModeProbe } { ReplaceModeProbe.stat_code(path, mut st) }
+    }
+    fn create_code(_path: [u8], mut _st: std.sys.CStat) -> i32 {
+        std.os.EACCES
+    }
+    fn named_link_code(_dir: [u8]) -> i32 {
+        std.os.EINVAL
+    }
+}
+
+test "a link the kernel made up never has the file it leads to replaced" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "fs_made_up_link")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let log = std.path.join(dir, "log")
+        let link = std.path.join(dir, "link")
+        std.sys.Fs.write(log, b"first")?
+        std.sys.Fs.symlink("log", link)?
+        let refused = provide { MadeUpLinkReplaceModeProbe } { try write_file_bytes_with_probe(link, b"new") }
+        assert refused is .Err(e) && e.code == std.os.EINVAL
+        assert std.sys.Fs.read_text(log)? == "first"
+    }
+}
+
+@target(os: "linux")
+test "saving to an open file's /proc or /dev/fd name leaves the file and its other writers alone" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "fs_open_log")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let log = std.path.join(dir, "all.log")
+        let fd = std.os.open(log, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND, 0o644)?
+        defer std.os.close_quiet(move fd)
+        std.os.write_all(fd, b"first ")?
+        let raw = fd.borrow().raw_fd()
+        let link = std.path.join(dir, "out")
+        std.sys.Fs.symlink("/proc/self/fd/$raw", link)?
+        for name in ["/proc/self/fd/$raw", "/dev/fd/$raw", link] {
+            assert (try std.sys.Fs.write(name, b"new")) is .Err(e) && e.kind is .Invalid
+        }
+        std.os.write_all(fd, b"second")?
+        assert std.sys.Fs.read_text(log)? == "first second"
+    }
+}
+
+test "a link that changes while it is followed is not written through" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "fs_swapped_link")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let real = std.path.join(dir, "real")
+        let link = std.path.join(dir, "link")
+        std.sys.Fs.write(real, b"untouched")?
+        std.sys.Fs.symlink("real", link)?
+        let refused = provide { SwappedLinkReplaceModeProbe } { try write_file_bytes_with_probe(link, b"new") }
+        assert refused is .Err(e) && e.code == std.os.EINVAL
+        assert std.sys.Fs.read_text(real)? == "untouched"
     }
 }
 
