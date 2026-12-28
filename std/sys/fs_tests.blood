@@ -4771,6 +4771,56 @@ test "replace_file_bytes propagates lstat EIO without clobbering bytes, mode 075
     }
 }
 
+/// The groups `getgroups(2)` lists for this process.
+@repr(C)
+priv struct GroupList { priv ids: [u32; 1024] }
+
+@target(os: "linux", os: "macos")
+priv extern service GroupSys {
+    fn getgroups(size: i32, mut list: GroupList) -> i32 fails { std.os.Errno } = "getgroups";
+}
+
+/// A group this process may give a file to, and that a new file under `/tmp` doesn't start in: the
+/// process's own group on Linux, the directory's on macOS. Skips the test when there is none.
+priv fn spare_group() -> u32 needs { std.os.Libc, std.r#test.Asserts } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { return 0 }
+    let own = std.os.current_egid() ?? 0
+    let parent = std.sys.stat_gid(std.os.stat_bytes(b"/tmp")?)
+    // Root may use any group.
+    let list = GroupList { ids: [0; 1024] }
+    let n: i32 = 3
+    if std.os.current_euid() == .Some(0) {
+        for i in 0..3 { list.ids[i] = i.to_u32() + 1 }
+    } else {
+        n = provide { GroupSys } { GroupSys.getgroups(1024, mut list)? }
+    }
+    for i in 0..n.to_u64() {
+        if list.ids[i] != own && list.ids[i] != parent { return list.ids[i] }
+    }
+    std.r#test.skip("this user is in no group but the one a new file gets")
+    0
+}
+
+test "fchown changes a file's group, and only root can give a file away" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let .Some(euid) = std.os.current_euid() else { assert false; return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let group = spare_group()?
+        let dir = std.os.temp_dir("/tmp", "fs_fchown")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let path = std.path.join(dir, "mine")
+        let fd = std.os.open(path, std.os.O_WRONLY | std.os.O_CREAT, 0o600)?
+        defer std.os.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        fchown_raw(raw, euid, group)?
+        assert std.sys.stat_gid(std.os.lstat(path)?) == group
+
+        let given = try fchown_raw(raw, 1, group)
+        assert euid == 0 || (given is .Err(e) && e.code == std.os.EPERM)
+        assert std.sys.stat_uid(std.os.lstat(path)?) == (if euid == 0 { 1 } else { euid })
+    }
+}
+
 test "replace_file_bytes_with_mode applies umask on create, preserves 0600 overwrite, and keeps default 0600" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let dir: str = std.os.temp_dir("/tmp", "b2_replace_mode")?
