@@ -8,6 +8,7 @@
 | `vial-ci upstream BASE HEAD` | Counts the lines a change edits in Anomaly's files. Vial's own paths are listed in `VIAL_PATHS` ([`upstream.blood`](../../tools/vial/ci/src/upstream.blood)). |
 | `vial-ci test FOLDER... --index I --total N --times FILE --reports DIR` | Runs one of `N` equal shares of the tests, going by the seconds in [`test-times.tsv`](../../tools/vial/ci/test-times.tsv). A folder it doesn't list counts 3 seconds per test file. |
 | `vial-ci commits BASE HEAD --blood BIN --seed BIN` | Type-checks each commit by itself: the packages and Vial tools it changes, plus `compiler/` if the compiler is built from any of them. It checks out each commit in turn. |
+| `vial-ci scope BASE HEAD` | Prints how much of CI a change needs: `docs` or `tools` for changes only to Vial's own, which skip the compiler and the test suite, or `everything`. `vial-ci` itself needs everything, because it decides which failures count. |
 | `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
 | `vial-ci verdict KNOWN REPORT...` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
 | `vial-ci jobs WORKFLOW RESULTS [JOB...]` | Fails unless every job of the workflow succeeded, or was skipped and is one of `JOB`. It decides `vial-ci ok`, the one check a pull request has to pass. |
