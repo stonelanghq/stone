@@ -944,3 +944,52 @@ test "th_watch_size rejects repeat and concurrent calls without leaking fds" {
     }
 }
 
+@target(os: "macos")
+priv extern service ThTestSessionSys {
+    fn setsid() -> i32 = "setsid";
+}
+
+/// Opens a macOS pty: its master descriptor and the path of its slave.
+priv fn th_test_open_pty() -> (i32, str) needs { std.os.Libc } fails { std.os.Errno } {
+    let master: i32 = std.os.Libc.open("/dev/ptmx", std.os.O_RDWR | std.os.O_CLOEXEC, 0u32)?
+    let name: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    let _ = std.os.Libc.ioctl(master, 0x2000_7454u64, mut name)? // TIOCPTYGRANT
+    let _ = std.os.Libc.ioctl(master, 0x2000_7452u64, mut name)? // TIOCPTYUNLK
+    let _ = std.os.Libc.ioctl(master, 0x4080_7453u64, mut name)? // TIOCPTYGNAME
+    let end: u64 = std.bytes.find_byte(name.bytes, 0u64, 128u64, 0u8)
+    (master, std.text.from_utf8_lossy(name.bytes[0u64..end]))
+}
+
+/// Makes the pty the terminal of a new session, then waits on `/dev/tty` with and without a key
+/// typed at `master`. Answers `0`, or the number of the first check that failed.
+priv fn th_test_dev_tty_waits(master: i32, slave: str) -> i32 needs { std.os.Libc, std.os.TermWaitBridge } fails { std.os.Errno } {
+    if std.os.target_os() != 1u8 { return 0i32 }
+    if provide { ThTestSessionSys } { ThTestSessionSys.setsid() } < 0i32 { return 1i32 }
+    // A session without a terminal takes the first one its leader opens.
+    let _ = std.os.Libc.open(slave, std.os.O_RDWR, 0u32)?
+    let tty: i32 = std.os.Libc.open("/dev/tty", std.os.O_RDWR, 0u32)?
+    let began: u64 = std.rt.monotonic_ns()
+    if std.os.term_poll(tty, std.os.POLLIN, 50i32) != 0i32 { return 2i32 }
+    if std.os.term_wait(tty, 50_000_000i64) != 0i32 { return 3i32 }
+    if std.rt.monotonic_ns() - began < 90_000_000u64 { return 4i32 }
+    if std.os.term_poll(tty, std.os.POLLOUT, 0i32) != 1i32 { return 5i32 }
+    std.os.write_raw_all(master, b"x\n")?
+    if std.os.term_poll(tty, std.os.POLLIN, 5_000i32) != 1i32 { return 6i32 }
+    if std.os.term_wait(tty, 5_000_000_000i64) != TH_BIT_INPUT { return 7i32 }
+    0i32
+}
+
+@target(os: "macos")
+test "waiting for a key on /dev/tty sleeps until one is typed" {
+    provide { std.os.Libc, std.test.TrapChild, ThStubWaitBridge, std.sys.ProcSys } {
+        let (master, slave): (i32, str) = th_test_open_pty()?
+        let pid: i32 = std.test.TrapChild.fork()?
+        if pid == 0i32 {
+            let _ = std.test.TrapChild.alarm(20u32)
+            std.sys.ProcSys._exit(try { th_test_dev_tty_waits(master, slave)? } catch { std.os.Errno { .. } => 8i32 })
+        }
+        // A terminal's last close waits for its unread output while a master is open.
+        std.os.close_quiet(std.os.from_raw(master))
+        assert std.test.wait_status(pid)? == 0i32
+    }
+}
