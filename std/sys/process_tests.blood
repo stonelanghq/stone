@@ -5048,10 +5048,13 @@ priv fn batch_latch_refcount_child() -> i32 {
     if custom == 0 { return 9 }
     let self_pid = std.os.current_pid().to_i32()
     provide { std.sys.ProcSys } {
-        // Pre-blocked `SIGTERM` skips the latch.
+        // Pre-blocked `SIGTERM` skips the latch, and only `SIGTERM` does.
         let blocked = std.sys.SigSet { words: [0; 16] }
         blocked.words[0] = 1u64 << (std.os.SIGTERM - 1).to_u64()
-        if !take_unheld(hold_sigterm_latch(blocked)) { return 10 }
+        let h0 = hold_sigterm_latch(blocked)
+        let h0_ok = h0.owned == (std.sys.BATCH_GUARD_BITS & ~blocked.words[0]).to_u32()
+        let _ = run_sigterm_release_take(move h0)
+        if !h0_ok { return 10 }
 
         // Overlapping batches preserve a latched `SIGTERM` across release and late join until 0.
         let h1 = hold_sigterm()
@@ -5220,30 +5223,32 @@ test "a batch latch and a signal watcher overlap in any order and leave the prog
     assert raw_status == 0
 }
 
-test "SIGTERM on a multithreaded batch parent kills the child process group and re-raises" {
-    if !std.os.linux() { return }
-    let td = provide { std.sys.SystemFs, std.sys.SystemEnv } { std.r#test.TempDir.with_prefix("blood_proc_term")? }
+test "a stop signal on a multithreaded batch parent kills the child process group and re-raises" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let td = provide { std.sys.SystemFs, std.sys.SystemEnv } { std.r#test.TempDir.with_prefix("blood_proc_stop")? }
     defer { provide { std.sys.SystemFs, std.sys.SystemEnv } { std.r#test.TempDir.close_quiet(move td) } }
     let root = std.r#test.TempDir.path(td)
-    let pf_child = std.path.join(root, "child.pid")
-    let pf_gc = std.path.join(root, "gc.pid")
-    let helper = provide { TreeProbeSys } { TreeProbeSys.fork() }
-    assert helper >= 0
-    if helper == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(batch_worker_child(pf_gc, pf_child)) } }
-    let child_pid = wait_pid_file(pf_child)
-    let gc_pid = if child_pid > 1 { wait_pid_file(pf_gc) } else { 0 }
-    let sig = if child_pid > 1 && gc_pid > 1 { std.os.SIGTERM } else { std.sys.SIGKILL }
-    let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(helper, sig) }
-    let (reaped, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(helper)? }
-    let child_dead = child_pid > 1 && provide { std.os.Libc } { gone(child_pid) }
-    let gc_dead = gc_pid > 1 && provide { std.os.Libc } { gone(gc_pid) }
-    if !child_dead || !gc_dead { kill_quiet([-child_pid, child_pid, gc_pid]) }
-    assert reaped == helper
-    assert child_pid > 1
-    assert gc_pid > 1
-    assert (raw_status & 127) == std.os.SIGTERM
-    assert child_dead
-    assert gc_dead
+    for stop in STOP_SIGNALS {
+        let pf_child = std.path.join(root, "child-$stop.pid")
+        let pf_gc = std.path.join(root, "gc-$stop.pid")
+        let helper = provide { TreeProbeSys } { TreeProbeSys.fork() }
+        assert helper >= 0
+        if helper == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(batch_worker_child(pf_gc, pf_child)) } }
+        let child_pid = wait_pid_file(pf_child)
+        let gc_pid = if child_pid > 1 { wait_pid_file(pf_gc) } else { 0 }
+        let sig = if child_pid > 1 && gc_pid > 1 { stop } else { std.sys.SIGKILL }
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(helper, sig) }
+        let (reaped, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(helper)? }
+        let child_dead = child_pid > 1 && provide { std.os.Libc } { gone(child_pid) }
+        let gc_dead = gc_pid > 1 && provide { std.os.Libc } { gone(gc_pid) }
+        if !child_dead || !gc_dead { kill_quiet([-child_pid, child_pid, gc_pid]) }
+        assert reaped == helper
+        assert child_pid > 1
+        assert gc_pid > 1
+        assert (raw_status & 127) == stop
+        assert child_dead
+        assert gc_dead
+    }
 }
 
 /// Which of two users of `SIGTERM` starts first, and whether the terminal's exit restore is still
@@ -5425,4 +5430,41 @@ test "a program keeps its own stop signals when system(3) straddles a batch" {
     if pid == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(system_straddle_child()) } }
     let (_, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(pid)? }
     assert raw_status == 0
+}
+
+/// Starts a slow batch from another batch's `on_done`.
+priv fn nested_batch_child(started: str) -> i32 {
+    if std.os.target() is .Windows | .Wasm { return 0 }
+    prep_stop_signals_child(10)
+    provide { std.sys.SystemProcess } {
+        let out: Vec<std.sys.Output> = Vec.new()
+        let progress = std.sys.batch_progress()
+        let _ = std.sys.run_batch_each([sh("exit 0")], 1, mut out, mut progress, |_p: std.sys.BatchProgress, _o: std.sys.Output| -> bool {
+            let slow = sh("echo $$$$ > \"$$1\"; exec sleep 30")
+            std.sys.arg(mut slow, "sh")
+            std.sys.arg(mut slow, started)
+            let _ = try std.sys.run_batch([move slow], 1)
+            true
+        })
+    }
+    77
+}
+
+test "a stop signal ends a batch that another batch's on_done started" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let td = provide { std.sys.SystemFs, std.sys.SystemEnv } { std.r#test.TempDir.with_prefix("blood_proc_nested")? }
+    defer { provide { std.sys.SystemFs, std.sys.SystemEnv } { std.r#test.TempDir.close_quiet(move td) } }
+    for stop in STOP_SIGNALS {
+        let started = std.path.join(std.r#test.TempDir.path(td), "inner-$stop")
+        let pid = provide { TreeProbeSys } { TreeProbeSys.fork() }
+        assert pid >= 0
+        if pid == 0 { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(nested_batch_child(started)) } }
+        let inner = wait_pid_file(started)
+        let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.kill(pid, stop) }
+        let (_, raw_status) = provide { std.sys.ProcSys } { wait_proc_child(pid)? }
+        let stopped = provide { std.os.Libc } { gone(inner) }
+        if !stopped { kill_quiet([-inner, inner]) }
+        assert (raw_status & 127) == stop
+        assert stopped
+    }
 }

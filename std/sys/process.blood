@@ -879,9 +879,13 @@ priv fn batch_window(
                         progress.failed = progress.failed + 1
                     };
                     progress.order.push(idx);
+                    // `on_done` runs with the caller's own mask: a batch or a child it starts would
+                    // otherwise take the signals held back here for ones the program blocks itself.
+                    provide { std.sys.ProcSys } { release_signals(prior) }
                     if !on_done(progress, done_out) {
                         progress.stopped_early = true
                     }
+                    prior = provide { std.sys.ProcSys } { hold_signals() }
                 }
             };
             match outcome {
@@ -925,16 +929,13 @@ priv fn batch_window(
     answer
 }
 
-/// On Linux, latches process-directed `SIGTERM` while a batch runs so delivery to another thread
-/// whose mask does not block `SIGTERM` (such as an idle runtime worker) still lets each active
+/// Latches process-directed [[std.sys.BATCH_GUARD_BITS]] while a batch runs so delivery to another
+/// thread whose mask does not block them (such as an idle runtime worker) still lets each active
 /// `batch_window` kill and reap its child process groups before the final owner re-raises an
-/// unconsumed `SIGTERM`. Returns an unheld guard off Linux (on macOS, XNU `sigprocmask` is
-/// process-wide), when the caller already blocked `SIGTERM` (for example a Linux `SignalWatcher`),
-/// or when an unowned disposition is not `SIG_DFL`. `SIGINT` and `SIGHUP` remain unlatched.
+/// unconsumed signal. Leaves out a signal the caller already blocked (for example a Linux
+/// `SignalWatcher`) and one whose unowned disposition is not `SIG_DFL`.
 priv fn hold_sigterm_latch(prior: std.sys.SigSet) -> SigtermHold needs { std.sys.ProcSys } {
-    if !std.os.linux() { return SigtermHold { owned: 0 } }
-    let term_bit: u64 = 1u64 << (std.os.SIGTERM - 1).to_u64()
-    run_sigterm_hold_default((term_bit & ~prior.words[0]).to_u32())
+    run_sigterm_hold_default((std.sys.BATCH_GUARD_BITS & ~prior.words[0]).to_u32())
 }
 
 /// Holds `BATCH_GUARD_BITS` back from this thread and answers the mask it had before, which each
@@ -1194,6 +1195,8 @@ priv fn first_spawn_error(bytes: [std.sys.BytesOutput]) -> Option<std.sys.IoErro
 /// builds a queue of its own. Each child leads a process group of its own, so a kill takes what it
 /// started too, and `SIGHUP`, `SIGINT` and `SIGTERM` are held back while the batch runs: one that
 /// arrives kills and reaps every child's group, then lands, so a stopped caller leaves no orphans.
+/// A program that ignores one of them or handles it itself keeps its own disposition instead, and
+/// then stopping the children is up to it.
 /// An error that stops the whole batch, such as a denied spawn, leaves `out` as it was.
 pub fn std.sys.run_batch_each(
     cmds: Vec<std.sys.Command>,
