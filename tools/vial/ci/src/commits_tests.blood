@@ -1,0 +1,88 @@
+namespace vial_ci;
+
+/// Stands in for both compilers: `blood` refuses `pkg/bad/`, `seed` refuses `tools/vial/bad`, and
+/// `git` is the real one.
+priv layer FakeCompilers: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let refused = match cmd.program {
+            "blood" => cmd.args.contains("pkg/bad/"),
+            "seed" => cmd.cwd.ends_with("tools/vial/bad"),
+            _ => return std.sys.Process.run_status(cmd)?,
+        }
+        std.sys.Output { status: .Code(if refused { 1 } else { 0 }), stdout: "", stderr: "" }
+    }
+    ..
+}
+
+/// A repository with the packages these tests change.
+priv fn commit_workspace(repo: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    commit(repo, [
+        ("workspace.blood", "Workspace { members: [\"std\", \"compiler\", \"pkg/**\", \"docs\", \"bench/ui\"] }"),
+        ("tools/bootstrap-members.txt", "# closure\nstd\ncompiler\npkg/core\n"),
+        ("std/package.blood", ""), ("compiler/package.blood", ""), ("pkg/core/package.blood", ""),
+        ("pkg/http/package.blood", ""), ("pkg/http/h3/package.blood", ""), ("pkg/bad/package.blood", ""),
+        ("docs/package.blood", ""), ("bench/ui/package.blood", ""), ("bench/ingress/package.blood", ""),
+        ("tools/vial/ci/package.blood", ""), ("tools/vial/bad/package.blood", ""), ("tools/prof/package.blood", ""),
+    ])?
+}
+
+test "a commit is checked with the packages it changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            commit_workspace(repo)?
+            let nested = scope_of(repo, ["pkg/http/h3/internal/frame.blood", "pkg/http/date.blood"])?
+            assert nested.packages == ["pkg/http/h3/", "pkg/http/"]
+            let outside_pkg = scope_of(repo, ["docs/guide/a.blood", "bench/ui/a.blood"])?
+            assert outside_pkg.packages == ["docs/", "bench/ui/"]
+        }?
+    }
+}
+
+test "a change to anything the compiler is built from checks the compiler too" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            commit_workspace(repo)?
+            assert scope_of(repo, ["std/vec.blood"])?.packages == ["compiler/", "std/"]
+            assert scope_of(repo, ["pkg/core/cache.blood"])?.packages == ["compiler/", "pkg/core/"]
+        }?
+    }
+}
+
+test "only Vial's own tools are checked outside the root workspace" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            commit_workspace(repo)?
+            let scope = scope_of(repo, ["tools/vial/ci/src/a.blood", "tools/prof/a.blood", "bench/ingress/a.blood", "pkg/gone/a.blood"])?
+            assert scope.tools == ["tools/vial/ci"]
+            assert scope.packages.is_empty()
+        }?
+    }
+}
+
+test "each commit is judged on what it changed, not on the ones around it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeCompilers } {
+        with_repo { repo =>
+            let base = commit_workspace(repo)?
+            commit(repo, [("pkg/http/a.blood", "")])?
+            let bad_package = commit(repo, [("pkg/bad/a.blood", "")])?
+            commit(repo, [("README.md", "")])?
+            let bad_tool = commit(repo, [("tools/vial/bad/a.blood", "")])?
+            let head = commit(repo, [("tools/vial/ci/a.blood", "")])?
+            assert check_commits(repo, base, head, Compilers { blood: "blood", seed: "seed" })? == [bad_package, bad_tool]
+        }?
+    }
+}
+
+test "commits merged in from another branch aren't ours to check" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let base = commit(repo, [])?
+            let theirs = commit(repo, [("a", "")])?
+            let _ = git(repo, ["checkout", "--quiet", "--detach", base.clone()])?
+            let ours = commit(repo, [("b", "")])?
+            let _ = git(repo, ["merge", "--quiet", "--no-commit", theirs])?
+            let merge = commit_all(repo)?
+            assert added_commits(repo, base, merge)? == [ours, merge]
+        }?
+    }
+}
