@@ -44,6 +44,8 @@ pub const TH_TCIFLUSH: i32 = if std.os.linux() { 0i32 } else { 1i32 };
 pub const TH_SA_RESTART: i32 = if std.os.linux() { 0x1000_0000i32 } else { 0x0002i32 };
 /// POSIX `POLLNVAL` (`0x0020` on Linux and Darwin).
 pub const TH_POLLNVAL: i16 = 32i16;
+/// Bits in Darwin's `fd_set` (`FD_SETSIZE`): `select(2)` takes no descriptor from here up.
+priv const TH_FD_SETSIZE: i32 = 1024i32;
 
 priv const TH_F_GETFD: i32 = 1i32;
 priv const TH_SIGPIPE_BIT: u64 = 1u64 << 12u64;
@@ -715,6 +717,89 @@ priv fn th_unwatch_size(base: u64) needs { std.os.Libc } {
     std.rt.atomic_store_at<u32>(state_a, TH_WAKE_CLOSED, std.sync.Ordering.Release)
 }
 
+/// `poll(2)` on the first `n` descriptors of `batch`: the ready count (`>= 0`) or `-errno`.
+/// Darwin's refuses `/dev/tty` with `POLLNVAL` at once, so a batch it refuses an open descriptor of
+/// waits in [[th_select_batch]] instead.
+priv fn th_poll_batch(mut batch: std.os.PollBatch, n: u64, timeout_ms: i32) -> i32 needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    let ready: i32 = try {
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(n), timeout_ms)?
+    } catch {
+        std.os.Errno { code } => -code,
+    }
+    if std.os.target_os() == 1u8 && ready > 0i32 && th_poll_refused_open_fd(batch, n) {
+        th_select_batch(mut batch, n, timeout_ms)
+    } else {
+        ready
+    }
+}
+
+/// Whether `poll(2)` answered `POLLNVAL` in `batch` for open descriptors only.
+priv fn th_poll_refused_open_fd(batch: std.os.PollBatch, n: u64) -> bool needs { std.os.Libc } {
+    let refused: bool = false
+    for i: u64 in 0u64..n {
+        if (batch.items[i].revents & TH_POLLNVAL) != 0i16 {
+            if th_fd_is_ebadf(batch.items[i].fd) { return false }
+            refused = true
+        }
+    }
+    refused
+}
+
+/// [[th_poll_batch]] over Darwin's `select(2)`, reporting `POLLIN` and `POLLOUT` in `revents`.
+/// Fails `EINVAL` for a descriptor past [[TH_FD_SETSIZE]].
+priv fn th_select_batch(mut batch: std.os.PollBatch, n: u64, timeout_ms: i32) -> i32 {
+    if std.os.target_os() != 1u8 { return -std.os.ENOSYS }
+    // `select` always takes a timeout here, so a wait without one repeats the longest.
+    let step_ms: i64 = if timeout_ms < 0i32 { TH_INT32_MAX } else { timeout_ms.to_i64() }
+    loop {
+        let reads: [u8; 128] = [0u8; 128]
+        let writes: [u8; 128] = [0u8; 128]
+        let nfds: i32 = 0i32
+        for i: u64 in 0u64..n {
+            let item: std.os.PollFd = batch.items[i]
+            if item.fd >= TH_FD_SETSIZE { return -std.os.EINVAL }
+            if (item.events & std.os.POLLIN) != 0i16 { th_fd_set_add(mut reads, item.fd) }
+            if (item.events & std.os.POLLOUT) != 0i16 { th_fd_set_add(mut writes, item.fd) }
+            if item.fd >= nfds { nfds = item.fd + 1i32 }
+        }
+        let tv: TeTimeval = TeTimeval { sec: step_ms / 1000i64, usec: ((step_ms % 1000i64) * 1000i64).to_i32(), pad: 0i32 }
+        let rc: i32 = provide { TermExitSigSys } {
+            let got: i32 = TermExitSigSys.select_sleep(
+                nfds, te_opt_ptr(rt_slice_ptr(reads)), te_opt_ptr(rt_slice_ptr(writes)), Option<TePtr>.None, mut tv,
+            )
+            if got < 0i32 { -te_get_errno() } else { got }
+        }
+        if rc < 0i32 { return rc }
+        if rc > 0i32 || timeout_ms >= 0i32 { return th_fd_sets_into(reads, writes, mut batch, n) }
+    }
+}
+
+/// Adds descriptor `fd` to the `fd_set` in `set`.
+priv fn th_fd_set_add(mut set: [u8; 128], fd: i32) {
+    let at: u64 = (fd / 8i32).to_u64()
+    set[at] = set[at] | (1u8 << (fd % 8i32).to_u8())
+}
+
+/// Whether the `fd_set` in `set` holds descriptor `fd`.
+priv fn th_fd_set_has(set: [u8; 128], fd: i32) -> bool {
+    (set[(fd / 8i32).to_u64()] & (1u8 << (fd % 8i32).to_u8())) != 0u8
+}
+
+/// Writes what `select(2)` left in `reads` and `writes` to `batch`'s `revents`, and counts the
+/// ready descriptors.
+priv fn th_fd_sets_into(reads: [u8; 128], writes: [u8; 128], mut batch: std.os.PollBatch, n: u64) -> i32 {
+    let ready: i32 = 0i32
+    for i: u64 in 0u64..n {
+        let fd: i32 = batch.items[i].fd
+        let readable: i16 = if th_fd_set_has(reads, fd) { std.os.POLLIN } else { 0i16 }
+        let writable: i16 = if th_fd_set_has(writes, fd) { std.os.POLLOUT } else { 0i16 }
+        batch.items[i].revents = readable | writable
+        if (readable | writable) != 0i16 { ready += 1i32 }
+    }
+    ready
+}
+
 priv fn th_wait_poll(fd: i32, extra_fd: i32, want_wake: i32, want_user: i32, ns: i64) -> i32 needs { std.os.Libc } {
     if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
     let batch: std.os.PollBatch = th_empty_poll_batch()
@@ -733,15 +818,8 @@ priv fn th_wait_poll(fd: i32, extra_fd: i32, want_wake: i32, want_user: i32, ns:
                 std.os.Errno { code } => -code,
             }
         }
-    } else if std.os.target_os() == 1u8 {
-        let ms: i32 = th_ns_to_poll_ms(ns)
-        try {
-            std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(n), ms)?
-        } catch {
-            std.os.Errno { code } => -code,
-        }
     } else {
-        -std.os.ENOSYS
+        th_poll_batch(mut batch, n, th_ns_to_poll_ms(ns))
     }
     if ready < 0i32 { return ready }
     let got: i32 = 0i32
@@ -1464,12 +1542,7 @@ pub fn std.os.term_enter(input: i32, output: i32) -> i32 needs { std.os.Libc, st
 }
 
 priv fn th_poll_once(mut batch: std.os.PollBatch, timeout_ms: i32) -> i32 needs { std.os.Libc } {
-    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
-    try {
-        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), timeout_ms)?
-    } catch {
-        std.os.Errno { code } => -code,
-    }
+    th_poll_batch(mut batch, 1u64, timeout_ms)
 }
 
 /// Single-descriptor POSIX `poll(2)` returning the ready count (`>= 0`) or `-errno`.
