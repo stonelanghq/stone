@@ -16,8 +16,8 @@ priv const FFI_CSTR_STAMP_MAGIC: u64 = 0x5374_416D_7043_5374u64;
 /// first `owner_slots << shift` bytes are an always-readable owner table (`owner_table[slot] =
 /// STATE_ARENA_BASE` at a run's head, that base tagged with `FFI_CSTR_CONT_TAG` on its continuation
 /// slots, zeroed on retirement), followed by power-of-two slots (`max(16 KiB, runtime page size)`) toggled
-/// `PROT_READ | PROT_WRITE` while live and `madvise`d + `mprotect(..., PROT_NONE)` immediately on
-/// `provide { Arena }` exit.
+/// `PROT_READ | PROT_WRITE` while live and `mprotect(..., PROT_NONE)` immediately on
+/// `provide { Arena }` exit, `madvise`d first unless [[ffi_cstr_retire_begin]].
 priv const FFI_CSTR_HINT_AT: u64 = 0x3B20_0000_0000u64;
 priv const FFI_CSTR_RESERVE_16G: u64 = 17179869184u64;
 priv const FFI_CSTR_RESERVE_1G: u64 = 1073741824u64;
@@ -177,7 +177,7 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
 /// Retired slot runs park in two FIFO lists whose state lives in `owner_table[0..7]`: those
 /// indices are below `owner_slots`, so no live slot ever owns them. Word 0 holds the 3-state pool
 /// mutex (`0` free, `1` locked, `2` locked with waiters); then each list's head, tail and run
-/// count. A parked run's first owner word is its next link and a multi-slot run's second word is its
+/// count, and last how many one-slot runs are retiring but not parked yet. A parked run's first owner word is its next link and a multi-slot run's second word is its
 /// length, each tagged with bit 0 (`(v << 1) | 1`) so it never equals `0` or a 64-byte-aligned
 /// `STATE_ARENA_BASE`, and `ffi_cstr_resolve` and `ffi_cstr_retire_slot` still trap on it.
 priv const FFI_CSTR_POOL_MIN_OWNER_SLOTS: u64 = 8u64;
@@ -187,6 +187,7 @@ priv const FFI_CSTR_POOL_TAIL1_OFF: u64 = 24u64;
 priv const FFI_CSTR_POOL_TAILM_OFF: u64 = 32u64;
 priv const FFI_CSTR_POOL_RUNS1_OFF: u64 = 40u64;
 priv const FFI_CSTR_POOL_RUNSM_OFF: u64 = 48u64;
+priv const FFI_CSTR_POOL_RETIRING1_OFF: u64 = 56u64;
 priv const FFI_CSTR_POOL_SCAN_CAP: u64 = 64u64;
 
 /// How many of the most recently retired runs each list keeps parked before reusing the oldest. A
@@ -195,6 +196,11 @@ priv const FFI_CSTR_POOL_SCAN_CAP: u64 = 64u64;
 /// retirements, or when the region is otherwise exhausted.
 priv const FFI_CSTR_POOL_QUARANTINE_1: u64 = 256u64;
 priv const FFI_CSTR_POOL_QUARANTINE_M: u64 = 16u64;
+
+/// How many parked one-slot runs may keep their physical pages (8 MiB of 16 KiB pages). Reuse
+/// starts past `FFI_CSTR_POOL_QUARANTINE_1`, so the rest is room for a scope's strings to retire
+/// together.
+priv const FFI_CSTR_POOL_KEEP_1: u64 = 512u64;
 
 @overflow(trap)
 priv fn ffi_cstr_pool_lock(cbase: u64) {
@@ -258,7 +264,7 @@ priv fn ffi_cstr_pool_push_locked(cbase: u64, first_slot: u64, slots: u64) {
         ffi_cstr_pool_set(cbase, tail, (first_slot << 1u64) | 1u64)
     }
     rt_store_u64(cbase, tail_off, first_slot)
-    rt_store_u64(cbase, runs_off, rt_load_u64(cbase, runs_off) + 1u64)
+    rt_atomic_store_u64(cbase, runs_off, rt_load_u64(cbase, runs_off) + 1u64)
 }
 
 @overflow(trap)
@@ -284,7 +290,7 @@ priv fn ffi_cstr_pool_pop(cbase: u64, owner_slots: u64, slots: u64, exhausted: b
             let next: u64 = rt_load_u64(cbase, head << 3u64) >> 1u64
             rt_store_u64(cbase, FFI_CSTR_POOL_HEAD1_OFF, next)
             if next == 0u64 { rt_store_u64(cbase, FFI_CSTR_POOL_TAIL1_OFF, 0u64) }
-            rt_store_u64(cbase, FFI_CSTR_POOL_RUNS1_OFF, runs1 - 1u64)
+            rt_atomic_store_u64(cbase, FFI_CSTR_POOL_RUNS1_OFF, runs1 - 1u64)
             ffi_cstr_pool_set(cbase, head, 0u64)
             ffi_cstr_pool_unlock(cbase)
             return head
@@ -322,6 +328,29 @@ priv fn ffi_cstr_pool_pop(cbase: u64, owner_slots: u64, slots: u64, exhausted: b
     }
     ffi_cstr_pool_unlock(cbase)
     found
+}
+
+/// Starts retiring a run of `slots` and answers whether it keeps its physical pages while it is
+/// parked, which saves its `madvise` and the page fault on reuse. Only `FFI_CSTR_POOL_KEEP_1`
+/// one-slot runs do, so a burst of live `CStr`s still gives its memory back. Threads that retire
+/// at once can't exceed that: [[ffi_cstr_retire_end]] comes after the run is parked, so every
+/// earlier run is in one of the two counts read here.
+@overflow(trap)
+priv fn ffi_cstr_retire_begin(cbase: u64, owner_slots: u64, slots: u64) -> bool {
+    if slots != 1u64 || owner_slots < FFI_CSTR_POOL_MIN_OWNER_SLOTS { return false }
+    let retiring: u64 = std.rt.atomic_fetch_add_at<u64>(
+        cbase + FFI_CSTR_POOL_RETIRING1_OFF, 1u64, std.sync.Ordering.AcqRel,
+    )
+    retiring + rt_atomic_load_u64(cbase, FFI_CSTR_POOL_RUNS1_OFF) < FFI_CSTR_POOL_KEEP_1
+}
+
+/// Ends the [[ffi_cstr_retire_begin]] of a run that is parked now.
+@overflow(trap)
+priv fn ffi_cstr_retire_end(cbase: u64, owner_slots: u64, slots: u64) {
+    if slots != 1u64 || owner_slots < FFI_CSTR_POOL_MIN_OWNER_SLOTS { return }
+    let _ = std.rt.atomic_fetch_sub_at<u64>(
+        cbase + FFI_CSTR_POOL_RETIRING1_OFF, 1u64, std.sync.Ordering.AcqRel,
+    )
 }
 
 /// Retires the slot run that starts at `page_addr`, which only the drop guard of the frame that
@@ -383,17 +412,26 @@ pub fn ffi_cstr_retire_slot(page_addr: u64) {
             rt_trap(TRAP_DOUBLE_FREE, 0u64)
         }
     }
+    let keeps_pages: bool = ffi_cstr_retire_begin(cbase, owner_slots, slots)
     if std.os.target() is .Windows {
         provide { std.rt.WinRtSys } {
             let _ = std.rt.WinRtSys.virtual_free(win_opt_ptr(page_addr), map_bytes, WIN_MEM_DECOMMIT)
         }
     } else if !(std.os.target() is .Wasm) {
         provide { std.rt.RtSys } {
-            let _ = std.rt.RtSys.madvise(page_addr, map_bytes, SLAB_MADV_RELEASE)
+            if keeps_pages {
+                // The next string in this slot may be shorter, and C code may read past its NUL.
+                for at in 0u64..(FFI_CSTR_SLOT_HDR_BYTES + n + 8u64) >> 3u64 {
+                    rt_store_u64(page_addr, at << 3u64, 0u64)
+                }
+            } else {
+                let _ = std.rt.RtSys.madvise(page_addr, map_bytes, SLAB_MADV_RELEASE)
+            }
             let _ = std.rt.RtSys.mprotect(page_addr, map_bytes, std.rt.PROT_NONE)
         }
     }
     ffi_cstr_pool_push(cbase, owner_slots, first_slot, slots)
+    ffi_cstr_retire_end(cbase, owner_slots, slots)
 }
 
 /// Exclusive end address of the currently live segment in this thread's `Arena` containing
