@@ -539,6 +539,143 @@ test "unix-stream operations fail ENOSYS and credentials return None on windows 
     }
 }
 
+/// Exits with how many sockets the shell inherited beyond its standard streams.
+priv const COUNT_INHERITED_SOCKETS: str = r"n=0; for fd in /dev/fd/*; do case ${fd##*/} in [012]) ;; *) [ -S $fd ] && n=$((n + 1)) ;; esac; done; exit $n"
+
+/// How many of this process's sockets a child started now can see.
+priv fn inherited_sockets() -> std.sys.Exit needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(std.sys.shell_command(COUNT_INHERITED_SOCKETS))?.status
+}
+
+/// Makes and closes sockets through every call that creates one, until `stop` is set.
+priv fn churn_sockets(listener: std.os.Fd, path: str, stop: std.sync.Atomic<bool>) needs { std.os.Libc } fails { std.os.Errno } {
+    while !stop.load(.Acquire) {
+        std.os.close_quiet(std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?))
+        let client: std.os.Fd = std.os.unix_connect(path)?
+        defer std.os.close_quiet(move client)
+        let server: std.os.Fd = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move server)
+        let (a, b): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
+        std.os.close_quiet(move a)
+        std.os.close_quiet(move b)
+    }
+}
+
+@timeout(ms: 30000)
+test "a child started while another thread makes sockets inherits none of them" {
+    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "b2_cloexec")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 4)?
+        defer std.os.close_quiet(move listener)
+        let before: std.sys.Exit = inherited_sockets()?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let leaks: u64 = scope {
+            let churn = fork { churn_sockets(listener, path, stop)? }
+            let seen: u64 = 0
+            for _ in 0..200 {
+                if (try inherited_sockets()) != .Ok(before) { seen += 1 }
+            }
+            stop.store(true, .Release)
+            churn.join()?
+            seen
+        }
+        assert leaks == 0
+    }
+}
+
+@timeout(ms: 30000)
+test "children start while another thread waits in accept" {
+    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "b2_accept_wait")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 4)?
+        defer std.os.close_quiet(move listener)
+        scope {
+            let waiter = fork { std.os.close_quiet(std.os.unix_accept(listener)?) }
+            for _ in 0..8 { assert (try inherited_sockets()) is .Ok(_) }
+            assert connect_code(path) == 0
+            waiter.join()?
+        }
+    }
+}
+
+/// Accepts connections with `take`, counting them in `taken`, until one arrives after `stop` is set.
+priv fn accept_until(stop: std.sync.Atomic<bool>, taken: std.sync.Atomic<u64>, take: () -> Result<std.os.Fd, std.os.Errno>) needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        std.os.close_quiet(take()?)
+        let _ = taken.fetch_add(1, .AcqRel)
+        if stop.load(.Acquire) { break }
+    }
+}
+
+/// `accept(2)` itself, as a program that isn't using std calls it.
+priv fn accept_directly(listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let peer = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    std.os.from_raw(std.os.Libc.accept(listener.borrow().raw_fd(), mut peer, mut len)?)
+}
+
+@timeout(ms: 20000)
+test "accept never stalls new sockets when another process takes the connection first" {
+    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    provide { std.os.Libc, std.tasks.PoolTasks } {
+        let root: str = std.os.temp_dir("/tmp", "b2_shared")?
+        defer { let _ = (try std.os.remove_all(root)).ok() }
+        let path: str = std.path.join(root, "sock")
+        let listener: std.os.Fd = std.os.unix_listen(path, 16)?
+        defer std.os.close_quiet(move listener)
+        // As a listener that came through `exec` is; a thread stands in for the other process.
+        let _ = std.os.Libc.fcntl(listener.borrow().raw_fd(), std.os.F_SETFD, 0)?
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let taken: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+        scope {
+            let ours = fork { accept_until(stop, taken) { try std.os.accept(listener) }? }
+            let theirs = fork { accept_until(stop, taken) { try accept_directly(listener) }? }
+            for made in 0..2000u64 {
+                assert connect_code(path) == 0
+                assert pair_code(false) == 0
+                while taken.load(.Acquire) <= made { std.rt.spin_loop_hint() }
+            }
+            stop.store(true, .Release)
+            for _ in 0..2 { assert connect_code(path) == 0 }
+            let ours_ended = ours.join()
+            theirs.join()?
+            ours_ended?
+        }
+    }
+}
+
+test "accept fails at once on a socket that never listened and on an idle non-blocking listener" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc } {
+        let unlistened: std.os.Fd = std.os.from_raw(std.os.socket_stream()?)
+        defer std.os.close_quiet(move unlistened)
+        assert accept_code(unlistened) == std.os.EINVAL
+        let local: std.os.Fd = std.os.from_raw(std.os.Libc.socket(std.os.AF_UNIX, std.os.SOCK_STREAM, 0)?)
+        defer std.os.close_quiet(move local)
+        assert accept_code(local) == std.os.EINVAL
+        let idle: std.os.Fd = std.os.tcp_listen(0x7f00_0001, 0, 4)?
+        defer std.os.close_quiet(move idle)
+        std.os.set_nonblocking(idle)?
+        assert accept_code(idle) == std.os.EAGAIN
+    }
+}
+
+/// `0` when `accept` on `listener` succeeds (closing the connection), else its `errno`.
+priv fn accept_code(listener: std.os.Fd) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.close_quiet(std.os.accept(listener)?)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
 namespace std.os;
 
 /// Raw kernel address layout, read from the private `UnixAddress`: Darwin writes `sun_len` (3 +
