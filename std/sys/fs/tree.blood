@@ -136,7 +136,9 @@ priv fn stage_fd_bytes(
 /// one and partial writes are never group/world-readable), gives it an existing regular target's
 /// owner, group and `0o777` permission bits (leaving new files `0600`), then renames it over
 /// `path`. When this process may not assign the old group, the new file's group gets only the bits
-/// everyone had. ACLs, extended attributes and other hard links stay with the old file.
+/// everyone had. ACLs, extended attributes and other hard links stay with the old file. It replaces
+/// the entry at `path` itself, whatever it is: a symlink isn't followed, and a pipe, socket or device
+/// gives way to the file.
 /// A failure before the `rename` leaves `path` as it was and no temp file behind; a `Synced`
 /// failure after it (flushing the directory) leaves the new bytes there, not yet safe from a
 /// crash. Two processes saving one path each land whole; the last `rename` wins.
@@ -752,16 +754,28 @@ priv fn read_code(path: str, mut into: std.bytes.Bytes) -> i32 needs { std.os.Li
     }
 }
 
-/// Replaces the file at `path` with `bytes` through `std.os.save_atomic`, durable once it
-/// returns: `0`, or the `errno` it failed with; a failure leaves `path` as it was and no temp
-/// file behind.
-priv fn write_atomic(path: str, bytes: Vec<u8>) -> i32 needs { std.os.Libc } {
-    try {
-        std.os.save_atomic(path, bytes.view_of())?
-        0
-    } catch {
-        std.os.Errno { code } => code,
+/// Saves `bytes` to `path` for `std.sys.Fs.write`: a pipe or device is written in place, and anything
+/// else is replaced as [[std.os.save_atomic_bytes]] does.
+priv fn write_file_bytes(path: [u8], bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    require_replaceable(path)?
+    let found = provide { HostReplaceModeProbe } { entry_at(path)? }
+    if found is .Some(entry) && entry.kind is .Other {
+        write_in_place(path, bytes)?
+    } else {
+        replace_entry(path, bytes, .Synced, 0o600, kept_access(found))?
     }
+}
+
+/// Writes to the pipe or device at `path`; a socket can't be opened. Fails `EINVAL` when a regular
+/// file has taken its place, since writing over the first bytes would leave the rest.
+priv fn write_in_place(path: [u8], bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open_bytes(path, std.os.O_WRONLY, 0)?
+    defer std.os.close_quiet(move fd)
+    let st = std.sys.zero_stat()
+    let code = fstat_code(fd.borrow().raw_fd(), mut st)
+    if code != 0 { fail std.os.Errno { code } }
+    if !(mode_kind(std.sys.stat_mode(st)) is .Other) { fail std.os.Errno { code: std.os.EINVAL } }
+    std.os.write_all(fd, bytes)?
 }
 
 /// Removes the file, link or empty directory at `path`: `0`, or the `errno` it failed with.
@@ -871,14 +885,19 @@ priv layer HostReplaceModeProbe: ReplaceModeProbe needs { std.os.Libc } {
     }
 }
 
-/// The regular file at `path`, whose access its replacement keeps, or `None` for anything else.
-priv fn replaced_file(path: [u8]) -> Option<std.sys.FileAccess> needs { ReplaceModeProbe } fails { std.os.Errno } {
+/// What stands at `path` itself (`lstat`), or `None` when nothing does.
+priv fn entry_at(path: [u8]) -> Option<std.sys.FileAccess> needs { ReplaceModeProbe } fails { std.os.Errno } {
     let st: std.sys.CStat = std.sys.zero_stat()
     let code: i32 = ReplaceModeProbe.lstat_code(path, mut st)
     if code == std.os.ENOENT { return .None }
     if code != 0 { fail std.os.Errno { code } }
-    let found = file_access(st)
-    if found.kind is .File { .Some(found) } else { .None }
+    .Some(file_access(st))
+}
+
+/// The access the replacement of `found` keeps: a regular file's, unless its layer tracks no
+/// `mode`. Nothing else has any to pass on to a regular file.
+priv fn kept_access(found: Option<std.sys.FileAccess>) -> Option<std.sys.FileAccess> {
+    if found is .Some(old) && old.kind is .File && old.mode != 0 { .Some(old) } else { .None }
 }
 
 priv fn slash_write_bytes_code(path: [u8]) -> i32 needs { std.os.Libc } {
@@ -924,12 +943,9 @@ priv fn fill_and_replace_bytes(
     }
 }
 
-priv fn replace_file_bytes_with_probe(
-    path: [u8],
-    bytes: [u8],
-    durability: std.os.Durability,
-    create_mode: u32,
-) needs { std.os.Libc, ReplaceModeProbe } fails { std.os.Errno } {
+/// Refuses a `path` that can't name an entry to replace: one that is empty, holds a NUL, or ends in
+/// a separator.
+priv fn require_replaceable(path: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
     if path.len == 0 {
         fail std.os.Errno { code: std.os.ENOENT }
     }
@@ -940,25 +956,46 @@ priv fn replace_file_bytes_with_probe(
     if std.path.is_sep_in(flavor, path[path.len - 1]) {
         fail std.os.Errno { code: slash_write_bytes_code(path) }
     }
+    if flavor is .Windows {
+        win_require_literal_path(path)?
+    }
+}
+
+priv fn replace_file_bytes_with_probe(
+    path: [u8],
+    bytes: [u8],
+    durability: std.os.Durability,
+    create_mode: u32,
+) needs { std.os.Libc, ReplaceModeProbe } fails { std.os.Errno } {
+    require_replaceable(path)?
+    let keep: Option<std.sys.FileAccess> = if replace_preserves_mode_os(std.os.target(), durability) {
+        kept_access(entry_at(path)?)
+    } else {
+        .None
+    }
+    replace_entry(path, bytes, durability, create_mode, keep)?
+}
+
+/// Renames a new file holding `bytes` over `path`, with the access of `keep` or else `create_mode`.
+priv fn replace_entry(
+    path: [u8],
+    bytes: [u8],
+    durability: std.os.Durability,
+    create_mode: u32,
+    keep: Option<std.sys.FileAccess>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
     let os_p: std.path.OsPath = std.path.OsPath.from_bytes(path)
     let .Some(leaf) = os_p.file_name_in(flavor) else {
         fail std.os.Errno { code: std.os.EINVAL }
     }
     std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf)?
-    if flavor is .Windows {
-        win_require_literal_path(path)?
-    }
     let .Some(dir) = os_p.parent_in(flavor) else {
         fail std.os.Errno { code: std.os.EINVAL }
     }
     let synced: bool = match durability {
         std.os.Durability.Synced {} => true,
         std.os.Durability.RenameOnly {} => false,
-    }
-    let keep: Option<std.sys.FileAccess> = if replace_preserves_mode_os(std.os.target(), durability) {
-        replaced_file(path)?
-    } else {
-        Option.None
     }
     // Keep overwrites staged at 0600 until `stage_fd_bytes` applies the old access, so an existing
     // restricted file is never briefly exposed; new files take `create_mode` (masked by POSIX umask).

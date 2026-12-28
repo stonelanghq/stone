@@ -147,11 +147,13 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     /// have grown.
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError };
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed };
-    /// Replaces `path` with `bytes`. Under [[std.sys.SystemFs]], delegates to
-    /// [[std.os.save_atomic]]: writes a sibling temporary file, flushes file data to stable
-    /// storage (`fsync` or its platform equivalent), atomically renames it over `path`, and syncs
-    /// the parent directory. On POSIX, replacing an existing regular file preserves its `0777`
-    /// mode bits; creating a new file uses mode `0600` masked by `umask`.
+    /// Saves `bytes` as the whole contents of the file at `path`. Under [[std.sys.SystemFs]], a
+    /// regular or missing file is replaced as [[std.os.save_atomic]] does: a sibling temporary file
+    /// is written, flushed to stable storage (`fsync` or its platform equivalent) and atomically
+    /// renamed over `path`, and the parent directory is synced. On POSIX the new file keeps the old
+    /// one's owner, group and `0777` mode bits; a file that wasn't there gets mode `0600` masked by
+    /// `umask`.
+    /// A pipe or device is written in place. A socket can't be, and fails.
     ///
     /// [[std.sys.Fs.write_atomic]] also uses a sibling temporary file and atomic rename, but omits
     /// `fsync`, so use it for fast atomic replacement when power-loss durability is not required.
@@ -264,7 +266,7 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd from {} fails { std.sys.IoError };
     /// Appends the whole file at lossless `OsPath` `path` to `into`.
     fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError };
-    /// Durably writes `bytes` to lossless `OsPath` `path` (`save_atomic`).
+    /// Lossless `OsPath` form of [[std.sys.Fs.write]].
     fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError };
     /// Metadata for lossless `OsPath` `path` itself without following a final symbolic link (`lstat`).
     fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError };
@@ -574,10 +576,11 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         {
             let tok = fs_enter_blocking();
             defer std.rt.exit_blocking(tok);
-            let code: i32 = provide { std.os.Libc } { write_atomic(path, bytes) };
-            if code != 0 {
-                fail io_of(code, path)
-            };
+            try {
+                provide { std.os.Libc } { write_file_bytes(path, bytes.view_of())? }
+            } catch {
+                std.os.Errno { code } => fail io_of(code, path),
+            }
         }
     }
     fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
@@ -911,7 +914,7 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         let tok = fs_enter_blocking();
         defer std.rt.exit_blocking(tok);
         try {
-            provide { std.os.Libc } { std.os.save_atomic_bytes(path.view_of(), bytes.view_of())? }
+            provide { std.os.Libc } { write_file_bytes(path.view_of(), bytes.view_of())? }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
         }
@@ -1434,14 +1437,15 @@ pub fn std.sys.AtomicFile.commit_durable(move f: std.sys.AtomicFile, mode: std.o
     }
 }
 
-/// The regular file at `path`, whose access its replacement keeps, or `None` for anything else.
-/// Windows and WASM skip the probe, having no permission bits to keep.
-priv fn fs_replaced_file(path: std.path.OsPath) -> std.Option<std.sys.FileAccess> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// The access the replacement of the file at `path` keeps. A pipe, socket or device fails
+/// `Invalid`: a `rename` would turn it into a regular file. Windows and WASM skip the probe, having no permission bits to keep.
+priv fn fs_kept_access(path: std.path.OsPath) -> std.Option<std.sys.FileAccess> needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.os.target() is .Windows | .Wasm { return .None }
     let found = try { std.sys.Fs.access_os(path)? } catch {
         e => if e.kind is .NotFound { return .None } else { fail e },
     }
-    if found.kind is .File && found.mode != 0 { .Some(found) } else { .None }
+    if found.kind is .Other { fail std.sys.io(.Invalid, path.display_safe()) }
+    kept_access(.Some(found))
 }
 
 /// Gives `f`'s staging descriptor the owner, group and permission bits of `old`, the file it
@@ -1461,7 +1465,7 @@ priv fn fs_write_staged_os(
     sync: std.Option<std.os.SyncMode>,
     create_mode: u32,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let keep = fs_replaced_file(path)?
+    let keep = fs_kept_access(path)?
     // An overwrite stays 0600 until `keep_access` has settled its group, so it's never open to more
     // people. A layer that knows no owner may not reach the descriptor either, so it starts as is.
     let staged_mode: u32 = match keep {
@@ -1501,7 +1505,8 @@ pub fn std.sys.Fs.write_atomic_os(path: std.path.OsPath, bytes: [u8]) needs { st
 ///
 /// It replaces the entry at `path` itself. On POSIX a regular file passes its owner, group and
 /// `0777` permission bits on to its replacement, as [[std.os.replace_file]] describes. A new file,
-/// or one that replaces a symlink (which isn't followed), gets mode `0644` masked by `umask`.
+/// or one that replaces a symlink (which isn't followed), gets mode `0644` masked by `umask`. A
+/// pipe, socket or device fails `Invalid`.
 /// Any failure before `rename` succeeds unlinks the temp file and leaves any existing file at
 /// `path` intact.
 ///
