@@ -371,6 +371,22 @@ priv layer AtomicFaultFs: std.sys.Fs needs { AtomicFaultCtrl } {
     fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { provide { std.sys.SystemFs } { std.sys.Fs.mmap_shm_ro_fd(fd)? } }
 }
 
+test "write_atomic keeps permissions through a layer that knows no owner" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, AtomicFaultCtrlLive } {
+        let dir = std.os.temp_dir("/tmp", "fs_no_owner")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let path = std.path.join(dir, "shared")
+        std.os.replace_file_bytes_with_mode(path, b"old", .RenameOnly, 0o640)?
+        provide { AtomicFaultFs } {
+            assert std.sys.Fs.access_os(std.path.OsPath.from_str(path))?.owner is .None
+            std.sys.Fs.write_atomic(path, b"new")?
+        }
+        assert std.sys.Fs.read_text(path)? == "new"
+        assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o640
+    }
+}
+
 test "Fs.write_atomic creates, overwrites, writes empty, handles long UTF-8 names, and replaces symlinks" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let dir: str = std.os.temp_dir("/tmp", "b2_fs_wa")?
@@ -4884,6 +4900,37 @@ test "a group that can't be kept leaves its access at everyone's" {
             assert kept.owner == .Some(std.sys.FileOwner { uid: euid, gid: if euid == 0 { 1 } else { fresh } })
             assert (kept.mode & 0o777) == (if euid == 0 { mode } else { narrowed })
         }
+    }
+}
+
+test "write_atomic and write_durable keep an existing file's permissions and leave no temp file" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "fs_atomic_keep")?
+        defer { let _ = try std.os.remove_all(dir) }
+        for mode in [0o600u32, 0o700u32, 0o640u32] {
+            let path = std.path.join(dir, "secret-$mode")
+            std.sys.Fs.write(path, b"old")?
+            {
+                let fd = std.sys.Fs.open(path, .ReadWrite)?
+                defer std.sys.close_quiet(move fd)
+                std.sys.set_file_mode(fd, mode)?
+            }
+            std.sys.Fs.write_atomic(path, b"atomic")?
+            assert std.sys.Fs.read_text(path)? == "atomic"
+            assert (std.sys.Fs.stat(path)?.mode & 0o777).to_u32() == mode
+            std.sys.Fs.write_durable(path, b"durable", .Ordered)?
+            assert std.sys.Fs.read_text(path)? == "durable"
+            assert (std.sys.Fs.stat(path)?.mode & 0o777).to_u32() == mode
+        }
+        assert std.sys.Fs.list(dir)?.len() == 3
+
+        let private = std.path.join(dir, "private")
+        std.sys.Fs.write_durable(private, b"new", .Ordered, 0o600)?
+        assert (std.sys.Fs.stat(private)?.mode & 0o777) == 0o600
+        // The mode is only for a file that wasn't there.
+        std.sys.Fs.write_durable_os(std.path.OsPath.from_str(private), b"again", .Ordered)?
+        assert (std.sys.Fs.stat(private)?.mode & 0o777) == 0o600
     }
 }
 

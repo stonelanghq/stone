@@ -1434,14 +1434,44 @@ pub fn std.sys.AtomicFile.commit_durable(move f: std.sys.AtomicFile, mode: std.o
     }
 }
 
+/// The regular file at `path`, whose access its replacement keeps, or `None` for anything else.
+/// Windows and WASM skip the probe, having no permission bits to keep.
+priv fn fs_replaced_file(path: std.path.OsPath) -> std.Option<std.sys.FileAccess> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.os.target() is .Windows | .Wasm { return .None }
+    let found = try { std.sys.Fs.access_os(path)? } catch {
+        e => if e.kind is .NotFound { return .None } else { fail e },
+    }
+    if found.kind is .File && found.mode != 0 { .Some(found) } else { .None }
+}
+
+/// Gives `f`'s staging descriptor the owner, group and permission bits of `old`, the file it
+/// replaces. A layer that isn't the machine's own has none to keep.
+priv fn std.sys.AtomicFile.keep_access(f: std.sys.AtomicFile, old: std.sys.FileAccess) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(native) = std.sys.Fs.native_fd(f.fd) else { return }
+    try {
+        provide { std.os.Libc } { keep_access(native.inner.raw_fd(), old)? }
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, f.shown),
+    }
+}
+
 priv fn fs_write_staged_os(
     path: std.path.OsPath,
     bytes: [u8],
     sync: std.Option<std.os.SyncMode>,
+    create_mode: u32,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create_os(path, 420u32)?;
+    let keep = fs_replaced_file(path)?
+    // An overwrite stays 0600 until `keep_access` has settled its group, so it's never open to more
+    // people. A layer that knows no owner may not reach the descriptor either, so it starts as is.
+    let staged_mode: u32 = match keep {
+        .Some(old) => if old.owner is .Some(_) { 0o600 } else { (old.mode & 0o777).to_u32() },
+        .None => create_mode,
+    }
+    let staged: std.sys.AtomicFile = std.sys.AtomicFile.create_os(path, staged_mode)?;
     let write_err: std.Option<std.sys.IoError> = try {
         std.sys.AtomicFile.write_all(staged, bytes)?;
+        if keep is .Some(old) { std.sys.AtomicFile.keep_access(staged, old)? }
         std.Option.None
     } catch {
         e => std.Option.Some { value: e },
@@ -1456,34 +1486,38 @@ priv fn fs_write_staged_os(
 }
 
 /// Atomically replaces lossless `OsPath` `path` with `bytes` purely through [[std.sys.Fs]]:
-/// creates an exclusive sibling temp file (`OpenHow.CreateNew`, mode `0644`) seeded via
-/// [[std.sys.Fs.temp_seed]], writes `bytes`, closes it, and renames it over `path`.
+/// creates an exclusive sibling temp file (`OpenHow.CreateNew`) seeded via
+/// [[std.sys.Fs.temp_seed]], writes `bytes`, closes it, and renames it over `path`, following the
+/// same rule as [[std.sys.Fs.write_atomic]] for what the new file keeps.
 /// Provides rename atomicity without calling `fsync`.
 pub fn std.sys.Fs.write_atomic_os(path: std.path.OsPath, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    fs_write_staged_os(path, bytes, std.Option.None)?
+    fs_write_staged_os(path, bytes, std.Option.None, 0o644)?
 }
 
 /// Atomically replaces `path` with `bytes` through [[std.sys.Fs]]: creates a sibling temp file
-/// (`OpenHow.CreateNew` / `O_EXCL`, mode `0644` masked by `umask`) seeded via
-/// [[std.sys.Fs.temp_seed]], writes all of `bytes`, closes it, and renames it over `path`
-/// (replacing a symlink without following it). `CreateNew` keeps the temp exclusive, never opening
-/// a planted symlink.
+/// (`OpenHow.CreateNew` / `O_EXCL`) seeded via [[std.sys.Fs.temp_seed]], writes all of `bytes`,
+/// closes it, and renames it over `path`. `CreateNew` keeps the temp exclusive, never opening a
+/// planted symlink.
+///
+/// It replaces the entry at `path` itself. On POSIX a regular file passes its owner, group and
+/// `0777` permission bits on to its replacement, as [[std.os.replace_file]] describes. A new file,
+/// or one that replaces a symlink (which isn't followed), gets mode `0644` masked by `umask`.
 /// Any failure before `rename` succeeds unlinks the temp file and leaves any existing file at
 /// `path` intact.
 ///
 /// Delegates to [[std.sys.AtomicFile]], so path-based calls invoke [[std.sys.Fs.open_mode_os]],
-/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]] (on cleanup), and [[std.sys.Fs.stat_os]]
-/// (when `path` ends with a separator) rather than `open`, `rename`, `remove`, or `stat`,
-/// alongside [[std.sys.Fs.temp_seed]], [[std.sys.Fs.write_all]], and [[std.sys.Fs.close]]. A
-/// layer that should see the rename overrides `rename_os` (and likewise for the other `*_os`
+/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]] (on cleanup), and [[std.sys.Fs.access_os]]
+/// (which reads [[std.sys.Fs.stat_os]] by default) rather than `open`, `rename`, `remove`, or
+/// `stat`, alongside [[std.sys.Fs.temp_seed]], [[std.sys.Fs.write_all]], and [[std.sys.Fs.close]].
+/// A layer that should see the rename overrides `rename_os` (and likewise for the other `*_os`
 /// operations).
 ///
 /// Provides rename atomicity without calling `fsync`; use [[std.sys.Fs.write]] or
-/// [[std.os.save_atomic]] (`std.os.Durability.Synced`) when power-loss durability or mode `0600`
-/// with existing permission preservation is required, or [[std.sys.Fs.write_durable]] for explicit
+/// [[std.os.save_atomic]] (`std.os.Durability.Synced`) when a save must survive a power loss or new
+/// files must start at mode `0600`, or [[std.sys.Fs.write_durable]] for explicit
 /// [[std.os.SyncMode]] control.
 pub fn std.sys.Fs.write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.None)?
+    fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.None, 0o644)?
 }
 
 /// Durably replaces `path` with `bytes`: an exclusive sibling temp seeded by
@@ -1491,23 +1525,24 @@ pub fn std.sys.Fs.write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fail
 /// **close before rename** so Windows renames a closed handle, the atomic rename, and finally a
 /// parent-directory flush ([[std.sys.Fs.sync_dir_os]]). Any failure before the rename removes the
 /// temp; a failed directory flush leaves the new file in place, never unlinks a published name.
-/// With [[std.sys.SystemFs]] on POSIX, the new file gets mode `0644`, less the umask, and
-/// [[std.os.save_atomic]] keeps an existing regular file's `0777` bits instead.
+/// It replaces the entry at `path` by the same rule as [[std.sys.Fs.write_atomic]], except that a
+/// file with no old one to follow gets `create_mode` masked by `umask`: pass `0o600` when the
+/// contents are private.
 ///
 /// Like [[std.sys.Fs.write_atomic]], it delegates to [[std.sys.AtomicFile]], so a wrapping `Fs`
 /// layer intercepts its path-based calls through [[std.sys.Fs.open_mode_os]],
-/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]], [[std.sys.Fs.stat_os]] (on a trailing
-/// separator), and [[std.sys.Fs.sync_dir_os]] rather than `open`, `rename`, `remove`, or `stat`.
-pub fn std.sys.Fs.write_durable(path: str, bytes: [u8], mode: std.os.SyncMode)
+/// [[std.sys.Fs.rename_os]], [[std.sys.Fs.remove_os]], [[std.sys.Fs.access_os]], and
+/// [[std.sys.Fs.sync_dir_os]] rather than `open`, `rename`, `remove`, or `stat`.
+pub fn std.sys.Fs.write_durable(path: str, bytes: [u8], mode: std.os.SyncMode, create_mode: u32 = 0o644)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.Some { value: mode })?
+    fs_write_staged_os(std.path.OsPath.from_str(path), bytes, std.Option.Some { value: mode }, create_mode)?
 }
 
 /// Lossless `OsPath` form of [[std.sys.Fs.write_durable]], preserving non-UTF-8 names while
 /// reporting `path.display_safe()` in failures.
-pub fn std.sys.Fs.write_durable_os(path: std.path.OsPath, bytes: [u8], mode: std.os.SyncMode)
+pub fn std.sys.Fs.write_durable_os(path: std.path.OsPath, bytes: [u8], mode: std.os.SyncMode, create_mode: u32 = 0o644)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    fs_write_staged_os(path, bytes, std.Option.Some { value: mode })?
+    fs_write_staged_os(path, bytes, std.Option.Some { value: mode }, create_mode)?
 }
 
 /// Reads exactly `len` bytes at file offset `at` (`pread`), answering a failure instead of a
