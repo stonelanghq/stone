@@ -43,7 +43,7 @@ Build and try it from the repository root:
    where a std change that breaks the compiler's tests shows up.
 3. If everything passes, that commit becomes main, and the push builds the compiler from nothing and has it
    build itself. If something fails, the pull request leaves the queue.
-4. Every night at 07:17 UTC the full suite runs on main.
+4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens.
 
 To run the full suite on a branch, start `vial-ci` by hand from the repository's Actions page.
 
