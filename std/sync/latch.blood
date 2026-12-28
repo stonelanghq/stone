@@ -109,9 +109,8 @@ pub fn Latch.count_down_by(l: Latch, n: u64) {
         if next == 0u64 {
             // Link before the `cur -> 0` CAS so no trap between publishing `0` and finishing
             // `done.notify_all()` can leave waiters stranded on an unset `WaitFlag`: the unwind
-            // bumps and wakes `done.state`, the word they park on, and `done.wake`, so a future
-            // cancellable `Latch` wait wakes too (it must call `latch_check_unpoisoned` before it
-            // parks again).
+            // bumps and wakes `done.state`, the word they park on, and `done.wake`, the word
+            // `wait_cancel` parks on.
             let tok: u64 = if node_a != 0u64 {
                 sync_unwind_link_waking2(node_a, pa, oa, da, wa, depth)
             } else {
@@ -148,10 +147,37 @@ priv fn latch_wait_slow(l: Latch) {
 }
 
 /// Blocks until the latch count reaches `0`. Returns immediately if already `0`. Traps if poisoned.
+/// Cancelling the caller's scope does not end the wait; see [[Latch.wait_cancel]].
 @inline
 pub fn Latch.wait(l: Latch) {
     if l.try_wait() { return }
     latch_wait_slow(l)
+}
+
+@cold
+priv fn latch_wait_cancel_slow(l: Latch) -> bool {
+    let wake_addr = atomic_addr_of(l.done.wake)
+    loop {
+        // Parks on `wake`, not `state`: a cancel adds one to the word, and `state` holds flag bits.
+        let seq = wait_flag_wake_seq(l.done)
+        let st = l.done.state.load(.SeqCst)
+        latch_check_unpoisoned(l)
+        if (st & WAIT_FLAG_SET) != 0 { break true }
+        if !std.rt.park_cancel(wake_addr, seq, .None) { break l.try_wait() }
+    }
+}
+
+/// [[Latch.wait]] that a cancelled scope can end: returns `true` once the count reaches `0`, or
+/// `false` once the calling thread's task scope (or an enclosing one) is cancelled first. Use it
+/// inside `std.tasks.with_timeout` and `std.tasks.race`.
+///
+/// An open latch wins over a cancelled scope. Outside a scope, or natively inside a `defer` (which
+/// masks cancellation), it waits as long as `wait` does. On WASM, which cannot block, it answers at
+/// once. Traps if the latch is or becomes poisoned.
+pub fn Latch.wait_cancel(l: Latch) -> bool {
+    if l.try_wait() { return true }
+    if std.os.target() is .Wasm { return false }
+    latch_wait_cancel_slow(l)
 }
 
 /// Blocks up to `timeout` until the latch count reaches `0`, returning `true` if released or
