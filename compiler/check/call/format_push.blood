@@ -1,0 +1,181 @@
+/// `s.push("a $x")` onto a local `str`: the text and holes are appended to `s` itself, so the
+/// buffer `expr_format_node` lowers the literal to is never built or copied.
+/// This applies only where it changes neither the result nor what the ownership pass accepts.
+/// Every hole is a local other than `s`, read as a built-in scalar or `str`: reading it can't
+/// fail or return early, and its `std.Show` only appends. A `str` hole must also be unable to
+/// borrow `s`, since it would still be read while `s` is written (`format_lent_levels`).
+namespace blood.check;
+
+/// A format literal as resolve lowers it: `head` starts the buffer `name`, `stmts` append to it,
+/// and `tail` hands it back as the value of `block`. `sink` is the local it's pushed onto.
+priv struct FormatPush {
+    priv sink: u32
+    priv name: str
+    priv head: std.meta.Expr
+    priv block: std.meta.Expr
+    priv stmts: Vec<std.meta.Expr>
+    priv tail: std.meta.Expr
+}
+
+/// The node of `e`, or `None` for an id outside a malformed definition's table.
+priv fn format_node(d: blood.Def, e: std.meta.Expr) -> Option<view std.meta.ExprNode> from { d } {
+    d.exprs.get_view(e.id)
+}
+
+priv fn format_names(d: blood.Def, e: std.meta.Expr, name: str) -> bool {
+    format_node(d, e) is .Some(.Local { name: got }) && got == name
+}
+
+priv fn format_is_text(d: blood.Def, e: std.meta.Expr) -> bool {
+    format_node(d, e) is .Some(.Lit { lit: .Str })
+}
+
+/// The local a `Local` or `Param` expression names, without visiting it.
+priv fn format_local(env: Env, s: State, scope: [Binding], e: std.meta.Expr) -> Option<u32> {
+    match format_node(env.d, e) {
+        .Some(.Local { name }) => local_opt(scope, name)
+        .Some(.Param { index }) if index < s.param_count => .Some(index)
+        _ => .None
+    }
+}
+
+/// The binder level a `Local` or `Param` node names: parameters hold the first levels.
+priv fn format_level(node: std.meta.ExprNode) -> Option<u64> {
+    match node {
+        .Local { name } => blood.codec.local_level(name, 'v')
+        .Param { index } => .Some(index.to_u64())
+        _ => .None
+    }
+}
+
+/// The expression a function's body ends in, whose value no later code reads.
+priv fn format_body_result(d: blood.Def) -> Option<std.meta.Expr> {
+    let .Fn { func } = d.kind else { return .None }
+    loop (at: std.meta.Expr = func.body, left: u64 = d.exprs.len()) {
+        if left == 0 { break .None }
+        match format_node(d, at) {
+            .Some(.Block { has_tail: true, tail, .. }) => continue(tail, left - 1)
+            .Some(.Let { body, .. } | .Destructure { body, .. }) => continue(body, left - 1)
+            _ => break .Some(at)
+        }
+    }
+}
+
+/// The tail of the block `body` when it's the local `name`: a `let` handing back its own value,
+/// as every format literal does.
+priv fn format_own_result(d: blood.Def, body: std.meta.Expr, name: str) -> Option<std.meta.Expr> {
+    let .Some(.Block { has_tail: true, tail, .. }) = format_node(d, body) else { return .None }
+    if format_names(d, tail, name) { .Some(tail) } else { .None }
+}
+
+/// Binder levels some expression reads outside a call's arguments and the results above. Only
+/// those can leave another plain `str` borrowing the local: a call that borrows returns a `view`.
+/// Sibling scopes share levels, so one scope's use may list another's local too.
+priv fn format_lent_levels(d: blood.Def) -> Set<u64> {
+    let passed: Set<u64> = Set.new()
+    if format_body_result(d) is .Some(e) { let _ = passed.insert(e.id) }
+    for node in d.exprs {
+        match node {
+            .Call { args, .. } => for a in args { let _ = passed.insert(a.value.id) }
+            .Assign { place, .. } => { let _ = passed.insert(place.id) }
+            .Let { name, body, .. } => if format_own_result(d, body, name) is .Some(e) { let _ = passed.insert(e.id) }
+            _ => ()
+        }
+    }
+    let lent: Set<u64> = Set.new()
+    for i in 0..d.exprs.len() {
+        if format_level(d.exprs[i]) is .Some(level) && !passed.contains(i) { let _ = lent.insert(level) }
+    }
+    lent
+}
+
+/// Whether another plain `str` of this body may borrow the local `sink` names.
+priv fn format_sink_lent(env: Env, mut s: State, sink: std.meta.Expr) -> bool {
+    if s.lent_levels is .None { s.lent_levels = .Some(format_lent_levels(env.d)) }
+    let .Some(lent) = s.lent_levels else { return true }
+    let .Some(node) = format_node(env.d, sink) else { return true }
+    format_level(node) is .Some(level) && lent.contains(level)
+}
+
+priv fn format_is_show(env: Env, callee: std.meta.Def, at: blood.Site) -> bool fails { blood.Unsupported } {
+    let path = target_path_only(env, callee, at)?
+    blood.row_at(env.sigs, path) is .Some(row) && row.to_u64() < env.sigs.names.len()
+        && env.sigs.names[row.to_u64()] == "std.Show" && provide_row_trusted(env, path, true)
+}
+
+/// Whether the call `stmt` is `t`, the push being checked: by its member word in a draft, whose
+/// callee is still open, and by its callee once sealed.
+priv fn format_is_push(env: Env, t: Target, stmt: std.meta.Expr, callee: std.meta.Def) -> bool fails { blood.Unsupported } {
+    if open_dot(env.open, stmt.id.to_u32()) is .Some(member) { return member == "push" }
+    let at = site(stmt)
+    same_path(env, target_path_only(env, callee, at)?, t.path, at)?
+}
+
+/// Whether local `local` is read as a built-in scalar, or as a `str` that can't borrow `sink`.
+priv fn format_hole_ok(env: Env, mut s: State, sink: std.meta.Expr, local: u32) -> bool {
+    if scalar_local_id_is_open_lit(mut s, local) { return true }
+    let t = elab_head(mut s, local_row(s, local).ty)
+    match s.b.g.types.nodes[blood.Ordinal.index(t)] {
+        .Bool | .Int | .Float => true
+        .Str => !format_sink_lent(env, mut s, sink)
+        _ => false
+    }
+}
+
+/// Whether `stmt` appends to the buffer `name` and does nothing else: a text part, or a hole
+/// `format_hole_ok` accepts.
+priv fn format_stmt_ok(env: Env, mut s: State, r: Request, t: Target, sink: std.meta.Expr, name: str, stmt: std.meta.Expr) -> bool fails { blood.Unsupported } {
+    let .Some(.Call { callee, args, .. }) = format_node(env.d, stmt) else { return false }
+    if args.len() != 2 { return false }
+    if !(args[1].convention is .Inout) {
+        return format_names(env.d, args[0].value, name) && format_is_text(env.d, args[1].value)
+            && format_is_push(env, t, stmt, callee)?
+    }
+    let .Some(hole) = format_local(env, s, r.scope.view_of(), args[0].value) else { return false }
+    format_names(env.d, args[1].value, name) && format_is_show(env, callee, site(stmt))?
+        && format_local(env, s, r.scope.view_of(), sink) != .Some(hole)
+        && format_hole_ok(env, mut s, sink, hole)
+}
+
+/// The parts of `args[1]` when `t(args)` pushes a format literal that can go straight into a local.
+priv fn format_push_parts(env: Env, mut s: State, r: Request, t: Target, args: Vec<std.meta.CallArg>) -> Option<FormatPush> fails { blood.Unsupported } {
+    if !(t.sig.node is .Fn { intrinsic: .Some(op), .. } && op == "str_push") || args.len() != 2 { return .None }
+    let .Some(.Let { value: head, name, body: block, .. }) = format_node(env.d, args[1].value) else { return .None }
+    if !format_is_text(env.d, head) { return .None }
+    let .Some(tail) = format_own_result(env.d, block, name) else { return .None }
+    let .Some(.Block { stmts, .. }) = format_node(env.d, block) else { return .None }
+    let .Some(sink) = format_local(env, s, r.scope.view_of(), args[0].value) else { return .None }
+    // A `for x in mut xs` binder is `xs[i]`, which any other view of `xs` may borrow.
+    if s.b.names_place(blood.Ordinal.of(sink.to_u64())) { return .None }
+    let sink_ty = elab_head(mut s, local_row(s, sink).ty)
+    if !(s.b.g.types.nodes[blood.Ordinal.index(sink_ty)] is .Str) { return .None }
+    for stmt in stmts {
+        if !format_stmt_ok(env, mut s, r, t, args[0].value, name, stmt)? { return .None }
+    }
+    .Some(FormatPush { sink, name: name.clone(), head, block, stmts: stmts.clone(), tail })
+}
+
+/// Emits `t(args)` as one push of the literal's first text, then its other statements with the
+/// buffer's name bound to the local it's pushed onto.
+priv fn format_push_emit(env: Env, mut s: State, r: Request, t: Target, args: Vec<std.meta.CallArg>, receiver: Option<u32>, move parts: FormatPush) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let .Fn { params, defaults, .. } = t.sig.node else { fail missing(site(r.expr), blood.Construct.Malformed) }
+    visit_expr(mut s, args[1].value)?
+    visit_expr(mut s, parts.block)?
+    visit_expr(mut s, parts.tail)?
+    let head: Vec<std.meta.CallArg> = [args[0], std.meta.CallArg { convention: .Read, value: parts.head }]
+    let inf = fn_call_start(env, mut s, r, t, [], .None)?
+    let checked = check_call_args_defaults(env, mut s, r, t, params, mut inf, head, receiver, t.path, t.sig, defaults)?
+    let pushed = fn_call_finish(env, mut s, r, t, inf, checked)?
+    let scope = r.scope.clone()
+    scope.push(Binding { name: move parts.name, local: parts.sink })
+    let _ = flow_block_stmts(env, mut s, child_scoped(r, parts.block, move scope, .Synth), parts.stmts)?
+    pushed
+}
+
+/// Checks `t(args)` when it pushes a format literal that can go straight into a local, or answers
+/// `None` with nothing visited or emitted. The parts stay out of the caller's frame, which nested
+/// calls stack up.
+pub fn format_push(env: Env, mut s: State, r: Request, t: Target, args: Vec<std.meta.CallArg>, receiver: Option<u32>) -> Option<u32> fails { blood.Rejected, blood.Unsupported } {
+    let .Some(parts) = format_push_parts(env, mut s, r, t, args)? else { return .None }
+    .Some(format_push_emit(env, mut s, r, t, args, receiver, move parts)?)
+}
