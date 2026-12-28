@@ -10,6 +10,7 @@
 | `vial-ci commits BASE HEAD --blood BIN --seed BIN` | Type-checks each commit by itself: the packages and Vial tools it changes, plus `compiler/` if the compiler is built from any of them. It checks out each commit in turn. |
 | `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
 | `vial-ci verdict KNOWN REPORT...` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
+| `vial-ci jobs WORKFLOW RESULTS [JOB...]` | Fails unless every job of the workflow succeeded, or was skipped and is one of `JOB`. It decides `vial-ci ok`, the one check a pull request has to pass. |
 
 Build and try it from the repository root:
 
