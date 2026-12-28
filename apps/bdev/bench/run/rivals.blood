@@ -193,26 +193,37 @@ priv fn br_squeeze(s: [u8]) -> Vec<u8> {
     out
 }
 
+/// Whether `b` can continue a home directory's name; every non-ASCII byte can (`/Users/José`).
 priv fn br_home_byte(b: u8) -> bool {
-    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+    std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b >= 128u8
 }
 
-/// `gsub(/\/(Users|home)\/[A-Za-z0-9._-]+/, "~")`.
-priv fn br_redact_homes(s: [u8]) -> Vec<u8> {
+/// Where the home directory at `at` in `s` ends, or `at` when none starts there. `/(Users|home)/NAME`
+/// ends at the first byte [[br_home_byte]] refuses. `home` counts whole when that byte is inside its
+/// name (`/Users/John Smith`), whatever follows, so no part of the name is left behind.
+priv fn br_home_end(s: [u8], home: [u8], at: u64) -> u64 {
+    let skip: u64 = if std.bytes.starts_with(s[at..], b"/Users/") { 7u64 }
+        else if std.bytes.starts_with(s[at..], b"/home/") { 6u64 }
+        else { return at }
+    let stop: u64 = at + skip
+    while stop < s.len() && br_home_byte(s[stop]) { stop += 1u64 }
+    let end: u64 = at + home.len()
+    if stop < end && std.bytes.starts_with(s[at..], home) {
+        if s[stop] != '/' || end == s.len() || !br_home_byte(s[end]) { return end }
+    }
+    if stop > at + skip { stop } else { at }
+}
+
+/// Every home directory [[br_home_end]] finds replaced by `~`.
+priv fn br_redact_homes(s: [u8], home: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     let i: u64 = 0u64
     while i < s.len() {
-        let skip: u64 = if std.bytes.starts_with(s[i..], b"/Users/") { 7u64 }
-            else if std.bytes.starts_with(s[i..], b"/home/") { 6u64 }
-            else { 0u64 }
-        if skip > 0u64 {
-            let j: u64 = i + skip
-            while j < s.len() && br_home_byte(s[j]) { j += 1u64 }
-            if j > i + skip {
-                out.push('~')
-                i = j
-                continue
-            }
+        let end: u64 = br_home_end(s, home, i)
+        if end > i {
+            out.push('~')
+            i = end
+            continue
         }
         out.push(s[i])
         i += 1u64
@@ -236,15 +247,11 @@ priv fn br_add_tok(mut toks: Vec<BrTok>, needle: str, repl: str) {
     toks.push(BrTok { needle: needle.clone(), repl: repl.clone() })
 }
 
-/// `sanitize_str`: `raw` with whitespace folded, home directories, users and host names
-/// redacted, non-printable bytes as `?`, and at most 200 bytes.
-pub fn br_sanitize(host: BrHost, raw: [u8]) -> str {
-    let s: Vec<u8> = []
-    for b in raw { s.push(if b == '\r' || b == '\n' || b == '\t' { ' ' } else { b }) }
-    s = br_squeeze(s.view_of())
-    s = br_redact_homes(s.view_of())
+/// `raw` with home directories as `~`, and `host`'s users and names as `<user>` and `<host>`.
+priv fn br_redact(host: BrHost, raw: [u8]) -> Vec<u8> {
     let h: str = host.home.clone()
     while h.len() > 1u64 && h.ends_with("/") { h = h[0u64..(h.len() - 1u64)].clone() }
+    let s: Vec<u8> = br_redact_homes(raw, h)
     if h.len() > 1u64 { s = br_replace_lit(s.view_of(), h, "~") }
     let toks: Vec<BrTok> = []
     for u in host.users.view_of() {
@@ -262,6 +269,49 @@ pub fn br_sanitize(host: BrHost, raw: [u8]) -> str {
         let _ = try { sorted.insert(at, BrTok { needle: t.needle.clone(), repl: t.repl.clone() })?; true } catch { std.NotFound { .. } => false }
     }
     for t in sorted.view_of() { s = br_replace_word_ci(s.view_of(), t.needle, t.repl) }
+    s
+}
+
+/// The fields whose text `--compare` pairs or checks suites and rows by. They hold ids, never host
+/// details, and a user named `test` must not turn suite `blood-test` into one nothing pairs with.
+priv const BR_COMPARED_FIELDS: [str; 13] = ["id", "name", "workload", "family", "tool", "suite", "role", "kind", "status", "output_format", "digest", "sink", "mutex"]
+
+priv fn br_is_compared(key: str) -> bool {
+    for field in BR_COMPARED_FIELDS {
+        if key == field { return true }
+    }
+    false
+}
+
+/// `v` with [[br_redact]] applied to every string but object keys and [[BR_COMPARED_FIELDS]].
+/// `host` holds POSIX names only: `bench-run` needs `/` paths and `sh`, so it has no Windows runs.
+priv fn br_redact_value(host: BrHost, v: std.json.Value) -> std.json.Value {
+    match v {
+        std.json.Value.Str { value } => jv_str(std.text.from_utf8_lossy(br_redact(host, value).view_of())),
+        std.json.Value.List { .. } => {
+            let items: Vec<std.json.Value> = []
+            for item in jitems(v) { items.push(br_redact_value(host, item)) }
+            jv_list(items.view_of())
+        },
+        std.json.Value.Object { .. } => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            for key in jkeys(v) {
+                let field: std.json.Value = jget(v, key)
+                let compared: bool = field is std.json.Value.Str { .. } && br_is_compared(key)
+                o.push(key, if compared { field } else { br_redact_value(host, field) })
+            }
+            o.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+/// `sanitize_str`: `raw` with whitespace folded, home directories, users and host names
+/// redacted, non-printable bytes as `?`, and at most 200 bytes.
+pub fn br_sanitize(host: BrHost, raw: [u8]) -> str {
+    let spaced: Vec<u8> = []
+    for b in raw { spaced.push(if b == '\r' || b == '\n' || b == '\t' { ' ' } else { b }) }
+    let s: Vec<u8> = br_redact(host, br_squeeze(spaced.view_of()).view_of())
     let printable: Vec<u8> = []
     for b in s.view_of() { printable.push(if b >= 32u8 && b <= 126u8 { b } else { '?' }) }
     let folded: Vec<u8> = br_squeeze(printable.view_of())
