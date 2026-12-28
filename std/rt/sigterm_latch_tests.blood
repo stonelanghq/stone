@@ -1,0 +1,57 @@
+/// Unit tests for `std/rt/sigterm_latch.blood`.
+namespace std.rt
+
+@target(os: "linux", os: "macos")
+priv extern service LatchTestSys {
+    fn fork() -> i32 = "fork";
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 = "waitpid";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+}
+
+/// Another library's handler, which passes each signal on to the latch's as the one it replaced.
+@target(os: "linux", os: "macos")
+@c_fn("blood_latch_test_chained", signal_safe: true)
+@overflow(wrap)
+priv fn latch_test_chained(signo: i32) needs { TermExitSigSys } { run_on_signal(signo) }
+
+@target(os: "linux", os: "macos")
+priv shareable extern service LatchTestSym {
+    @c_symbol("blood_latch_test_chained")
+    fn chained() -> std.ffi.CFn<fn(i32)>
+}
+
+/// How a forked child ends that runs `body` with `SIGTERM` unblocked and at its default, within a
+/// second.
+priv fn latch_child_status(body: () -> ()) -> i32 needs { LatchTestSys, TermExitSigSys, std.sys.ProcSys } {
+    if std.os.target() is .Windows | .Wasm { return 0 }
+    let pid = LatchTestSys.fork()
+    if pid == 0 {
+        let _ = LatchTestSys.alarm(1)
+        let _ = sigaction_swap(std.os.SIGTERM, std.os.SIG_DFL, 0)
+        let was = te_sigset_empty()
+        let _ = TermExitSigSys.pthread_sigmask(std.os.SIG_UNBLOCK, te_sigset_single(std.os.SIGTERM), mut was)
+        body()
+        TermExitSigSys.exit_now(77)
+    }
+    let status = std.sys.SpawnStatus { value: 0 }
+    if LatchTestSys.waitpid(pid, mut status, 0) == pid { status.value } else { -1 }
+}
+
+test "a latched signal whose handler runs after the last batch let go still ends the program" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { LatchTestSys, TermExitSigSys, std.sys.ProcSys } {
+        // The kernel picked the handler before the batch let go; it only runs now.
+        assert (latch_child_status({ => run_on_signal(std.os.SIGTERM) }) & 127) == std.os.SIGTERM
+    }
+}
+
+test "a stop signal still ends the program when another handler passes it on to the latch's" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { LatchTestSys, LatchTestSym, TermExitSigSys, std.sys.ProcSys } {
+        let status = latch_child_status({ =>
+            let _ = sigaction_swap(std.os.SIGTERM, std.ffi.CFn.raw(LatchTestSym.chained()), TH_SA_RESTART)
+            let _ = TermExitSigSys.kill(TermExitSigSys.getpid(), std.os.SIGTERM)
+        })
+        assert (status & 127) == std.os.SIGTERM
+    }
+}

@@ -123,9 +123,9 @@ priv fn te_drain_pending_fatal(st: u64, has_orig: bool, orig_lo: u64) -> i32 nee
     while i < TE_NSIGNALS {
         let sig: i32 = te_signal_at(i)
         if sig != std.os.SIGTSTP
-            && te_ld_u32(st, TE_OFF_CHANGED + (i * 4u64), std.sync.Ordering.Acquire) != 0u32
             && (!has_orig || !te_mask_lo_has(orig_lo, sig))
             && te_mask_lo_has(pend_lo, sig)
+            && te_sigaction_query(sig).1 == rt_load_u64(st, TE_OFF_ON_SIGNAL_ADDR)
         {
             return sig
         }
@@ -691,18 +691,20 @@ priv fn te_end(st: u64) needs { TermExitSigSys } {
     te_end_with_mask(st, false, 0u64)
 }
 
+/// The `sigaction(2)` flags and mask the exit restore's signal handler runs with.
+priv fn te_signal_flags() -> (i32, std.sys.SigSet) {
+    (TE_SA_SIGINFO, te_sigset_fill_except(std.os.SIGCONT))
+}
+
 @overflow(wrap)
 priv fn te_unscope(st: u64) needs { TermExitSigSys } {
     let i: u64 = 0u64
     while i < TE_NSIGNALS {
-        if te_ld_u32(st, TE_OFF_CHANGED + (i * 4u64), std.sync.Ordering.Acquire) != 0u32 {
-            let sig: i32 = te_signal_at(i)
-            let src_addr: u64 = st + TE_OFF_PREVIOUS + (i * TE_SIGACTION_STRIDE)
-            if sig == std.os.SIGTSTP {
-                te_restore_sigtstp_guarded(st, src_addr)
-            } else {
-                let _ = te_sigaction_restore(sig, src_addr)
-            }
+        let sig: i32 = te_signal_at(i)
+        if sig != std.os.SIGTSTP {
+            terminal_drop_signal(sig)
+        } else if te_ld_u32(st, TE_OFF_CHANGED + (i * 4u64), std.sync.Ordering.Acquire) != 0u32 {
+            te_restore_sigtstp_guarded(st, st + TE_OFF_PREVIOUS + (i * TE_SIGACTION_STRIDE))
             te_st_u32(st, TE_OFF_CHANGED + (i * 4u64), 0u32, std.sync.Ordering.Release)
         }
         i = i + 1u64
@@ -722,6 +724,15 @@ priv fn te_scope(st: u64) -> i32 needs { TermExitSigSys } {
     let i: u64 = 0u64
     while i < TE_NSIGNALS {
         let sig: i32 = te_signal_at(i)
+        if sig != std.os.SIGTSTP {
+            let err: i32 = terminal_hold_signal(sig, sig_addr)
+            if err != 0i32 {
+                te_unscope(st)
+                return err
+            }
+            i = i + 1u64
+            continue
+        }
         let dst_addr: u64 = st + TE_OFF_PREVIOUS + (i * TE_SIGACTION_STRIDE)
         let (ok, prev_h, prev_fl): (bool, u64, i32) = te_sigaction_save(sig, dst_addr)
         if !ok {
@@ -730,24 +741,15 @@ priv fn te_scope(st: u64) -> i32 needs { TermExitSigSys } {
             return if saved != 0i32 { saved } else { std.os.EIO }
         }
         if (prev_fl & TE_SA_SIGINFO) == 0i32 && prev_h == std.os.SIG_DFL {
-            if sig == std.os.SIGTSTP {
-                if !te_install_sigtstp_guarded(st, sig_addr, TE_SA_SIGINFO, mask) {
-                    if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) == 0u32
-                        && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32
-                    {
-                        let saved: i32 = te_get_errno()
-                        te_unscope(st)
-                        return if saved != 0i32 { saved } else { std.os.EIO }
-                    }
-                } else {
-                    te_st_u32(st, TE_OFF_CHANGED + (i * 4u64), 1u32, std.sync.Ordering.Release)
-                }
-            } else {
-                if te_sigaction_set(sig, sig_addr, TE_SA_SIGINFO, mask) < 0i32 {
+            if !te_install_sigtstp_guarded(st, sig_addr, TE_SA_SIGINFO, mask) {
+                if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) == 0u32
+                    && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32
+                {
                     let saved: i32 = te_get_errno()
                     te_unscope(st)
                     return if saved != 0i32 { saved } else { std.os.EIO }
                 }
+            } else {
                 te_st_u32(st, TE_OFF_CHANGED + (i * 4u64), 1u32, std.sync.Ordering.Release)
             }
         }

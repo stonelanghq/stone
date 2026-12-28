@@ -1,0 +1,221 @@
+/// Which handler a watched signal has while several parts of a program want it.
+///
+/// An open signal watcher, the batch latch (`std/rt/sigterm_latch.blood`) and the terminal's exit
+/// restore (`std/rt/term_exit/signal.blood`) can hold the same signal at once and let go in any
+/// order. None of them installs a handler itself: each counts itself into the signal's record in
+/// the signal table, and the first one present, in that order, has its handler installed. The
+/// record keeps the program's own disposition and puts it back once they have all let go.
+///
+/// Everything here runs under `SIG_TBL_LOCK`. A signal handler must never call in: the signal may
+/// have interrupted the thread that holds the lock.
+///
+/// It's all in `std.rt`, which `@budget(max_steps)` doesn't count: a step-limit trap in here would
+/// leave that lock held, and the terminal's own lock when the terminal called.
+namespace std.rt
+
+/// Whose handler a signal has.
+@derive(Copy, std.Eq)
+priv enum SignalUser {
+    Program,
+    Watcher,
+    Latch,
+    Terminal,
+}
+
+/// The row of the signal numbered `signo` in [[std.sys.WATCHED_SIGNALS]].
+priv fn watched_index(signo: i32) -> Option<u64> {
+    for i in 0..WATCHED_NUMBERS.len() {
+        if WATCHED_NUMBERS[i] == signo { return .Some(i) }
+    }
+    .None
+}
+
+/// How many hold watched signal `i` in `run`, one of the table's per-signal count runs.
+priv fn disposition_count(tbl: u64, run: u64, i: u64) -> u32 {
+    atomic_load_at<u32>(tbl + run + (i * 4), .Relaxed)
+}
+
+priv fn disposition_count_store(tbl: u64, run: u64, i: u64, val: u32) {
+    atomic_store_at<u32>(tbl + run + (i * 4), val, .Relaxed)
+}
+
+/// Whether a user that gives way to the program's own handler holds signal `i`.
+priv fn disposition_shared(tbl: u64, i: u64) -> bool {
+    disposition_count(tbl, SIG_TBL_BATCH_COUNTS, i) > 0
+        || disposition_count(tbl, SIG_TBL_EXT_COUNTS, i) > 0
+        || disposition_count(tbl, SIG_TBL_TERMINAL_COUNTS, i) > 0
+}
+
+/// Whether the program installed its own handler for signal `i` over the latch's or the terminal's.
+/// They stay out of its way until every one of them has let go.
+priv fn disposition_yielded(tbl: u64, i: u64) -> bool {
+    disposition_count(tbl, SIG_TBL_YIELDED, i) != 0
+}
+
+priv fn disposition_user(tbl: u64, i: u64) -> SignalUser {
+    if disposition_count(tbl, SIG_TBL_WATCHER_COUNTS, i) > 0 { return .Watcher }
+    if disposition_yielded(tbl, i) { return .Program }
+    if disposition_count(tbl, SIG_TBL_BATCH_COUNTS, i) > 0 { return .Latch }
+    if disposition_count(tbl, SIG_TBL_EXT_COUNTS, i) > 0 { return .Latch }
+    if disposition_count(tbl, SIG_TBL_TERMINAL_COUNTS, i) > 0 { return .Terminal }
+    .Program
+}
+
+/// The program's own disposition for signal `i`, as [[disposition_settle]] last saw it.
+priv fn disposition_base(tbl: u64, i: u64) -> SavedSigaction {
+    let at = tbl + SIG_TBL_BASES + (i * SIG_TBL_BASE_BYTES)
+    if std.os.target() is .MacOs {
+        .Darwin { saved: sig_tbl_saved_darwin_get(at) }
+    } else {
+        .Linux { saved: sig_tbl_saved_linux_get(at) }
+    }
+}
+
+priv fn disposition_base_store(tbl: u64, i: u64, act: SavedSigaction) {
+    let at = tbl + SIG_TBL_BASES + (i * SIG_TBL_BASE_BYTES)
+    match act {
+        .Darwin { saved } => sig_tbl_saved_darwin_set(at, saved)
+        .Linux { saved } => sig_tbl_saved_linux_set(at, saved)
+    }
+}
+
+/// The program's own handler for signal `i`.
+priv fn disposition_base_handler(tbl: u64, i: u64) -> u64 {
+    saved_handler(disposition_base(tbl, i))
+}
+
+/// What signal `i` is set to while `user` comes first.
+priv fn disposition_action(tbl: u64, i: u64, user: SignalUser) -> SavedSigaction {
+    let none = std.sys.SigSet { words: [0; 16] }
+    match user {
+        .Program => disposition_base(tbl, i)
+        .Watcher => posix_sigaction(std.os.SIG_IGN, 0, none)
+        .Latch => posix_sigaction(run_sigterm_handler_addr(), TH_SA_RESTART, none)
+        .Terminal => {
+            let handler = atomic_load_at<u64>(tbl + SIG_TBL_TERMINAL_HANDLER, .Relaxed)
+            let (flags, mask) = te_signal_flags()
+            posix_sigaction(handler, flags, mask)
+        }
+    }
+}
+
+/// Whether two dispositions run the same handler the same way. Linux adds flags of its own to the
+/// ones it was given, so only Darwin's are compared.
+priv fn same_sigaction(a: SavedSigaction, b: SavedSigaction) -> bool {
+    if a is .Darwin { saved: x } && b is .Darwin { saved: y } {
+        return x.handler == y.handler && x.flags == y.flags
+    }
+    saved_handler(a) == saved_handler(b)
+}
+
+/// Whether `act` runs the latch's handler or the terminal's.
+priv fn disposition_is_ours(tbl: u64, act: SavedSigaction) -> bool {
+    let handler = saved_handler(act)
+    let terminal = atomic_load_at<u64>(tbl + SIG_TBL_TERMINAL_HANDLER, .Relaxed)
+    handler == run_sigterm_handler_addr() || (terminal != 0 && handler == terminal)
+}
+
+/// Catches the record of signal `i` up with the program, answering what the signal is set to: a
+/// disposition that isn't the one this record last installed is the program's own. Goes before every
+/// [[disposition_hold]].
+priv fn disposition_settle(tbl: u64, i: u64) -> SavedSigaction needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let now = sigaction_exchange(WATCHED_NUMBERS[i], .None)?
+    let user = disposition_user(tbl, i)
+    if !(user is .Program) && same_sigaction(now, disposition_action(tbl, i, user)) { return now }
+    if disposition_is_ours(tbl, now) {
+        // Something saved this handler while it was in place and has put it back, as `system(3)`
+        // does with `SIGINT`. It isn't the program's: a batch and the terminal only ever take over
+        // from the default. (`blood run` can take over from more, but handles nothing itself.)
+        disposition_base_store(tbl, i, posix_sigaction(std.os.SIG_DFL, 0, std.sys.SigSet { words: [0; 16] }))
+        disposition_count_store(tbl, SIG_TBL_YIELDED, i, 0)
+        return now
+    }
+    disposition_base_store(tbl, i, now)
+    if disposition_shared(tbl, i) { disposition_count_store(tbl, SIG_TBL_YIELDED, i, 1) }
+    now
+}
+
+/// Sets how many hold signal `i` in `run`, and installs the handler of whoever that puts first
+/// unless it's what [[disposition_settle]] found, `now`.
+priv fn disposition_hold(
+    tbl: u64,
+    run: u64,
+    i: u64,
+    count: u32,
+    now: SavedSigaction,
+) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let prior = disposition_count(tbl, run, i)
+    disposition_count_store(tbl, run, i, count)
+    if !disposition_shared(tbl, i) { disposition_count_store(tbl, SIG_TBL_YIELDED, i, 0) }
+    let want = disposition_action(tbl, i, disposition_user(tbl, i))
+    if same_sigaction(now, want) { return }
+    try {
+        let _ = sigaction_exchange(WATCHED_NUMBERS[i], .Some(want))?
+    } catch {
+        std.os.Errno { code } => {
+            disposition_count_store(tbl, run, i, prior)
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Lets the terminal's exit restore handle `signo` with `handler`, unless the program handles or
+/// ignores that signal itself. Answers `0` or the `errno` it failed with.
+priv fn terminal_hold_signal(signo: i32, handler: u64) -> i32 {
+    let .Some(i) = watched_index(signo) else { return std.os.EINVAL }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    atomic_store_at<u64>(tbl + SIG_TBL_TERMINAL_HANDLER, handler, .Relaxed)
+    try {
+        provide { std.sys.ProcSys } {
+            let now = disposition_settle(tbl, i)?
+            if !disposition_yielded(tbl, i) && disposition_base_handler(tbl, i) == std.os.SIG_DFL {
+                disposition_hold(tbl, SIG_TBL_TERMINAL_COUNTS, i, 1, now)?
+            }
+        }
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Undoes [[terminal_hold_signal]], and does nothing when it held nothing.
+priv fn terminal_drop_signal(signo: i32) {
+    let .Some(i) = watched_index(signo) else { return }
+    let tbl = sig_table_get()
+    sig_table_lock(tbl)
+    defer sig_table_unlock(tbl)
+    if disposition_count(tbl, SIG_TBL_TERMINAL_COUNTS, i) == 0 { return }
+    provide { std.sys.ProcSys } { disposition_let_go(tbl, SIG_TBL_TERMINAL_COUNTS, i) }
+}
+
+/// Counts a watcher of signal `i` in, under the signal table lock.
+priv fn std.sys.watcher_hold_signal(tbl: u64, i: u64) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let now = disposition_settle(tbl, i)?
+    disposition_hold(tbl, SIG_TBL_WATCHER_COUNTS, i, disposition_count(tbl, SIG_TBL_WATCHER_COUNTS, i) + 1, now)?
+}
+
+/// Undoes one [[std.sys.watcher_hold_signal]].
+priv fn std.sys.watcher_drop_signal(tbl: u64, i: u64) needs { std.sys.ProcSys } {
+    disposition_let_go(tbl, SIG_TBL_WATCHER_COUNTS, i)
+}
+
+/// Whether the program itself ignores signal `i`, under the signal table lock.
+priv fn std.sys.program_ignores_signal(tbl: u64, i: u64) -> bool {
+    disposition_base_handler(tbl, i) == std.os.SIG_IGN
+}
+
+/// Counts one holder of signal `i` out of `run`.
+priv fn disposition_let_go(tbl: u64, run: u64, i: u64) needs { std.sys.ProcSys } {
+    let let_go = try {
+        let now = disposition_settle(tbl, i)?
+        disposition_hold(tbl, run, i, disposition_count(tbl, run, i) - 1, now)?
+    }
+    match let_go {
+        .Ok(_) => ()
+        // The kernel refuses `sigaction(2)` only for a signal that can't be caught (`EINVAL`), and
+        // this one was held, so it took the same call before.
+        .Err(std.os.Errno { .. }) => ()
+    }
+}
