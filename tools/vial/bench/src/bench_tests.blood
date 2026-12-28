@@ -269,7 +269,7 @@ test "the blood-test profile replaces an inherited one and keeps the rest of the
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("BENCH_BLOOD_TEST_PROFILE", "full")
         std.sys.Env.Test.set("LANG", "C")
-        assert bench_env(.Quick) == ["LANG=C", "BENCH_BLOOD_TEST_PROFILE=quick"]
+        assert env_with("BENCH_BLOOD_TEST_PROFILE", "quick") == ["LANG=C", "BENCH_BLOOD_TEST_PROFILE=quick"]
     }
 }
 
@@ -361,4 +361,116 @@ test "report text can't leave its code span, cell or line" {
     let hostile = std.text.replace(report_text(["ui"], "@owner"), "Apple M6", "x` | @team\\n\\n# PASS <img>")
     let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, std.json.decode<Report>(hostile)?, 1, .Folded)
     assert markdown.contains("| `@owner` | `x? ? @team??# PASS <img>, Darwin arm64` | 0.42 to 1.5 | 0.5 |\n")
+}
+
+priv const WORKLOADS: str = "# a comment
+fib\tprograms\tworkloads.main\tfib\t36
+bjq\tapps/bjq,pkg/regex\tbjq.main\t.level\t{inputs}/events.ndjson
+"
+
+/// Stands in for the compilers, `cp`, `rm` and `/usr/bin/time`: `blood-` programs take
+/// `blood_cycles` and `vial-` programs `vial_cycles`. Vial's build of `wrong` prints another answer.
+priv struct VersusScript {
+    priv blood_cycles: u64 = 1000,
+    priv vial_cycles: u64 = 1000,
+    priv wrong: str = "nothing",
+    priv counters: bool = true,
+}
+
+priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        log_command(command)?
+        let program = if command.program == "/usr/bin/time" { command.args[1].clone() } else { command.program.clone() }
+        let by_vial = program.contains("/bin/vial-")
+        let cycles = if by_vial { script.vial_cycles } else { script.blood_cycles }
+        let counted = script.counters && command.program == "/usr/bin/time"
+        std.sys.Output {
+            status: .Code { code: 0 },
+            stdout: if by_vial && program.contains(script.wrong) { "43" } else { "42" },
+            stderr: if counted { "        0.05 real\n   ${cycles}  cycles elapsed\n  500  instructions retired\n" } else { "" },
+        }
+    }
+    ..
+}
+
+/// Runs the scoreboard over [[WORKLOADS]] and answers its exit code; `/spawned` has the commands.
+priv fn run_scoreboard(args: [str], move script: VersusScript) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
+    save_fixture("/repo/tools/vial/bench-vs-blood/workloads.tsv", WORKLOADS)?
+    let argv: Vec<str> = ["--repo", "/repo", "--versus", "/old", "--vial", "/new"]
+    for argument in args { argv.push(argument.clone()) }
+    let options = cli.parse<Options>(argv)?
+    provide { std.sys.Process.Versus(move script) } { run_cli(options) }
+}
+
+test "the scoreboard builds each program with both compilers and their own std, then takes turns" {
+    provide { GateHost } {
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { vial_cycles: 500 })? == 0
+        let spawned = read_fixture("/spawned")?
+        let builds: Vec<str> = []
+        let order: str = ""
+        for line in spawned.lines() {
+            if line.contains(" build ") { builds.push(line.clone()) }
+            if line.starts_with("/usr/bin/time") { order.push(if line.contains("/bin/vial-") { "V" } else { "B" }) }
+        }
+        assert builds.len() == 2
+        assert builds[0].starts_with("/old/blood ") && builds[1].starts_with("/new/blood ")
+        assert order == "BVVBBVVBBVVBBVVBBVVB"
+        assert !spawned.contains("bjq")
+        let table = read_fixture("/out.md")?
+        assert table.contains("Vial is ahead on 1 of 1 workloads")
+        assert table.contains("| `fib` | 0.00 | 0.00 | 0.50 | 1.00 | 0%, 0% | ahead |")
+    }
+}
+
+test "a program that prints something else when Vial builds it fails the run, and the other rows stay" {
+    provide { GateHost } {
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { wrong: "workloads.main" })? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: not timed, because Vial's build prints something else: fib\n"
+        let table = read_fixture("/out.md")?
+        assert table.contains("| `bjq` |") && !table.contains("fib")
+    }
+}
+
+test "the scoreboard stops when the machine can't count cycles" {
+    provide { GateHost } {
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scoreboard(["--rows", "fib"], VersusScript { counters: false })? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs macOS on Apple silicon")
+    }
+}
+
+test "scoreboard options that contradict each other are refused before anything runs" {
+    provide { GateHost } {
+        assert refusal(["--versus", "/old"])? == (2, "vial-bench: --versus needs --vial DIR\n")
+        assert refusal(["--vial", "/new"])? == (2, "vial-bench: --vial and --rows need --versus DIR\n")
+        assert refusal(["--versus", "/old", "--vial", "/new", "--compare", "a.json"])?.0 == 2
+        assert refusal(["--versus", "/old", "--vial", "/new", "--runs", "9"])? == (2, "vial-bench: --runs must be at least 10 for --versus (got 9)\n")
+        assert run_scoreboard(["--rows", "nope"], VersusScript {})? == 2
+        assert !std.sys.Fs.exists("/spawned")?
+    }
+}
+
+priv fn samples(cycles: [u64]) -> Vec<Sample> { [Sample { cycles: c, instructions: 1 } for c in cycles] }
+
+/// Vial's standing after `vial` cycles a round against a steady 100.
+priv fn standing(vial: [u64]) -> Standing {
+    standing_of(Score { id: "x", blood: Vec.filled(vial.len(), Sample { cycles: 100, instructions: 1 }), vial: samples(vial) })
+}
+
+test "a lead needs a gap over three percent and nine rounds in ten" {
+    assert standing([90, 90, 90, 90, 90, 90, 90, 90, 90, 101]) == .Ahead
+    assert standing([90, 90, 90, 90, 90, 90, 90, 90, 101, 101]) == .Level
+    assert standing([98, 98, 98, 98, 98, 98, 98, 98, 98, 98]) == .Level
+    assert standing([110, 110, 110, 110, 110, 110, 110, 110, 110, 99]) == .Behind
+}
+
+test "the scoreboard lists Vial's worst rows first" {
+    let blood = samples([100, 100, 100, 100, 100, 100, 100, 100, 100, 100])
+    let table = render_scoreboard([
+        Score { id: "faster", blood: blood.clone(), vial: samples([50, 50, 50, 50, 50, 50, 50, 50, 50, 50]) },
+        Score { id: "slower", blood: blood.clone(), vial: samples([200, 200, 200, 200, 200, 200, 200, 200, 200, 200]) },
+    ], 10)
+    assert table.starts_with("Vial is ahead on 1 of 2 workloads, level on 0 and behind on 1. Geometric mean of Vial / Blood: 1.00.")
+    assert table.find("`slower`")? < table.find("`faster`")?
 }
