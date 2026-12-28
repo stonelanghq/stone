@@ -1,0 +1,54 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="/docs/vial/brand/vial-logo-dark.svg">
+  <img src="/docs/vial/brand/vial-logo.svg" alt="Vial" width="280">
+</picture>
+
+**Code nobody has to read.**
+
+</div>
+
+AI agents write code faster than anyone can review it. Vial's answer: every function carries a proof that it can't crash, can't touch freed memory and can't reach past its permissions. A checker small enough to read in an afternoon verifies all of it, in milliseconds, on every build.
+
+Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's programming language. We start from Blood 0.0.25, keep merging Anomaly's work, and build this on top:
+
+## The plan
+
+- **100% proof coverage.** Every build shows one number: how much of your program is proven. Proven code drops its runtime checks, so safety makes it faster.
+- **Proofs at the speed of a save.** Agents find a proof once, while they write. Every build after that only checks, and only what changed.
+- **A checker you can read.** A few thousand lines verify the proofs for millions.
+- **A compiler that learns your data.** Profile a program, and the next build packs data that's used together side by side. Rust promises to leave your layout alone, so it can't follow.
+- **Effects that buy speed.** A function that touches nothing and can't fail runs in parallel or reuses an earlier answer.
+- **Every byte earns its place.** A `where` range picks the smallest integer that fits. Collections proven small enough use indexes in place of full pointers.
+- **Memory limits in the signature.** Optional, and proven where possible.
+- **Replay any crash.** Record a failing run and step through it on another machine.
+
+## Proofs for safety, numbers for speed
+
+Speed claims come with benchmarks anyone can rerun, raw data included. Every comparison with Rust gets three columns: Rust as it was, Vial, and Vial's design ported back to Rust. If Vial only wins because of a redesign, that table will say so. Nothing merges if a number gets worse.
+
+## Roadmap
+
+| Step | State |
+|---|---|
+| Fork Blood 0.0.25 | Done |
+| Build it and run Blood's full test suite | In progress |
+| Fix bugs from our own review of Blood | In progress |
+| Benchmark system | In progress |
+| First proofs, on one real library | |
+
+## Working with Blood
+
+- Vial is an independent project built on Blood, which Anomaly releases under the MIT license. Vial keeps that license and its notices.
+- Anomaly's branch is `dev`, kept as they publish it. Vial's work happens on `main`.
+- The language will keep changing freely until 1.0.
+- Pull requests are welcome.
+
+## Security
+
+Report security problems in Vial privately, through this repository's Security tab. Report problems in Blood itself to [Anomaly](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md).
+
+## License
+
+MIT. See [LICENSE](/LICENSE).
