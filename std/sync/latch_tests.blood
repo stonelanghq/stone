@@ -226,17 +226,22 @@ priv fn latch_t_poison_now(l: Latch) {
     std.rt.wake_all_u32(wa);
 }
 
-priv fn latch_t_interrupted_pub_child(timed: bool, flag_set: bool) {
+@derive(Copy)
+priv enum LatchWait { Plain, Timed, Cancellable }
+
+priv fn latch_t_wait(l: Latch, how: LatchWait) {
+    match how {
+        .Plain => l.wait(),
+        .Timed => { let _ = l.wait_timeout(std.time.seconds(10)) }
+        .Cancellable => { let _ = l.wait_cancel() }
+    }
+}
+
+priv fn latch_t_interrupted_pub_child(how: LatchWait, flag_set: bool) {
     let l = Latch.new(1u64);
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
-            let w = fork {
-                if timed {
-                    let _ = l.wait_timeout(std.time.seconds(10));
-                } else {
-                    l.wait();
-                }
-            };
+            let w = fork { latch_t_wait(l, how) };
             latch_t_sleep_ms(20u64);
             // Simulate a trap between `remaining` CAS `1 -> 0` and `done.notify_all()`:
             // `remaining` is 0 while `done` is still unset, then `@__blood_mutex_unwind` poisons
@@ -269,6 +274,7 @@ priv fn latch_t_poisoned_op_child(op: u64) {
     else if op == 2u64 { l.count_down(); }
     else if op == 3u64 { l.count_down_by(0u64); }
     else if op == 4u64 { l.wait(); }
+    else if op == 5u64 { let _ = l.wait_cancel(); }
     else { let _ = l.wait_timeout(std.time.millis(0)); }
 }
 
@@ -302,40 +308,37 @@ test "Latch: interrupted count_down unwind repair wakes parked waiters and poiso
         assert std.rt.tls_get(TLS_HELD_MUTEX) == saved_head;
     }
     provide { std.os.Libc, std.test.TrapChild } {
+        for how in [LatchWait.Plain, LatchWait.Timed, LatchWait.Cancellable] {
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_interrupted_pub_child(how, false) });
+            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_interrupted_pub_child(how, true) });
+        }
         for timed in [false, true] {
-            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_interrupted_pub_child(timed, false) });
-            std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_interrupted_pub_child(timed, true) });
             std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_poisoned_after_notify_child(timed) });
         }
-        for op in 0u64..6u64 {
+        for op in 0u64..7u64 {
             std.test.expect_trap_msg("std.sync.mutex_trap_unrecoverable", || -> () { latch_t_poisoned_op_child(op) });
         }
     }
 }
 
-// ---- skipped repros: a blocked `wait` ignores cancellation ----
-
-@skip("known concurrency gap: Latch.wait ignores with_timeout cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
-test "repro: with_timeout cancels a blocked Latch.wait without hanging" {
+@timeout(ms: 10000)
+test "with_timeout ends a blocked Latch.wait_cancel and leaves the count alone" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let l = Latch.new(1u64);
     let timed_out: bool = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         try {
-            with_timeout(std.time.millis(50)) { l.wait(); }
+            with_timeout(std.time.millis(50)) { let _ = l.wait_cancel(); }
             false
         } catch { std.tasks.Timeout {} => true }
     };
     assert timed_out && l.count() == 1u64;
 }
 
-@skip("known concurrency gap: Latch.wait ignores scope cancellation")
-@tag("known-bug", "concurrency-repro")
-@timeout(ms: 2000)
-test "repro: scope cancellation wakes a forked Latch.wait" {
+@timeout(ms: 10000)
+test "scope cancellation wakes a forked Latch.wait_cancel, which reports a closed latch" {
     if !std.rt.fibers_active() && std.rt.pool_width() < 2u64 { return }
     let l = Latch.new(1u64);
+    let opened = Atomic.new<bool>(true)
     let ready = WaitFlag.new();
     defer ready.close();
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -343,14 +346,56 @@ test "repro: scope cancellation wakes a forked Latch.wait" {
             let tok = std.tasks.scope_token();
             let t = fork {
                 ready.notify_all();
-                l.wait();
+                opened.store(l.wait_cancel(), .Release)
             };
             let _ = ready.wait_timeout(1_000_000_000u64);
             latch_t_sleep_ms(10u64);
             tok.cancel();
-            // Today the waiter stays parked and this join never returns.
             let _ = std.tasks.Task.join(move t);
         }
     }
+    assert !opened.load(.Acquire)
     assert l.count() == 1u64;
+}
+
+@timeout(ms: 10000)
+test "Latch.wait_cancel wakes with every other waiter when the latch opens, even after a cancel" {
+    if !std.rt.fibers_active() && std.rt.pool_width() < 3 { return }
+    let l = Latch.new(1)
+    let opened = Atomic.new<u64>(0)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let a = fork { if l.wait_cancel() { let _ = opened.fetch_add(1, .AcqRel) } }
+            let b = fork { l.wait(); let _ = opened.fetch_add(1, .AcqRel) }
+            latch_t_sleep_ms(10)
+            l.count_down()
+            let _ = std.tasks.Task.join(move a)
+            let _ = std.tasks.Task.join(move b)
+            assert opened.load(.Acquire) == 2
+            std.tasks.scope_token().cancel()
+            assert l.wait_cancel()
+            assert !Latch.new(1).wait_cancel()
+        }
+    }
+}
+
+test "Latch: VM fibers end wait_cancel at the with_timeout deadline or when the latch opens" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let closed = Latch.new(1)
+        let t0 = std.tasks.fiber_now()
+        let timed_out = try {
+            with_timeout(std.time.millis(50)) { let _ = closed.wait_cancel() }
+            false
+        } catch { std.tasks.Timeout {} => true }
+        assert timed_out
+        assert std.tasks.fiber_now() - t0 == 50_000_000
+        let l = Latch.new(1)
+        scope {
+            let t = fork { std.tasks.fiber_sleep(10_000_000); l.count_down() }
+            assert l.wait_cancel()
+            let _ = std.tasks.Task.join(move t)
+        }
+    }
 }
