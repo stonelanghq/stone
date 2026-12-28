@@ -25,10 +25,21 @@ priv struct Workload {
     priv args: Vec<str>,
 }
 
+/// The commits a toolchain was built from, as `build-toolchains.sh` writes them to `source.json`.
+@derive(std.Json)
+priv struct Source {
+    priv commit: str,
+    /// The newest commit it shares with Anomaly's Blood: `commit` itself, for Blood.
+    priv anomaly_commit: str,
+}
+
 /// A compiler folder laid out as a release is: `blood` beside its `std-store`.
 priv struct Toolchain {
     priv name: str,
     priv folder: str,
+    priv version: str,
+    /// `None` for a folder `build-toolchains.sh` didn't make, such as a release.
+    priv source: Option<Source>,
 }
 
 /// Where a comparison keeps its files, all under one folder it empties first.
@@ -104,6 +115,18 @@ priv fn stage_program(repo: str, folder: str, packages: Vec<str>) needs { std.sy
         members.push("\"$package\"")
     }
     write_file(std.path.join(folder, "workspace.blood"), "Workspace { members: [${std.text.join(members, ", ")}] }\n")?
+}
+
+priv fn open_toolchain(name: str, path: str) -> Toolchain needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let folder = resolved(path)
+    let version = run_checked(command_of([std.path.join(folder, "blood"), "--version"]))?.stdout
+    let source = std.path.join(folder, "source.json")
+    Toolchain {
+        name: name.clone(),
+        version: version.trim().clone(),
+        source: if file_id(source) is .Some(_) { .Some(read_json<Source>(source)?) } else { .None },
+        folder,
+    }
 }
 
 priv fn binary_path(bench: Workbench, toolchain: Toolchain, entry: str) -> str {
@@ -239,30 +262,36 @@ priv fn open_workbench(repo: str) -> Workbench needs { std.sys.Fs, std.sys.Proce
 }
 
 /// Builds the workloads with the compilers in `blood` and `vial`, times them and writes the table.
-/// A workload whose numbers would mean nothing is left out of it and fails the run at the end.
-priv fn run_versus(options: Options, blood: str, vial: str, max_load: Option<f64>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+/// A workload whose numbers would mean nothing is only named in it, and fails the run at the end.
+priv fn run_versus(options: Options, blood: str, vial: str, max_load: Option<f64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let table = read_text(std.path.join(options.repo, "$PROGRAMS_FOLDER/workloads.tsv"))?
-    let workloads = select_workloads(parse_workloads(table)?, options.rows)?
-    let toolchains = [Toolchain { name: "blood", folder: resolved(blood) }, Toolchain { name: "vial", folder: resolved(vial) }]
-    check_quiet(machine_load()?, max_load)?
+    let every = parse_workloads(table)?
+    let total = every.len()
+    let workloads = select_workloads(move every, options.rows)?
+    let load = machine_load()?
+    check_quiet(load, max_load)?
+    let started = std.sys.Clock.wall()
+    let toolchains = [open_toolchain("blood", blood)?, open_toolchain("vial", vial)?]
     let bench = open_workbench(options.repo)?
     build_programs(options.repo, bench, toolchains, workloads)?
     if workloads.any({ workload => reads_inputs(workload) }) { write_inputs(options.repo, bench, toolchains[0])? }
     let rounds = options.runs ?? MIN_ROUNDS
     let scores: Vec<Score> = []
-    let excluded: Vec<str> = []
+    let excluded: Vec<Exclusion> = []
     for workload in workloads {
         match judge(bench, toolchains[0], toolchains[1], workload, rounds)? {
             .Timed { score } => scores.push(score),
-            .Excluded { reason } => excluded.push("${workload.id}: ${reason}"),
+            .Excluded { reason } => excluded.push(Exclusion { id: workload.id.clone(), reason }),
         }
     }
-    if !scores.is_empty() {
-        let markdown = render_scoreboard(move scores, rounds)
-        if options.markdown_out is .Some(path) { write_file(path, markdown)? }
-        if options.markdown || options.markdown_out is .None { write_stdout(markdown)? }
+    let conditions = Conditions {
+        machine: machine_name()?, started, load, load_end: machine_load()?, max_load, rounds, rows: options.rows.clone(), total,
     }
+    let markdown = render_scoreboard(move scores, excluded, toolchains, conditions)
+    if options.markdown_out is .Some(path) { write_file(path, markdown)? }
+    if options.markdown || options.markdown_out is .None { write_stdout(markdown)? }
     if !excluded.is_empty() {
-        fail Error { code: 1, message: "left out:\n${std.text.join(excluded, "\n")}" }
+        let lines = ["${row.id}: ${row.reason}" for row in excluded]
+        fail Error { code: 1, message: "left out:\n${std.text.join(lines, "\n")}" }
     }
 }

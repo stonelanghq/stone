@@ -96,16 +96,16 @@ priv layer std.sys.Fs.RefuseEmptyPath: std.sys.Fs needs { std.sys.Fs } {
 }
 
 /// The in-memory host every gate test runs on.
-priv bundle GateHost = { std.sys.MemFs, std.sys.Fs.RefuseEmptyPath, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test }
+priv bundle GateHost = { std.sys.Clock.Test, std.sys.MemFs, std.sys.Fs.RefuseEmptyPath, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test }
 
 /// Runs `vial-bench ARGS` against `script` and answers its exit code.
-priv fn run_gate(args: [str], move script: BenchScript) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage } {
+priv fn run_gate(args: [str], move script: BenchScript) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage } {
     let options = cli.parse<Options>(args.to_vec())?
     provide { std.sys.Process.BenchRun(move script) } { run_cli(options) }
 }
 
 /// The code and message `vial-bench ARGS` is refused with before anything runs.
-priv fn refusal(args: [str]) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { cli.Usage, std.Malformed } {
+priv fn refusal(args: [str]) -> (u8, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { cli.Usage, std.Malformed } {
     std.sys.Stdio.Capture.clear_stderr()
     let code = run_gate(args, measures(""))?
     (code, std.sys.Stdio.Capture.stderr_text()?)
@@ -387,7 +387,13 @@ priv struct VersusScript {
 priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
     fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         log_command(command)?
-        if command.program == "/usr/sbin/sysctl" { return bench_output(0, "{ ${script.load} 9.99 9.99 }\n") }
+        if command.program == "/usr/sbin/sysctl" {
+            if !command.args.contains("vm.loadavg") { return bench_output(0, "Apple M6\n27.0\n") }
+            // The timing itself raises the load.
+            let load = if read_fixture("/spawned")?.contains("/usr/bin/time") { "1.75" } else { script.load.clone() }
+            return bench_output(0, "{ ${load} 9.99 9.99 }\n")
+        }
+        if command.args == ["--version"] { return bench_output(0, "blood 0.0.25 from ${command.program}\n") }
         let program = if command.program == "/usr/bin/time" { command.args[1].clone() } else { command.program.clone() }
         let by_vial = program.contains("/bin/vial-")
         let cycles = if by_vial { script.vial_cycles } else { script.blood_cycles }
@@ -403,9 +409,10 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
     ..
 }
 
-/// Runs the scoreboard over [[WORKLOADS]] and answers its exit code; `/spawned` has the commands.
-priv fn run_scoreboard(args: [str], move script: VersusScript) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
+/// Runs the scoreboard over [[WORKLOADS]] and answers its exit code; `/spawned` has its commands.
+priv fn run_scoreboard(args: [str], move script: VersusScript) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
     save_fixture("/repo/tools/vial/bench-vs-blood/workloads.tsv", WORKLOADS)?
+    if std.sys.Fs.exists("/spawned")? { std.sys.Fs.remove("/spawned")? }
     let argv: Vec<str> = ["--repo", "/repo", "--versus", "/old", "--vial", "/new"]
     for argument in args { argv.push(argument.clone()) }
     let options = cli.parse<Options>(argv)?
@@ -453,7 +460,7 @@ test "a program that prints something else when Vial builds it fails the run, an
         assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { wrong: "workloads.main" })? == 1
         assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: left out:\nfib: the two builds print different answers\n"
         let table = read_fixture("/out.md")?
-        assert table.contains("| `bjq` |") && !table.contains("fib")
+        assert table.contains("| `bjq` |") && table.contains("Left out:\n\n- `fib`: the two builds print different answers\n")
     }
 }
 
@@ -464,7 +471,7 @@ test "a row whose instructions don't grow with its repeats is left out and fails
             assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { vial_cycles: 500, hoisted: hoisted.clone() })? == 1
             assert std.sys.Stdio.Capture.stderr_text()?.contains("fib: twice the repeats take only 1.00 times the instructions in ")
             let table = read_fixture("/out.md")?
-            assert table.contains("| `bjq` |") && !table.contains("| `fib` |")
+            assert table.contains("| `bjq` |") && !table.contains("| `fib` |") && table.contains("- `fib`: twice the repeats")
         }
     }
 }
@@ -519,6 +526,60 @@ test "scoreboard options that contradict each other are refused before anything 
     }
 }
 
+/// The scoreboard's lines above its rows, with the Blood in `/old` built from `blood` and the Vial
+/// in `/new` based on `base`.
+priv fn scoreboard_heading(blood: str, base: str, args: [str]) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, std.NotFound, std.sys.IoError } {
+    save_fixture("/old/source.json", "{\"commit\":\"${blood}\",\"anomaly_commit\":\"${blood}\"}")?
+    save_fixture("/new/source.json", "{\"commit\":\"cccccccccccccccc\",\"anomaly_commit\":\"${base}\"}")?
+    let argv: Vec<str> = ["--markdown-out", "/out.md"]
+    argv.append_cloned(args.to_vec())
+    let _ = run_scoreboard(argv, VersusScript {})?
+    let table = read_fixture("/out.md")?
+    table[..table.find("Vial is ahead")?].clone()
+}
+
+test "a saved scoreboard says what was compared, where, when and on which rows" {
+    provide { GateHost } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1766966400123456789 })
+        assert scoreboard_heading("aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", ["--rows", "fib"])? ==
+            "| Compiler | Version | Commit | Newest Anomaly commit in it |
+| --- | --- | --- | --- |
+| Blood | `blood 0.0.25 from /old/blood` | `aaaaaaaaaaaa` | `aaaaaaaaaaaa` |
+| Vial | `blood 0.0.25 from /new/blood` | `cccccccccccc` | `aaaaaaaaaaaa` |
+
+| Machine | Started | 1-minute load | Load limit at start | Rows run |
+| --- | --- | --- | --- | --- |
+| `Apple M6, macOS 27.0` | 2025-12-29T00:00:00Z | 0.5 to 1.75 | 0.5 | 1 of 2: `fib` |
+
+"
+        assert scoreboard_heading("aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", [])?.contains(" | all 2 |\n")
+    }
+}
+
+test "a table that proves nothing about Blood, or can't be published, says so" {
+    provide { GateHost } {
+        let base = "aaaaaaaaaaaaaaaa"
+        let other = "**Not proof that Vial is faster than Blood: "
+        let busy = "**Not for publishing: "
+        assert scoreboard_heading("bbbbbbbbbbbbbbbb", base, [])?.starts_with(other)
+        assert scoreboard_heading(base, base, ["--no-check-quiet"])?.starts_with(busy)
+        assert scoreboard_heading(base, base, ["--max-load", "2"])?.starts_with(busy)
+        assert !scoreboard_heading(base, base, ["--max-load", "0.5"])?.contains("**")
+        std.sys.Fs.remove("/old/source.json")?
+        assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript {})? == 0
+        let release = read_fixture("/out.md")?
+        assert release.starts_with(other) && release.contains("| Blood | `blood 0.0.25 from /old/blood` | unknown | unknown |\n")
+    }
+}
+
+test "a run that leaves out every row still saves why" {
+    provide { GateHost } {
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { wrong: "workloads.main" })? == 1
+        let saved = read_fixture("/out.md")?
+        assert saved.contains("- `fib`: the two builds print different answers\n") && !saved.contains("Vial is ahead")
+    }
+}
+
 priv fn samples(cycles: [u64]) -> Vec<Sample> { [Sample { cycles: c, instructions: 1 } for c in cycles] }
 
 /// Vial's standing after `vial` cycles a round against a steady 100.
@@ -535,7 +596,8 @@ test "a lead needs a gap over three percent and nine rounds in ten" {
 
 test "the scoreboard lists Vial's worst rows first" {
     let blood = samples([100, 100, 100, 100, 100, 100, 100, 100, 100, 100])
-    let table = render_scoreboard([
+    let table: str = ""
+    push_scores(mut table, [
         Score { id: "faster", blood: blood.clone(), vial: samples([50, 50, 50, 50, 50, 50, 50, 50, 50, 50]) },
         Score { id: "slower", blood: blood.clone(), vial: samples([200, 200, 200, 200, 200, 200, 200, 200, 200, 200]) },
     ], 10)
