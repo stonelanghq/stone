@@ -913,14 +913,15 @@ priv fn accept_once(
     }
 }
 
-/// Accepts one connection, retrying `EINTR` and closing the descriptor on any setup failure.
-priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+/// Accepts one connection, retrying `EINTR` and closing the descriptor on any setup failure. `None`
+/// when the client hung up before it was accepted and the next one is due.
+priv fn std.net_accept_one(listener: std.os.Fd, want_nonblock: bool) -> Option<std.os.Fd> needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
-        return if want_nonblock {
+        return .Some(if want_nonblock {
             std.rt.win_net_accept_nonblocking(listener.raw)?
         } else {
             std.rt.win_net_accept(listener.raw)?
-        }
+        })
     }
     let (accepted, tcp) = loop {
         let peer = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
@@ -936,7 +937,7 @@ priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs
             break (value, family == std.os.AF_INET || family == std.os.AF_INET6)
         }
     }
-    let client = std.os.Fd { raw: accepted.raw }
+    let client = std.os.from_raw(accepted.raw)
     errdefer std.os.close_quiet(move client)
     if !accepted.cloexec {
         set_cloexec(accepted.raw)?
@@ -944,6 +945,26 @@ priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs
     if want_nonblock && !accepted.nonblock {
         std.os.fcntl_nonblocking(accepted.raw, true)?
     }
+    let hung_up: bool = try {
+        accepted_options(client, tcp)?
+        false
+    } catch {
+        // Darwin's `setsockopt` answers EINVAL once the peer is gone. From `accept` that code means
+        // the listener does not listen, so it must not reach the caller.
+        std.os.Errno { code } => {
+            if !(std.os.target() is .MacOs) || code != std.os.EINVAL { fail std.os.Errno { code } }
+            true
+        },
+    }
+    if hung_up {
+        std.os.close_quiet(move client)
+        return .None
+    }
+    .Some(move client)
+}
+
+/// Sets the socket options of the accepted connection `client`.
+priv fn accepted_options(client: std.os.Fd, tcp: bool) needs { std.os.Libc } fails { std.os.Errno } {
     if tcp {
         std.os.stream_options(client)?
     } else if std.os.target() is .MacOs {
@@ -953,12 +974,19 @@ priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs
             std.os.set_option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
         }
     }
-    client
+}
+
+/// Accepts the next connection whose client is still there.
+priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    loop {
+        if std.net_accept_one(listener, want_nonblock)? is .Some(client) { break client }
+    }
 }
 
 /// The next connection on `listener`, non-inheritable (`accept4(..., SOCK_CLOEXEC)` atomically on
 /// Linux; `fcntl(FD_CLOEXEC)` on Darwin; `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)` on
 /// Windows). TCP connections get `stream_options`; Unix-domain sockets have `SO_NOSIGPIPE` set on Darwin.
+/// Skips a client that hung up before it was accepted where the host reports one.
 pub fn std.os.accept(listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     accept_with(listener, false)?
 }

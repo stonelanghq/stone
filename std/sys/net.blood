@@ -520,11 +520,12 @@ priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os
     if os is .MacOs { .None } else { net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)? }
 }
 
-/// Runs `take`, which accepts a connection from `listener`, for a call that may have to wait for one.
+/// Runs `take`, which accepts a connection from `listener`, for a call that may have to wait for one,
+/// and again when it answers `None`, as [[std.net_accept_one]] does for a client that hung up.
 /// If the wait [[std.net_wait_is_sliced]], it happens in `poll` on the caller's turn ([[net_turn_take]]), so
 /// no other sliced `accept` gets the connection before `take` does. Otherwise, on a socket that does not
 /// listen, or on a descriptor without a turn, `take` goes straight to the kernel.
-priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<Option<std.os.Fd>, std.os.Errno>) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     let raw = listener.borrow().raw_fd()
     let (blk, bstate, _) = net_enter_blocking_fd_state(raw)
     let tok = net_token_or_none(blk)
@@ -541,14 +542,20 @@ priv fn net_wait_then_accept(listener: std.os.Fd, take: () -> Result<std.os.Fd, 
             return std.rt.mutex_unwind_slot { node_a, depth =>
                 let utok = net_turn_take(word, end_ns, began_ns, node_a, depth)?
                 defer std.rt.mutex_raw_unlock_linked(word, utok)
-                if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? {
-                    fail std.os.Errno { code: std.os.EAGAIN }
+                loop {
+                    if !net_poll_wait_sliced(raw, std.os.POLLIN, end_ns, .Some(began_ns))? {
+                        fail std.os.Errno { code: std.os.EAGAIN }
+                    }
+                    let taken = take()?
+                    match move taken { .Some(client) => break client, .None => () }
                 }
-                take()?
             }
         }
     }
-    take()?
+    loop {
+        let taken = take()?
+        match move taken { .Some(client) => break client, .None => () }
+    }
 }
 
 /// Loops in bounded wait slices for a blocking Windows socket call when [[std.net_wait_is_sliced]],
@@ -707,14 +714,14 @@ pub layer std.sys.Net.Live: std.sys.Net {
     }
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         try {
-            provide { std.os.Libc } { net_wait_then_accept(listener) { try std.os.accept(listener) }? }
+            provide { std.os.Libc } { net_wait_then_accept(listener) { try net_accept_one(listener, false) }? }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }
     }
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         try {
-            provide { std.os.Libc } { net_wait_then_accept(listener) { try std.os.accept_nonblocking(listener) }? }
+            provide { std.os.Libc } { net_wait_then_accept(listener) { try net_accept_one(listener, true) }? }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         }

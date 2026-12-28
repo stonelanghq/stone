@@ -1359,7 +1359,73 @@ test "port_of and Net.local_port reject AF_UNIX sockets and keep zero when unbou
     }
 }
 
+/// `setsockopt` with a value wider than the `int` [[std.os.set_option]] passes.
+priv extern service NetTestWideOptionSys {
+    fn setsockopt(fd: i32, level: i32, name: i32, value: std.os.SockValue, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+}
+
+/// Connects to `port` and resets the connection, so it reaches the listener already dead.
+priv fn connect_then_reset(port: u16) needs { std.os.Libc } fails { std.os.Errno } {
+    let client: std.os.Fd = std.os.tcp_connect(0x7f00_0001, port, .None)?
+    defer std.os.close_quiet(move client)
+    // Darwin's `SO_LINGER` with `struct linger { l_onoff: 1, l_linger: 0 }`.
+    let now: std.os.SockValue = std.os.SockValue { bytes: [0; 128] }
+    now.bytes[0] = 1
+    let _ = provide { NetTestWideOptionSys } { NetTestWideOptionSys.setsockopt(client.raw, std.os.SOL_SOCKET, 0x80, now, 8)? }
+}
+
+@target(os: "macos")
+test "accept skips clients that hung up and answers the one still there" {
+    provide { std.os.Libc } {
+        let listener: std.os.Fd = std.os.tcp_listen(0x7f00_0001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        let port: u16 = std.os.port_of(listener)?
+        for _ in 0..3 { connect_then_reset(port)? }
+        let client: std.os.Fd = std.os.tcp_connect(0x7f00_0001, port, .None)?
+        defer std.os.close_quiet(move client)
+        std.os.send_all(client, "hi")?
+        let server: std.os.Fd = std.os.accept(listener)?
+        defer std.os.close_quiet(move server)
+        let got: [u8; 4] = [0; 4]
+        assert std.os.recv(server, mut got)? == 2
+    }
+}
+
+@target(os: "macos")
+test "accept on a non-blocking listener fails EAGAIN once only clients that hung up were waiting" {
+    provide { std.os.Libc } {
+        let listener: std.os.Fd = std.os.tcp_listen(0x7f00_0001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        std.os.set_nonblocking(listener)?
+        connect_then_reset(std.os.port_of(listener)?)?
+        let code: i32 = try {
+            std.os.close_quiet(std.os.accept_nonblocking(listener)?)
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        assert code == std.os.EAGAIN
+    }
+}
+
 namespace std
+
+@target(os: "macos")
+@timeout(ms: 5000)
+test "a timeout still ends Net.accept after it skipped a client that hung up" {
+    provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.os.tcp_listen(0x7f00_0001, 0, 8)?
+        defer std.os.close_quiet(move listener)
+        std.os.connect_then_reset(std.os.port_of(listener)?)?
+        let timed_out: bool = try {
+            with_timeout(std.time.millis(50)) {
+                if (try std.sys.Net.accept(listener)) is .Ok(client) { std.os.close_quiet(move client) }
+            }
+            false
+        } catch { std.tasks.Timeout {} => true }
+        assert timed_out
+    }
+}
 
 @target(os: "windows")
 test "closing a non-blocking Windows socket with SO_LINGER and unsent data closes the handle" {
