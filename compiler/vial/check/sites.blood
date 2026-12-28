@@ -149,40 +149,39 @@ priv fn bounds_proof(bounds: compiler.Bounds) -> Proof {
     match bounds { .Checked => .Open, .Proved | .IndexMax => .Blood }
 }
 
-/// Collects promises, numbering the ones made at the same place.
-priv struct SiteList {
-    priv out: Promises
-    priv block: u32 = 0
-    priv inst: u32 = 0
-    priv part: u32 = 0
-    priv origin: Option<u32> = .None
+/// What a promise is about, for whoever has to show that it holds.
+pub enum About {
+    /// The operation's own condition, or the way a block ends.
+    Itself
+    /// The index in register `index` into the sequence at `base`.
+    Index { base: compiler.BirPlace, index: u32 }
+    /// An index only reached through a loan.
+    Lent
+    /// One of the callee's `requires` clauses.
+    Rule
 }
 
-priv fn SiteList.enter(mut s: SiteList, block: u64, inst: u64, origin: Option<u32>) {
-    s.block = block.to_u32()
-    s.inst = inst.to_u32()
-    s.part = 0
-    s.origin = origin
-}
+/// A promise before it has a place in the function.
+pub struct Site { pub kind: PromiseKind, pub proof: Proof, pub about: About = .Itself }
 
-priv fn SiteList.add(mut s: SiteList, kind: PromiseKind, proof: Proof) {
-    s.out.list.push(Promise { kind, proof, block: s.block, inst: s.inst, part: s.part, origin: s.origin })
-    s.part += 1
-}
-
-priv fn SiteList.add_check(mut s: SiteList, check: OpCheck) {
+priv fn add_check(mut out: Vec<Site>, check: OpCheck) {
     match check {
-        .Never => ()
-        .Range { bounds } => s.add(.Bounds, bounds_proof(bounds))
-        .TextRange { bounds } => { s.add(.Bounds, bounds_proof(bounds)); s.add(.Text, .Open) }
-        .Checked { kind, proven } => s.add(kind, if proven { .Blood } else { .Open })
-        .Raw => s.out.raw_ops += 1
+        .Never | .Raw => ()
+        .Range { bounds } => out.push(Site { kind: .Bounds, proof: bounds_proof(bounds) })
+        .TextRange { bounds } => {
+            out.push(Site { kind: .Bounds, proof: bounds_proof(bounds) })
+            out.push(Site { kind: .Text, proof: .Open })
+        }
+        .Checked { kind, proven } => out.push(Site { kind, proof: if proven { .Blood } else { .Open } })
     }
 }
 
-priv fn SiteList.add_indexes(mut s: SiteList, projections: Vec<compiler.BirProj>) {
-    for p in projections {
-        if p is .Index { bounds, .. } { s.add(.Bounds, bounds_proof(bounds)) }
+priv fn add_indexes(mut out: Vec<Site>, place: compiler.BirPlace) {
+    for at in 0..place.projections.len() {
+        if place.projections[at] is .Index { index, bounds, .. } {
+            let base = compiler.BirPlace { root: place.root, projections: [place.projections[i] for i in 0..at] }
+            out.push(Site { kind: .Bounds, proof: bounds_proof(bounds), about: .Index { base, index } })
+        }
     }
 }
 
@@ -198,14 +197,16 @@ priv fn row_memory(row: compiler.OwnershipOp) -> Option<view compiler.BirMem> {
 
 /// Indexes on the ownership row that the operation itself doesn't name. Most rows repeat the
 /// operation's own place, and code generation checks that place once.
-priv fn SiteList.add_row(mut s: SiteList, inst: compiler.BirInst) {
+priv fn add_row(mut out: Vec<Site>, inst: compiler.BirInst) {
     let .Some(row) = inst.ownership else { return }
     let .Some(memory) = row_memory(row) else { return }
     match memory {
-        .Root(at) => if !names_place(inst.op, at) { s.add_indexes(at.projections) }
+        .Root(at) => if !names_place(inst.op, at) { add_indexes(mut out, at) }
         .Through { at, path, .. } => {
-            if !names_place(inst.op, at) { s.add_indexes(at.projections) }
-            s.add_indexes(path)
+            if !names_place(inst.op, at) { add_indexes(mut out, at) }
+            for p in path {
+                if p is .Index { bounds, .. } { out.push(Site { kind: .Bounds, proof: bounds_proof(bounds), about: .Lent }) }
+            }
         }
     }
 }
@@ -214,48 +215,67 @@ priv fn names_place(op: compiler.BirOp, at: compiler.BirPlace) -> bool {
     compiler.any_op_place(op, { place, _ => place == at })
 }
 
-priv fn SiteList.add_end(mut s: SiteList, term: compiler.BirTerminator) {
+/// The promises made at one instruction, in order. `rules` is as in `promises_of`.
+pub fn inst_sites(inst: compiler.BirInst, wraps: bool, rules: u32 -> u64) -> Vec<Site> {
+    let out: Vec<Site> = []
+    compiler.for_each_op_place(inst.op, { place, _ => add_indexes(mut out, place) })
+    add_row(mut out, inst)
+    add_check(mut out, op_check(inst.op, wraps))
+    if inst.op is .Call { callee, .. } {
+        for _ in 0..rules(callee) { out.push(Site { kind: .Call, proof: .Open, about: .Rule }) }
+    }
+    out
+}
+
+/// The promise a block makes by how it ends: that it's never reached. A `requires` clause is the
+/// callers' to keep.
+pub fn end_site(term: compiler.BirTerminator) -> Option<PromiseKind> {
     let (kind, origin) = match term {
         .Trap { kind, origin } => (kind, origin)
-        .Jump | .Branch | .Switch | .Return | .Interrupt => return
+        .Jump | .Branch | .Switch | .Return | .Interrupt => return .None
     }
-    s.origin = origin
     match kind {
-        .RequiresViolation => s.out.entry_rules += 1
+        .RequiresViolation => .None
         // A written `assert` has a source expression. A gap the compiler fills has none.
-        .AssertionFailed => s.add(if origin is .Some(_) { .Stated } else { .Unreachable }, .Open)
-        .EnsuresViolation => s.add(.Stated, .Open)
+        .AssertionFailed => .Some(if origin is .Some(_) { .Stated } else { .Unreachable })
+        .EnsuresViolation => .Some(.Stated)
         // The length of an array fill, or the end of an inclusive range.
-        .BoundsCheck => s.add(.Bounds, .Open)
-        .CallbackOffThread => s.add(.CBoundary, .Open)
-        .IntegerOverflow => s.add(.Overflow, .Open)
-        .DivisionByZero => s.add(.Division, .Open)
-        .ShiftOutOfBounds => s.add(.Shift, .Open)
-        .Utf8Boundary => s.add(.Text, .Open)
+        .BoundsCheck => .Some(.Bounds)
+        .CallbackOffThread => .Some(.CBoundary)
+        .IntegerOverflow => .Some(.Overflow)
+        .DivisionByZero => .Some(.Division)
+        .ShiftOutOfBounds => .Some(.Shift)
+        .Utf8Boundary => .Some(.Text)
         .ArenaOutOfMemory | .StepBudgetExceeded | .HeapBudgetExceeded | .HostMemoryLimit | .HostDepthLimit
-        | .Deadlock => s.add(.Unreachable, .Open)
+        | .Deadlock => .Some(.Unreachable)
     }
 }
+
+pub fn wraps(f: compiler.BirFunction) -> bool { f.overflow is .Some(.Wrap) }
 
 /// Every promise of `f`, in block order. `rules` says how many conditions a call to a `def` owes:
 /// the callee's `requires` clauses, which aren't in the caller's BIR.
 pub fn promises_of(f: compiler.BirFunction, rules: u32 -> u64) -> Promises {
-    let s = SiteList { out: Promises {} }
-    if f.export_name is .Some(_) { s.add(.CBoundary, .Open) }
-    if f.budget is .Some(limit) && limit.runtime { s.add(.Budget, .Open) }
-    let wraps = f.overflow is .Some(.Wrap)
+    let out = Promises {}
+    let whole = Promise { kind: .CBoundary, proof: .Open, block: 0, inst: 0, part: 0, origin: .None }
+    if f.export_name is .Some(_) { out.list.push(whole) }
+    if f.budget is .Some(limit) && limit.runtime { out.list.push(Promise { kind: .Budget, ..whole }) }
     for b in 0..f.blocks.len() {
         let block = f.blocks[b]
         for i in 0..block.insts.len() {
             let inst = block.insts[i]
-            s.enter(b, i, inst.origin)
-            compiler.for_each_op_place(inst.op, { place, _ => s.add_indexes(place.projections) })
-            s.add_row(inst)
-            s.add_check(op_check(inst.op, wraps))
-            if inst.op is .Call { callee, .. } { for _ in 0..rules(callee) { s.add(.Call, .Open) } }
+            let sites = inst_sites(inst, wraps(f), rules)
+            for part in 0..sites.len() {
+                let (kind, proof) = (sites[part].kind, sites[part].proof)
+                out.list.push(Promise { kind, proof, block: b.to_u32(), inst: i.to_u32(), part: part.to_u32(), origin: inst.origin })
+            }
+            if op_check(inst.op, wraps(f)) is .Raw { out.raw_ops += 1 }
         }
-        s.enter(b, block.insts.len(), .None)
-        s.add_end(block.term)
+        let .Trap { kind: why, origin } = block.term else { continue }
+        if why is .RequiresViolation { out.entry_rules += 1 }
+        if end_site(block.term) is .Some(kind) {
+            out.list.push(Promise { kind, proof: .Open, block: b.to_u32(), inst: block.insts.len().to_u32(), part: 0, origin })
+        }
     }
-    s.out
+    out
 }
