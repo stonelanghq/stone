@@ -2,19 +2,28 @@
 /// compiler area is picked up without editing the workflow.
 namespace vial_ci;
 
-/// One `blood test` argument and the number of test files under it.
-priv struct Target {
+/// Folders whose own subfolders and files are placed separately, because each is too much for one job.
+priv const SPLIT_FOLDERS: [str; 3] = ["compiler/drive/", "pkg/bsqlite/", "pkg/ui/"]
+
+/// What a test file costs on average, for groups `test-times.tsv` doesn't list yet.
+priv const SECONDS_PER_FILE: u64 = 3
+
+/// `blood test` targets that go to the same job, and how long they add to it.
+priv struct Group {
     priv path: str,
-    priv files: u64,
+    priv targets: Vec<str>,
+    priv seconds: u64,
 }
 
-/// The tracked files under `folders` that declare a test and belong to the root workspace.
-priv fn test_files(repo: str, folders: Vec<str>) -> Vec<str>
+/// The tracked files under `folders` but not `without` that declare a test and belong to the root
+/// workspace.
+priv fn test_files(repo: str, folders: Vec<str>, without: Option<str>) -> Vec<str>
     needs { std.sys.Fs, std.sys.Process }
     fails { std.sys.IoError, std.Malformed, Error }
 {
     let args: Vec<str> = ["grep", "-lzE", "^[[:space:]]*(test|prop)[[:space:]]+\"", "--"]
     for folder in folders { args.push(":(glob)$folder/**/*.blood") }
+    if without is .Some(folder) { args.push(":(exclude)$folder/") }
     let members = read_members(repo)?
     let files: Vec<str> = []
     for file in split_nul(git(repo, args)?) {
@@ -23,24 +32,47 @@ priv fn test_files(repo: str, folders: Vec<str>) -> Vec<str>
     files
 }
 
-/// `pkg/ui/kit/a_tests.blood` belongs to `pkg/ui/`; a file directly in the top folder stands alone.
-priv fn target_of(file: str) -> str {
-    let parts = std.text.splitn(file, "/", 3)
-    if parts.len() < 3 { file.clone() } else { "${parts[0]}/${parts[1]}/" }
+/// The first `depth` folders of `file`, or `file` itself when it sits higher up.
+priv fn folder_at(file: str, depth: u64) -> str {
+    let parts = file.split("/")
+    if parts.len() <= depth { file.clone() } else { "${std.text.join(parts.slice(0, depth), "/")}/" }
 }
 
-/// Targets with the most test files first; ties by path, so every job computes the same split.
-priv fn group_targets(files: Vec<str>) -> Vec<Target> {
-    let counts: Map<str, u64> = Map.new()
-    for f in files {
-        let path = target_of(f)
-        let seen = counts.lookup(path) ?? 0
-        counts.insert(path, seen + 1)
+priv fn is_split(file: str) -> bool {
+    for folder in SPLIT_FOLDERS { if file.starts_with(folder) { return true } }
+    false
+}
+
+/// `pkg/kv/sync/a_tests.blood` belongs to `pkg/kv/`; a file directly in the top folder stands alone.
+priv fn group_of(file: str) -> str { folder_at(file, if is_split(file) { 3 } else { 2 }) }
+
+/// Reads `path TAB seconds` lines.
+priv fn parse_times(text: str) -> Map<str, u64> fails { Error } {
+    let times: Map<str, u64> = Map.new()
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let row = std.text.split_once(line, "\t") ?? fail Error { message: "expected a target and its seconds: $line" }
+        let seconds = std.num.parse_u64(row.after) ?? fail Error { message: "expected a target and its seconds: $line" }
+        times.insert(row.before, seconds)
     }
-    let targets: Vec<Target> = []
-    counts.for_each { path, files => targets.push(Target { path: path.clone(), files }) }
-    targets.sort_by { a, b => if a.files != b.files { b.files.cmp(a.files) } else { a.path.cmp(b.path) } }
-    targets
+    times
+}
+
+/// The slowest groups first; ties by path, so every job computes the same split. A split folder's
+/// groups name their files, and the others their folder: `blood test` takes a third of a second to
+/// find each file it is given.
+priv fn group_files(files: Vec<str>, times: Map<str, u64>) -> Vec<Group> {
+    let by_path: Map<str, Vec<str>> = Map.new()
+    for file in files { by_path.push_entry(group_of(file), file.clone()) }
+    let entries = by_path.into_entries()
+    let groups: Vec<Group> = []
+    for (path, members) in move entries {
+        let seconds = times.lookup(path) ?? members.len() * SECONDS_PER_FILE
+        let targets: Vec<str> = if is_split(path) { members } else { [path.clone()] }
+        groups.push(Group { path, targets, seconds })
+    }
+    groups.sort_by { a, b => if a.seconds != b.seconds { b.seconds.cmp(a.seconds) } else { a.path.cmp(b.path) } }
+    groups
 }
 
 priv fn index_of_least(loads: Vec<u64>) -> u64 {
@@ -49,15 +81,15 @@ priv fn index_of_least(loads: Vec<u64>) -> u64 {
     least
 }
 
-/// Hands each target to the emptiest shard so far and returns the ones shard `index` got.
-priv fn shard_targets(files: Vec<str>, index: u64, total: u64) -> Vec<str> fails { Error } {
+/// Hands each group to the least loaded shard so far and returns the targets shard `index` got.
+priv fn shard_targets(files: Vec<str>, times: Map<str, u64>, index: u64, total: u64) -> Vec<str> fails { Error } {
     if index >= total { fail Error { message: "shard $index is outside 0..$total" } }
     let loads = Vec.filled<u64>(total, 0)
     let picked: Vec<str> = []
-    for t in group_targets(files) {
+    for group in group_files(files, times) {
         let shard = index_of_least(loads)
-        loads[shard] += t.files
-        if shard == index { picked.push(t.path.clone()) }
+        loads[shard] += group.seconds
+        if shard == index { picked.append_cloned(group.targets) }
     }
     if picked.is_empty() { fail Error { message: "shard $index of $total has no tests" } }
     picked
