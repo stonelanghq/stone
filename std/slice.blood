@@ -182,6 +182,10 @@ priv const SORT_STACK_MAX: u64 = 256;
 
 /// Below or at this length, direct-`Ord` sorting runs in-place insertion sort with zero scratch.
 priv const SORT_ORD_INSERT_MAX: u64 = 32;
+/// Above this length [[std.slice.sort_unstable]] beats merging on 32- and 64-bit integers, except above
+/// [[RADIX_STACK_MAX]] when [[only_swapped]] says otherwise. On narrower ones it does above
+/// [[SORT_STACK_MAX]], unless [[runs_long]] says merging is faster.
+priv const SORT_WIDE_INT_MERGE_MAX: u64 = 64;
 
 /// Upper bound on initial run length for [[std.slice.sort_by]]'s stack index-merge passes.
 priv const SORT_STACK_RUN: u64 = 16;
@@ -217,11 +221,10 @@ priv fn order_cmp<T, O: SortOrder<T>>(ord: O, a: T, b: T, cmp: |T, T| -> Orderin
     if SortOrder.is_direct(ord) { SortOrder.cmp_ord(ord, a, b) } else { cmp(a, b)? }
 }
 
-/// Sorts `xs` in place by `std.Ord.cmp`, keeping equal items in order, with zero element copies.
-/// Routes small and narrow (`size_of<T>() <= 16`) slices through the direct `std.Ord.cmp` fast
-/// paths and shares the indexed merge core with [[std.slice.sort_by]] for wider elements (zero
-/// indirect closure calls, zero heap allocations up to [[SORT_STACK_MAX]] items or on
-/// already-sorted / strictly-descending slices).
+/// Sorts `xs` in place by `std.Ord.cmp`, keeping equal items in order. Up to [[SORT_STACK_MAX]] items,
+/// and on a slice already in order or exactly reversed, it allocates nothing. Longer slices merge `u32`
+/// indices, then move each item into place, except where another sort is faster: integers and `bool`
+/// can take [[std.slice.sort_unstable]], which allocates nothing.
 pub fn std.slice.sort<T: std.Ord>(mut xs: [T]) {
     let n: u64 = xs.len;
     if n < 2 { return };
@@ -234,7 +237,7 @@ pub fn std.slice.sort<T: std.Ord>(mut xs: [T]) {
         slice_insertion_sort_plain<T, UseOrd<T>>(mut xs, 0, n, ord, |_a: T, _b: T| -> Ordering { Ordering.Equal });
         return
     };
-    if finish_trivial_ord<T>(mut xs) { return };
+    if finish_trivial_ord<T>(mut xs) || sort_without_merging<T>(mut xs) { return };
     if std.mem.size_of<T>() <= 16 {
         if n <= SORT_STACK_MAX {
             sort_stack_direct_u8<T>(mut xs)
@@ -307,6 +310,61 @@ priv fn finish_trivial_ord<T: std.Ord>(mut xs: [T]) -> bool {
         return true
     };
     false
+}
+
+/// Sorts integers for [[std.slice.sort]] when another sort beats merging, and answers whether it did.
+/// Equal integers are the same bits, so nobody can tell that two of them swapped places. Out of line
+/// to keep [[std.slice.sort]] small.
+@inline(never)
+priv fn sort_without_merging<T: std.Ord>(mut xs: [T]) -> bool {
+    let n: u64 = xs.len;
+    if sl_is_eq_int<T>() {
+        let faster: bool = if std.mem.size_of<T>() >= 4 {
+            n > SORT_WIDE_INT_MERGE_MAX && (n <= RADIX_STACK_MAX || !only_swapped<T>(xs))
+        } else {
+            n > SORT_STACK_MAX && !runs_long<T>(xs)
+        };
+        if faster { xs.sort_unstable() };
+        return faster
+    };
+    false
+}
+
+/// Whether `xs` looks sorted but for neighbours that traded places: of the drops among up to 1,024
+/// evenly spaced pairs, at most 1 in 5 reaches past the item on either side. Merging finishes such a
+/// slice in little more than one pass.
+@overflow(wrap)
+priv fn only_swapped<T: std.Ord>(xs: [T]) -> bool requires xs.len >= 128 {
+    let looks: u64 = if xs.len >= 32768 { 1024 } else { xs.len >> 5 };
+    let step: u64 = (xs.len - 3) / looks;
+    let near: u64 = 0;
+    let far: u64 = 0;
+    for i in 0u64..looks {
+        let w: [T] = xs[i * step..i * step + 4];
+        if std.Ord.cmp(w[2], w[1]) is Ordering.Less {
+            if std.Ord.cmp(w[2], w[0]) is Ordering.Less || std.Ord.cmp(w[3], w[1]) is Ordering.Less { far += 1 } else { near += 1 }
+        }
+    };
+    far * 4 <= near
+}
+
+/// Whether `xs` mostly keeps rising or keeps falling: of up to 64 evenly spaced neighbours, at most 1
+/// in 4 goes the other way from the one before, where random data has about half. Merging reuses such
+/// runs, and the sorts that don't merge can't.
+@overflow(wrap)
+priv fn runs_long<T: std.Ord>(xs: [T]) -> bool requires xs.len > 1 {
+    let pairs: u64 = xs.len - 1;
+    let step: u64 = if pairs > 64 { pairs >> 6 } else { 1 };
+    let looks: u64 = if pairs > 64 { 64 } else { pairs };
+    let turns: u64 = 0;
+    let falling: bool = std.Ord.cmp(xs[1], xs[0]) is Ordering.Less;
+    for i in 1u64..looks {
+        let at: u64 = i * step;
+        let falls: bool = std.Ord.cmp(xs[at + 1], xs[at]) is Ordering.Less;
+        if falls != falling { turns += 1 };
+        falling = falls
+    };
+    turns <= looks >> 2
 }
 
 /// Returns `true` if `xs` is already sorted by `cmp`, or reverses strictly descending `xs` in
