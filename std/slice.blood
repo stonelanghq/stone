@@ -182,6 +182,8 @@ priv const SORT_STACK_MAX: u64 = 256;
 
 /// Below or at this length, direct-`Ord` sorting runs in-place insertion sort with zero scratch.
 priv const SORT_ORD_INSERT_MAX: u64 = 32;
+/// [[std.slice.sort]] runs the float radix sort from here, unless [[runs_long]] says merging is faster.
+priv const SORT_FLOAT_RADIX_MIN: u64 = 2048;
 /// Above this length [[std.slice.sort_unstable]] beats merging on 32- and 64-bit integers, except above
 /// [[RADIX_STACK_MAX]] when [[only_swapped]] says otherwise. On narrower ones it does above
 /// [[SORT_STACK_MAX]], unless [[runs_long]] says merging is faster.
@@ -224,7 +226,8 @@ priv fn order_cmp<T, O: SortOrder<T>>(ord: O, a: T, b: T, cmp: |T, T| -> Orderin
 /// Sorts `xs` in place by `std.Ord.cmp`, keeping equal items in order. Up to [[SORT_STACK_MAX]] items,
 /// and on a slice already in order or exactly reversed, it allocates nothing. Longer slices merge `u32`
 /// indices, then move each item into place, except where another sort is faster: integers and `bool`
-/// can take [[std.slice.sort_unstable]], which allocates nothing.
+/// can take [[std.slice.sort_unstable]], which allocates nothing, and floats a stable radix sort that
+/// allocates a second copy of the slice.
 pub fn std.slice.sort<T: std.Ord>(mut xs: [T]) {
     let n: u64 = xs.len;
     if n < 2 { return };
@@ -312,9 +315,9 @@ priv fn finish_trivial_ord<T: std.Ord>(mut xs: [T]) -> bool {
     false
 }
 
-/// Sorts integers for [[std.slice.sort]] when another sort beats merging, and answers whether it did.
-/// Equal integers are the same bits, so nobody can tell that two of them swapped places. Out of line
-/// to keep [[std.slice.sort]] small.
+/// Sorts integers and floats for [[std.slice.sort]] when another sort beats merging, and answers
+/// whether it did. Equal integers are the same bits, so nobody can tell that two of them swapped
+/// places; the float sort is stable. Out of line to keep [[std.slice.sort]] small.
 @inline(never)
 priv fn sort_without_merging<T: std.Ord>(mut xs: [T]) -> bool {
     let n: u64 = xs.len;
@@ -327,7 +330,10 @@ priv fn sort_without_merging<T: std.Ord>(mut xs: [T]) -> bool {
         if faster { xs.sort_unstable() };
         return faster
     };
-    false
+    let is_float: bool = sl_is_type<T, f64>() || sl_is_type<T, f32>();
+    if !is_float || n < SORT_FLOAT_RADIX_MIN || std.perf.steps() != 0u64 || runs_long<T>(xs) { return false };
+    sort_stable_float_any<T>(mut xs);
+    true
 }
 
 /// Whether `xs` looks sorted but for neighbours that traded places: of the drops among up to 1,024
@@ -3647,19 +3653,31 @@ priv fn stable_radix_run<T: RadixWord + std.Copy + std.Ord>(mut xs: [T]) {
     let n: u64 = xs.len;
     if n < 2u64 { return };
     if n >= 256u64 && n <= std.u32.MAX_U64 {
-        if finish_trivial_ord<T>(mut xs) {
-            return
-        };
-        let scratch: buf<T> = std.buf.filled<T>(n, RadixWord.zero_word());
-        let sc: [T] = scratch.slice_mut(0, n);
-        if std.mem.size_of<T>() == 4u64 {
-            radix_lsd4_run_u32<T, UseStableRadix<T>>(mut xs, mut sc, n, UseStableRadix<T> {})
-        } else {
-            radix_lsd8_run_u32<T, UseStableRadix<T>>(mut xs, mut sc, n, UseStableRadix<T> {})
-        }
+        if !finish_trivial_ord<T>(mut xs) { stable_radix_long<T>(mut xs) }
     } else {
         std.slice.sort<T>(mut xs)
     }
+}
+
+/// [[stable_radix_run]] for 256 to `u32.MAX` items that aren't already in order.
+priv fn stable_radix_long<T: RadixWord + std.Copy + std.Ord>(mut xs: [T]) {
+    let n: u64 = xs.len;
+    let scratch: buf<T> = std.buf.filled<T>(n, RadixWord.zero_word());
+    let sc: [T] = scratch.slice_mut(0, n);
+    if std.mem.size_of<T>() == 4u64 {
+        radix_lsd4_run_u32<T, UseStableRadix<T>>(mut xs, mut sc, n, UseStableRadix<T> {})
+    } else {
+        radix_lsd8_run_u32<T, UseStableRadix<T>>(mut xs, mut sc, n, UseStableRadix<T> {})
+    }
+}
+
+/// Runs [[stable_radix_long]] for a `T` that [[std.slice.sort]] has matched to `f64` or `f32`.
+priv fn sort_stable_float_any<T>(mut xs: [T]) {
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
+    let a: u64 = sl_slot_addr<T>(slot);
+    if sl_is_type<T, f64>() { let s: [f64] = std.rt.rt_slice_mut_at<f64>(a); stable_radix_long<f64>(mut s) }
+    else if sl_is_type<T, f32>() { let s: [f32] = std.rt.rt_slice_mut_at<f32>(a); stable_radix_long<f32>(mut s) };
+    let _ = slot.slice.len
 }
 
 /// Stably sorts `u64` `xs` smallest first in place via 8-bit LSD radix passes with uniform-byte
