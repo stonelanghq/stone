@@ -21,7 +21,7 @@ Blood proves more than its docs say. After lowering, every function's BIR goes t
 
 ### What the QOI decoder shows
 
-`pkg/image/qoi.blood` and `pkg/image/qoi/decode.blood` hold 29 functions with 368 counted checks. Blood proves 299 (81.2%). I found what the other 69 lack by editing a private copy, one kind of fact at a time:
+`pkg/image/qoi.blood` and `pkg/image/qoi/decode.blood` hold 29 functions. `blood profile --prove` counts 368 checks there and 299 proved, but 2 of those are additions in an `@overflow(wrap)` function, which never trap. That leaves **297 of 366 (81.1%)**. I found what the other 69 lack by editing a private copy, one kind of fact at a time:
 
 | Missing fact | Checks | Example |
 |---|---|---|
@@ -36,24 +36,25 @@ So 61 of the 69 are facts lost at a call. Edits stood in for the facts, so treat
 
 ## What a promise is
 
-A promise is one condition at one operation in one function's BIR. It must hold every time execution gets there. The compiler finds them all; nobody writes them.
+A promise is one condition at one place in one function's BIR. It must hold every time execution gets there. The compiler finds them all; nobody writes them.
 
 An operation can carry several. `s[0..n]` needs `n` in range *and* on a UTF-8 boundary. Today's report calls it proved after the first, and it still crashes on the second.
 
-| Kind | Condition |
-|---|---|
-| Overflow | The exact result fits the type, for scalars, SIMD lanes and unary minus |
-| Bounds | The index or range is inside the length |
-| Division, shift | The divisor isn't 0 (nor `MIN / -1`). The shift is under the width |
-| Text | A cut falls on a UTF-8 boundary |
-| Stated | An `assert`, `ensures` or `where` constructor holds |
-| Call | The callee's conditions hold at this call |
-| Unreachable | Execution never gets here |
-| Budget | The function stays inside its `@budget` |
+| Kind | Condition | Check can be removed? |
+|---|---|---|
+| Overflow | The exact result fits the type, for scalars, SIMD lanes and unary minus | Yes |
+| Bounds | The index or range is inside the length | Yes |
+| Division, shift | The divisor isn't 0 (nor `MIN / -1`). The shift is under the width | Yes |
+| Text | Bytes are UTF-8, or a cut falls between characters | Not yet: emitted even when the range is proven |
+| Stated | An `assert`, `ensures` or `where` constructor holds | Not yet: a plain branch |
+| Call | A written `requires` holds at this call, or the callee is unknown | Not yet: a plain branch in the callee |
+| C boundary | C returned no unexpected `NULL` or bad text, a string has no embedded NUL, a callback runs on its own thread | No |
+| Unreachable | Execution never gets here | Not yet |
+| Budget | The function stays inside its `@budget` | No |
 
-There's no kind for unwrapping a missing value, since Blood has no unwrap that traps.
+BIR marks overflow, bounds, division and shifts as checked or proved, so proving them removes code. (Owned string slices are the exception: they call `std/rt`, which checks the range again.) "Not yet" kinds are proven and counted, but keep their check until BIR and code generation can say otherwise.
 
-One function, `sites`, lists the promises of an operation. It matches all 128 `BirOp` variants with no `_` arm, so a new operation from upstream doesn't compile until someone says how it can trap.
+One function, `sites`, lists the promises of an operation, of every index inside the places it names, and of the way each block ends. It matches all 128 `BirOp` variants with no `_` arm, so a new operation from upstream doesn't compile until someone says how it can trap. A test compares it with `compiler/llvm/runtime/needs.blood`, which lists the traps each operation's code may call. Any trap named there and missing from `sites` fails the test, apart from a short list of reasons (`Cast` declares one it never calls).
 
 **"Can't crash"** means no execution reaches a trap, for any arguments the types and `requires` clauses allow. Three things are outside it and always reported beside it:
 
@@ -68,14 +69,43 @@ Each function gets a proof signature, inferred from its body like Blood's owners
 | Part | Says | In `qoi_lazy_special` |
 |---|---|---|
 | Before | What must hold on entry | `at_in < total`, and `total` pixels fit in `dst` |
-| After | What holds on return, per outcome | If the status is `QOI_RET_OK`, the new `at` is at most `total` |
+| After | What holds at one exit: the return, or a given failure | If the status is `QOI_RET_OK`, the new `at` is at most `total` |
 | Keeps | What the call leaves alone | `dst.len()` |
 
-- **Before** comes from the function's own promises. When one depends only on parameters, it moves to the caller.
-- **After** may depend on a result: "if the status is X, then Y". Decoders return status codes, so this matters.
-- Functions that call each other are solved as a group, as ownership does. That's sound because a crash happens after finitely many steps.
+**Before** comes from the function's own promises. When one depends only on parameters, it moves to the caller. **After** may depend on a result: "if the status is X, then Y". Decoders return status codes, so this matters.
 
-A `pub` function can't have a hidden condition. Either its author writes the `requires`, or its promise counts as unproven. `qoi_sample_mode` is `pub` and reads `data[sp]` up to a `chunks_end` it never checks, so it needs `requires chunks_end <= data.len()`.
+Only `priv` functions get an inferred before. On a `pub` function either its author writes the `requires`, or the promise counts as unproven. `qoi_sample_mode` is `pub` and reads `data[sp]` up to a `chunks_end` it never checks, so it needs `requires chunks_end <= data.len()`.
+
+### When a call's facts count
+
+Take `fn f(i, flag) { if flag { a[i] }; i }`. Its before is `i < len` and its after is `r < len`. A caller that runs `f(100, false)` breaks the before, nothing traps, and the after is false. So:
+
+1. A call is **good** when the checker proves the callee's before at that call.
+2. A callee's after and keeps facts can be used only after a good call. A function with no before makes every call good.
+3. The checker marks each fact that relied on the current function's own before, and everything derived from it.
+
+Then one pass over the whole program decides which functions are **settled**, meaning their before holds every time they run:
+
+1. Assume every function is settled.
+2. Drop a function if anything outside the program's own code can call it (below).
+3. Drop it if some call to it isn't good, or is good only by relying on the before of a caller that was dropped.
+4. Repeat 3 until nothing changes.
+
+This is sound. Take the first moment a settled function starts with a false before. The call was good, and either it didn't rely on the caller's before, or the caller was settled and that before held. Both ways the proof at the call applies, so the callee's before was true.
+
+**A check is removed only if its proof relied on no before, or its function is settled.**
+
+| Counts as called from outside | Why |
+|---|---|
+| `main`, tests, `@export`, `@c_fn` | The system or C calls them |
+| Any function used as a value | The call goes through a pointer |
+| Forked jobs and their cleanup | The scheduler calls them |
+| Service and layer operations | Their callers are wired at link time |
+| Drop, clone and other calls the compiler inserts | No call appears in BIR |
+
+### Recursion
+
+Signatures for functions that call each other are guessed in rounds, at most eight. If they haven't stopped changing, the whole group gets empty signatures. The checker never sees the rounds: it checks each function once, against the final signatures. That's sound because a crash or a return happens after finitely many steps.
 
 ## Writing a proof
 
@@ -88,7 +118,7 @@ There's no proof language. An agent adds ordinary Blood that already compiles an
 | This holds here, or every time around this loop | `assert !ran \|\| p >= 3` |
 | Every value of this kind is in range | `type Symbol = u16 where self < 320` |
 
-A statement the checker can't prove stays a run-time check, so a wrong guess costs speed, never safety. A proven one costs nothing. The `where` form also covers array elements (`[Symbol; 512]`), so the checker needs no "for all".
+A statement the checker can't prove stays a run-time check, so a wrong guess costs speed, never safety. For now a proven one stays too, so put them outside the hottest loops. The `where` form also covers array elements (`[Symbol; 512]`), so the checker needs no "for all".
 
 `blood check --proof NAME` is the agent's interface. For each unproven promise it prints, as text or `--json`:
 
@@ -106,42 +136,65 @@ The stated facts live in the source. The detailed proof, called a certificate, l
 | Command | Finds proofs | Checks proofs |
 |---|---|---|
 | `blood check --proof` | Yes, where the store has none | Yes |
-| `blood build --proof` | Never. A missing certificate means the check stays | Yes |
+| `blood build --proof` | Never. A missing certificate means the check stays | Yes, all of them |
 
 A fresh clone therefore runs the finder once. CI keeps its store between runs, so it skips even that.
 
 ## Certificates and the checker
 
-A fact is a linear inequality over whole numbers, such as `at_b + 4 <= dst.len()`. It can carry a condition, as in "if `status` is 3". Its variables are registers, slots, lengths and values on entry.
+A fact is one of two statements about whole numbers:
 
-A certificate holds the facts true at the start of each block, plus one short derivation per promise and per jump. A derivation has two kinds of step: add up known facts with given multipliers, then divide and round; or apply one rule from a fixed list, such as "`x & 63` is at most 63". The tail loop of `qoi_sync_index` reads four bytes at `b` while `b < at_b`:
+- a linear inequality, such as `at_b + 4 <= dst.len()`
+- a divisibility, such as "4 divides `at_b - b`"
+
+Either can carry a condition, as in "if `status` is 3". Variables are registers, slots, lengths and values on entry.
+
+A certificate holds the facts true at the start of each block, plus a short derivation per promise and per jump. A step adds up known facts with given multipliers, rounds an inequality using a divisibility, or applies one rule from a fixed list, such as "`x & 63` is at most 63". The tail loop of `qoi_sync_index` reads four bytes at `b` while `b < at_b`:
 
 ```text
-known   b = 4q,  at_b = 4*at,  b + 1 <= at_b,  at_b <= dst.len()
-combine 4q + 1 <= 4*at
-divide  q + 1 <= at          (by 4, rounding)
-so      b + 4 <= at_b <= dst.len()
+at the loop   4 divides b
+known         at_b = 4*at,  b + 1 <= at_b,  at_b <= dst.len()
+add           4 divides at_b - b
+round         at_b - b >= 1, so at_b - b >= 4
+so            b + 4 <= at_b <= dst.len()
+next time     b + 4 is still divisible by 4
 ```
 
-The checker walks each function once, in order. It never searches, guesses or repeats, so its time is linear in the size of the code and the certificate. Finding `b = 4q` is somebody else's problem.
+The checker walks each function once, in order. It never searches, guesses or repeats, so its time is linear in the size of the code and the certificate. Numbers have a fixed width of 128 bits, and a step that overflows them is refused.
 
 ### Trusted core
 
 | Part of `compiler/vial/check/` | Job | Lines, at most |
 |---|---|---|
-| `sites` | List every promise of every operation | 450 |
-| `terms` | Exact arithmetic wider than 64 bits. Add facts, divide, round | 350 |
-| `steps` | What each operation makes true. Anything unlisted makes its results unknown | 700 |
+| `sites` | List every promise | 350 |
+| `terms` | 128-bit arithmetic. Add facts, round | 300 |
+| `steps` | What each operation makes true | 700 |
 | `rules` | About 25 fixed rules for masks, shifts, division, bit counts | 350 |
 | `slots` | Which facts a write, a loan or a call erases | 400 |
-| `calls` | Conditions at calls, facts at returns | 300 |
+| `calls` | Good calls, facts at returns, matching a callee's assumed signature to the proven one | 250 |
 | `walk` | Blocks, jumps and the facts at each | 250 |
-| `decode` | Read a certificate, with size limits | 200 |
+| `decode` | Read a certificate, with size limits | 150 |
+| `program` | Which functions are settled, from its own scan of every call | 250 |
 | **Total** | | **3,000** |
 
-A test fails if the total passes 3,000. The core imports BIR's definitions and nothing from `compiler/prove`. For scale, `compiler/prove` is 31,783 lines without tests, 12,668 of them the range prover.
+A test fails if the total passes 3,000. The core imports BIR's definitions and nothing from `compiler/prove`. For scale, `compiler/prove` is 31,783 lines without tests, 12,668 of them the range prover. The core is compiled with all its own checks kept.
 
-Proofs also rest on code outside the core: the ownership checker (the core assumes two mutable places never overlap), the rest of the compiler, LLVM and `std/rt`. Trusting only the core is where this ends up. At first, most of the number will rest on Blood's larger prover, and the report will say how much.
+`steps` and `slots` have no `_` arm either, on operations or on the enums inside them (`BirBinOp`, `BirUnaryOp`, `BirCastKind`, `LaneOpKind`, `BirProj`). An operation listed as "unknown" makes its results unknown and erases every fact about memory.
+
+### Easy to get wrong
+
+- **A trap never returns.** After a checked `a + b`, the sum fits. That holds whether the check stays or was proven away.
+- **Wrapping operations** promise nothing about overflow, but `MIN / -1` traps even under `@overflow(wrap)`.
+- **Atomics and shared cells** are unknown at every read, even twice in a row.
+- **A wrong proof is worse than a missing check.** Proven arithmetic becomes LLVM's `nuw` or `nsw`, so a wrong one is undefined behavior in the whole function around it.
+
+### What you still trust
+
+- Blood's ownership checker. The core assumes two mutable places never overlap.
+- Blood's range prover, for every claim it makes. The report says how many rest on it.
+- The rest of the compiler, LLVM and `std/rt`.
+- C code, and Blood code that needs `std.Unsafe`. One bad `MutPtr.write` can break any fact about memory. The report names the functions that use either.
+- The query store, its digests and the object cache, as every Blood build does.
 
 ### How the core is tested
 
@@ -149,6 +202,7 @@ Proofs also rest on code outside the core: the ownership checker (the core assum
 - Each step of a valid certificate is altered in turn. The checker must refuse all of them, as `compiler/prove/witness_tests.blood` does now.
 - Random small functions run in the BIR interpreter. A trap at a proven operation is a bug in the core.
 - **Audit builds** keep every proven check and report any that fires. They run on the image package's fuzz tests before a single check is removed.
+- `program` gets the `f(100, false)` case above, a caller added after its callee was cached, and one case per row of the outside-callers table.
 
 ## Finding proofs
 
@@ -164,79 +218,85 @@ The finder stops after a fixed number of steps, never after a time, so every mac
 
 ## Caching and speed
 
-Proof results are products of Blood's query system, like ownership results. `Phase.Verify` is declared there and unused. It would publish two outputs:
+Proofs run on a closed program: the functions you name and everything they reach, after generics and service calls are resolved. `blood profile --prove` already builds this. Each generic instance is then a function of its own, with its own signature, and the query engine needs no new product. Extending it would mean teaching its cycle solver, its reachability walk and its version digests about proofs.
 
-| Output | Read by | Changes when |
-|---|---|---|
-| Proof signature | Callers | What the function guarantees changes |
-| Seal: proven operations, certificate digest, checker version | Code generation and the report | The function or a callee's signature changes |
-
-Editing a body without changing its signature rechecks that one function. This is how `ControlFlowLoan` already limits ownership rechecks. Generic functions are proven per instance. A promise counts as proven only if every instance proves it.
+- **Certificates** are files next to the store's object receipts, pruned with them. The key is the function's content, its callees' signatures and the finder's version. Nothing trusts them, so a bad file costs a search.
+- **`check --proof`** reuses the certificates it finds. After a one-line edit it searches again only for the edited function, and for its callers if its signature changed. It still checks everything.
+- **`build --proof`** checks every certificate and signature it relies on in that same build. It never accepts a stored verdict.
 
 | | Today | Target |
 |---|---|---|
 | Cold check of `qoi.blood` and what it uses | 373 ms, 17 ms of it ownership, lowering and proving | At most 5 ms more |
-| Nothing changed | 10 to 20 ms | No change |
-| One function changed | | Under 1 ms of proof checking |
-| Finding all of QOI's proofs | 1.0 s for the whole command that finds 299, cold | Under 10 s, once |
+| Checking all of QOI's certificates | | Under 5 ms |
+| Nothing changed | 10 to 20 ms with no proofs | At most 5 ms more |
+| One-line edit | Not measured yet | At most 10 ms more than without proofs |
+| Finding all of QOI's proofs | 1.0 s for the whole command that finds 297, cold | Under 10 s, once |
 
 The targets are goals, not measurements. For comparison, the Linux work in [Prior work](#prior-work) averages 49 microseconds per proof.
 
 ## Dropping a check
 
-Blood's gate stays as it is. `verify_direct_unit` checks the unit with its remaining checks in place. Then a second gate runs the core on the same unit and its seal, and only that turns `Checked` into `Proved`. After it, a release build only cuts blocks meant for other platforms before it writes LLVM IR.
+Blood's gate stays as it is: `verify_direct_unit` checks the function with its remaining checks in place. Vial adds two steps.
 
-- **No seal, a stale seal or a refused certificate:** the check stays. There's no flag to skip this.
-- **A proof that relies on callers:** the check goes only if every call to that function in the program is proven. Calls from C, exports and function values count as unproven. This is decided at link time, so each function still has one body.
-- The seal's digest joins the shard's `spec_digest`, so a cached object can't outlive its proof.
+1. **Before shards are planned**, `program` checks every certificate, settles the functions and writes down the decision for each site: keep or remove.
+2. **At the gate**, the core checks the function again and turns `Checked` into `Proved` only at sites the decision removes. A function that `program` never saw keeps every check. After the gate, a release build only cuts blocks meant for other platforms before it writes LLVM IR.
+
+The decisions for a shard's functions, and for each inlined copy of a function from another shard, join its `spec_digest`. `emit_shard_digest_with_buf_facts` already does this for another whole-program fact. So a new unproven caller anywhere changes the decision, the digest and the object, even though the function itself didn't change.
+
+- With no certificate, a stale one or a refused one, the check stays. There's no flag to skip this.
 - Development builds keep their checks. Their rewrite passes run Blood's prover again, which would refuse Vial's claims.
 
 ## Counting
 
 ```text
-proof: 322 of 368 crash promises proven (87.5%), 46 left in 14 functions
-       299 by Blood's prover, 23 by the checker
+proof: 320 of 366 promises proven (87.4%), 46 left in 14 functions
+       297 by Blood's prover, 23 by the checker
 ```
 
 That's QOI as it should read after step 2 of [the first target](#first-target-qoi).
 
-- The number is proven promises over all promises, rounded down. Only a complete proof prints 100%.
+- **The total** is every promise of the operations in the source, plus the conditions a person wrote: each `assert`, `ensures` and `where` constructor, and each `requires` at each call. Inferred facts never add to it, so a better finder can't change it.
+- **Proven** means the checker or Blood's prover accepted it, and it either relied on no before or its function is settled. `check --proof` settles among the functions it can see and treats `pub` ones as called from outside.
+- **Removed** is a separate number, printed by `build --proof`. It's lower, because some kinds keep their check and the whole program decides.
+- The share is rounded down. Only a complete proof prints 100%.
 - Ownership and `needs` don't add to it. Breaking either already fails the build, so counting them would only inflate the number.
-- Code with no body to check, C code and uninstantiated generics are listed by name. While any are reachable, the total can't be 100%.
+- Wrapping operations aren't promises, even when Blood's prover tightens them.
+- C code, unsafe code and generics with no instance are listed by name. While any are reachable, the total can't be 100%.
 - `blood check --proof=100` fails below 100, which is all CI needs. Without `--proof`, nothing changes.
 
-`blood profile --prove` can't be this number. It skips text boundaries, `requires` at calls, asserts, `where` constructors, unary minus, SIMD arithmetic and crypto blocks.
+`blood profile --prove` can't be this number. It skips text boundaries, `requires` at calls, asserts, `where` constructors, unary minus, SIMD arithmetic and crypto blocks, and it counts the wrapping additions.
 
 ## Later promises
 
 | Promise | Plan |
 |---|---|
-| Stays inside `needs` | Check it a second time on BIR: every callee's list is inside the caller's, minus what it provides. About 100 lines |
+| Stays inside `needs` | Check it a second time on BIR: every callee's list is inside the caller's, minus what it provides |
 | Memory limit | Add up proven allocation sizes. QOI makes one, of at most 248 times the input's size |
 | Always finishes | A value that goes down each time around the loop |
 | Correct output | `ensures` clauses about contents. Needs facts beyond linear ones, so not in this core |
 
 ## Hooks in Anomaly's files
 
-Blood's public history starts on December 22. In the week since, `compiler/prove` had 68 commits and `compiler/bir` 61. Vial's code stays in `compiler/vial/` (namespace `blood.vial`), and these are the only edits elsewhere. None are made yet.
+In the week to December 28, `compiler/prove` had 68 commits and `compiler/bir` 61. Vial's code stays in `compiler/vial/` (namespace `blood.vial`), and these are the only edits elsewhere. None are made yet.
 
-| File | Edit |
-|---|---|
-| `pkg/core/query.blood`, `pkg/core/cache.blood`, `compiler/query/graph.blood`, `compiler/query/log.blood` | Two `Facet` rows and their tags |
-| `compiler/query/session.blood` | `Phase.Verify` calls Vial's stage |
-| `compiler/prove/verify_bir.blood` | `verify_direct_unit` calls the second gate before it wraps the unit |
-| `compiler/codegen/unit_input.blood` | One optional field for the seal |
-| `compiler/emit/shard/` | The seal's digest in `spec_digest` |
-| `compiler/query/close.blood` | Which functions have only proven callers |
-| `compiler/drive/cli_parse.blood` and the check report | `--proof[=N]` on `check`, `--proof` on `build`, and the report line |
+| File | Edit | Needed for |
+|---|---|---|
+| `compiler/drive/cli_parse.blood` | `--proof[=N]` on `check`, `--proof` on `build` | Counting |
+| `compiler/drive/profile/query_prove.blood`, `types_prove.blood` | Hand the closed program to Vial instead of the old report | Counting |
+| `compiler/drive/cache/roots.blood`, `prune.blood` | Prune certificates with object receipts | Certificates |
+| `compiler/emit/direct.blood` | Run `program`, and fold its decisions into `spec_digest` | Removing checks |
+| `compiler/codegen/unit_input.blood` | One optional field for a function's certificate and decisions | Removing checks |
+| `compiler/prove/verify_bir.blood` | `verify_direct_unit` calls the core before it wraps the unit | Removing checks |
 
-New operations from upstream will break `sites` at merge time. That's on purpose, and costs a line or two each.
+Removing the "not yet" kinds would add a proved flag to `StrSlice` and `BufStrView`, a proved form of the trap branch, and the matching edits in `compiler/llvm/llvm_rt_views.blood` and `compiler/llvm/body/terminators.blood`.
+
+New operations from upstream will break `sites`, `steps` and `slots` at merge time. That's on purpose, and costs a line or two each.
 
 ## First target: QOI
 
 | Decoder, with its encoder where they share files | Proved | Counted | Share |
 |---|---|---|---|
-| **QOI, decoder only** | **299** | **368** | **81.2%** |
+| **QOI, decoder only** | **297** | **366** | **81.1%** |
 | VP8 | 2,106 | 2,336 | 90.1% |
 | WebP | 1,614 | 1,901 | 84.9% |
 | PNG | 3,241 | 3,926 | 82.5% |
@@ -247,28 +307,28 @@ New operations from upstream will break `sites` at merge time. That's on purpose
 | PPM | 58 | 91 | 63.7% |
 | TIFF | 192 | 342 | 56.1% |
 
+The other rows still include wrapping additions, so read them as slightly high.
+
 QOI is a real decoder: SIMD kernels, six modes picked by sampling the input, and bytes from anyone. It has no recursion, C code or decoding tables built from the input, and one allocation. It needs every kind of fact in this design, at a size one person can check by hand. I read all 69 open checks and expect each to hold. PNG is next, since it adds tables whose contents matter.
 
 The claim, exactly: *for every byte slice, `Header` and `Caps`, `image.qoi_header` and `image.qoi_decode` return a value or fail with `image.Error`. They never reach a trap, assuming memory and stack don't run out.* It covers the 29 functions and what they call: `new_header`, `be32`, `std.bytes.load_u32_be`, `Vec.filled` and `Vec.slice_mut`.
 
 Order of work, each step reporting the number and both times:
 
-1. `sites`, compared with today's 368.
+1. `sites`, compared with today's 366.
 2. The core for code without loops, "after" facts for the four small helpers, and folded constants. That should prove 23 more.
 3. "Before" and "keeps" facts. Another 36.
 4. Loops, status codes and the last 10.
 5. An audit build over the fuzz tests, then the hooks, then remove checks.
 
-Steps 1 and 2 touch none of Anomaly's files.
-
 ## Risks
 
 | Risk | What we do |
 |---|---|
-| A wrong rule in the core removes a check that was needed, which is worse than a crash | The tests above, audit builds first, and one line per rule in a list short enough to review |
+| A wrong rule in the core removes a check that was needed | The tests above, audit builds first, and one line per rule in a list short enough to review |
 | Ownership is wrong somewhere, so a "can't change" fact is false | Don't remove checks until the borrow fix in `compiler/own` lands. Keep audit builds after that |
 | The core outgrows 3,000 lines. `slots` and `steps` are the likely ones | The size test. Drop precision before adding lines |
-| Upstream changes BIR faster than Vial can follow | Few hooks. Unknown operations lose facts, never safety |
+| Upstream changes BIR faster than Vial can follow | Few hooks. A new operation stops the build until it's listed |
 | Inferred conditions pile up through deep call chains | A limit per function. Past it, the promise stays unproven and the author writes a `requires` |
 | Rebuilding certificates after a compiler upgrade is slow or fails | Fixed step limit, and a nightly run that reports proofs lost |
 | Agents add `assert`s that never get proven | They're counted, so the number goes down |
@@ -276,10 +336,11 @@ Steps 1 and 2 touch none of Anomaly's files.
 
 ## Measure first
 
-1. **What checks cost.** Time QOI with all checks, and with the proven ones removed by hand. This sets the most speed that proofs can buy. The case for safety doesn't depend on it.
-2. **Certificate size and check time** for `qoi_sync_index` and `qoi_decode_delta`, the two hardest shapes.
-3. **How many of the 69 need an agent.** I expect at most three.
-4. **Merge cost.** Replay a week of upstream commits against `sites` and count the breaks.
+1. **What Vial's removals buy.** Compare three release builds: every check kept, Blood today, and Blood plus Vial. Only the last difference is Vial's. Count the traps left after LLVM with `blood profile --static`, since LLVM removes many on its own. The case for safety doesn't depend on any of this.
+2. **What a removed `assert` costs.** LLVM may have been using its fact, so taking it out can make code slower.
+3. **Certificate size and check time** for `qoi_sync_index` and `qoi_decode_delta`, the two hardest shapes.
+4. **How many of the 69 need an agent.** I expect at most three.
+5. **Merge cost.** Replay a week of upstream commits against the core and count the breaks.
 
 ## Choices
 
@@ -289,10 +350,11 @@ Steps 1 and 2 touch none of Anomaly's files.
 | An SMT solver such as Z3 in the build | Certificates | Solvers are slow, change between versions and must be trusted. `compiler/prove` bans them too |
 | Proofs in Lean or Coq | Stated facts in Blood | Every programmer and agent would need a second language |
 | New syntax for loop facts | `assert` | It exists, and an unproven one still protects you |
-| Two bodies per function, checked and unchecked | One, decided at link time | Less code, and no new kind of instance |
+| Two bodies per function, checked and unchecked | One, decided for the whole program | Less code, and no new kind of instance |
+| A proof product in the query engine | A pass over the closed program | Instances and services are already resolved, and nothing stored has to be trusted |
 
 ## Prior work
 
 - [Wuffs](https://github.com/google/wuffs/blob/main/doc/note/assertions.md): image and compression decoders with stated facts, checked at compile time without a solver.
 - [Prove It to the Kernel](https://dl.acm.org/doi/10.1145/3731569.3764796) (SOSP 2025): Linux checks proofs that user programs supply, in about 49 microseconds each on average.
-- [Cranelift](https://bytecodealliance.org/articles/wasmtime-and-cranelift-in-2023): checks facts about memory accesses on generated machine code, for around 1% of compile time.
+- [Cranelift](https://bytecodealliance.org/articles/wasmtime-and-cranelift-in-2023): checks facts about memory accesses on generated machine code, for as little as 1% of compile time.
