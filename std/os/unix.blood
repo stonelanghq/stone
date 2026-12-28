@@ -142,12 +142,9 @@ priv fn unix_addr_len(path_len: u64) -> u32 {
 /// `FD_CLOEXEC` on Darwin) and `SO_NOSIGPIPE` on Darwin. The caller owns it.
 priv fn unix_socket() -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
-    let ty: i32 = std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC
-    let raw: i32 = retry_eintr<i32>({ => try std.os.Libc.socket(std.os.AF_UNIX, ty, 0) })?
-    let fd: std.os.Fd = std.os.from_raw(raw)
+    let fd: std.os.Fd = std.os.from_raw(socket_domain_posix(std.os.AF_UNIX, std.os.SOCK_STREAM)?)
     let setup_err: Option<i32> = try {
         if std.os.target() is .MacOs {
-            set_cloexec(raw)?
             std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
         }
         .None
@@ -576,24 +573,11 @@ priv fn unix_pair_with(nonblocking: bool) -> (std.os.Fd, std.os.Fd) needs { std.
     if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
     let nb_flag: i32 = if nonblocking { std.os.SOCK_NONBLOCK } else { 0 }
     let ty: i32 = std.os.SOCK_STREAM | std.os.SOCK_CLOEXEC | nb_flag
-    let raw: UnixFdPair = loop {
-        let pair: UnixFdPair = UnixFdPair { first: -1, second: -1 }
-        let got: std.os.Attempt<UnixFdPair> = try {
-            let _ = provide { UnixSys } {
-                UnixSys.socketpair_unix(std.os.AF_UNIX, ty, 0, mut pair)?
-            }
-            .Done(pair)
-        } catch {
-            std.os.Errno { code } => std.os.interrupted(code),
-        }
-        if std.os.settle(got)? is .Some(value) { break value } else { continue }
-    }
+    let raw: UnixFdPair = without_spawns<UnixFdPair>({ => try unix_pair_marked(ty) })?
     let a: std.os.Fd = std.os.from_raw(raw.first)
     let b: std.os.Fd = std.os.from_raw(raw.second)
     let setup_err: Option<i32> = try {
         if std.os.target() is .MacOs {
-            set_cloexec(raw.first)?
-            set_cloexec(raw.second)?
             std.os.set_option(a, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
             std.os.set_option(b, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
             if nonblocking {
@@ -611,6 +595,34 @@ priv fn unix_pair_with(nonblocking: bool) -> (std.os.Fd, std.os.Fd) needs { std.
         fail std.os.Errno { code }
     }
     (move a, move b)
+}
+
+/// `socketpair` followed by [[mark_cloexec]] on both ends, retrying `EINTR` and closing a pair it
+/// cannot mark.
+priv fn unix_pair_marked(ty: i32) -> UnixFdPair needs { std.os.Libc } fails { std.os.Errno } {
+    if !(std.os.target() is .Linux | .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    let raw: UnixFdPair = loop {
+        let pair: UnixFdPair = UnixFdPair { first: -1, second: -1 }
+        let got: std.os.Attempt<UnixFdPair> = try {
+            let _ = provide { UnixSys } {
+                UnixSys.socketpair_unix(std.os.AF_UNIX, ty, 0, mut pair)?
+            }
+            .Done(pair)
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        if std.os.settle(got)? is .Some(value) { break value } else { continue }
+    }
+    let unmarked: Option<i32> = match mark_cloexec(raw.first) {
+        .None => mark_cloexec(raw.second),
+        failed => failed,
+    }
+    if unmarked is .Some(code) {
+        std.os.close_quiet(std.os.from_raw(raw.first))
+        std.os.close_quiet(std.os.from_raw(raw.second))
+        fail std.os.Errno { code }
+    }
+    raw
 }
 
 /// An unnamed pair of connected `AF_UNIX` `SOCK_STREAM` descriptors (`socketpair(2)`), retrying

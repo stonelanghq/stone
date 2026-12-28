@@ -461,8 +461,8 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: Option<u64>, beg
 }
 
 /// Whether POSIX socket `raw` listens, so its next `accept` can be waited for: `SO_ACCEPTCONN` on Linux,
-/// the state in `TCP_CONNECTION_INFO` on macOS. On any other socket `accept` fails at once. macOS cannot
-/// tell for a local (Unix) stream socket (`EOPNOTSUPP`), so there one without a peer counts as listening, and it
+/// the state in `TCP_CONNECTION_INFO` on macOS. On any other socket `accept` fails at once. macOS has no such
+/// state for a local (Unix) stream socket (`EOPNOTSUPP`), which [[net_refuses_connect]] tells apart, and it
 /// answers `EINVAL` for one that is not TCP. Any other failure is the caller's: a listener that cannot be
 /// told from the rest must not wait where no cancel reaches it.
 priv fn std.net_posix_is_listening(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
@@ -471,7 +471,7 @@ priv fn std.net_posix_is_listening(raw: i32) -> bool needs { std.os.Libc } fails
         .MacOs => match (try get_option_raw(raw, std.os.IPPROTO_TCP, std.os.TCP_CONNECTION_INFO)) {
             .Ok(info) => (info & 0xff) == NET_DARWIN_TCPS_LISTEN,
             .Err(e) if e.code == std.rt.TH_EOPNOTSUPP => {
-                get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_TYPE)? == std.os.SOCK_STREAM && net_has_no_peer(raw)?
+                get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_TYPE)? == std.os.SOCK_STREAM && net_refuses_connect(raw)
             },
             .Err(e) if e.code == std.os.EINVAL => false,
             .Err(e) => fail e,
@@ -480,21 +480,13 @@ priv fn std.net_posix_is_listening(raw: i32) -> bool needs { std.os.Libc } fails
     }
 }
 
-/// Whether `getpeername` finds macOS socket `raw` unconnected, retrying `EINTR` and propagating
-/// unexpected failures.
-priv fn net_has_no_peer(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+/// Whether macOS refuses to `connect` stream socket `raw` because it listens, which it checks before
+/// it looks at the address. The address here is empty, so a socket that does not listen is left as
+/// it was.
+priv fn net_refuses_connect(raw: i32) -> bool needs { std.os.Libc } {
     if !(std.os.target() is .MacOs) { return false }
-    loop {
-        let addr = std.os.sockaddr_in(0, 0)
-        let len = std.os.SockLen { len: SOCKADDR_STORAGE_LEN }
-        let got: std.os.Attempt<bool> = try {
-            let _ = std.os.Libc.getpeername(raw, mut addr, mut len)?
-            .Done(false)
-        } catch {
-            std.os.Errno { code } => if code == std.os.ENOTCONN { .Done(true) } else { std.os.interrupted(code) },
-        }
-        if std.os.settle(got)? is .Some(unconnected) { return unconnected }
-    }
+    let empty = std.os.SockAddrIn { len: 2, family: std.os.AF_UNIX.to_u8(), port: 0, addr: 0, zero: [0; 120] }
+    (try retry_eintr<i32>({ => try std.os.Libc.connect(raw, empty, 2) })) is .Err(e) && e.code == std.rt.TH_EOPNOTSUPP
 }
 
 /// Two `struct iovec` entries in one `@repr(C)` record (`{ base, len, base, len }` on 64-bit
@@ -625,6 +617,9 @@ priv fn accept4_nr_for(arch: std.os.CpuArch) -> i64 {
     }
 }
 
+/// POSIX `fcntl` command reading the descriptor flags (`FD_CLOEXEC`).
+priv const F_GETFD: i32 = 1
+
 /// Raw accepted socket descriptor and which descriptor flags `accept4` already set atomically.
 @derive(Copy)
 priv struct AcceptedFd {
@@ -685,13 +680,31 @@ pub fn std.os.socket_stream() -> i32 needs { std.os.Libc } fails { std.os.Errno 
     std.os.socket_of(std.os.SOCK_STREAM)?
 }
 
-/// An IPv4 socket descriptor of `SOCK_*` type `ty` (`socket`, retrying `EINTR`), non-inheritable
-/// (`SOCK_CLOEXEC` / `FD_CLOEXEC` on POSIX, `WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT` on
-/// Windows) so a child process never inherits a listener or a dial.
+/// Runs `make`, which creates descriptors and marks them close-on-exec, while no child can start
+/// and inherit one in between. Darwin has no `SOCK_CLOEXEC` or `accept4`, so there the
+/// lock [[std.sys.WatchedSpawn.hold]] takes is held across both steps, as `posix_spawn` holds it;
+/// elsewhere the kernel does both in one call. `make` must not wait: every spawn waits for it.
+priv fn without_spawns<T>(make: () -> Result<T, std.os.Errno>) -> T fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+        defer std.sys.WatchedSpawn.release(move held)
+        return make()?
+    }
+    make()?
+}
+
+/// A socket descriptor of address family `domain` and `SOCK_*` type `ty` (`socket`, retrying
+/// `EINTR`), close-on-exec before any child can start, so a child process never inherits a
+/// listener or a dial.
 priv fn socket_domain_posix(domain: i32, ty: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows | .Wasm {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
+    without_spawns<i32>({ => try socket_marked(domain, ty) })?
+}
+
+/// `socket` followed by [[mark_cloexec]], retrying `EINTR` and closing a descriptor it cannot mark.
+priv fn socket_marked(domain: i32, ty: i32) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
     loop {
         let got: std.os.Attempt<i32> = try {
             let raw: i32 = std.os.Libc.socket(domain, ty | std.os.SOCK_CLOEXEC, 0)?
@@ -882,8 +895,8 @@ pub fn std.os.stream_options(fd: std.os.Fd) needs { std.os.Libc } fails { std.os
 }
 
 /// One `accept` attempt: uses atomic `accept4(..., SOCK_CLOEXEC | [SOCK_NONBLOCK])` on Linux
-/// (falling back to `accept` + `fcntl` only on `ENOSYS`), and `accept` on Darwin (where `fcntl`
-/// sets `FD_CLOEXEC` and optional `O_NONBLOCK`).
+/// (falling back to `accept` + `fcntl` only on `ENOSYS`), and [[accept_darwin]] on Darwin (where
+/// `fcntl` sets optional `O_NONBLOCK`).
 priv fn accept_once(
     lraw: i32,
     want_nonblock: bool,
@@ -909,8 +922,65 @@ priv fn accept_once(
             },
         }
     } else {
-        AcceptedFd { raw: std.os.Libc.accept(lraw, mut peer, mut peer_len)?, cloexec: false, nonblock: false }
+        AcceptedFd { raw: accept_darwin(lraw, mut peer, mut peer_len)?, cloexec: true, nonblock: false }
     }
+}
+
+/// Darwin's `accept`, close-on-exec before any child can start. A listener that would wait is
+/// waited for in `poll`, because [[without_spawns]] must not be held across a wait. For the same
+/// reason that lock is not used for a listener another process may share ([[accept_may_lose_race]]).
+priv fn accept_darwin(
+    lraw: i32,
+    mut peer: std.os.SockAddrIn,
+    mut peer_len: std.os.SockLen,
+) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    if accept_may_lose_race(lraw)? { return accept_marked(lraw, mut peer, mut peer_len)? }
+    loop {
+        let taken = without_spawns<Option<i32>>({ =>
+            try accept_marked_unless_waiting(lraw, mut peer, mut peer_len)
+        })?
+        if taken is .Some(raw) { break raw }
+        let _ = std.net_poll_wait_sliced(lraw, std.os.POLLIN, .None, .None)?
+    }
+}
+
+/// Whether another process may take a connection from blocking listener `lraw` after `poll` reports
+/// it, so that `accept` waits after all. A process gets a listener across `exec` only when it is not
+/// close-on-exec, and std marks every listener it makes. A shared listener that was marked later
+/// passes for unshared, as [[std.os.accept]] says.
+priv fn accept_may_lose_race(lraw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    (std.fcntl_retry(lraw, F_GETFD, 0)? & std.os.FD_CLOEXEC) == 0
+        && (std.fcntl_retry(lraw, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK) == 0
+}
+
+/// `accept` followed by [[set_cloexec]], closing a descriptor it cannot mark.
+priv fn accept_marked(
+    lraw: i32,
+    mut peer: std.os.SockAddrIn,
+    mut peer_len: std.os.SockLen,
+) -> i32 needs { std.os.Libc } fails { std.os.Errno } {
+    let client = std.os.Fd { raw: std.os.Libc.accept(lraw, mut peer, mut peer_len)? }
+    errdefer std.os.close_quiet(move client)
+    set_cloexec(client.raw)?
+    std.os.into_raw(move client)
+}
+
+/// [[accept_marked]], or `None` when `accept` would wait for a connection.
+priv fn accept_marked_unless_waiting(
+    lraw: i32,
+    mut peer: std.os.SockAddrIn,
+    mut peer_len: std.os.SockLen,
+) -> Option<i32> needs { std.os.Libc } fails { std.os.Errno } {
+    if accept_would_wait(lraw)? { return .None }
+    .Some(accept_marked(lraw, mut peer, mut peer_len)?)
+}
+
+/// Whether `accept` on `lraw` would wait: nothing is queued on a blocking socket that listens.
+/// `accept` answers at once on any other descriptor, if only with the reason it fails.
+priv fn accept_would_wait(lraw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let queued = std.os.poll_batch(lraw, std.os.POLLIN)
+    if std.os.Libc.poll(mut queued, std.ffi.CNfds.from_u64(1), 0)? > 0 { return false }
+    (std.fcntl_retry(lraw, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK) == 0 && std.net_posix_is_listening(lraw)?
 }
 
 /// Accepts one connection, retrying `EINTR` and closing the descriptor on any setup failure. `None`
@@ -984,9 +1054,15 @@ priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs
 }
 
 /// The next connection on `listener`, non-inheritable (`accept4(..., SOCK_CLOEXEC)` atomically on
-/// Linux; `fcntl(FD_CLOEXEC)` on Darwin; `SetHandleInformation(..., HANDLE_FLAG_INHERIT, 0)` on
-/// Windows). TCP connections get `stream_options`; Unix-domain sockets have `SO_NOSIGPIPE` set on Darwin.
+/// Linux; `fcntl(FD_CLOEXEC)` before any child can start on Darwin; `SetHandleInformation(...,
+/// HANDLE_FLAG_INHERIT, 0)` on Windows). TCP connections get `stream_options`; Unix-domain sockets
+/// have `SO_NOSIGPIPE` set on Darwin.
 /// Skips a client that hung up before it was accepted where the host reports one.
+///
+/// On macOS, make a `listener` non-blocking if another process also accepts from it and it is
+/// close-on-exec here (inherited and then marked, or received over a Unix socket). When the other
+/// process takes the connection first, a blocking `accept` waits for the next one, and until then
+/// this process can't start a child or make a socket.
 pub fn std.os.accept(listener: std.os.Fd) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     accept_with(listener, false)?
 }
