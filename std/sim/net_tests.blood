@@ -454,8 +454,8 @@ priv fn partition_scenario() -> PartitionOutcome needs { NetCtrl, ClockCtrl, Tap
     }
     assert NetCtrl.is_partitioned(SIMNET_LOOPBACK, 50000, SIMNET_LOOPBACK, port);
 
-    // Send during partition is blackholed; server poll times out and advances virtual clock.
-    net_send_str(c1, "lost-in-cut")?;
+    // A send during the partition doesn't arrive; server poll times out and advances virtual clock.
+    net_send_str(c1, "held-in-cut")?;
     let p: std.sys.Poller = std.sys.Poll.open()?;
     let evs: Vec<std.sys.PollEvent> = [];
     std.sys.Poll.register(mut p, s1.raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?;
@@ -962,6 +962,115 @@ test "SimNet close across a partition hides peer close until a healed send probe
     assert r2 == r1
 }
 
+/// Everything `fd` can read now, up to a stall or end of stream.
+priv fn recv_available(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Net.readable(fd)? > 0 { let _ = std.sys.Net.recv(fd, mut rx)? }
+    rx.to_str()?
+}
+
+priv fn local_endpoint(fd: std.os.Fd) -> Endpoint needs { std.sys.Net } fails { std.sys.IoError } {
+    Endpoint.loopback(std.sys.Net.local_port(fd)?)
+}
+
+test "SimNet heal delivers TCP bytes sent before, during and after a partition in order" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        for delay_ns in [0u64, 10_000_000] {
+            let (client, server) = SimNet.pair()?
+            defer net_close_quiet(move client)
+            defer net_close_quiet(move server)
+            let (ep_c, ep_s) = (local_endpoint(client)?, local_endpoint(server)?)
+            NetCtrl.set_faults(NetFaults { base_delay_ns: delay_ns })
+            net_send_str(client, "one ")?
+            NetCtrl.partition_both(ep_c, ep_s)
+            net_send_str(client, "two ")?
+            net_send_str(client, "three ")?
+            ClockCtrl.advance(delay_ns)
+            assert recv_available(server)? == (if delay_ns == 0 { "one " } else { "" })
+            assert NetCtrl.next_delivery_ns() is .None
+
+            // Healing only server -> client leaves client -> server blocked.
+            NetCtrl.heal(ep_s, ep_c)
+            assert std.sys.Net.readable(server)? == 0
+            NetCtrl.heal(ep_c, ep_s)
+            net_send_str(client, "four")?
+            ClockCtrl.advance(delay_ns)
+            assert recv_available(server)? == (if delay_ns == 0 { "two three four" } else { "one two three four" })
+            NetCtrl.set_faults(NetFaults.none())
+        }
+    }
+}
+
+test "SimNet heal delivers a TCP shutdown made during a partition after the bytes before it" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let (client, server) = SimNet.pair()?
+        defer net_close_quiet(move client)
+        defer net_close_quiet(move server)
+        NetCtrl.partition(local_endpoint(client)?, local_endpoint(server)?)
+        net_send_str(client, "bye")?
+        std.sys.Net.shutdown_write(client)?
+        assert recv_errno(server) == std.os.EAGAIN
+        NetCtrl.heal_all()
+        assert recv_available(server)? == "bye"
+        assert recv_errno(server) == 0
+    }
+}
+
+test "SimNet heal delivers a TCP close made during a partition after the bytes before it" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let (client, server) = SimNet.pair()?
+        defer net_close_quiet(move server)
+        let (ep_c, ep_s) = {
+            let closing = move client
+            defer net_close_quiet(move closing)
+            let ends = (local_endpoint(closing)?, local_endpoint(server)?)
+            NetCtrl.partition_both(ends.0, ends.1)
+            net_send_str(closing, "bye")?
+            ends
+        }
+        assert recv_errno(server) == std.os.EAGAIN
+        assert sim_wait_writable_v6(server.raw, 0)? is .Some(e) && !e.hangup
+        NetCtrl.heal_both(ep_c, ep_s)
+        assert sim_wait_writable_v6(server.raw, 0)? is .Some(e) && e.hangup
+        assert recv_available(server)? == "bye"
+        assert recv_errno(server) == 0
+    }
+}
+
+test "SimNet heal never delivers bytes to a closed peer's reused fd" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let (client, server) = SimNet.pair()?
+        defer net_close_quiet(move client)
+        let closed_raw = {
+            let closing = move server
+            defer net_close_quiet(move closing)
+            NetCtrl.partition_both(local_endpoint(client)?, local_endpoint(closing)?)
+            net_send_str(client, "late")?
+            closing.raw
+        }
+        let (c2, s2) = SimNet.pair()?
+        defer net_close_quiet(move c2)
+        defer net_close_quiet(move s2)
+        assert c2.raw == closed_raw || s2.raw == closed_raw
+        NetCtrl.heal_all()
+        assert std.sys.Net.readable(c2)? == 0
+        assert std.sys.Net.readable(s2)? == 0
+    }
+}
+
+test "SimNet reset during a partition discards the bytes its socket still had to send" {
+    provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
+        let (client, server) = SimNet.pair()?
+        defer net_close_quiet(move client)
+        defer net_close_quiet(move server)
+        NetCtrl.partition_both(local_endpoint(client)?, local_endpoint(server)?)
+        net_send_str(client, "unsent")?
+        NetCtrl.reset_socket(client.raw)?
+        NetCtrl.heal_all()
+        assert std.sys.Net.readable(server)? == 0
+    }
+}
+
 test "SimPoll tracks InterestFlag.Edge notifications independently per Poller without stealing or wiping" {
     provide { SimTapeStore, SimClockStore, SimNetStore, NetEnv } {
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(9420), std.sys.ListenOptions { backlog: 4 })?;
@@ -1294,14 +1403,15 @@ test "SimNet TCP send_chunk avoids allocation on immediate or dropped sends and 
         assert rx.view_of().eq(msg.view_of())
         rx.consume(rx.len())
 
-        // Partitioned TCP sends still skip payload allocation when dropped on the wire.
+        // A partitioned TCP send is held for the heal, so it keeps a copy of its payload.
         let cli_port = std.sys.Net.local_port(cli)?
         NetCtrl.partition(Endpoint.of(SIMNET_LOOPBACK, cli_port), Endpoint.of(SIMNET_LOOPBACK, 9622))
-        let a_part = std.perf.heap_allocs()
         assert NetCtrl.send_chunk(cli.raw, msg, 0, NetDecision {})? == msg.len()
-        assert std.perf.heap_allocs() == a_part
         assert std.sys.Net.readable(srv)? == 0
         NetCtrl.heal_all()
+        assert std.sys.Net.recv(srv, mut rx)? == msg.len()
+        assert rx.view_of().eq(msg.view_of())
+        rx.consume(rx.len())
 
         // A zero-delay send behind a delayed send stays clamped behind it for FIFO ordering.
         let p1: Vec<u8> = std.bytes.of_str("first-");
