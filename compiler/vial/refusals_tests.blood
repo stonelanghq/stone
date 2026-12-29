@@ -1,0 +1,157 @@
+/// What the most common refusals look like in `vial`, from real source to the last caret.
+namespace blood.drive
+
+/// What `vial check` prints for `source`, as `main.blood` in a project of its own with no `std`.
+priv fn refused(source: str) -> str {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "vial-refusal") ?? return "no temporary folder"
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", "Package { name: \"app\" }\n")
+        b2b_put(root, "main.blood", "namespace app\n\n$source")
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 7, b: 1, c: 9, d: 2 }, "") ?? return "no identity"
+        vial_refusals(b2b_check(root, "$dir/db", id), .Compact).text
+    }
+}
+
+/// The part of `text` a person reads first: what's wrong and where. The `fix:` line under it is
+/// Blood's hint, which its own tests cover.
+priv fn before_fix(text: str) -> str {
+    let at = std.text.find(text, "  fix: ") ?? return text.clone()
+    text[0..at].clone()
+}
+
+test "type_mismatch says what was expected" {
+    let text = before_fix(refused("pub fn f() -> u64 {\n    let n: u64 = \"seven\"\n    n\n}\n"))
+    assert text.lines() == [
+        "error: expected `u64`, found `str` [type_mismatch]",
+        " --> main.blood:4:18",
+        "  |",
+        "4 |     let n: u64 = \"seven\"",
+        "  |                  ^^^^^^^",
+        "",
+        "1 definition refused",
+    ]
+}
+
+test "unclosed_delimiter points at the bracket that's open" {
+    let text = before_fix(refused("pub fn f() -> u64 {\n    (1 + 2]\n}\n"))
+    assert text.lines() == [
+        "error: unclosed delimiter (missing `)` before `]`) [unclosed_delimiter]",
+        " --> main.blood:4:5",
+        "  |",
+        "4 |     (1 + 2]",
+        "  |     ^",
+    ]
+}
+
+test "unbound_name offers the name that's close" {
+    let text = before_fix(refused("pub fn f(total: u64) -> u64 { totl }\n"))
+    assert text.lines() == [
+        "error: totl is not bound; did you mean total? [unbound_name]",
+        " --> main.blood:3:31",
+        "  |",
+        "3 | pub fn f(total: u64) -> u64 { totl }",
+        "  |                               ^^^^",
+    ]
+}
+
+test "dot_call names the method and the type" {
+    let text = before_fix(refused("pub struct Cart { pub total: u64 }\n\npub fn f(c: Cart) -> u64 { c.sum() }\n"))
+    assert text.lines() == [
+        "error: no method `.sum` on `app.Cart` [dot_call]",
+        " --> main.blood:5:28",
+        "  |",
+        "5 | pub fn f(c: Cart) -> u64 { c.sum() }",
+        "  |                            ^^^^^^^",
+        "",
+        "1 definition refused",
+    ]
+}
+
+test "unhandled_failure names the call and what it raises" {
+    let text = before_fix(refused("pub struct Full {}\n\npub fn put() fails { Full } { fail Full {} }\n\npub fn f() { put() }\n"))
+    assert text.lines() == [
+        "error: `app.put` raises `app.Full`, which is not handled here — write `try ...`, or handle them with `catch` [unhandled_failure]",
+        " --> main.blood:7:14",
+        "  |",
+        "7 | pub fn f() { put() }",
+        "  |              ^^^^^",
+    ]
+}
+
+test "unsupported_type says how to write it" {
+    let text = before_fix(refused("pub enum Mode { On, Off }\n\npub fn f() -> Mode { Mode.On() }\n"))
+    assert text.lines() == [
+        "error: `On` has no fields: write it without parentheses [unsupported_type]",
+        " --> main.blood:5:22",
+        "  |",
+        "5 | pub fn f() -> Mode { Mode.On() }",
+        "  |                      ^^^^^^^^^",
+        "",
+        "1 definition refused",
+    ]
+}
+
+test "unknown_field offers the field that's close" {
+    let text = before_fix(refused("pub struct Box { pub width: u64 }\n\npub fn f(b: Box) -> u64 { b.widht }\n"))
+    assert text.lines() == [
+        "error: no `widht` field on app.Box: did you mean `width`? it has `width` [unknown_field]",
+        " --> main.blood:5:27",
+        "  |",
+        "5 | pub fn f(b: Box) -> u64 { b.widht }",
+        "  |                           ^^^^^^^",
+        "",
+        "1 definition refused",
+    ]
+}
+
+/// A refusal built by hand, for what the sources above don't reach.
+priv fn frame(code: str, rows: Vec<blood.diag.SourceRow>) -> blood.diag.DiagFrame {
+    .{ code: code.clone(), loc: "a.blood:9:3", head: "wrong", rows: rows.clone() }
+}
+
+test "wide line numbers keep the bars in one column" {
+    let mark = blood.diag.SpanMark { lo: 2, hi: 4, label: "", primary: true }
+    let cause = blood.diag.SpanMark { lo: 0, hi: 1, label: "from here", primary: false }
+    let rows: Vec<blood.diag.SourceRow> = [
+        .{ line_num: 9, text: "a", marks: [cause] },
+        .{ line_num: 0, text: "" },
+        .{ line_num: 104, text: "  bb", marks: [mark] },
+    ]
+    assert blood.diag.refusals_text([frame("rule", rows)], 2, "a note").lines() == [
+        "error: wrong [rule]", "   --> a.blood:9:3", "    |", "  9 | a", "    | - from here", "104 |   bb", "    |   ^^", "a note", "",
+        "2 definitions refused",
+    ]
+}
+
+test "a cause in another file is shown under the refusal, before its notes" {
+    let cause = blood.diag.SpanMark { lo: 0, hi: 2, label: "first declared here", primary: false }
+    let other = blood.diag.SecondarySection { loc: "b.blood:4:1", rows: [.{ line_num: 4, text: "fn", marks: [cause] }] }
+    let shown = blood.diag.DiagFrame { extra_sections: [other], notes: ["more"], ..frame("rule", []) }
+    assert blood.diag.refusals_text([shown], 0, "").lines() == [
+        "error: wrong [rule]", " --> a.blood:9:3", " --> b.blood:4:1", "  |", "4 | fn", "  | -- first declared here",
+        "  note: more",
+    ]
+}
+
+test "a coding agent gets one line for each refusal, with the rule last" {
+    let one = blood.diag.DiagFrame { fix: .Some(.{ say: "do this\nor that" }), ..frame("rule", []) }
+    assert blood.diag.refusal_lines([one, frame("", [])]) == "a.blood:9:3: error: wrong [rule] | fix: do this\na.blood:9:3: error: wrong\n"
+}
+
+test "only vial gets Vial's layout, and JSON never does" {
+    let shown = blood.diag.Rendered {
+        text: "[check] rejected rule: wrong\n", code: 1, compact_text: .Some("a.blood:9:3: error"),
+        doc: .Some(.Frames { frames: [frame("rule", [])], footer_refused: 1 }),
+    }
+    for mode in [VialMode.Blood, VialMode.BloodVial, VialMode.Vial] {
+        for format in [blood.diag.RenderFormat.Compact, blood.diag.RenderFormat.Tty, blood.diag.RenderFormat.Json] {
+            let out = DriveOutput { rendered: shown.clone(), to_stdout: false, color: .Auto, format, profile: .Off, style_eligible: true }
+            label_vial(CommandLine { mode, args: ["check"] }, mut out)
+            let changed = mode is .Vial && !(format is .Json)
+            assert out.rendered.text.starts_with(if changed { "error: wrong [rule]\n" } else { "[check] rejected rule: wrong\n" })
+            assert out.rendered.compact_text == .Some(if changed { "a.blood:9:3: error: wrong [rule]\n" } else { "a.blood:9:3: error" })
+        }
+    }
+}
