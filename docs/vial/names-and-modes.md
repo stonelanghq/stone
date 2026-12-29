@@ -117,6 +117,31 @@ This stops a handover. It doesn't pick which `blood` is on `PATH`.
 - **`toolchain install` and `toolchain default` are refused in `vial` and `blood vial`**, for the same reason. In `blood` they manage Anomaly's releases, as they do today.
 - **Vial never installs itself under `~/.blood`.** Blood's installer links `bin/blood` to `default/blood`, and an update moves `default`. A `vial` link through there would become plain Blood. Vial gets a folder of its own, designed with its first release.
 
+## Packages
+
+Anomaly's repository and ours hold the same packages under `pkg/`. A fix we make to one only reaches people who get it from ours, so the command decides where a new project's packages come from:
+
+| Command | Repository | Version |
+|---|---|---|
+| `blood pkg` | `anomalyco/blood` | The tag of the Blood that Vial is built on, such as `v0.0.25` |
+| `vial pkg`, `blood vial pkg` | `vial-lang/vial` | The packages this compiler was built beside |
+
+Packages have to match their compiler. Vial has Anomaly's commits from after their last release, and refuses code in the 0.0.25 copy of `http` that Blood 0.0.25 accepts.
+
+Vial has no releases yet, so a commit names our packages. `tools/stage-bootstrap-ws.sh` writes it into the compiler: the last one that changed `pkg/`, so two compilers with the same packages agree. A compiler built without that script doesn't know it. `vial pkg add` then refuses, but projects that already have a lock still build.
+
+From the first release on it's the tag `vial-v` and Vial's version. It needs the prefix because our repository also has Anomaly's tags, up to `v0.0.25`. The release has to push that tag on the commit whose `VIAL_VERSION` it is, or `vial pkg add` fails.
+
+**The commit has to be on our `main`.** GitHub serves the commits of forks and pull requests under our URL too, so a lock could name `vial-lang/vial` and bring anybody's code. Vial looks for the commit in our branch before it fetches it, and refuses it otherwise, whether or not it knows its own. So you can't add packages with a compiler whose `pkg/` changes haven't landed.
+
+**A project keeps the source it has,** and with ours also the commit. `package.lock` records both, and `check`, `build`, `test`, `pkg add`, `pkg remove` and `pkg lock` go by that. So `vial build` and `blood build` still make the same program, and people with different Vials can share a lock. If the lock's packages are older than your Vial's, commands say so in one line and carry on.
+
+`pkg update` without a name moves every package to the ones of the command you typed, and says when they now come from another repository. A lock with packages from both repositories is refused, because they're made for different versions of each other.
+
+Anomaly's own Blood refuses a lock with our packages in it. `blood pkg update` moves the project back.
+
+`BLOOD_PKG_OFFICIAL_REPO` names a mirror for both. It needs Anomaly's tags, or our `main` and tags.
+
 ## What you see
 
 | Command | Prints |
@@ -158,7 +183,7 @@ A Blood project has nothing to rename, and builds with Vial as it is.
 
 ## In the code
 
-The mode, Vial's flags and the version text are in `compiler/vial/names.blood`. The pin rule is beside it in `pins.blood`.
+The mode, Vial's flags and the version text are in `compiler/vial/names.blood`. The pin rule is beside it in `pins.blood`, and the two package sources in `packages.blood`.
 
 **`command_line()`** reads the raw command line and returns the mode and the arguments with the extra `vial` removed. Four files read the arguments, and a test fails if any file in the driver goes around it. One that did would take `vial` for the verb: in `blood vial lsp`, the cache warning would no longer see `lsp` and would stop keeping quiet. (`rewrite.blood` also reads the raw bytes, but only to check that they're valid text, so an extra word does no harm.)
 
@@ -175,6 +200,7 @@ A new flag is one row in `VIAL_FLAGS` and one case in `apply_vial_flag`, which a
 | `compiler/drive/cache/prune.blood`, `compiler/drive/terminal.blood`, `compiler/drive/scalpel_cli.blood` | Take the arguments from `names.blood` |
 | `compiler/drive/cli_parse.blood` | Help text takes the program's name as a value, and an unknown flag can name the Vial command that has it |
 | `compiler/diag/render/human.blood`, `human_views.blood` | Help and version screens take the program's name as a value |
+| `compiler/drive/packages/`, `compiler/drive_core/workspace/` | Resolving official packages takes the source as a value, and a lock may name either |
 
 Everything below the command line gets ordinary options, such as "report proofs, fail under 90%", and never the mode. A test fails if any file besides `cli.blood` and those in `compiler/vial/` mentions it, so an `if vial` can't creep in further down.
 

@@ -733,7 +733,20 @@ test "contract: a malformed or cyclic needs bundle is still rejected" {
             let struct_member = real_check("struct X {}\n${base}bundle Bad = { X }\nfn bad() -> u32 needs { Bad } { 1 }\n", request)?
             assert !struct_member.is_clean() && struct_member.result.issues.len() == 1
             let struct_fault = decode_answer<blood.drive_core.Fault>(struct_member.result.issues[0].fault)?
-            assert struct_fault.item == "bad" && struct_fault.why is .Rejected { diags } && diags[0].code is .EffectKindMismatch
+            assert struct_fault.item == "Bad"
+            let .Rejected { diags: struct_diags } = struct_fault.why else { assert false; return }
+            assert struct_diags[0].code is .EffectKindMismatch
+            let test_src = "test \"smoke\" {}\n${base}bundle BadTest = { smoke }\n"
+            test_src.push("fn bad() -> u32 needs { BadTest } { 1 }\n")
+            let test_member = real_check(test_src, request)?
+            assert !test_member.is_clean()
+            assert test_member.result.issues.len() == 1
+            let test_raw = test_member.result.issues[0].fault
+            let test_fault = decode_answer<blood.drive_core.Fault>(test_raw)?
+            assert test_fault.stage is .Contract
+            assert test_fault.item == "BadTest"
+            let .Rejected { diags: test_diags } = test_fault.why else { assert false; return }
+            assert test_diags[0].code is .EffectKindMismatch
             let cyclic = real_check("${base}bundle A = { B }\nbundle B = { A }\nfn bad() -> u32 needs { A } { 1 }\n", request)?
             assert !cyclic.is_clean() && cyclic.result.issues.len() == 1
             let cyclic_fault = decode_answer<blood.drive_core.Fault>(cyclic.result.issues[0].fault)?
@@ -1192,6 +1205,48 @@ test "contract: nominal_ring split refreshes sibling default and transitive exte
                 hashes.push(row.sig.hash)
             }
             assert !hashes[1].eq(hashes[2]) && !hashes[2].eq(hashes[3])
+        }
+    }
+}
+
+test "contract: nominal_ring signs, replays, and rejects mutually recursive refined types" {
+    let cases: Vec<(str, bool)> = [
+        ("pub type GoodNode = Node where { true }\npub enum Node { Leaf, Branch { next: GoodNode } }", true),
+        ("pub type R1 = R2 where { true }\npub type R2 = Node where { true }\npub enum Node { Leaf, Branch { next: R1 } }", true),
+        ("pub enum Opt<T> { None, Some(T) }\npub type GoodNode = Node where { true }\npub struct Node { pub next: Opt<GoodNode> }", true),
+        ("pub type Kids = buf<Node> where { true }\npub struct Node { pub kids: Kids }", true),
+        ("pub type GoodInt = Node<u64> where { true }\npub enum Node<T> { Leaf(T), Branch { next: GoodInt } }", true),
+        ("pub type A = B where { true }\npub type B = A where { true }", false),
+        ("pub type Good = Node where { true }\npub struct Node { pub next: Good }", false),
+        ("pub enum Opt<T> { None, Some(T) }\npub struct Node<T> { pub x: T, pub a: Opt<A> }\npub type A = Node<Opt<B>> where { true }\npub type B = Node<Opt<A>> where { true }", false),
+        ("pub type A = fn(B) -> u64 where { true }\npub type B = fn(A) -> u64 where { true }", false),
+    ]
+    for (src, want_ok) in cases {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                std.sys.Fs.make_dir_all("/cache")?
+                let cuts = blood.store_v2.Cuts {}
+                blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+                let request = cutoff_request()
+                if !want_ok { request.mode = .Cold }
+                let cold = real_check(src, request)?
+                assert cold.is_clean() == want_ok && cold.ledger().work.nominal_loads >= 2
+                if want_ok {
+                    let node_id = shell_ids(mut cold).get_cloned("Node") ?? fail NotFound {}
+                    // Demand `Node`'s `.Contract` directly so `converged_ring` runs and proves
+                    // the refined peer omits the absent `.Fields` facet.
+                    request.scope = .Roots([member_product(node_id, .Contract)])
+                    let warm = real_check(src, request)?
+                    assert warm.is_clean() && warm.reader.wave.ring_walk_count >= 1 && warm.ledger().work.nominal_loads == 0
+                } else {
+                    let issues = reported_issues(cold.result.issues.view_of())
+                    assert issues.len() == 1
+                    let fault = decode_answer<blood.drive_core.Fault>(issues[0].fault)?
+                    assert fault.stage is .Contract && fault.why is .Rejected { diags } && diags.len() == 1
+                        && diags[0].code is .UnsupportedType && diags[0].args.len() == 1
+                        && diags[0].args[0] is blood.DiagArg.Word { text } && text.contains("infinite")
+                }
+            }
         }
     }
 }
