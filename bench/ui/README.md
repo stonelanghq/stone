@@ -46,8 +46,12 @@ Warm-frame loops are additionally enforced at runtime with `@budget(max_heap_all
 
 Every row counts retired instructions per frame or event (`insts_per_iter`, Linux PMU), so
 `bench-run --compare` gates it on instructions where the baseline has them and on `median_ns`
-elsewhere. `long`, `long_10k` and `long_50k` also report `bytes_per_node`: the heap bytes allocated
-to open the scene and draw its first frame, divided by its nodes.
+elsewhere. `long`, `long_10k` and `long_50k` also report two memory figures per node for opening
+the scene and drawing its first frame: `bytes_per_node`, the heap bytes allocated, and
+`resident_per_node`, the resident memory added. Most of the allocated bytes are capacity reserved
+for later frames and never touched, so quote `resident_per_node` as memory use. A row can reuse
+memory an earlier row freed, so under `--suite all` it reads lower than alone (on a Linux VM: 23%
+for `long`, 11% for `long_10k`, under 1% for `long_50k`); compare reports of the same suite.
 
 The last four rows (`wheel_probe_long`, `on_input_move_long`, `drag_probe_long`, and
 `typing_probe_long`) belong to `--suite probe` (also included in `--suite all`). They wrap
