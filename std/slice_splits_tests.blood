@@ -1,0 +1,137 @@
+/// The stable quicksort behind `sort_by` and `sort` on shuffled lists of more than 32 items.
+namespace std.slice_splits_tests
+
+@derive(Copy)
+priv struct Item8 { key: u32, seq: u32 }
+
+@derive(Copy)
+priv struct Item24 { key: u64, seq: u64, pad: u64 }
+
+@derive(Copy)
+priv struct Item64 { key: u64, seq: u64, pad: [u64; 6] }
+
+/// Owns heap memory, which a lost or doubled item would leak or free twice.
+priv struct Named { name: str, seq: u64 }
+
+/// Numbers from 0 to `keys - 1` in no order, the same on every run.
+priv fn shuffled_keys(n: u64, keys: u64) -> Vec<u64> {
+    let state: u64 = 88172645463325252
+    let out: Vec<u64> = []
+    for _ in 0..n {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push(state % keys)
+    }
+    out
+}
+
+/// Sorts items made from a key and their place, and checks that keys rise and that places rise among
+/// equal keys. Every place then appears once, because `n` different ones are left.
+priv fn check_stable<T>(make: (u64, u64) -> T, key: T -> u64, seq: T -> u64) {
+    // Around the shortest list it takes, the shortest part it splits, and the longest without allocating.
+    for n in [33u64, 34, 64, 128, 129, 255, 256, 257, 1000, 4099] {
+        for keys in [2u64, 40, 1000000] {
+            let ks = shuffled_keys(n, keys)
+            let items: Vec<T> = [make(ks[i], i) for i in 0..n]
+            items.sort_by { a, b => key(a).cmp(key(b)) }
+            let places: u64 = seq(items[0])
+            for i in 1..n {
+                let (before, after) = (key(items[i - 1]), key(items[i]))
+                assert before < after || (before == after && seq(items[i - 1]) < seq(items[i]))
+                assert after == ks[seq(items[i])]
+                places += seq(items[i])
+            }
+            assert items.len() == n && places == n * (n - 1) / 2
+        }
+    }
+}
+
+test "sort_by is stable on shuffled items from one word wide to eight" {
+    check_stable({ key, seq => Item8 { key: key.to_u32(), seq: seq.to_u32() } }, { x => x.key.to_u64() }, { x => x.seq.to_u64() })
+    check_stable({ key, seq => Item24 { key, seq, pad: key ^ seq } }, { x => x.key }, { x => if x.pad == x.key ^ x.seq { x.seq } else { 0 } })
+    check_stable({ key, seq => Item64 { key, seq, pad: [seq; 6] } }, { x => x.key }, { x => x.pad[5] })
+}
+
+test "sort_by neither loses nor doubles an item that owns memory" {
+    for n in [257u64, 3000] {
+        let ks = shuffled_keys(n, 100)
+        let items = [Named { name: "a name that needs the heap ${1000 + ks[i]}", seq: i } for i in 0..n]
+        items.sort_by { a, b => a.name.cmp(b.name) }
+        for i in 0..n { assert items[i].name == "a name that needs the heap ${1000 + ks[items[i].seq]}" }
+        for i in 1..n { assert items[i - 1].name < items[i].name || (items[i - 1].name == items[i].name && items[i - 1].seq < items[i].seq) }
+    }
+}
+
+@derive(Copy)
+priv struct Stopped { at: u64 }
+
+/// Sorts `items`, failing at comparison number `stop`, and answers how many it made.
+priv fn sort_until(mut items: Vec<Item24>, stop: u64) -> u64 fails { Stopped } {
+    let calls: u64 = 0
+    items.sort_by({ a, b =>
+        calls += 1
+        if calls == stop { fail Stopped { at: calls } }
+        a.key.cmp(b.key)
+    })?
+    calls
+}
+
+test "a comparison that fails leaves the list as it was, wherever the sort is" {
+    let n: u64 = 700
+    let ks = shuffled_keys(n, 60)
+    let before = [Item24 { key: ks[i], seq: i, pad: 0 } for i in 0..n]
+    let whole = before.clone()
+    let calls = sort_until(mut whole, 0)?
+    for stop in 1..calls + 1 {
+        // Every comparison of the first pass and the last, and one in 13 between.
+        if stop > 900 && stop + 900 < calls && stop % 13 != 0 { continue }
+        let items = before.clone()
+        assert (try sort_until(mut items, stop)).is_err()
+        for i in 0..n { assert items[i].seq == i && items[i].key == ks[i] }
+    }
+}
+
+test "a shuffled list of two different items takes three passes, not one for every split allowed" {
+    let n: u64 = 4000
+    let items = shuffled_keys(n, 2)
+    let calls: u64 = 0
+    std.quicksort_by(mut items, { a, b =>
+        calls += 1
+        a.cmp(b)
+    })
+    for i in 1..n { assert items[i - 1] <= items[i] }
+    // One pass parts the two. For each, one more finds nothing less and another takes all that's equal.
+    assert calls < 3 * n + 100
+}
+
+test "pivots that are always bad don't make the sort quadratic" {
+    // McIlroy's adversary: it decides an item's value only once the sort depends on it, and always as
+    // badly for the sort as it can. Straight to the quicksort, because to it no list looks shuffled.
+    let n: u64 = 4000
+    let value: Vec<u64> = Vec.filled(n, n)
+    let decided: u64 = 0
+    let candidate: u64 = 0
+    let calls: u64 = 0
+    let items: Vec<u64> = [i for i in 0..n]
+    std.quicksort_by(mut items, { a, b =>
+        calls += 1
+        if value[a] == n && value[b] == n {
+            if a == candidate { value[a] = decided } else { value[b] = decided }
+            decided += 1
+        }
+        if value[a] == n { candidate = a } else if value[b] == n { candidate = b }
+        value[a].cmp(value[b])
+    })
+    for i in 1..n { assert value[items[i - 1]] <= value[items[i]] }
+    assert calls < 45 * n
+}
+
+namespace std
+
+/// [[split_sort]] without the check that the list looks shuffled.
+priv fn quicksort_by<T>(mut xs: Vec<T>, cmp: |T, T| -> Ordering fails E) fails E {
+    let n: u64 = xs.len();
+    let planes: buf<u32> = std.buf.filled<u32>(2 * n, 0u32);
+    split_sort<T, UseClosure<T>>(mut xs.items.slice_mut(0, n), mut planes.slice_mut(0, 2 * n), UseClosure<T> {}, cmp)?
+}
