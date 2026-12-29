@@ -2772,3 +2772,62 @@ test "plan_seek_loan_indexed matches linear plan_seek_loan tie-breaking across t
     assert blood.Ordinal.index(plan_seek_loan_indexed(g, s209, mut tidx, mut p_t)) == 9u64
     assert p_t.loans.rows.len() == 10u64
 }
+
+/// `plan_store_overwrites` as it was before its per-block index: walk the rest of the drop's
+/// block until an op names the slot. The reference the indexed lookup must match.
+priv fn pt_store_overwrites_walk(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ix: PlanOrder, slot: u64, steps: Vec<blood.cfg.Step>, at: blood.cfg.Point) -> bool {
+    let (bi, from): (u64, u64) = match at {
+        blood.cfg.Point.BlockEntry { block } => (blood.Ordinal.index(block), 0u64)
+        blood.cfg.Point.BeforeOp { op } => if blood.Ordinal.index(op) < ix.op_block.len() && ix.op_block[blood.Ordinal.index(op)] is .Some(value) { (value, ix.op_pos[blood.Ordinal.index(op)]) } else { return false }
+        blood.cfg.Point.AfterOp { op } => if blood.Ordinal.index(op) < ix.op_block.len() && ix.op_block[blood.Ordinal.index(op)] is .Some(value) { (value, ix.op_pos[blood.Ordinal.index(op)] + 1) } else { return false }
+        blood.cfg.Point.BeforeTerm => return false
+    }
+    if bi >= g.blocks.rows.len() { return false }
+    for k in from..g.blocks.rows[bi].ops.len() {
+        let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
+        match g.ops.rows[oi] {
+            blood.cfg.Op.Fill { dst, .. } => {
+                if plan_place_slot(g, env, dst) is .Some(value) && value == slot {
+                    let tsteps = g.place_view(dst).steps
+                    return plan_direct(tsteps) && plan_steps_prefix(tsteps, steps)
+                }
+            }
+            blood.cfg.Op.Bind { local, site, .. } => if blood.Ordinal.index(local) == slot {
+                return !plan_site_is_slot(g, env, site, slot)
+            }
+            _ => ()
+        }
+        if plan_op_names_slot(g, env, oi, slot) { return false }
+    }
+    false
+}
+
+test "plan_store_overwrites matches the block walk it replaced and reads each op once" {
+    let src = "${GATE_STD}${PT_SLICE_STD}${PT_SLICE_DEFS}fn a(mut m: SlMap, mut h: SlHolder, idx: u64) -> u64 { let e = sl_vals(m)[idx]; sl_touch_h(mut h, e); m.growth = 1u64; let f = sl_vals(m)[idx]; sl_touch_h(mut h, f); h.v.key.len }"
+    let pb = compile_probe_closed(src, ".a")?
+    let checked = check_body_full(pb.cfg.clone(), pb.env, pb.callees, Option<u32>.None)?
+    let g = checked.cfg
+    let env = gate_env(g, pb.env)?
+    let ix = plan_order(g)
+    // Every slot a local or temp can map to, and some no op names.
+    let ns = g.locals.rows.len() + g.temps.rows.len()
+    assert ns > 2
+    let nm = PlanSlotNamers {}
+    let asked: u64 = 0
+    for bi in 0..g.blocks.rows.len() {
+        let ats: Vec<blood.cfg.Point> = [blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(bi) }]
+        for op in g.blocks.rows[bi].ops { ats.push(blood.cfg.Point.BeforeOp { op }); ats.push(blood.cfg.Point.AfterOp { op }) }
+        for at in ats {
+            for slot in 0..ns {
+                assert plan_store_overwrites(g, env, ix, [], mut nm, slot, [], at) == pt_store_overwrites_walk(g, env, ix, slot, [], at)
+                asked += 1
+            }
+        }
+    }
+    // Every slot at every point of every block asked, and still each op was read once.
+    let ops_in_blocks: u64 = 0
+    for b in g.blocks.rows { ops_in_blocks += b.ops.len() }
+    assert asked > ops_in_blocks
+    assert nm.scanned == ops_in_blocks
+}
+
