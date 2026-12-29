@@ -31,6 +31,7 @@ frame folds its counts and transition/pick state into an observable `sink` check
 | `typical` | 121 | Settings/inspector screen with shared `StyleId` interning, layout-only `ui.Box` containers, tabs, sidebar, toggles, canvas meter, icon, and footer. |
 | `typical_memo` | 121 | Same screen with `begin_memo`/`end_memo` around unchanged rows; paired AB/BA against `typical` with exact `(nodes, quads, runs, digest)` parity. |
 | `long` | 2,505 | Scrollable 500-row list with alternating selection and scroll pans, reusing shared `StyleId`s and pre-allocated labels. |
+| `long_no_a11y` | 2,505 | The `long` list on a window that builds no a11y tree, as on a host with no screen reader bridge (`--suite long`). |
 | `long_10k` | 10,000 | The `long` list with 1,999 rows (`--suite large`). |
 | `long_50k` | 50,000 | The `long` list with 9,999 rows (`--suite large`). |
 | `adversarial` | 292 | 16-level alternating `col`/`row` nesting, 3-track grid, rounded/shadowed clipped wrapping cards, virtual list window, embedded surface slot, and alternating dirty resize/clean idle frames. |
