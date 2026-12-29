@@ -1,0 +1,146 @@
+namespace vial_ci;
+
+priv const QUEUE_REF: str = "refs/heads/gh-readonly-queue/main/pr-7-f098d9b13e407236bab4dbbd3fbc90a895eda55b"
+
+/// What GitHub says about pull request 7, which ends in `head`.
+priv fn landing_answer(head: str, comments: Vec<str>) -> (str, str) {
+    let json = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"$head\",\"comments\":{\"nodes\":[${std.text.join(comments, ",")}]}}}}}"
+    ("api graphql -F owner={owner} -F name={repo} -F number=7 ", json)
+}
+
+/// Has the queue build `head` on top of what's checked out, and leaves that commit checked out.
+priv fn queue_up(repo: str, head: str) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let _ = git(repo, ["merge", "--quiet", "--no-ff", "--message=Merge pull request #7", head.clone()])?
+}
+
+/// Checks what the queue's check says about a sync with `comments`. Both functions get its last commit.
+priv fn expect_landing(comments: (str) -> Vec<str>, problems: (str) -> Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Error }
+{
+    with_repo { repo =>
+        let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+        let head = theirs[0]
+        queue_up(repo, head)?
+        provide { FakeGitHub([landing_answer(head, comments(head))]) } {
+            assert landing_problems(repo, QUEUE_REF, ["dev"])? == problems(head)
+        }
+    }?
+}
+
+priv fn unmeasured(head: str) -> Vec<str> { ["#7 brings commits of Anomaly's, and vialhq hasn't posted a benchmark of $head"] }
+
+test "a sync lands once vialhq has found its last commit level" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        expect_landing({ head => [comment_json("${speed_mark(head, .Level)}\n| fib | 1.00 |")] }, { _ => [] })?
+    }
+}
+
+test "a sync that nobody measured can't land" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } { expect_landing({ _ => [] }, unmeasured)? }
+}
+
+test "a level benchmark that was edited, isn't vialhq's or judged another commit doesn't let a sync land" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        for (kind, login, edited) in [("Bot", "vialhq", true), ("User", "vialhq", false), ("Bot", "github-actions", false)] {
+            expect_landing({ head => [comment_json(speed_mark(head, .Level), kind, login, edited)] }, unmeasured)?
+        }
+        expect_landing({ _ => [comment_json(speed_mark("0123456789abcdef0123456789abcdef01234567", .Level))] }, unmeasured)?
+    }
+}
+
+test "a slower sync can't land, whatever was said before" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        expect_landing(
+            { head => [comment_json(speed_mark(head, .Level)), comment_json(speed_mark(head, .Slower))] },
+            { _ => ["#7 makes a benchmark slower"] },
+        )?
+    }
+}
+
+test "a pull request that moved on since the queue took it can't land" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            queue_up(repo, theirs[0])?
+            provide { FakeGitHub([landing_answer("newer", [comment_json(speed_mark("newer", .Level)), comment_json(speed_mark(theirs[0], .Level))])]) } {
+                assert landing_problems(repo, QUEUE_REF, ["dev"])? == ["#7 ends in newer now, not ${theirs[0]}"]
+            }
+        }?
+    }
+}
+
+test "our own commits on top of Anomaly's don't hide them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            let _ = git(repo, ["checkout", "--quiet", "--detach", theirs[0].clone()])?
+            let fixed = commit(repo, [("fix", "")])?
+            let _ = git(repo, ["checkout", "--quiet", "main"])?
+            queue_up(repo, fixed)?
+            provide { FakeGitHub([landing_answer(fixed, [comment_json(speed_mark(theirs[0], .Level))])]) } {
+                assert landing_problems(repo, QUEUE_REF, ["dev"])? == ["#7 brings commits of Anomaly's, and vialhq hasn't posted a benchmark of $fixed"]
+            }
+        }?
+    }
+}
+
+test "a change of our own lands without a benchmark, and without asking GitHub, even right behind a sync" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, FakeGitHub([]) } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            let _ = git(repo, ["checkout", "--quiet", "-b", "change", "main"])?
+            let change = commit(repo, [("c", "")])?
+            let _ = git(repo, ["checkout", "--quiet", "main"])?
+            queue_up(repo, theirs[0])?
+            queue_up(repo, change)?
+            assert landing_problems(repo, QUEUE_REF, ["dev"])? == []
+            assert !std.sys.Fs.exists(std.path.join(repo, GH_LOG))?
+        }?
+    }
+}
+
+test "a sync can't slip through because Anomaly rewrote their branch, or our mirror is behind it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        for (dev, mirror) in [("main~1", "dev"), ("dev", "main~1")] {
+            with_repo { repo =>
+                let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+                let _ = git(repo, ["branch", "live", dev.clone()])?
+                let _ = git(repo, ["branch", "mirror", mirror.clone()])?
+                queue_up(repo, theirs[0])?
+                provide { FakeGitHub([landing_answer(theirs[0], [])]) } {
+                    assert landing_problems(repo, QUEUE_REF, ["live", "mirror"])? == unmeasured(theirs[0])
+                }
+            }?
+        }
+    }
+}
+
+test "nothing lands unless somebody says which branch is Anomaly's" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, FakeGitHub([]) } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            queue_up(repo, theirs[0])?
+            let error = try { let _ = landing_problems(repo, QUEUE_REF, [])?; "" } catch { Error { message } => message, _ => ? }
+            assert error == "expected Anomaly's branch, to know their commits by"
+        }?
+    }
+}
+
+test "a queue commit that isn't a merge is refused, because it wouldn't show whose commits it brings" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, FakeGitHub([]) } {
+        with_repo { repo =>
+            let _ = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            let error = try { let _ = landing_problems(repo, QUEUE_REF, ["dev"])?; "" } catch { Error { message } => message, _ => ? }
+            assert error == "expected a merge of one pull request, which is how the queue has to land them"
+        }?
+    }
+}
+
+test "the queue's branch names the pull request, and nothing else is taken for one" {
+    assert queued_number(QUEUE_REF)? == 7
+    assert queued_number("refs/heads/gh-readonly-queue/main/pr-1203-00")? == 1203
+    for other in ["refs/heads/main", "refs/heads/gh-readonly-queue/main/pr-", "refs/heads/gh-readonly-queue/main/pr-x-1", "refs/heads/gh-readonly-queue/main/pr-7", ""] {
+        assert (try queued_number(other)).is_err()
+    }
+}
