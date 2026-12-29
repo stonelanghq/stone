@@ -17,7 +17,8 @@ The sync stops just before a commit that needs a person, so everything older sti
 
 - **It conflicts with ours.** Keep what both sides meant. Find the Vial pull request behind our side of each conflict before you choose.
 - **It changes files that need reading first:** `.github/workflows`, `.github/actions`, `.github/release` or `tools/vial`. They run with access to our repository, or decide what does.
-  - For a new workflow, delete the file in the merge, so it never gets here. Later changes to it then conflict, and stop the sync again. If you keep one, add it to `THEIRS` in `vial-sync.yml`, which lists the workflows it turns off.
+  - For a new workflow, delete the file in the merge, so it never gets here. Later changes to it then conflict, and stop the sync again.
+  - To keep a new one, make its `on:` just `workflow_dispatch:` in the merge, because GitHub runs a new file as soon as it's pushed. Add it to `THEIRS` in `vial-sync.yml`, which lists the workflows the hourly run turns off. Once `gh workflow list --all` shows it as disabled, a pull request can give it back its own `on:`.
   - For a changed one, check that it's off: `gh workflow list --all`.
   - For `seed.json`, check that the version and the sums are the ones on [Anomaly's release page](https://github.com/anomalyco/blood/releases).
 
@@ -37,7 +38,7 @@ Only when none is open, start a branch called `sync/...` from `main` and open th
 
 Tests don't notice slow code. The first sync passed almost all of them with BLAKE3 at 2.1 times the instructions.
 
-A sync can't land until vialhq has posted a benchmark of its last commit that found every row level. The hourly run doesn't queue it before that. If somebody else does, the queue's `speed` job fails `vial-ci ok`, which `main` requires. That goes for any pull request with commits from Anomaly's `dev`, whatever its label. A comment that was edited doesn't count, so post a new one instead.
+A sync can't land until vialhq has posted a benchmark of its last commit that found every row level. The hourly run doesn't queue it before that. If somebody else does, the queue's `speed` job fails `vial-ci ok`, which `main` requires. That goes for any pull request with commits from Anomaly's `dev` or our mirror of it, whatever its label. The mirror still has a commit after they rewrite it away. A comment that was edited doesn't count, so post a new one instead.
 
 This posts one, from any machine that's signed in as vialhq and has a checkout:
 
@@ -47,6 +48,8 @@ vial-ci gate origin/main --on "ssh bench"
 ```
 
 `--on` names the machine that measures, as a command that takes a shell line as its last word. For a boat VM that's `boat ssh ID`; `boat exec` wraps what it prints in JSON. It compares the sync with `main` on 84 programs and fails a row that takes more than 3% more instructions. When every row is level, that exact commit may merge. A sync that waits over three hours turns the hourly run red.
+
+The hourly run asks GitHub to queue a sync only if nobody has. We haven't tested what GitHub answers when auto-merge is already on, so if somebody turns it on between the look and the request, that run may fail. The next one is fine.
 
 If a row is slower, find the commit to blame and [hold it back](#failed-checks), or fix it on the sync's branch.
 

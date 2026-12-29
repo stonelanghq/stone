@@ -19,7 +19,7 @@
 | `vial-ci sync MAIN UPSTREAM --branch NAME --now SECONDS` | Merges Anomaly's new commits towards `main` through one pull request. This and the next five are described in [Keeping up with Anomaly](sync.md). |
 | `vial-ci gate MAIN --on COMMAND` | Has another machine benchmark the open sync against `main`, and posts the result as `speed` does. |
 | `vial-ci speed HEAD TABLE --exit-code CODE` | Posts a benchmark of the open sync, and lets that commit merge unless a row got slower. |
-| `vial-ci landing REF --upstream REF` | Fails if `HEAD`, which the merge queue built on the branch `REF`, brings commits of Anomaly's without a benchmark that vialhq posted and that found them level. |
+| `vial-ci landing REF UPSTREAM...` | Fails if `HEAD`, which the merge queue built on the branch `REF`, brings commits from any `UPSTREAM` without a benchmark that vialhq posted and that found them level. |
 | `vial-ci release --now SECONDS` | Opens an issue when Anomaly's newest release is over 12 hours old and doesn't build Vial yet. |
 | `vial-ci pace MAIN UPSTREAM --now SECONDS --day DAY [--header]` | Prints the week's commits on both sides and how long theirs took to reach `main`, as a Markdown table row. |
 
