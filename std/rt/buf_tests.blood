@@ -5051,3 +5051,48 @@ test "past its floor a thread stashes full 32-byte lists whole, hands them back 
     buf_flush()
     assert cache_count(0u64) == 0u64 && tls_get(TLS_BUF_EXT) == 0u64
 }
+
+/// Frees enough 32-byte blocks that this thread holds its floor of free memory, so its next full
+/// lists stash ([[small_stash_push]]) instead of draining.
+priv fn hold_floor_of_free_memory() {
+    give_blocks(0u64, take_blocks(0u64, (SLAB_KEEP + 8u64) * slab_blocks(0u64)).view_of())
+}
+
+test "a block freed twice within the top of a full 32-byte list traps double_free before the list moves" {
+    if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 || std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) != CACHE_SAN_INIT.to_u32() { return }
+    for past_floor in [false, true] {
+        provide { std.os.Libc, std.test.TrapChild } {
+            let (status, report) = std.test.child_report({ =>
+                buf_flush()
+                if past_floor { hold_floor_of_free_memory() }
+                let _listed: Vec<u64> = take_blocks(0u64, cache_count(0u64))
+                let blocks: Vec<u64> = take_blocks(0u64, buf_cache_depth(0u64))
+                // A block freed 100 frees before the list fills, then again on top of the full list.
+                let twice: u64 = buf_cache_depth(0u64) - 101u64
+                give_blocks(0u64, blocks.view_of())
+                assert cache_count(0u64) == buf_cache_depth(0u64)
+                buf_free_sized(blocks[twice], class_usable(0u64), 1u64)
+            })?
+            assert (status & 127) == 0 && ((status >> 8) & 255) == 101 && report.contains("double_free")
+        }
+    }
+}
+
+test "idle trim gives a thread's stashed 32-byte chains back to their slabs" {
+    if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 || std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) != CACHE_SAN_INIT.to_u32() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, report) = std.test.child_report({ =>
+            buf_flush()
+            hold_floor_of_free_memory()
+            give_blocks(0u64, take_blocks(0u64, 4u64 * buf_cache_depth(0u64)).view_of())
+            let table: u64 = tls_get(TLS_BUF_EXT)
+            assert rt_load_u64(table, small_stash_at(0u64) + 8u64) > 0u64
+            slab_trim_pool(table, SLAB_KEEP_IDLE)
+            assert rt_load_u64(table, small_stash_at(0u64) + 8u64) == 0u64 && rt_load_u64(table, small_stash_at(0u64)) == 0u64
+            assert rt_load_u64(table, SMALL_STASH_BYTES_AT) == 0u64 && rt_load_u64(table, SLAB_KEPT_N_AT) <= SLAB_KEEP_IDLE
+        })?
+        assert status == 0 && report.is_empty()
+    }
+}
