@@ -1,0 +1,110 @@
+/// Which functions a generic copy asks for once `std.mem.same_type` is settled. That list is what
+/// decides what gets compiled, so it's checked whole.
+namespace blood.query
+
+priv const SAME_TYPE_STD: str = """
+pub trait Discard {} pub trait Clone {} pub trait Copy {} pub trait Storable {}
+priv fn id_lo<T: ?Discard>() -> u64 = @intrinsic("type_id_lo")
+priv fn id_hi<T: ?Discard>() -> u64 = @intrinsic("type_id_hi")
+pub fn std.mem.same_type<A: ?Discard, B: ?Discard>() -> bool { id_lo<A>() == id_lo<B>() && id_hi<A>() == id_hi<B>() }
+"""
+
+priv const SAME_TYPE_APP: str = """
+namespace app
+pub struct UserId { pub raw: u64 }
+pub struct OrderId { pub raw: u64 }
+pub fn word() -> u64 { 1 }
+pub fn text() -> u64 { 2 }
+pub fn other() -> u64 { 3 }
+/// Not std's: always true, whatever the types are.
+pub fn same_type<A: ?std.Discard, B: ?std.Discard>() -> bool { true }
+
+pub fn chain<T>() -> u64 {
+    if std.mem.same_type<T, u64>() { word() } else if std.mem.same_type<T, str>() { text() } else { other() }
+}
+pub fn either<T>() -> u64 { if std.mem.same_type<T, u64>() || std.mem.same_type<T, u32>() { word() } else { other() } }
+pub fn negated<T>() -> u64 { if !std.mem.same_type<T, u64>() { other() } else { word() } }
+pub fn with_flag<T>(on: bool) -> u64 { if std.mem.same_type<T, u64>() && on { word() } else { other() } }
+pub fn nominal<T>() -> u64 { if std.mem.same_type<T, UserId>() { word() } else { other() } }
+pub fn lookalike<T>() -> u64 { if same_type<T, u64>() { word() } else { other() } }
+
+test "chain_u64" { let _ = chain<u64>() }
+test "chain_str" { let _ = chain<str>() }
+test "chain_bool" { let _ = chain<bool>() }
+test "either_second" { let _ = either<u32>() }
+test "either_none" { let _ = either<str>() }
+test "negated_u64" { let _ = negated<u64>() }
+test "negated_str" { let _ = negated<str>() }
+test "with_flag_u64" { let _ = with_flag<u64>(true) }
+test "with_flag_str" { let _ = with_flag<str>(true) }
+test "nominal_same" { let _ = nominal<UserId>() }
+test "nominal_same_layout" { let _ = nominal<OrderId>() }
+test "lookalike_str" { let _ = lookalike<str>() }
+"""
+
+/// The app functions that `generic` calls in the test `caller`, sorted.
+priv fn same_type_calls(
+    mut cs: QuerySession, ids: Map<str, blood_core.DefId>, caller: str, generic: str,
+) -> Vec<str> needs { std.sys.Fs } fails { QueryFault, blood_core.ReadFault, std.NotFound } {
+    let test_id = ids.get_cloned("app:app.$caller") ?? fail std.NotFound {}
+    let generic_id = ids.get_cloned("app:app.$generic") ?? fail std.NotFound {}
+    let called: Vec<str> = []
+    for unit in cs.selected_link(member_product(test_id, .Test))?.units {
+        if unit.key.id != generic_id { continue }
+        let raw = cs.output(unit.key.instance(), .Calls)? ?? fail std.NotFound {}
+        for call in decode_answer<Vec<UnitCall>>(raw.view_of())? {
+            for (name, id) in ids.entries() {
+                if id != call.key.id || !name.starts_with("app:") { continue }
+                let short = name["app:app.".len()..name.len()].clone()
+                if !called.contains(short) { called.push(short) }
+            }
+        }
+    }
+    called.sort()
+    called
+}
+
+test "a generic copy only asks for the functions its own types can reach" {
+    let cases: [(str, str, Vec<str>); 12] = [
+        ("chain_u64", "chain", ["word"]),
+        ("chain_str", "chain", ["text"]),
+        ("chain_bool", "chain", ["other"]),
+        ("either_second", "either", ["word"]),
+        ("either_none", "either", ["other"]),
+        ("negated_u64", "negated", ["word"]),
+        ("negated_str", "negated", ["other"]),
+        // Only the type half is settled, so a `u64` copy can still go either way.
+        ("with_flag_u64", "with_flag", ["other", "word"]),
+        ("with_flag_str", "with_flag", ["other"]),
+        ("nominal_same", "nominal", ["word"]),
+        ("nominal_same_layout", "nominal", ["other"]),
+        // A function that only shares the name is called like any other.
+        ("lookalike_str", "lookalike", ["other", "same_type", "word"]),
+    ]
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            cct_init_store("/store")?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [
+                ("std", cct_pkg("std", false, .Std, "")), ("app", cct_pkg("app", true, .User, "")),
+            ]
+            let units: Vec<(str, str, str)> = [
+                ("std/mem.blood", "std", "${CCT_STD_ASSERTS}${SAME_TYPE_STD}"),
+                ("app/main.blood", "app", SAME_TYPE_APP),
+            ]
+            let (owner, ids) = cct_prepare("/store", pkgs, units)?
+            let roots: Vec<blood_core.Product> = []
+            for (caller, _, _) in cases {
+                roots.push(member_product(ids.get_cloned("app:app.$caller") ?? fail std.NotFound {}, .Test))
+            }
+            let req = cct_req(.Roots(roots), pkgs, "/cache", .Incremental, 1)
+            req.index = .Selection
+            let cs = QuerySession.check(move owner, req)?
+            defer cs.close()
+            assert cs.is_clean()
+            for (caller, generic, want) in cases {
+                assert same_type_calls(mut cs, ids, caller, generic)? == want
+            }
+        }
+    }
+}
