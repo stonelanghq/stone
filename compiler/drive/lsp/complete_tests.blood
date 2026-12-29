@@ -1,0 +1,179 @@
+namespace blood.drive
+
+priv const CT_SHAPES: str = "namespace demo.shapes;\n\n/// A point on the plane.\npub struct Point { x: u64, y: u64 }\n\npub enum Color { Red, Green }\n\npub fn Point.len(p: Point) -> u64 { p.x + p.y }\n\npriv fn helper() -> u64 { 1 }\n\npub fn origin() -> Point { Point { x: 0, y: 0 } }\n\npub struct Account { priv balance: u64, name: str }\n\npriv struct Secret { n: u64 }\n\npub fn Secret.peek(s: Secret) -> u64 { s.n }\n"
+
+/// `body` becomes the body of `area`, in the same namespace as `CT_SHAPES` but another file.
+priv fn ct_area(body: str) -> str {
+    "namespace demo.shapes;\n\npub fn area(side: u64) -> u64 {\n    let total: Point = origin()\n    let count = side\n$body\n}\n"
+}
+
+/// Labels offered with the cursor where `marker` stands in `text` (the marker is removed).
+priv fn ct_labels(mut be: LspBackend, uri: str, text: str, marker: str) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let at = lt_find_byte(text, marker)
+    let src = text.replace(marker, "")
+    let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 9, src.clone()) })
+    match lsp_backend_handle(mut be, .Completion { id: blood.lsp.RpcId.Int { value: 1 }, doc: lt_doc(uri.clone(), 9, src), byte_offset: at, token: 1 }) {
+        .Completion { result, .. } => [i.label.clone() for i in result.items]
+        _ => {
+            assert false
+            []
+        }
+    }
+}
+
+test "lsp_backend: completion offers locals, names and members from the text as typed" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "vial-lsp-complete")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        lt_put("$root/src/shapes.blood", CT_SHAPES)?
+        let area = ct_area("    side")
+        lt_put("$root/src/area.blood", area.clone())?
+        let uri = blood.lsp.path_to_uri("$root/src/area.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(blood.lsp.path_to_uri(root.clone())?), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, area) })
+
+        // Locals in scope, by prefix; a binder below the cursor is not one of them.
+        assert ct_labels(mut be, uri, ct_area("    tot|"), "|") == ["total"]
+        assert ct_labels(mut be, uri, ct_area("    sid|"), "|") == ["side"]
+        // A cursor inside a word completes the whole word.
+        assert ct_labels(mut be, uri, ct_area("    to|tal"), "|") == ["total"]
+        assert ct_labels(mut be, uri, ct_area("    let early = cou|\n    let counter = 1"), "|") == ["count"]
+        // Names of the namespace from another file, but not its private ones.
+        assert ct_labels(mut be, uri, ct_area("    ori|"), "|") == ["origin"]
+        assert ct_labels(mut be, uri, ct_area("    hel|"), "|") == []
+        // A local declared with a type: its fields and methods. Without one: nothing yet.
+        assert ct_labels(mut be, uri, ct_area("    total.|"), "|") == ["len", "x", "y"]
+        assert ct_labels(mut be, uri, ct_area("    total.l|"), "|") == ["len"]
+        assert ct_labels(mut be, uri, ct_area("    count.|"), "|") == []
+        // A type's variants, and a namespace's contents.
+        assert ct_labels(mut be, uri, ct_area("    Color.|"), "|") == ["Green", "Red"]
+        assert ct_labels(mut be, uri, ct_area("    demo.shapes.|"), "|") == ["Account", "Color", "Point", "area", "origin"]
+        // A private field, a private type and its public method stay in the file that declares them.
+        assert ct_labels(mut be, uri, ct_area("    Account.|"), "|") == ["name"]
+        assert ct_labels(mut be, uri, ct_area("    Sec|"), "|") == []
+        assert ct_labels(mut be, uri, ct_area("    demo.shapes.Secret.|"), "|") == []
+        assert ct_labels(mut be, uri, ct_area("    Secret.|"), "|") == []
+        // Nothing inside a comment or a string.
+        assert ct_labels(mut be, uri, ct_area("    side // tot|"), "|") == []
+        assert ct_labels(mut be, uri, ct_area("    \"tot|\""), "|") == []
+        assert ct_labels(mut be, uri, ct_area("    /// tot|"), "|") == []
+        // An error elsewhere in the file: names from the last index still come, locals don't.
+        assert ct_labels(mut be, uri, "${ct_area("    ori|")}\nfn broken(", "|") == ["origin"]
+        // In the declaring file its private names are offered, also before any index has had it
+        // open: this request comes with no edit before it, so nothing has indexed it as open.
+        let shapes_uri = blood.lsp.path_to_uri("$root/src/shapes.blood")?
+        let unseen = "${CT_SHAPES}pub fn t() -> u64 {\n    Account.\n}\n"
+        let at = unseen.len() - "\n}\n".len()
+        let reply = lsp_backend_handle(mut be, .Completion { id: blood.lsp.RpcId.Int { value: 1 }, doc: lt_doc(shapes_uri.clone(), 1, unseen), byte_offset: at, token: 1 })
+        let .Completion { result, .. } = reply else { assert false; return }
+        assert [i.label.clone() for i in result.items] == ["balance", "name"]
+        assert ct_labels(mut be, shapes_uri, "${CT_SHAPES}pub fn t() -> u64 {\n    Account.|\n}\n", "|") == ["balance", "name"]
+        assert ct_labels(mut be, shapes_uri, "${CT_SHAPES}pub fn t() -> u64 {\n    Sec|\n}\n", "|") == ["Secret"]
+        assert ct_labels(mut be, shapes_uri, "${CT_SHAPES}pub fn t() -> u64 {\n    Secret.|\n}\n", "|") == ["n", "peek"]
+    }
+}
+
+test "lsp_backend: completion ranks locals first and cuts a long answer short" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "vial-lsp-complete-rank")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let many = ""
+        for i in 0..(COMPLETION_LIMIT + 1) { many.push("pub fn zz$i() -> u64 { 0 }\n") }
+        lt_put("$root/src/many.blood", "namespace demo.shapes;\n\n$many")?
+        lt_put("$root/src/shapes.blood", CT_SHAPES)?
+        let area = ct_area("    side")
+        lt_put("$root/src/area.blood", area.clone())?
+        let uri = blood.lsp.path_to_uri("$root/src/area.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(blood.lsp.path_to_uri(root.clone())?), root_path: .None, encoding: .Utf8 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, area) })
+        let src = ct_area("    let zz_local = 1\n    zz")
+        let at = src.len() - "\n}\n".len()
+        let reply = lsp_backend_handle(mut be, .Completion { id: blood.lsp.RpcId.Int { value: 1 }, doc: lt_doc(uri.clone(), 2, src.clone()), byte_offset: at, token: 1 })
+        let .Completion { result, .. } = reply else { assert false; return }
+        assert result.is_incomplete && result.items.len() == COMPLETION_LIMIT
+        assert result.items[0].label == "zz_local" && result.items[0].kind == blood.lsp.COMPLETION_VARIABLE
+        assert result.items[1].kind == blood.lsp.COMPLETION_FUNCTION
+    }
+}
+
+test "completion context reads the word and the path before the dot from tokens" {
+    let cases: [(str, str, str); 7] = [
+        ("foo", "foo", ""),
+        ("let x = fo", "fo", ""),
+        ("a.b.c", "c", "a.b"),
+        ("a.b.", "", "a.b"),
+        ("Vec.", "", "Vec"),
+        ("f(x, ", "", ""),
+        ("x.le", "le", "x"),
+    ]
+    for c in cases {
+        let cx = completion_context(c.0, c.0.len()) ?? CompletionContext { prefix: "?", word_lo: 0, receiver: "?" }
+        assert cx.prefix == c.1 && cx.receiver == c.2
+    }
+    assert completion_context("x // no", 7) is .None
+    assert completion_context("/// no", 6) is .None
+    let after_doc = completion_context("/// doc\nfo", 10) ?? CompletionContext { prefix: "?", word_lo: 0, receiver: "?" }
+    assert after_doc.prefix == "fo"
+    assert completion_context("\"open", 5) is .None
+    // A comment on an earlier line ends at its line break.
+    assert completion_context("// note\n", 8) is .Some(_)
+    assert completion_context("x // a\n// b\n  ", 14) is .Some(_)
+    assert completion_context("f().", 4) is .None
+}
+
+test "a private name is visible only from the file that declares it" {
+    assert completion_visible(false, "src/a.blood", "src/b.blood")
+    assert completion_visible(true, "src/a.blood", "src/a.blood")
+    assert !completion_visible(true, "src/a.blood", "src/b.blood")
+    // A document outside the workspace has no path, and owns nothing that has none either.
+    assert !completion_visible(true, "", "")
+}
+
+/// `line` as the body of an app's `main`.
+priv fn ct_main(line: str) -> str {
+    "namespace app;\npub fn main() -> u64 {\n$line\n}\n"
+}
+
+test "lsp_backend: completion lists std's names under a std path" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "vial-lsp-complete-std")?
+        defer { lc_chmod_tree("u+w", dir.clone()); std.os.remove_all(dir) ?? () }
+        let std_src = "$dir/std_src"
+        std.os.mkdir_all("$std_src/std")?
+        lt_put("$std_src/workspace.blood", "Workspace { members: [\"std\"] }\n")?
+        lt_put("$std_src/std/package.blood", "Package { name: \"std\", trust: .Std }\n")?
+        lt_put("$std_src/std/lib.blood", "namespace std;\n\npub fn dbl(x: u64) -> u64 { x + x }\n\npub struct Counter { n: u64 }\n\npub fn Counter.inc(c: Counter) -> u64 { c.n + 1 }\n")?
+        lt_put("$std_src/std/text.blood", "namespace std.text;\n\npub fn shout(x: u64) -> u64 { x }\n")?
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 11, b: 22, c: 33, d: 44 }, "")?
+        let sysroot = "$dir/sysroot"
+        assert build_query_std_in(mut disk, std_src.clone(), sysroot.clone(), CliEnv { branch: "main", fmt: .Compact, identity: id.clone() })?.code == 0u8
+        let app = "$dir/app"
+        std.os.mkdir_all("$app/src")?
+        lt_put("$app/package.blood", "Package { name: \"app\" }\n")?
+        let src = "namespace app;\npub fn main() -> u64 {\n    std.dbl(3)\n}\n"
+        lt_put("$app/src/main.blood", src.clone())?
+        let uri = blood.lsp.path_to_uri("$app/src/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { root: app, std_store: .Some(sysroot.clone()), identity: id.clone() })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1, src) })
+        assert ct_labels(mut be, uri, ct_main("    std.|"), "|") == ["Counter", "dbl", "text"]
+        assert ct_labels(mut be, uri, ct_main("    std.te|"), "|") == ["text"]
+        assert ct_labels(mut be, uri, ct_main("    std.text.|"), "|") == ["shout"]
+    }
+}
+

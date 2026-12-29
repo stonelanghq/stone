@@ -32,6 +32,7 @@ pub enum LspAction {
     DidClose { uri: str },
     Hover { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     Definition { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
+    Completion { id: RpcId, doc: OpenDoc, byte_offset: u64, token: u64 },
     DocumentSymbols { id: RpcId, doc: OpenDoc, token: u64 },
     WorkspaceSymbols { id: RpcId, query: str, docs: Vec<OpenDoc>, token: u64 },
 }
@@ -56,6 +57,7 @@ pub enum LspReply {
     Diagnostics { batch: Vec<PublishDiagnosticsParams>, active_uris: Option<Set<str>> = .None },
     Hover { id: RpcId, result: Option<Hover>, token: u64 },
     Definition { id: RpcId, result: Option<Location>, token: u64 },
+    Completion { id: RpcId, result: CompletionList, token: u64 },
     DocumentSymbols { id: RpcId, result: Vec<DocumentSymbol>, token: u64 },
     WorkspaceSymbols { id: RpcId, result: Vec<SymbolInformation>, token: u64 },
 }
@@ -84,6 +86,7 @@ pub enum ServerPhase {
 priv enum PendingRequestKind {
     Hover,
     Definition,
+    Completion,
     DocumentSymbols,
     WorkspaceSymbols,
 }
@@ -109,13 +112,21 @@ pub struct Server {
     priv next_token: u64 = 1u64,
     exit_code: u8,
     priv exit_queued: bool = false,
-    /// Whether this server formats documents. Settled by the command that started it.
-    priv formats: bool = false,
+    /// What this server offers beyond Blood's. Settled by the command that started it.
+    priv features: Features = Features {},
     priv last_shown_error: Option<(MessageType, str)> = .None,
 }
 
-/// Builds the default server capabilities for `enc`, with document formatting when `formats`.
-pub fn default_capabilities(enc: PositionEncoding, formats: bool = false) -> ServerCapabilities {
+/// The requests a server answers beyond Blood's. `vial` and `blood vial` turn them on; `blood lsp`
+/// leaves them off and answers as Blood does.
+@derive(Copy, std.Eq)
+pub struct Features {
+    pub format: bool = false,
+    pub complete: bool = false,
+}
+
+/// Builds the default server capabilities for `enc`, with what `features` adds.
+pub fn default_capabilities(enc: PositionEncoding, features: Features = Features {}) -> ServerCapabilities {
     ServerCapabilities {
         position_encoding: enc.as_str(),
         text_document_sync: TextDocumentSyncOptions {
@@ -128,12 +139,17 @@ pub fn default_capabilities(enc: PositionEncoding, formats: bool = false) -> Ser
         document_symbol_provider: true,
         workspace_symbol_provider: true,
         folding_range_provider: true,
-        document_formatting_provider: if formats { .Some(true) } else { .None },
+        document_formatting_provider: if features.format { .Some(true) } else { .None },
+        completion_provider: if features.complete {
+            .Some(CompletionOptions { trigger_characters: ["."] })
+        } else {
+            .None
+        },
     }
 }
 
-/// Creates a new uninitialized LSP `Server` that formats documents when `formats`.
-pub fn Server.new(move server_version: str, formats: bool = false) -> Server {
+/// Creates a new uninitialized LSP `Server` offering `features` beyond Blood's.
+pub fn Server.new(move server_version: str, features: Features = Features {}) -> Server {
     Server {
         phase: ServerPhase.Uninitialized,
         encoding: PositionEncoding.Utf16,
@@ -145,7 +161,7 @@ pub fn Server.new(move server_version: str, formats: bool = false) -> Server {
         in_flight: Map.new<RpcId, PendingRequest>(),
         exit_code: 1u8,
         exit_queued: false,
-        formats,
+        features,
     }
 }
 
@@ -258,7 +274,7 @@ fn handle_initialize(mut s: Server, move id: RpcId, params_json: str) -> Vec<Lsp
         .Some(s.server_version.clone())
     }
     let res: InitializeResult = InitializeResult {
-        capabilities: default_capabilities(enc, s.formats),
+        capabilities: default_capabilities(enc, s.features),
         server_info: Option.Some(ServerInfo { name: s.server_name.clone(), version: info_ver }),
     }
     [
@@ -335,6 +351,15 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
         }
         return action_event(LspAction.Definition { id, doc, byte_offset, token })
     }
+    if method == "textDocument/completion" && s.features.complete {
+        let params = std.json.decode<TextDocumentPositionParams>(params_json) ??
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid completion params")
+        let doc = s.docs.get_cloned(params.text_document.uri) ??
+            return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        let byte_offset = doc.index.position_to_offset(doc.text, params.position, s.encoding)
+        let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .Completion)
+        return action_event(LspAction.Completion { id, doc, byte_offset, token })
+    }
     if method == "textDocument/documentSymbol" {
         let params = std.json.decode<DocumentSymbolParams>(params_json) ??
             return single_err_reply(id, ERR_INVALID_PARAMS, "invalid documentSymbol params")
@@ -343,7 +368,7 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
         let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .DocumentSymbols)
         return action_event(LspAction.DocumentSymbols { id, doc, token })
     }
-    if method == "textDocument/formatting" && s.formats {
+    if method == "textDocument/formatting" && s.features.format {
         let params = try { std.json.decode<DocumentFormattingParams>(params_json)? } catch {
             std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid formatting params"),
         }
@@ -762,6 +787,12 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
                 .Some(h) => [encode_rpc_response(rpc_ok(id, std.json.encode<Hover>(h)))],
                 .None => [encode_rpc_response(rpc_ok_null(id))],
             }
+        },
+        LspReply.Completion { id, result, token } => {
+            if take_matching_in_flight(mut s.in_flight, id, .Completion, token) is .None {
+                return []
+            }
+            [encode_rpc_response(rpc_ok(id, std.json.encode<CompletionList>(result)))]
         },
         LspReply.Definition { id, result, token } => {
             if take_matching_in_flight(mut s.in_flight, id, .Definition, token) is .None {

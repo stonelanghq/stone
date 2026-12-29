@@ -1,0 +1,366 @@
+/// `textDocument/completion`: the names legal at the cursor, from the text as typed. The design is
+/// vial-notes `tooling/lsp-completion.md`. This first version knows no inferred types: after `x.`
+/// it lists members only when `x` was declared with a written type.
+namespace blood.drive
+
+/// The name completion writes in place of the word at the cursor, so the text parses as an
+/// expression there. No program uses it: a hit on it can only be the cursor.
+priv const COMPLETION_STAND_IN: str = "vial_complete_here"
+
+/// The most items one answer carries. Past it the answer says it is incomplete, and the editor
+/// asks again as the typed prefix narrows it.
+priv const COMPLETION_LIMIT: u64 = 200
+
+/// Keywords offered for a bare word, in no particular order: the editor filters them.
+priv const COMPLETION_KEYWORDS: [blood.Keyword; 22] = [
+    .Let, .If, .Else, .Match, .Loop, .For, .While, .Return, .Break, .Continue, .Mut, .Move,
+    .View, .True, .False, .Fn, .Struct, .Enum, .Const, .Test, .Priv, .SelfValue,
+]
+priv const COMPLETION_EXPR_HEADS: [blood.ExprHead; 7] = [.Assert, .Fail, .Try, .Provide, .Scope, .All, .Race]
+
+/// What the text before the cursor asks for: the partial word at the cursor, where it starts, the
+/// path before a `.` (empty for a bare word), and the file's `namespace` line.
+priv struct CompletionContext {
+    priv prefix: str
+    priv word_lo: u64
+    priv receiver: str
+    priv ns: str = ""
+}
+
+/// Ranks, best first. Editors sort by `sortText` before filtering by what is typed next.
+@derive(Copy)
+priv enum CompletionRank { Local, SameFile, Namespace, Workspace, Std, Module, Keyword }
+
+priv fn CompletionRank.digit(r: CompletionRank) -> str {
+    match r {
+        .Local => "0", .SameFile => "1", .Namespace => "2", .Workspace => "3",
+        .Std => "4", .Module => "5", .Keyword => "6",
+    }
+}
+
+/// The items collected so far, at most one per label.
+priv struct CompletionOut {
+    priv prefix: str
+    priv items: Vec<blood.lsp.CompletionItem> = []
+    priv seen: Set<str> = Set.new()
+}
+
+priv fn CompletionOut.offer(mut out: CompletionOut, label: str, kind: u32, rank: CompletionRank, detail: str = "", doc: str = "") {
+    if label.len() == 0 || !std.text.lower(label).starts_with(out.prefix) || !out.seen.insert_str_view(label) { return }
+    out.items.push(blood.lsp.CompletionItem {
+        label: label.clone(),
+        kind,
+        detail: if detail.len() != 0 { .Some(detail.clone()) } else { .None },
+        documentation: if doc.len() != 0 { .Some(doc.clone()) } else { .None },
+        sort_text: "${rank.digit()}$label",
+    })
+}
+
+/// Reads the cursor's context from tokens, which exist even while the file doesn't parse.
+/// `None` inside a string or a comment, or after anything but a word, a `.` or whitespace.
+priv fn completion_context(text: str, offset: u64) -> Option<CompletionContext> {
+    let head = text[0..offset]
+    let tokens = blood.parse_lex(head) ?? return .None
+    // The lexer appends an end marker; the tokens that matter come before it.
+    let n = tokens.len() - 1
+    let i = n
+    let prefix = ""
+    let word_lo = offset
+    // A `///` doc comment is one token that ends at the cursor while it is typed.
+    if i > 0 && tokens[i - 1].kind is .Doc && tokens[i - 1].span.hi.to_u64() == offset { return .None }
+    if i > 0 && tokens[i - 1].span.hi.to_u64() == offset && completion_word(tokens[i - 1].kind) {
+        i -= 1
+        word_lo = tokens[i].span.lo.to_u64()
+        prefix = head[word_lo..offset].clone()
+    } else if !completion_gap(head, if i > 0 { tokens[i - 1].span.hi.to_u64() } else { 0 }) {
+        // The cursor is in a comment.
+        return .None
+    }
+    let ns = completion_namespace(head, tokens)
+    if i == 0 || !(tokens[i - 1].kind is blood.Tok.Punct { p: .Dot }) || tokens[i - 1].span.hi.to_u64() != word_lo {
+        return .Some(CompletionContext { prefix, word_lo, receiver: "", ns })
+    }
+    // `a.b.` back to the first word not preceded by a dot.
+    let lo = i - 1
+    while lo > 0 && completion_word(tokens[lo - 1].kind) {
+        let start = lo - 1
+        if start == 0 || !(tokens[start - 1].kind is blood.Tok.Punct { p: .Dot }) {
+            lo = start
+            break
+        }
+        lo = start - 1
+    }
+    if lo == i - 1 { return .None }
+    let receiver = head[tokens[lo].span.lo.to_u64()..tokens[i - 1].span.lo.to_u64()].clone()
+    .Some(CompletionContext { prefix, word_lo, receiver, ns })
+}
+
+/// The path after a leading `namespace`, which a file states before anything else.
+priv fn completion_namespace(head: str, tokens: [blood.LexToken]) -> str {
+    if tokens.len() < 2 || !(tokens[0].kind is blood.Tok.Keyword { k: .Namespace }) { return "" }
+    let end = 1u64
+    while end < tokens.len() && (completion_word(tokens[end].kind) || tokens[end].kind is blood.Tok.Punct { p: .Dot }) {
+        end += 1
+    }
+    if end == 1 { return "" }
+    head[tokens[1].span.lo.to_u64()..tokens[end - 1].span.hi.to_u64()].clone()
+}
+
+priv fn completion_word(kind: blood.Tok) -> bool {
+    kind is .Word | .Keyword | .ExprHead | .TypeHead | .Context
+}
+
+/// Whether `text` from `from` on holds only whitespace and `//` comments that a line break ends.
+priv fn completion_gap(text: str, from: u64) -> bool {
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '/' {
+            let nl = std.text.find_byte_in(text, i, text.len(), '\n')
+            if nl == text.len() { return false }
+            i = nl
+        } else if !std.text.is_ascii_space(b) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Answers a completion request for `doc` at byte `offset`.
+priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, offset: u64) -> blood.lsp.CompletionList
+    needs { std.sys.Fs }
+{
+    let empty = blood.lsp.CompletionList { is_incomplete: false, items: [] }
+    let .Some(cx) = completion_context(doc.text, offset) else { return empty }
+    // A document the last index didn't include still knows its own path.
+    let origin = be.origin_by_uri.get_cloned_str(doc.uri) ?? LspNavOrigin { rel: lsp_rel_path(be.cfg.root, doc.uri) ?? "", pkg: "" }
+    // The stand-in replaces the whole word, also the part after a cursor inside it.
+    let word_hi = offset
+    while word_hi < doc.text.len() && (std.text.is_ascii_alnum(doc.text.byte(word_hi)) || doc.text.byte(word_hi) == '_') { word_hi += 1 }
+    let probe_text = "${doc.text[0..cx.word_lo]}$COMPLETION_STAND_IN${doc.text[word_hi..doc.text.len()]}"
+    // A file with another error still gets names from the last index, without its locals.
+    let hit = lsp_probe_doc(origin, probe_text, be.resolver, COMPLETION_STAND_IN)
+        ?? LspProbeHit { locals: [], item_ns: cx.ns.clone(), receiver: cx.receiver.clone() }
+    let out = CompletionOut { prefix: std.text.lower(cx.prefix) }
+    if cx.receiver.len() == 0 {
+        completion_bare(mut be, origin.rel, hit, mut out)
+    } else {
+        completion_members(mut be, origin.rel, hit, mut out)
+    }
+    out.items.sort_by(|a: blood.lsp.CompletionItem, b: blood.lsp.CompletionItem| -> std.Ordering { a.sort_text.cmp(b.sort_text) })
+    let is_incomplete = out.items.len() > COMPLETION_LIMIT
+    out.items.truncate(COMPLETION_LIMIT)
+    blood.lsp.CompletionList { is_incomplete, items: move out.items }
+}
+
+/// Locals, the namespace's and the workspace's top-level names, the prelude, package and module
+/// roots, and keywords.
+priv fn completion_bare(mut be: LspBackend, rel: str, hit: LspProbeHit, mut out: CompletionOut) needs { std.sys.Fs } {
+    let i = hit.locals.len()
+    while i > 0 {
+        i -= 1
+        out.offer(hit.locals[i], blood.lsp.COMPLETION_VARIABLE, .Local)
+    }
+    completion_names_in(be, rel, hit.item_ns, mut out)
+    if hit.item_ns.len() != 0 { completion_names_in(be, rel, "", mut out) }
+    for short in be.resolver.prelude.keys_view() {
+        out.offer(short, blood.lsp.COMPLETION_CLASS, .Std, be.resolver.prelude.get_cloned_str(short) ?? "")
+    }
+    out.offer("std", blood.lsp.COMPLETION_MODULE, .Module)
+    if be.child_namespaces.get_view_str("") is .Some(roots) {
+        for m in roots { out.offer(m.clone(), blood.lsp.COMPLETION_MODULE, .Module) }
+    }
+    for k in COMPLETION_KEYWORDS { out.offer(blood.Tokens.spelling(k), blood.lsp.COMPLETION_KEYWORD, .Keyword) }
+    for k in COMPLETION_EXPR_HEADS { out.offer(blood.Tokens.spelling(k), blood.lsp.COMPLETION_KEYWORD, .Keyword) }
+}
+
+/// The workspace names declared directly in namespace `ns` that the file `rel` can see.
+priv fn completion_names_in(be: LspBackend, rel: str, ns: str, mut out: CompletionOut) {
+    let .Some(ids) = be.defs_by_parent.get_view_str(ns) else { return }
+    for di in ids {
+        let d = be.defs[di]
+        if d.is_upstream_std || !completion_visible(d.is_private, d.path, rel) { continue }
+        let rank: CompletionRank = if d.path == rel { .SameFile } else if ns.len() != 0 { .Namespace } else { .Workspace }
+        out.offer(completion_leaf(d.display), completion_kind(d.tag), rank, d.sig, d.doc)
+    }
+}
+
+/// After `Path.`: what `Path` holds. After `local.`: the members of the local's written type.
+priv fn completion_members(mut be: LspBackend, rel: str, hit: LspProbeHit, mut out: CompletionOut) needs { std.sys.Fs } {
+    let scopes: Vec<str> = []
+    if hit.receiver_local {
+        // Without a written type, the members aren't known until the checker's types are used.
+        let .Some(di) = hit.receiver_type else { return }
+        scopes.push(be.defs[di].display.clone())
+    } else {
+        if hit.receiver == "()" { return }
+        if hit.item_ns.len() != 0 { scopes.push("${hit.item_ns}.${hit.receiver}") }
+        scopes.push(hit.receiver.clone())
+        let head = hit.receiver[0..std.text.find_byte_in(hit.receiver, 0, hit.receiver.len(), '.')]
+        if be.resolver.prelude.get_cloned_str(head) is .Some(full) {
+            scopes.push("$full${hit.receiver[head.len()..hit.receiver.len()]}")
+        }
+    }
+    for scope in scopes {
+        completion_scope_defs(be, rel, scope, mut out)
+        completion_scope_std(mut be, scope, mut out)
+    }
+}
+
+/// The workspace names directly inside `scope`, and its nested namespaces.
+priv fn completion_scope_defs(be: LspBackend, rel: str, scope: str, mut out: CompletionOut) needs { std.sys.Fs } {
+    // Functions declared on a type are its methods.
+    let on_type = false
+    let hidden = false
+    if be.defs_by_parent.get_view_str(completion_parent(scope)) is .Some(ids) {
+        for di in ids {
+            let d = be.defs[di]
+            if d.display != scope { continue }
+            if !completion_visible(d.is_private, d.path, rel) {
+                hidden = true
+                continue
+            }
+            on_type = true
+            if d.tag == "struct" || d.tag == "enum" { completion_type_members(be, rel, d, mut out) }
+        }
+    }
+    // A type private to another file hides its methods too.
+    if hidden && !on_type { return }
+    if be.defs_by_parent.get_view_str(scope) is .Some(ids) {
+        for di in ids {
+            let d = be.defs[di]
+            if !completion_visible(d.is_private, d.path, rel) { continue }
+            let kind = if d.tag == "fn" && on_type { blood.lsp.COMPLETION_METHOD } else { completion_kind(d.tag) }
+            let rank: CompletionRank = if d.is_upstream_std { .Std } else { .Workspace }
+            out.offer(completion_leaf(d.display), kind, rank, d.sig, d.doc)
+        }
+    }
+    // Nested namespaces come after the names, so a type with methods is offered as the type.
+    if be.child_namespaces.get_view_str(scope) is .Some(nested) {
+        for n in nested { out.offer(n.clone(), blood.lsp.COMPLETION_MODULE, .Module) }
+    }
+}
+
+/// std's public names directly inside `scope`, and its nested namespaces.
+priv fn completion_scope_std(mut be: LspBackend, scope: str, mut out: CompletionOut) needs { std.sys.Fs } {
+    if !(scope == "std" || scope.starts_with("std.")) { return }
+    let names = completion_std_names(mut be)
+    let want = "$scope."
+    // The names are sorted, so the ones under `scope` are one run starting at the first name not
+    // below `want`.
+    let lo = 0u64
+    let hi = names.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if names[mid] < want { lo = mid + 1 } else { hi = mid }
+    }
+    for k in lo..names.len() {
+        let n = names[k]
+        if !n.starts_with(want) { break }
+        let rest = n[want.len()..n.len()]
+        let dot = std.text.find_byte_in(rest, 0, rest.len(), '.')
+        if dot < rest.len() {
+            out.offer(rest[0..dot].clone(), blood.lsp.COMPLETION_MODULE, .Module)
+        } else {
+            // std's name table keeps no kinds. Blood names types with a capital and values without.
+            let kind = if std.text.is_ascii_upper(rest.byte(0)) { blood.lsp.COMPLETION_CLASS } else { blood.lsp.COMPLETION_FUNCTION }
+            out.offer(rest.clone(), kind, .Std)
+        }
+    }
+}
+
+/// std's public names, sorted. Built once per server from the std store's name table.
+priv fn completion_std_names(mut be: LspBackend) -> [str] needs { std.sys.Fs } {
+    if be.std_names.is_empty() && lsp_ensure_std_cache(mut be) && be.std_cache is .Some(sc) {
+        let names: Vec<str> = []
+        for e in sc.memo.table.names.exports.entries() ?? [] {
+            names.push(e.0.clone())
+        }
+        names.sort()
+        be.std_names = move names
+    }
+    be.std_names.view_of()
+}
+
+/// The fields of a struct or the variants of an enum, read from the source that declares it,
+/// less the private ones when `rel` is another file.
+priv fn completion_type_members(be: LspBackend, rel: str, d: LspDefInfo, mut out: CompletionOut) needs { std.sys.Fs } {
+    let text = completion_source(be, d.path) ?? return
+    let surf = blood.resolve.parse_for_path(d.path, text) ?? return
+    let label = completion_leaf(d.display)
+    for it in surf.items {
+        if it.name != label { continue }
+        match it.kind {
+            .Struct { fields } => for f in fields { if completion_visible(f.private, d.path, rel) { out.offer(f.name, blood.lsp.COMPLETION_FIELD, .Workspace) } },
+            .Enum { variants } => for v in variants { if completion_visible(v.private, d.path, rel) { out.offer(v.name, blood.lsp.COMPLETION_ENUM_MEMBER, .Workspace) } },
+            _ => (),
+        }
+    }
+}
+
+/// The text of workspace file `rel`: the open buffer if there is one, otherwise the disk.
+priv fn completion_source(be: LspBackend, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if be.uri_by_rel.get_cloned_str(rel) is .Some(uri) && be.open_docs.get_cloned_str(uri) is .Some(open) {
+        return .Some(open.text.clone())
+    }
+    .Some(std.sys.Fs.read_text(std.path.join(be.cfg.root, rel)) ?? return .None)
+}
+
+/// A name declared in `path` is visible from the file `rel` unless it is private to another file.
+/// `rel` is empty for a document outside the workspace, which owns no private names.
+priv fn completion_visible(private: bool, path: str, rel: str) -> bool {
+    !private || (rel.len() != 0 && path == rel)
+}
+
+/// `a.b.c` -> `a.b`; `c` -> ``.
+priv fn completion_parent(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' { return name[0..i].clone() }
+    }
+    ""
+}
+
+/// `a.b.c` -> `c`.
+priv fn completion_leaf(name: str) -> str {
+    let p = completion_parent(name)
+    if p.len() == 0 { name.clone() } else { name[p.len() + 1..name.len()].clone() }
+}
+
+priv fn completion_kind(tag: str) -> u32 {
+    match tag {
+        "fn" => blood.lsp.COMPLETION_FUNCTION,
+        "struct" | "refined" => blood.lsp.COMPLETION_STRUCT,
+        "enum" => blood.lsp.COMPLETION_ENUM,
+        "trait" | "service" => blood.lsp.COMPLETION_INTERFACE,
+        "const" => blood.lsp.COMPLETION_CONSTANT,
+        _ => blood.lsp.COMPLETION_CLASS,
+    }
+}
+
+/// `defs` by the name each is declared in, and every namespace's child namespaces. Built once
+/// per index, so a request reads only the names that can apply to it. A private name is never a
+/// child: the file that declares it gets it from `defs` by parent.
+priv fn completion_namespaces(defs: [LspDefInfo]) -> (Map<str, Vec<u64>>, Map<str, Vec<str>>) {
+    let by_parent: Map<str, Vec<u64>> = Map.new()
+    for i in 0..defs.len() {
+        by_parent.push_entry<str, u64>(completion_parent(defs[i].display), i)
+    }
+    let children: Map<str, Vec<str>> = Map.new()
+    let seen: Set<str> = Set.new()
+    let hidden: Set<str> = Set.new()
+    for d in defs { if d.is_private { hidden.insert_str_view(d.display) } }
+    for ns in by_parent.keys_view() {
+        // `a.b.c` makes `c` a child of `a.b`, `b` of `a` and `a` of the root, each once.
+        let name = ns.clone()
+        while name.len() != 0 && seen.insert_str_view(name) {
+            let parent = completion_parent(name)
+            if !hidden.contains_str(name) { children.push_entry<str, str>(parent.clone(), completion_leaf(name)) }
+            name = parent
+        }
+    }
+    (move by_parent, move children)
+}
+

@@ -112,6 +112,24 @@ priv struct LspNavCtx {
     priv pat_steps: Vec<LspPatStep> = []
     out: Vec<LspNavSpan> = []
     priv implicit_pats: Vec<LspImplicitPat> = []
+    /// The name completion wrote in place of the word at the cursor; empty when not probing.
+    priv probe: str = ""
+    /// While probing: the definition each entry of `locals` was declared with, if written.
+    priv local_types: Vec<Option<u64>> = []
+    /// While probing: what was in scope where `probe` stands.
+    priv hit: Option<LspProbeHit> = .None
+}
+
+/// What completion learns where its stand-in name stands: the locals in scope, innermost last,
+/// the namespace, and the path before the dot, if any.
+priv struct LspProbeHit {
+    priv locals: Vec<str>
+    priv item_ns: str
+    priv receiver: str
+    /// The receiver is one local, declared with a type that resolves to this definition.
+    priv receiver_type: Option<u64> = .None
+    /// The receiver starts with a local, whose members completion can't list without that type.
+    priv receiver_local: bool = false
 }
 
 /// Whether `tag` names a definition valid in explicit type, trait, service, layer, bundle, or
@@ -414,12 +432,26 @@ priv fn lsp_nav_implicit_head_span(raw: [u8], span: blood.TextSpan) -> Option<bl
 priv fn lsp_nav_bind_local(mut ctx: LspNavCtx, name: str, span: blood.lsp.ByteSpan) {
     if name.len() == 0u64 || name == "_" || span.len() == 0u64 { return }
     ctx.locals.push((name.clone(), span))
+    if ctx.probe.len() != 0 { ctx.local_types.push(.None) }
+}
+
+/// Binds `name` and, while probing, remembers the definition its written type `ty` names.
+priv fn lsp_nav_bind_typed(
+    mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, name: str, span: blood.lsp.ByteSpan, ty: Option<blood.SurfaceTyId>,
+) {
+    let before = ctx.locals.len()
+    lsp_nav_bind_local(mut ctx, name, span)
+    if ctx.probe.len() == 0 || ctx.locals.len() == before { return }
+    if ty is .Some(t) {
+        ctx.local_types[ctx.local_types.len() - 1] = lsp_nav_resolve_type_head(ctx, surf, item_ns, t)
+    }
 }
 
 priv fn lsp_nav_truncate_locals(mut ctx: LspNavCtx, mark: u64) {
     while ctx.locals.len() > mark {
         let _ = ctx.locals.pop() ?? break
     }
+    if ctx.probe.len() != 0 { ctx.local_types.truncate(mark) }
 }
 
 priv fn lsp_nav_truncate_type_params(mut ctx: LspNavCtx, mark: u64) {
@@ -838,6 +870,7 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
         steps += 1u64
         let expr = surf.exprs[idx]
         let next = depth + 1u32
+        if ctx.probe.len() != 0 && ctx.hit is .None { lsp_nav_probe(mut ctx, surf, item_ns, expr) }
         match expr.kind {
         .Lit { .. } | .Pinned { .. } | .ImplicitVariant { .. } => ()
         .Path { name } => {
@@ -1058,7 +1091,7 @@ priv fn lsp_nav_walk_expr(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str,
             // Walk RHS before binding `name` so `let x = x + 1` resolves RHS `x` to the prior `x`.
             lsp_nav_walk_expr(mut ctx, surf, item_ns, value, next)
             if lsp_nav_let_binder_span(ctx.raw.view_of(), expr.span, name) is .Some(sp) {
-                lsp_nav_bind_local(mut ctx, name, sp)
+                lsp_nav_bind_typed(mut ctx, surf, item_ns, name, sp, ty)
             }
             cur = body
             continue
@@ -1210,10 +1243,10 @@ priv fn lsp_nav_walk_params(
     }
 }
 
-priv fn lsp_nav_bind_params(mut ctx: LspNavCtx, params: Vec<blood.SurfaceParam>) {
+priv fn lsp_nav_bind_params(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, params: Vec<blood.SurfaceParam>) {
     for p in params {
         if lsp_nav_param_name_span(ctx.raw.view_of(), p.span, p.name) is .Some(sp) {
-            lsp_nav_bind_local(mut ctx, p.name, sp)
+            lsp_nav_bind_typed(mut ctx, surf, item_ns, p.name, sp, .Some(p.ty))
         }
     }
 }
@@ -1255,7 +1288,7 @@ priv fn lsp_nav_walk_item(
             }
             lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             for c in item.contracts {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, c.cond, next)
             }
@@ -1271,7 +1304,7 @@ priv fn lsp_nav_walk_item(
             }
             lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             for c in item.contracts {
                 lsp_nav_walk_expr(mut ctx, surf, item_ns, c.cond, next)
             }
@@ -1298,7 +1331,7 @@ priv fn lsp_nav_walk_item(
         .Test { params, body, guard, .. } => {
             lsp_nav_walk_params(mut ctx, surf, item_ns, params, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             if guard is .Some(g) { lsp_nav_walk_expr(mut ctx, surf, item_ns, g, next) }
             lsp_nav_walk_expr(mut ctx, surf, item_ns, body, next)
             lsp_nav_truncate_locals(mut ctx, loc_mark)
@@ -1331,7 +1364,7 @@ priv fn lsp_nav_walk_item(
             }
             lsp_nav_walk_fails_row(mut ctx, surf, item_ns, fails_row, next)
             let loc_mark = ctx.locals.len()
-            lsp_nav_bind_params(mut ctx, params)
+            lsp_nav_bind_params(mut ctx, surf, item_ns, params)
             let op_members: Vec<blood.SurfaceMemberId> = []
             for mid in members {
                 let mi = blood.Ordinal.index(mid)
@@ -1498,3 +1531,58 @@ priv fn lsp_doc_nav_lookup(nav: LspDocNav, offset: u64) -> Option<LspNavSpan> {
         .None => best_touch
     }
 }
+
+/// The path a member access ends in `probe` on, or `""` for a bare `probe`.
+priv fn lsp_probe_receiver(surf: blood.Surface, expr: blood.SurfaceExpr, probe: str) -> Option<str> {
+    let base = match expr.kind {
+        .Path { name } => {
+            if name == probe { return .Some("") }
+            if !name.ends_with(probe) || name.len() <= probe.len() || name.byte(name.len() - probe.len() - 1) != '.' { return .None }
+            return .Some(name[0..name.len() - probe.len() - 1].clone())
+        }
+        .Field { base, name } if name == probe => base
+        .DotCall { recv, member, .. } if member == probe => recv
+        _ => return .None
+    }
+    // A member of anything but a path, `f().x` or `a[0].x`, needs the checker's types.
+    .Some(lsp_probe_path(surf, base) ?? "()")
+}
+
+/// `a.b.c` written as a path or as fields of fields.
+priv fn lsp_probe_path(surf: blood.Surface, id: blood.SurfaceExprId) -> Option<str> {
+    match surf.exprs[blood.Ordinal.index(id)].kind {
+        .Path { name } => .Some(name.clone())
+        .Field { base, name } => .Some("${lsp_probe_path(surf, base)?}.$name")
+        _ => .None
+    }
+}
+
+/// Records what is in scope if `expr` is where completion's stand-in name stands.
+priv fn lsp_nav_probe(mut ctx: LspNavCtx, surf: blood.Surface, item_ns: str, expr: blood.SurfaceExpr) {
+    let .Some(receiver) = lsp_probe_receiver(surf, expr, ctx.probe) else { return }
+    let hit = LspProbeHit { locals: [l.0.clone() for l in ctx.locals], item_ns: item_ns.clone(), receiver: receiver.clone() }
+    let head = receiver[0..(k2_first_dot(receiver) ?? receiver.len())].clone()
+    let i = ctx.locals.len()
+    while i > 0 {
+        i -= 1
+        if ctx.locals[i].0 == head {
+            hit.receiver_local = true
+            if head.len() == receiver.len() { hit.receiver_type = ctx.local_types[i] }
+            break
+        }
+    }
+    ctx.hit = .Some(move hit)
+}
+
+/// Walks `text`, in which completion wrote `probe` at the cursor, and reports what was in scope
+/// there. `None` when the text doesn't parse or `probe` stands outside any expression.
+priv fn lsp_probe_doc(origin: LspNavOrigin, text: str, resolver: LspTypeResolver, probe: str) -> Option<LspProbeHit> {
+    let .Ok(surf) = (try blood.resolve.parse_for_path(origin.rel, text)) else { return .None }
+    let ctx = LspNavCtx { origin: origin.clone(), raw: std.bytes.of_str(text), resolver, probe: probe.clone() }
+    for it in surf.items {
+        lsp_nav_walk_item(mut ctx, surf, surf.ns, it, false, 0u32)
+        if ctx.hit is .Some { break }
+    }
+    move ctx.hit
+}
+
