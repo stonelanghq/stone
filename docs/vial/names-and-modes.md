@@ -174,7 +174,7 @@ error: expected `u64`, found `str` [type_mismatch]
 
 `blood` and `blood vial` print the same refusal as Blood does, starting with `[check] rejected type_mismatch:`, because tools and about 200 of Anomaly's own test lines read that. `--json` is the same in all three. In a color terminal all three draw the same frames, with `vial`'s own words in them. `vial` leaves out the names of the compiler's ownership rules, and never puts an em dash in a refusal. It writes a colon, or a semicolon if the sentence already has a colon.
 
-Where Blood's messages say "Blood" for the language or the compiler, `vial` says "Vial": ``Vial has no macros: write `assert a == b` ``. That goes for `vial test` and one-line errors too. Code in backticks, paths and versions such as "Blood 0.0.26" stay as they are. So do the guides, and the files `vial new` writes, which are the same in every mode.
+Where Blood's messages say "Blood" for the language or the compiler, `vial` says "Vial": ``Vial has no macros: write `assert a == b` ``. That goes for `vial test` and one-line errors too. Code, names you typed, paths and versions such as "Blood 0.0.26" stay as they are. So does what a test or clang printed. The guides, the help and the files `vial new` writes still say Blood. The errors of `vial new` say Vial.
 
 The Vial flag line, the version text, the pin line and the `update` refusal are all that `blood` itself says differently, apart from the reworded messages in the [release notes](#for-the-release-notes). Hints inside other messages keep saying `blood check`, even in `vial`. They're on 101 lines in 40 of Anomaly's files, and the commands they name work.
 
