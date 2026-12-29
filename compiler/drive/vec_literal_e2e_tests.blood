@@ -1,5 +1,9 @@
 namespace blood.drive
 
+/// The shortest literal the old 4,096-element plan split in two: its last element took the
+/// per-element grow path.
+priv const SPLIT_LITERAL_LEN: u64 = 4097
+
 /// `app.main` building the Vec literal `[first, first + 1, ..]` of `count` elements, exiting 0
 /// only when every element reads back in order. Each `first` gives a distinct source, so a store
 /// that has checked one literal still checks the next from scratch.
@@ -36,6 +40,58 @@ priv fn vec_literal_check_ns(dir: str, count: u64, first: u64, mut lib: QueryStd
     let elapsed = std.perf.now_ns() - start
     assert rep.code == 0u8
     elapsed
+}
+
+priv fn count_occurrences(text: str, pattern: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let .Some(i) = text.find_sub_in(at, text.len(), pattern) else { break }
+        n += 1
+        at = i + pattern.len()
+    }
+    n
+}
+
+/// Calls to the runtime's grow routine in `app.main`'s IR, read from the shards under `ir_dir`.
+priv fn main_grow_calls(ir_dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for shard in tgt_manifest_shards(tgt_read("$ir_dir/MANIFEST.txt")?) {
+        let ir = tgt_read("$ir_dir/$shard")?
+        let at: u64 = 0
+        while at < ir.len() {
+            let .Some(start) = ir.find_sub_in(at, ir.len(), "\ndefine ") else { break }
+            let .Some(end) = ir.find_sub_in(start + 1, ir.len(), "\n}") else { break }
+            let header_end = ir.find_sub_in(start, end, "{") ?? end
+            if ir[start..header_end].contains("_app.main$$") {
+                return .Some(count_occurrences(ir[start..end], "@blood$$std.rt.buf_grow_val"))
+            }
+            at = end
+        }
+    }
+    .None
+}
+
+test "a long Vec literal reserves its storage in one call" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id) = vec_literal_workspace(dir)?
+        tgt_write("$dir/app/src/main.blood", vec_literal_main(SPLIT_LITERAL_LEN, 0))?
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: "$dir/ir", emit_ir: true }, mut lib, id)?
+        assert main_grow_calls("$dir/ir")? == .Some(1)
+    }
+}
+
+test "a long Vec literal reads back every element" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id) = vec_literal_workspace(dir)?
+        tgt_write("$dir/app/src/main.blood", vec_literal_main(SPLIT_LITERAL_LEN, 7))?
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: "$dir/app.bin" }, mut lib, id)?
+        let ran = std.sys.Process.run_status(std.sys.argv_command(["$dir/app.bin"]))?
+        assert blood.drive_core.exit_code(ran.status) == 0
+    }
 }
 
 test "checking a Vec literal takes time linear in its length" {
