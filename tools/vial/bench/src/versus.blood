@@ -69,14 +69,32 @@ priv fn build_side(repo: str, bench: Workbench, toolchain: Toolchain, program: P
 
 priv fn reads_inputs(workload: Workload) -> bool { workload.args.any({ argument => argument.contains("{inputs}") }) }
 
-/// Writes the files `{inputs}` stands for with `program`. It's built for this alone, because the rows selected may not
-/// include it.
-priv fn write_inputs(repo: str, bench: Workbench, program: Program) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
-    let sources = std.path.join(bench.sources, "inputs")
+/// Where the files `{inputs}` stands for are for `workload`, on both sides: written by the program of the commit the
+/// row comes from, so that a new row finds the files that came with it.
+priv fn inputs_folder(bench: Workbench, workload: Workload) -> str {
+    match workload.base.commit { .Some(commit) => std.path.join(bench.inputs, commit), .None => bench.inputs.clone() }
+}
+
+/// Writes the files each workload in `workloads` reads.
+priv fn write_inputs(repo: str, bench: Workbench, workloads: Vec<Workload>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let written: Vec<str> = []
+    for workload in workloads {
+        let folder = inputs_folder(bench, workload)
+        if !reads_inputs(workload) || written.contains(folder) { continue }
+        make_folder(folder)?
+        generate_inputs(repo, bench, Program { packages: [PROGRAMS_FOLDER], entry: INPUTS_ENTRY, commit: workload.base.commit.clone() }, folder)?
+        written.push(folder)
+    }
+}
+
+/// Fills `folder` with `program`. It's built for this alone, because the rows selected may not include it.
+priv fn generate_inputs(repo: str, bench: Workbench, program: Program, folder: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let name = "inputs-${program_name(program)}"
+    let sources = std.path.join(bench.sources, name)
     stage_program(repo, sources, program)?
-    let generator = std.path.join(bench.binaries, "inputs")
+    let generator = std.path.join(bench.binaries, name)
     build_program(bench.base, sources, program.entry, generator)?
-    let _ = run_checked(command_of([generator, "inputs", bench.inputs.clone()]))?
+    let _ = run_checked(command_of([generator, "inputs", folder.clone()]))?
 }
 
 /// A side of the comparison.
@@ -87,7 +105,7 @@ priv enum Side { Base, Candidate }
 priv fn workload_argv(bench: Workbench, side: Side, workload: Workload, factor: u64) -> Vec<str> {
     let argv: Vec<str> = [match side { .Base => binary_path(bench, bench.base, workload.base), .Candidate => binary_path(bench, bench.candidate, workload.candidate) }]
     let repeats = "${(workload.repeats ?? 1) * factor}"
-    for argument in workload.args { argv.push(argument.replace("{inputs}", bench.inputs).replace("{repeats}", repeats)) }
+    for argument in workload.args { argv.push(argument.replace("{inputs}", inputs_folder(bench, workload)).replace("{repeats}", repeats)) }
     argv
 }
 
@@ -166,12 +184,24 @@ priv fn judge(bench: Workbench, workload: Workload, rounds: u64) -> Verdict need
     .Timed { score: result }
 }
 
+/// [[judge]], but a program that fails only costs its own row.
+priv fn judge_or_leave_out(bench: Workbench, workload: Workload, rounds: u64) -> Verdict needs { std.sys.Process, std.sys.Stdio } fails { Error } {
+    try { judge(bench, workload, rounds)? } catch {
+        // What [[run_checked]] fails with.
+        Error { code: 1, message } => {
+            std.sys.Stdio.eprintln(message)
+            .Excluded { reason: "a program failed" }
+        },
+        other => fail other,
+    }
+}
+
 /// Puts `base` and `candidate` on a workbench under the repository's ignored `target/`.
-priv fn open_workbench(root: str, move base: Toolchain, move candidate: Toolchain, against_blood: bool) -> Workbench needs { std.sys.Fs } fails { Error } {
+priv fn open_workbench(repo: str, root: str, move base: Toolchain, move candidate: Toolchain, against_blood: bool) -> Workbench needs { std.sys.Fs } fails { Error } {
     for toolchain in [base.folder.clone(), candidate.folder.clone()] {
         if toolchain == root || toolchain.starts_with("$root/") { fail usage_error("${toolchain} is in ${root}, which every comparison empties: move it") }
     }
-    claim_folder(root)?
+    claim_folder(repo, root)?
     let bench = Workbench { base, candidate, against_blood, sources: "$root/sources", inputs: "$root/inputs", binaries: "$root/bin" }
     make_folder(bench.sources)?
     make_folder(bench.inputs)?
@@ -241,15 +271,16 @@ priv fn time_contest(options: Options, contest: Contest, plan: Plan, root: str) 
     let started = std.sys.Clock.wall()
     let programs = programs_source(options.repo, contest.sides, plan.every.rows)?
     let (base, candidate) = open_sides(options.repo, contest.sides)?
-    let bench = open_workbench(root, move base, move candidate, contest.sides is .Folders { .. })?
+    let bench = open_workbench(options.repo, root, move base, move candidate, contest.sides is .Folders { .. })?
     build_programs(options.repo, bench, plan.every.rows)?
-    if plan.every.rows.any({ workload => reads_inputs(workload) }) { write_inputs(options.repo, bench, plan.every.inputs)? }
-    let load = load_after_builds(plan.load, contest.max_load)?
+    write_inputs(options.repo, bench, plan.every.rows)?
+    // A run that only reports doesn't need its cycles to decide anything.
+    let load = if contest.gates { load_after_builds(plan.load, contest.max_load)? } else { machine_load()? }
     let rounds = options.runs ?? MIN_ROUNDS
     let scores: Vec<Score> = []
     let excluded = plan.excluded.clone()
     for workload in plan.every.rows {
-        match judge(bench, workload, rounds)? {
+        match judge_or_leave_out(bench, workload, rounds)? {
             .Timed { score } => scores.push(score),
             .Excluded { reason } => excluded.push(RowNote { id: workload.id.clone(), reason }),
         }

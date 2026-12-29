@@ -23,7 +23,7 @@ target/vial-bench --build-toolchains target/toolchains
 target/vial-bench --versus target/toolchains/blood --vial target/toolchains/vial --markdown-out target/scoreboard.md
 ```
 
-Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder. It only empties folders it made, and stops at any other that has files in it, or that was moved or copied since. Keep the compilers out of `target/versus`, which every comparison empties.
+Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder. It only empties folders it made, and stops at any other that has files in it, or that was moved or copied since. In the checkout's own `target/`, which moves with it, its mark is enough. Keep the compilers out of `target/versus`, which every comparison empties.
 
 The programs do come from your working folder. The table names its commit, and says so if anything there has changed.
 
@@ -34,7 +34,7 @@ The programs do come from your working folder. The table names its commit, and s
 
 ### Quiet machine
 
-The run stops with exit code `4` if the 1-minute load average is above 0.5. It looks before it builds, and again right before the first round: its own builds raise the load, so it waits up to 5 minutes for that to pass. `--max-load LOAD` raises that and `--no-check-quiet` drops it, for a quick look while other work is running. The table then says it isn't for publishing. Only publish tables from a quiet machine.
+The run stops with exit code `4` if the 1-minute load average is above 0.5. It looks before it builds. A run that can fail on a slower row looks again right before the first round: its own builds raise the load, so it waits up to 5 minutes for that to pass. `--max-load LOAD` raises that and `--no-check-quiet` drops it, for a quick look while other work is running. The table then says it isn't for publishing. Only publish tables from a quiet machine.
 
 ## Before and after a change
 
@@ -49,7 +49,7 @@ It builds each commit's compiler and `std` the same way, into `target/toolchains
 Nothing comes from your working folder, so commit first. Each side builds the programs of its own commit, and the rows are the later commit's:
 
 - A row both commits have runs with the arguments it had before, so a change can't shorten the row it slowed down.
-- A new row runs the later commit's program on both sides.
+- A new row runs the later commit's program on both sides, and reads the files that commit writes for it.
 - A row the later commit dropped is left out, unless `--rows` or `--allow` says it doesn't matter.
 
 A change to a program itself counts too, for better or worse. The table names the packages that differ between the two commits.
@@ -72,10 +72,10 @@ Code can get slower without running more instructions. So a busy machine can't c
 | `0` | No row is slower, or only allowed ones |
 | `1` | A row got slower. The message and the table name it |
 | `2` | A mistake in the command, or something it needs is missing or in use |
-| `3` | A build or program failed, or a row was left out, so it has no numbers. Slower rows are named too |
+| `3` | A build failed, which stops the run before anything is timed. Or a row was left out because a program failed or gave no useful numbers. The table then has the other rows, and slower ones are named too |
 | `4` | The machine is busier than the load limit |
 
-`--versus` has the same exit codes, and only ends with `1` if you add `--fail-on-regression`.
+`--versus` has the same exit codes, and only ends with `1` if you add `--fail-on-regression`. The benchmark gate has its own: there `3` means the machine is busy.
 
 ## Read it
 
@@ -83,8 +83,9 @@ Code can get slower without running more instructions. So a busy machine can't c
 - **Instructions** is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
 - **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
 
-Each round runs both programs, and the order swaps every round. Two kinds of rows are left out, listed above the table with the reason, and end the run with exit code `3`:
+Each round runs both programs, and the order swaps every round. Three kinds of rows are left out, listed above the table with the reason, and end the run with exit code `3`:
 
+- One of the two programs failed. The error is printed as it happens.
 - The two builds print different answers. Against 0.0.25 that's `wyhash`: the hash itself has changed since.
 - Twice the repeats take less than 1.7 times the instructions. The compiler skipped the loop, so the row only measures its setup. The command-line tools read their input once and aren't checked.
 

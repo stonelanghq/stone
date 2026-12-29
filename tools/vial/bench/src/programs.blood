@@ -30,8 +30,6 @@ priv struct RowList {
     priv rows: Vec<Workload>,
     /// The commit to compare with has them, and the later one doesn't any more.
     priv dropped: Vec<str>,
-    /// Writes the files `{inputs}` stands for, for both sides.
-    priv inputs: Program,
 }
 
 /// What `program` is called in the comparison's own folder, where one of the same name may come from each commit.
@@ -55,6 +53,10 @@ priv fn parse_workloads(text: str, commit: Option<str>) -> Vec<Workload> fails {
         let columns = line.split("\t")
         if columns.len() < 4 { fail Error { code: 2, message: "workloads.tsv needs an id, packages, an entry and repeats: ${line}" } }
         let program = Program { packages: columns[1].split(","), entry: columns[2].clone(), commit: commit.clone() }
+        // They share one build.
+        if workloads.any({ other => other.base.entry == program.entry && other.base.packages != program.packages }) {
+            fail Error { code: 2, message: "workloads.tsv gives ${program.entry} different packages in different rows: ${line}" }
+        }
         workloads.push(Workload {
             id: columns[0].clone(),
             base: program.clone(),
@@ -73,13 +75,11 @@ priv fn rows_at(repo: str, commit: str) -> Option<Vec<Workload>> needs { std.sys
     .Some(parse_workloads(git(repo, ["show", "${commit}:${list}"])?, .Some(commit.clone()))?)
 }
 
-priv fn inputs_program(move commit: Option<str>) -> Program { Program { packages: [PROGRAMS_FOLDER], entry: INPUTS_ENTRY, commit } }
-
 /// The rows of the later commit. One that `before` has too runs with the arguments it had there, and each side builds the
 /// program as its own commit has it. A new row can only run the later commit's program, on both sides.
 priv fn rows_between(repo: str, before: str, after: str) -> RowList needs { std.sys.Process } fails { Error } {
     let .Some(rows) = rows_at(repo, after)? else { fail usage_error("${after} has no ${PROGRAMS_FOLDER}/workloads.tsv") }
-    let .Some(earlier) = rows_at(repo, before)? else { return RowList { rows, dropped: [], inputs: inputs_program(.Some(after.clone())) } }
+    let .Some(earlier) = rows_at(repo, before)? else { return RowList { rows, dropped: [] } }
     for row in mut rows {
         if earlier.find({ other => other.id == row.id }) is .Some(known) {
             row.base = known.base.clone()
@@ -88,7 +88,7 @@ priv fn rows_between(repo: str, before: str, after: str) -> RowList needs { std.
         }
     }
     let dropped = [row.id.clone() for row in earlier if !rows.any({ other => other.id == row.id })]
-    RowList { rows, dropped, inputs: inputs_program(.Some(before.clone())) }
+    RowList { rows, dropped }
 }
 
 /// The rows of `sides`: the working folder's, for compilers from elsewhere.
@@ -97,7 +97,7 @@ priv fn list_rows(repo: str, sides: Sides) -> RowList needs { std.sys.Fs, std.sy
         .Commits { before, after } => rows_between(repo, before, after)?,
         .Folders { .. } => {
             let rows = parse_workloads(read_text(std.path.join(repo, "$PROGRAMS_FOLDER/workloads.tsv"))?, .None)?
-            RowList { rows, dropped: [], inputs: inputs_program(.None) }
+            RowList { rows, dropped: [] }
         },
     }
 }
@@ -140,13 +140,16 @@ priv fn stage_program(repo: str, folder: str, program: Program) needs { std.sys.
     write_file(std.path.join(folder, "workspace.blood"), "Workspace { members: [${std.text.join(members, ", ")}] }\n")?
 }
 
-/// The packages among the ones `rows` build from that differ between the two commits of `sides`. Their rows compare
-/// more than the compiler and std.
+/// The packages that differ between the two commits of `sides`, among the ones either side of a row builds from. Their
+/// rows compare more than the compiler and std. A new row doesn't: it builds the same program twice.
 priv fn changed_packages(repo: str, sides: Sides, rows: Vec<Workload>) -> Vec<str> needs { std.sys.Process } fails { Error } {
     let .Commits { before, after } = sides else { return [] }
     let packages: Vec<str> = []
     for row in rows {
-        for package in row.candidate.packages { if !packages.contains(package) { packages.push(package.clone()) } }
+        if row.base.commit == row.candidate.commit { continue }
+        for program in [row.base.clone(), row.candidate.clone()] {
+            for package in program.packages { if !packages.contains(package) { packages.push(package.clone()) } }
+        }
     }
     let files = git(repo, ["diff", "--name-only", before.clone(), after.clone()])?.lines()
     packages.retain { package => files.any({ file => file.starts_with("$package/") }) }
