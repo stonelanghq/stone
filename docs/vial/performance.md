@@ -23,7 +23,7 @@ target/vial-bench --build-toolchains target/toolchains
 target/vial-bench --versus target/toolchains/blood --vial target/toolchains/vial --markdown-out target/scoreboard.md
 ```
 
-Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder. It only empties folders it made, and stops at any other that has files in it.
+Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder. It only empties folders it made, and stops at any other that has files in it. Keep the compilers out of `target/versus`, which every comparison empties.
 
 The programs do come from your working folder. The table names its commit, and says so if anything there has changed.
 
@@ -64,7 +64,7 @@ Code can get slower without running more instructions. So a busy machine can't c
 | --- | --- |
 | `0` | No row is slower, or only allowed ones |
 | `1` | A row is slower or was left out. The message and the table name it |
-| `2` | A mistake in the command, or a build or program that broke |
+| `2` | A mistake in the command, a build or program that broke, or another comparison running in the same checkout |
 | `3` | The machine is busier than the load limit |
 
 `--versus` follows the same rules and exit codes.
