@@ -4,17 +4,78 @@ namespace vial_bench
 /// Differences smaller than this share are level, whichever way they point.
 priv const LEVEL_BAND: f64 = 0.03
 
+priv const RIVALS: [Side; 2] = [.Blood, .Rust]
+
 @derive(Copy)
 priv struct Sample {
     priv cycles: u64,
     priv instructions: u64,
 }
 
-/// A workload's runs, one of each compiler's per round.
+/// The build a sample comes from.
+@derive(Copy, Eq)
+priv enum Side {
+    Blood,
+    Vial,
+    Rust,
+}
+
+priv fn label(side: Side) -> str { match side { .Blood => "Blood", .Vial => "Vial", .Rust => "Rust" } }
+
+/// A workload's samples, one of each build's per round. `rust` is empty where Rust isn't compared.
 priv struct Score {
     priv id: str,
     priv blood: Vec<Sample>,
     priv vial: Vec<Sample>,
+    priv rust: Vec<Sample>,
+}
+
+priv fn add_sample(mut result: Score, side: Side, sample: Sample) {
+    match side {
+        .Blood => result.blood.push(sample),
+        .Vial => result.vial.push(sample),
+        .Rust => result.rust.push(sample),
+    }
+}
+
+/// A copy: a handful of samples, next to seconds of timing.
+priv fn samples_of(result: Score, side: Side) -> Vec<Sample> {
+    match side { .Blood => result.blood.clone(), .Vial => result.vial.clone(), .Rust => result.rust.clone() }
+}
+
+/// Vial against one rival on one workload.
+@derive(Copy)
+priv struct Matchup {
+    /// Vial's median cycles over the rival's: below 1 is faster.
+    priv cycles: f64,
+    priv instructions: f64,
+    priv standing: Standing,
+}
+
+priv fn matchup_of(result: Score, rival: Side) -> Option<Matchup> {
+    let theirs = samples_of(result, rival)
+    if theirs.is_empty() { return .None }
+    .Some(Matchup {
+        cycles: median_cycles(result.vial) / median_cycles(theirs),
+        instructions: median_instructions(result.vial) / median_instructions(theirs),
+        standing: standing_of(result.vial, theirs),
+    })
+}
+
+priv fn all_level(result: Score) -> bool {
+    for rival in RIVALS {
+        if matchup_of(result, rival) is .Some(matchup) && matchup.standing != .Level { return false }
+    }
+    true
+}
+
+/// Vial's worst ratio of cycles, against whichever rival.
+priv fn worst_ratio(result: Score) -> f64 {
+    let worst: f64 = 0.0
+    for rival in RIVALS {
+        if matchup_of(result, rival) is .Some(matchup) { worst = std.num.max(worst, matchup.cycles) }
+    }
+    worst
 }
 
 @derive(Copy, Eq, std.Name)
@@ -35,19 +96,16 @@ priv fn median_cycles(samples: Vec<Sample>) -> f64 { median([sample.cycles for s
 
 priv fn median_instructions(samples: Vec<Sample>) -> f64 { median([sample.instructions for sample in samples]) }
 
-/// Vial's median cycles over Blood's: below 1 is faster.
-priv fn cycle_ratio(result: Score) -> f64 { median_cycles(result.vial) / median_cycles(result.blood) }
-
 /// Which side leads. The medians must differ by more than [[LEVEL_BAND]] and nine rounds in ten
 /// must point the same way, so a few noisy rounds decide nothing.
-priv fn standing_of(result: Score) -> Standing {
-    let ratio = cycle_ratio(result)
-    let rounds = result.blood.len()
+priv fn standing_of(vial: Vec<Sample>, rival: Vec<Sample>) -> Standing {
+    let ratio = median_cycles(vial) / median_cycles(rival)
+    let rounds = vial.len()
     let faster: u64 = 0
     let slower: u64 = 0
     for i in 0..rounds {
-        if result.vial[i].cycles < result.blood[i].cycles { faster += 1 }
-        if result.vial[i].cycles > result.blood[i].cycles { slower += 1 }
+        if vial[i].cycles < rival[i].cycles { faster += 1 }
+        if vial[i].cycles > rival[i].cycles { slower += 1 }
     }
     if ratio < 1.0 - LEVEL_BAND && faster * 10 >= rounds * 9 { return .Ahead }
     if ratio > 1.0 + LEVEL_BAND && slower * 10 >= rounds * 9 { return .Behind }
@@ -62,6 +120,7 @@ priv fn two_decimals(value: f64) -> str {
 
 /// How far a side's slowest run is above its fastest, in percent.
 priv fn spread(samples: Vec<Sample>) -> str {
+    if samples.is_empty() { return "-" }
     let cycles = [sample.cycles for sample in samples]
     cycles.sort_unstable()
     "${(cycles[cycles.len() - 1] - cycles[0]) * 100 / cycles[0]}%"
@@ -84,6 +143,13 @@ priv struct Conditions {
     /// The `--rows` asked for, out of `total`.
     priv rows: Option<str>,
     priv total: u64,
+}
+
+/// The builds a scoreboard compares; `rust` is Cargo's version, or `None` without Rust.
+priv struct Builds {
+    priv blood: Toolchain,
+    priv vial: Toolchain,
+    priv rust: Option<str>,
 }
 
 /// What a reader has to know before repeating the table's numbers.
@@ -119,33 +185,57 @@ priv fn push_conditions(mut out: str, conditions: Conditions) {
     out.push("| ${code_span(conditions.machine)} | ${std.time.format_rfc3339(second)} | ${conditions.load} to ${conditions.load_end} | ${limit} | ${rows} |\n\n")
 }
 
-/// The rows, Vial's worst first, under one line that sums them up.
-priv fn push_scores(mut out: str, move scores: Vec<Score>, rounds: u64) requires !scores.is_empty() {
-    scores.sort_by { a, b => cycle_ratio(b).cmp(cycle_ratio(a)) }
-    let product: f64 = 1.0
-    let share = 1.0 / scores.len().to_f64()
+/// One line that sums up Vial against `rival` over every row that has it.
+priv fn push_summary(mut out: str, scores: Vec<Score>, rival: Side) {
+    let compared: Vec<Matchup> = []
+    for result in scores { if matchup_of(result, rival) is .Some(matchup) { compared.push(matchup) } }
+    if compared.is_empty() { return }
     let counts: [u64; 3] = [0, 0, 0]
-    let table: str = "| Workload | Blood Mcycles | Vial Mcycles | Vial / Blood | Instructions | Spread, Blood and Vial | Vial is |\n"
-    table.push("| --- | ---: | ---: | ---: | ---: | ---: | --- |\n")
-    for result in scores {
-        let standing = standing_of(result)
-        counts[match standing { .Ahead => 0, .Level => 1, .Behind => 2 }] += 1
-        product = product * cycle_ratio(result).pow(share)
-        let instructions = median_instructions(result.vial) / median_instructions(result.blood)
-        table.push("| ${code_span(result.id)} | ${two_decimals(median_cycles(result.blood) / 1000000.0)} | ${two_decimals(median_cycles(result.vial) / 1000000.0)} ")
-        table.push("| ${two_decimals(cycle_ratio(result))} | ${two_decimals(instructions)} | ${spread(result.blood)}, ${spread(result.vial)} | ${standing.name()} |\n")
+    let product: f64 = 1.0
+    for row in compared {
+        counts[match row.standing { .Ahead => 0, .Level => 1, .Behind => 2 }] += 1
+        product = product * row.cycles.pow(1.0 / compared.len().to_f64())
     }
-    out.push("Vial is ahead on ${counts[0]} of ${scores.len()} workloads, level on ${counts[1]} and behind on ${counts[2]}. ")
-    out.push("Geometric mean of Vial / Blood: ${two_decimals(product)}. Median of $rounds interleaved runs each, or ${rounds * 2} where the first $rounds showed a lead; below 1.00 is faster.\n\n$table")
+    out.push("- **${label(rival)}:** ahead on ${counts[0]} of ${compared.len()} workloads, level on ${counts[1]} and behind on ${counts[2]}. ")
+    out.push("Geometric mean of the ratios: ${two_decimals(product)}.\n")
+}
+
+priv fn megacycles(samples: Vec<Sample>) -> str {
+    if samples.is_empty() { "-" } else { two_decimals(median_cycles(samples) / 1000000.0) }
+}
+
+/// The three cells that compare Vial with one rival.
+priv fn push_matchup(mut out: str, matchup: Option<Matchup>) {
+    match matchup {
+        .Some(row) => out.push("| ${two_decimals(row.cycles)} | ${two_decimals(row.instructions)} | ${row.standing.name()} "),
+        .None => out.push("| - | - | - "),
+    }
+}
+
+/// How Vial does against each rival, then the rows, its worst first.
+priv fn push_scores(mut out: str, move scores: Vec<Score>, rounds: u64) requires !scores.is_empty() {
+    scores.sort_by { a, b => worst_ratio(b).cmp(worst_ratio(a)) }
+    out.push("Vial against:\n\n")
+    for rival in RIVALS { push_summary(mut out, scores, rival) }
+    out.push("\nRatios are Vial's cycles or instructions over the rival's: below 1.00, Vial used fewer. ")
+    out.push("Medians of $rounds interleaved runs each, or ${rounds * 2} where the first $rounds showed a lead.\n\n")
+    out.push("| Workload | Mcycles: Blood | Vial | Rust | Vial / Blood | Instructions | Vial is | Vial / Rust | Instructions | Vial is | Spread: Blood, Vial, Rust |\n")
+    out.push("| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | ---: |\n")
+    for result in scores {
+        out.push("| ${code_span(result.id)} | ${megacycles(result.blood)} | ${megacycles(result.vial)} | ${megacycles(result.rust)} ")
+        for rival in RIVALS { push_matchup(mut out, matchup_of(result, rival)) }
+        out.push("| ${spread(result.blood)}, ${spread(result.vial)}, ${spread(result.rust)} |\n")
+    }
 }
 
 /// The scoreboard as Markdown, with everything needed to check or repeat it.
-priv fn render_scoreboard(move scores: Vec<Score>, excluded: Vec<Exclusion>, toolchains: [Toolchain; 2], conditions: Conditions) -> str {
+priv fn render_scoreboard(move scores: Vec<Score>, excluded: Vec<Exclusion>, builds: Builds, conditions: Conditions) -> str {
     let out: str = ""
-    for warning in warnings(toolchains[0], toolchains[1], conditions) { out.push("**${warning}**\n\n") }
+    for warning in warnings(builds.blood, builds.vial, conditions) { out.push("**${warning}**\n\n") }
     out.push("| Compiler | Version | Commit | Newest Anomaly commit in it |\n| --- | --- | --- | --- |\n")
-    push_toolchain_row(mut out, "Blood", toolchains[0])
-    push_toolchain_row(mut out, "Vial", toolchains[1])
+    push_toolchain_row(mut out, "Blood", builds.blood)
+    push_toolchain_row(mut out, "Vial", builds.vial)
+    if builds.rust is .Some(version) { out.push("| Rust | ${code_span(version)} | - | - |\n") }
     out.push("\n")
     push_conditions(mut out, conditions)
     if !excluded.is_empty() {
