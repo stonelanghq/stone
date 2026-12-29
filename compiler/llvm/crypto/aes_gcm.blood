@@ -392,13 +392,45 @@ priv fn push_ghash_h_range(mut out: str, mode: GhashKeyMode, lo: u64, hi_incl: u
     }
 }
 
+/// Emits `tagg_$r`: the last `r` (2 or 3) blocks at `%i` folded with `H^r..H^1` loaded from the
+/// precomputed table and one reduction, so a tail costs one reduction instead of `r` dependent ones.
+/// Schoolbook products (4 carry-less multiplies a block) need no Karatsuba halves of the powers.
+priv fn push_ghash_tail_agg(mut out: str, r: u64, pm_sym: str) {
+    let t = "%a$r"
+    out.push("tagg_$r:\n  ${t}_p0 = getelementptr inbounds <2 x i64>, ptr %blocks, i64 %i\n")
+    for j in 0u64..r {
+        let hk = r - j
+        out.push("  ${t}_hp_$j = getelementptr inbounds <2 x i64>, ptr %h_ptr, i64 $hk\n  ${t}_H_$j = load <2 x i64>, ptr ${t}_hp_$j, align 1\n")
+        out.push("  ${t}_H0_$j = extractelement <2 x i64> ${t}_H_$j, i32 0\n  ${t}_H1_$j = extractelement <2 x i64> ${t}_H_$j, i32 1\n")
+        out.push("  ${t}_bp_$j = getelementptr inbounds <2 x i64>, ptr ${t}_p0, i64 $j\n  ${t}_br_$j = load <2 x i64>, ptr ${t}_bp_$j, align 1\n")
+        out.push("  ${t}_d_$j = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> ${t}_br_$j)\n")
+        let v = if j == 0 {
+            out.push("  ${t}_x_0 = xor <2 x i64> %y, ${t}_d_0\n")
+            "${t}_x_0"
+        } else { "${t}_d_$j" }
+        out.push("  ${t}_v0_$j = extractelement <2 x i64> $v, i32 0\n  ${t}_v1_$j = extractelement <2 x i64> $v, i32 1\n")
+        out.push("  ${t}_l_$j = call fastcc <2 x i64> ${pm_sym}(i64 ${t}_v0_$j, i64 ${t}_H0_$j)\n")
+        out.push("  ${t}_h_$j = call fastcc <2 x i64> ${pm_sym}(i64 ${t}_v1_$j, i64 ${t}_H1_$j)\n")
+        out.push("  ${t}_ma_$j = call fastcc <2 x i64> ${pm_sym}(i64 ${t}_v0_$j, i64 ${t}_H1_$j)\n")
+        out.push("  ${t}_mb_$j = call fastcc <2 x i64> ${pm_sym}(i64 ${t}_v1_$j, i64 ${t}_H0_$j)\n")
+        out.push("  ${t}_m_$j = xor <2 x i64> ${t}_ma_$j, ${t}_mb_$j\n")
+    }
+    for part in ["l", "h", "m"] {
+        out.push("  ${t}_${part}s_1 = xor <2 x i64> ${t}_${part}_0, ${t}_${part}_1\n")
+        if r == 3 { out.push("  ${t}_${part}s_2 = xor <2 x i64> ${t}_${part}s_1, ${t}_${part}_2\n") }
+    }
+    let last = r - 1
+    out.push("  ${t}_yn = call fastcc <2 x i64> @__blood_ghash_gred(<2 x i64> ${t}_ls_$last, <2 x i64> ${t}_ms_$last, <2 x i64> ${t}_hs_$last)\n  br label %store\n")
+}
+
 /// Tiered aggregated GHASH with Gueron-Kounavis reflected Montgomery reduction (1 reduction per
-/// 4, 8, or 16 blocks, falling through narrower tiers so at most 3 blocks run singly).
+/// 4, 8, or 16 blocks, falling through narrower tiers). With `agg_tail` (precomputed powers only),
+/// a tail of 2 or 3 blocks takes one more aggregated pass; otherwise at most 3 blocks run singly.
 /// Under `GhashKeyMode.Precomputed`, loads reflected `H^1..H^16` from slots `1..=16` of `%h_ptr`
 /// (272 bytes) instead of deriving them from raw `H` in slot 0, and enters the 16-block tier
 /// at 16 blocks (instead of 64) when `use_w16_school` is enabled.
 /// `257870231182273679343338569694386847745` is `(0xc200000000000000 << 64) | 1`.
-priv fn ghash_blocks_ir(fn_sym: str, pm_sym: str, use_w16_school: bool, mode: GhashKeyMode) -> str {
+priv fn ghash_blocks_ir(fn_sym: str, pm_sym: str, use_w16_school: bool, mode: GhashKeyMode, agg_tail: bool) -> str {
     let out: str = ""
     out.push("define internal fastcc void ${fn_sym}(ptr noalias %tag, ptr readonly %h_ptr, ptr readonly %blocks, i64 %nblocks) nofree nosync #3 {\n")
     out.push("entry:\n  %z = icmp eq i64 %nblocks, 0\n  br i1 %z, label %done, label %init\n")
@@ -439,12 +471,24 @@ priv fn ghash_blocks_ir(fn_sym: str, pm_sym: str, use_w16_school: bool, mode: Gh
         out.push("  %go4 = icmp uge i64 %w8_rem, 4\n  br i1 %go4, label %loop_4, label %tail_chk\n")
     }
     push_ghash_loop(mut out, 4, GhashLoopSpec { phi_i_in: "[ 0, %prep4 ], [ %i_c4, %chk_4 ]", phi_y_in: "[ %y0, %prep4 ], [ %y_c4, %chk_4 ]", exit_lbl: "tail_chk", pm_sym }, false)
-    out.push("tail_chk:\n  %i = phi i64 [ 0, %init ], [ %i_c4, %chk_4 ], [ %in_4, %loop_4 ]\n  %y = phi <2 x i64> [ %y0, %init ], [ %y_c4, %chk_4 ], [ %yn_4, %loop_4 ]\n  %mt = icmp ult i64 %i, %nblocks\n  br i1 %mt, label %tloop, label %store\n")
-    out.push("tloop:\n  %ti = phi i64 [ %i, %tail_chk ], [ %tin, %tloop ]\n  %ty = phi <2 x i64> [ %y, %tail_chk ], [ %tyn, %tloop ]\n")
+    out.push("tail_chk:\n  %i = phi i64 [ 0, %init ], [ %i_c4, %chk_4 ], [ %in_4, %loop_4 ]\n  %y = phi <2 x i64> [ %y0, %init ], [ %y_c4, %chk_4 ], [ %yn_4, %loop_4 ]\n  %mt = icmp ult i64 %i, %nblocks\n")
+    let tl_from = if agg_tail {
+        out.push("  br i1 %mt, label %tsel, label %store\n")
+        out.push("tsel:\n  %trem = sub i64 %nblocks, %i\n  %t3 = icmp eq i64 %trem, 3\n  br i1 %t3, label %tagg_3, label %tsel2\n")
+        out.push("tsel2:\n  %t2 = icmp eq i64 %trem, 2\n  br i1 %t2, label %tagg_2, label %tloop\n")
+        push_ghash_tail_agg(mut out, 2, pm_sym)
+        push_ghash_tail_agg(mut out, 3, pm_sym)
+        "%tsel2"
+    } else {
+        out.push("  br i1 %mt, label %tloop, label %store\n")
+        "%tail_chk"
+    }
+    out.push("tloop:\n  %ti = phi i64 [ %i, $tl_from ], [ %tin, %tloop ]\n  %ty = phi <2 x i64> [ %y, $tl_from ], [ %tyn, %tloop ]\n")
     out.push("  %bp = getelementptr inbounds <2 x i64>, ptr %blocks, i64 %ti\n  %br = load <2 x i64>, ptr %bp, align 1\n")
     out.push("  %bs = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %br)\n  %yx = xor <2 x i64> %ty, %bs\n  %tyn = call fastcc <2 x i64> @__blood_ghash_gmul1(<2 x i64> %yx, <2 x i64> %H1)\n")
     out.push("  %tin = add i64 %ti, 1\n  %tmore = icmp ult i64 %tin, %nblocks\n  br i1 %tmore, label %tloop, label %store\n")
-    out.push("store:\n  %yf = phi <2 x i64> [ %y, %tail_chk ], [ %tyn, %tloop ]\n  %yo = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %yf)\n  store <2 x i64> %yo, ptr %tag, align 1\n  br label %done\n")
+    let agg_in = if agg_tail { ", [ %a2_yn, %tagg_2 ], [ %a3_yn, %tagg_3 ]" } else { "" }
+    out.push("store:\n  %yf = phi <2 x i64> [ %y, %tail_chk ], [ %tyn, %tloop ]$agg_in\n  %yo = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %yf)\n  store <2 x i64> %yo, ptr %tag, align 1\n  br label %done\n")
     out.push("done:\n  ret void\n}\n")
     out
 }
@@ -665,8 +709,9 @@ priv fn push_ghash_common_helpers(fn_sym: str, pows_sym: str, pm_sym: str, use_w
     traps.allocs.push(text_def_row("@__blood_ghash_bswap16", ghash_bswap_ir(), true))
     traps.allocs.push(text_def_row("@__blood_ghash_gred", ghash_gred_ir(pm_sym), true))
     traps.allocs.push(text_def_row("@__blood_ghash_gmul1", ghash_gmul1_ir(pm_sym), true))
-    traps.allocs.push(text_def_row(fn_sym, ghash_blocks_ir(fn_sym, pm_sym, use_w16_school, GhashKeyMode.Raw), true))
-    traps.allocs.push(text_def_row(pows_sym, ghash_blocks_ir(pows_sym, pm_sym, use_w16_school, GhashKeyMode.Precomputed), true))
+    traps.allocs.push(text_def_row(fn_sym, ghash_blocks_ir(fn_sym, pm_sym, use_w16_school, GhashKeyMode.Raw, false), true))
+    // The aggregated 2- and 3-block tail is measured on x86-64 only (`use_w16_school` is the AArch64 path).
+    traps.allocs.push(text_def_row(pows_sym, ghash_blocks_ir(pows_sym, pm_sym, use_w16_school, GhashKeyMode.Precomputed, !use_w16_school), true))
 }
 
 priv fn push_ghash_dispatch_pair(probe_sym: str, raw_sym: str, pows_sym: str, mut traps: TrapSiteTable) {
