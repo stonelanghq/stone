@@ -96,8 +96,9 @@ priv fn cct_diag_word(why: blood.drive.Why) -> str {
 
 priv fn cct_assert_const_parity(
     pkgs: Vec<(str, blood.PkgMeta)>, units: Vec<(str, str, str)>,
-    entry_key: str, const_key: str, expected_reason: str, tag: str
+    entry_key: str, const_key: str, expected_refusal: (str, str, str), tag: str
 ) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault, QueryFault, blood.drive.ImportFault, NotFound, std.Malformed } {
+    let (expected_stage, expected_code, expected_reason) = expected_refusal
     let store_dir = "/cct-store-$tag"
     cct_init_store(store_dir)?
     for mode in [CacheMode.Cold, CacheMode.Incremental] {
@@ -150,10 +151,11 @@ priv fn cct_assert_const_parity(
         let built_stage = blood.drive_core.stage_name(built.stage)
         let built_code = cct_diag_code(built.why)
         let built_word = cct_diag_word(built.why)
-        assert built_stage == "expand"
-        assert built_code == "invalid_const_expression"
+        assert built_stage == expected_stage
+        assert built_code == expected_code
         assert built_word.contains(expected_reason)
-        assert built.item.ends_with(const_key)
+        // Only the stage that evaluates a `const` puts the package in front of its name.
+        assert built.item.ends_with(const_key.split(":")[1])
 
         let checked_list: Vec<blood.drive_core.Fault> = [ws_faults[0].clone(), def_faults[0].clone(), rm_faults[0].clone(), rc_faults[0].clone()]
         for checked in move checked_list {
@@ -173,24 +175,24 @@ test "check and build agree on const integer overflow, division by zero, OOB ind
                 ("repro", cct_pkg("repro", true, .User, "repro.main")),
             ]
 
-            // 1. Exact #630 reproduction: u32 multiplication overflow in `const`.
+            // 1. Exact #630 reproduction: u32 multiplication overflow in `const`, refused at the operator.
             cct_assert_const_parity(
                 pkgs,
                 [
                     ("std/asserts.blood", "std", CCT_STD_ASSERTS),
                     ("repro/main.blood", "repro", "namespace repro;\npub const TTL_MS: u32 = 60 * 24 * 60 * 60 * 1000\npub fn main() -> u32 { TTL_MS }\n"),
                 ],
-                "repro:repro.main", "repro:repro.TTL_MS", "integer_overflow", "ttl"
+                "repro:repro.main", "repro:repro.TTL_MS", ("check", "invalid_operator", "integer overflow (`5184000 * 1000`"), "ttl"
             )?
 
-            // 2. u8 addition overflow in `const`.
+            // 2. u8 addition that overflows only once the `const` is evaluated.
             cct_assert_const_parity(
                 pkgs,
                 [
                     ("std/asserts.blood", "std", CCT_STD_ASSERTS),
-                    ("repro/main.blood", "repro", "namespace repro;\npub const BAD: u8 = 200 + 100\npub fn main() -> u8 { BAD }\n"),
+                    ("repro/main.blood", "repro", "namespace repro;\npriv fn big() -> u8 { 200 }\npub const BAD: u8 = big() + 100\npub fn main() -> u8 { BAD }\n"),
                 ],
-                "repro:repro.main", "repro:repro.BAD", "integer_overflow", "u8ovf"
+                "repro:repro.main", "repro:repro.BAD", ("expand", "invalid_const_expression", "integer_overflow"), "u8ovf"
             )?
 
             // 3. Division by zero during `const` evaluation (`1 / zero()`).
@@ -200,7 +202,7 @@ test "check and build agree on const integer overflow, division by zero, OOB ind
                     ("std/asserts.blood", "std", CCT_STD_ASSERTS),
                     ("repro/main.blood", "repro", "namespace repro;\npriv fn zero() -> u64 { 0 }\npub const BAD: u64 = 1 / zero()\npub fn main() -> u64 { BAD }\n"),
                 ],
-                "repro:repro.main", "repro:repro.BAD", "division_by_zero", "div0"
+                "repro:repro.main", "repro:repro.BAD", ("expand", "invalid_const_expression", "division_by_zero"), "div0"
             )?
 
             // 4. Out-of-bounds array indexing during `const` evaluation (`ARR[5]`).
@@ -210,7 +212,7 @@ test "check and build agree on const integer overflow, division by zero, OOB ind
                     ("std/asserts.blood", "std", CCT_STD_ASSERTS),
                     ("repro/main.blood", "repro", "namespace repro;\npriv const ARR: [u64; 2] = [10, 20]\npub const BAD: u64 = ARR[5]\npub fn main() -> u64 { BAD }\n"),
                 ],
-                "repro:repro.main", "repro:repro.BAD", "bounds_check", "oob"
+                "repro:repro.main", "repro:repro.BAD", ("expand", "invalid_const_expression", "bounds_check"), "oob"
             )?
 
             // 5. `const` calling a failing / asserting `fn`.
@@ -220,7 +222,7 @@ test "check and build agree on const integer overflow, division by zero, OOB ind
                     ("std/asserts.blood", "std", CCT_STD_ASSERTS),
                     ("repro/main.blood", "repro", "namespace repro;\npriv fn boom() -> u64 { assert false; 1 }\npub const BAD: u64 = boom()\npub fn main() -> u64 { BAD }\n"),
                 ],
-                "repro:repro.main", "repro:repro.BAD", "assertion_failed", "boom"
+                "repro:repro.main", "repro:repro.BAD", ("expand", "invalid_const_expression", "assertion_failed"), "boom"
             )?
         }
     }
@@ -234,7 +236,7 @@ test "check refuses unused priv const failures and emits no extra blocked Bake i
                 ("p", cct_pkg("p", true, .User, "p.main")),
             ]
             let cases: Vec<(str, str)> = [
-                ("namespace p;\npriv const UNUSED: u8 = 200 + 100\npub fn main() -> u8 { 0 }\n", "integer_overflow"),
+                ("namespace p;\npriv fn big() -> u8 { 200 }\npriv const UNUSED: u8 = big() + 100\npub fn main() -> u8 { 0 }\n", "integer_overflow"),
                 ("namespace p;\npriv fn zero() -> u64 { 0 }\npriv const UNUSED: u64 = 1 / zero()\npub fn main() -> u8 { 0 }\n", "division_by_zero"),
                 ("namespace p;\npriv const ARR: [u64; 2] = [1, 2]\npriv const UNUSED: u64 = ARR[5]\npub fn main() -> u8 { 0 }\n", "bounds_check"),
                 ("namespace p;\npriv fn boom() -> u64 { assert false; 1 }\npriv const UNUSED: u64 = boom()\npub fn main() -> u8 { 0 }\n", "assertion_failed"),
@@ -345,7 +347,7 @@ test "seeded Default(std) workspace check refuses broken project const and skips
                 pkgs: [std_pkg.clone(), app_pkg.clone()],
                 ops: [
                     .Upsert { unit: blood.ingest.SourceUnit { path: "std/lib.blood", batch: "std", text: std_src.clone() } },
-                    .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: "namespace app;\npub const TTL_MS: u32 = 60 * 24 * 60 * 60 * 1000\npub fn main() -> u32 { std.std_id(TTL_MS) }\n" } },
+                    .Upsert { unit: blood.ingest.SourceUnit { path: "app/main.blood", batch: "app", text: "namespace app;\npriv fn scale() -> u32 { 1000 }\npub const TTL_MS: u32 = 60 * 24 * 60 * 60 * scale()\npub fn main() -> u32 { std.std_id(TTL_MS) }\n" } },
                 ]
             }
             let reg_bad: Vec<blood.drive.V2Decl> = []
@@ -549,7 +551,7 @@ test "workspace seal published with collect_dependencies marks unverified_roots 
             let pkgs: Vec<(str, blood.PkgMeta)> = [("w", cct_pkg("w", true, .User, "w.main"))]
             let bad_v1: Vec<(str, str, str)> = [
                 ("w/other.blood", "w", "namespace w;\npub fn unrelated() -> u8 { 1 }\n"),
-                ("w/main.blood", "w", "namespace w;\npub const BAD: u8 = 200 + 100\npub fn main() -> u8 { BAD }\n"),
+                ("w/main.blood", "w", "namespace w;\npriv fn big() -> u8 { 200 }\npub const BAD: u8 = big() + 100\npub fn main() -> u8 { BAD }\n"),
             ]
             let (o1, ids) = cct_prepare("/cct-store-6", pkgs, bad_v1)?
             let bad_id = ids.get_cloned("w:w.BAD") ?? fail NotFound {}
@@ -593,7 +595,7 @@ test "workspace seal published with collect_dependencies marks unverified_roots 
             // must not shortcut past `BAD` via `trusted_roots`; it schedules `Bake(BAD)` and fails.
             let bad_v2: Vec<(str, str, str)> = [
                 ("w/other.blood", "w", "namespace w;\npub fn unrelated() -> u8 { 2 }\n"),
-                ("w/main.blood", "w", "namespace w;\npub const BAD: u8 = 200 + 100\npub fn main() -> u8 { BAD }\n"),
+                ("w/main.blood", "w", "namespace w;\npriv fn big() -> u8 { 200 }\npub const BAD: u8 = big() + 100\npub fn main() -> u8 { BAD }\n"),
             ]
             let (o2, _) = cct_prepare("/cct-store-6", pkgs, bad_v2)?
             let ro_q = cct_req(.Roots([member_product(unrel_id, .Access), member_product(bad_id, .Access)]), pkgs, "/cct-c6", .Incremental, 1)
