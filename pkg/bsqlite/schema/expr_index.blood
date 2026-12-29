@@ -1,0 +1,136 @@
+namespace bsqlite
+
+/// SQLite keeps an index on an expression exactly like an index on a VIRTUAL
+/// generated column with no affinity. A writer gives each expression key such a
+/// column, `Internal` so no query can name or expand it, and binds the index to
+/// it, so every write path maintains the entries like any other index. Plain
+/// column keys keep their usual layout. `sql` comes from an existing schema row.
+priv fn write_expr_index(sql: str, name: str, mut def: WriteDef) -> DbIndex fails { Error } {
+    let b: [u8] = sql
+    let .Some(open) = find_open_paren(b, 0) else { fail Error.Unsupported }
+    let .Items { close: _, items } = split_paren_items(b, open, 2_000) else { fail Error.Unsupported }
+    if items.len() == 0 { fail Error.Unsupported }
+    let predicate: str = index_predicate_text(sql)
+    let keys: Vec<IndexKey> = []
+    let added: bool = false
+    for item in items {
+        if index_key(def.table, b, item, true) is .Some(key) {
+            keys.push(key)
+            continue
+        }
+        let (end, desc) = expr_item_end(b, item)
+        let text: str = raw_text(b, Token { kind: TK_IDENT, off: item.0, len: end - item.0 }).trim()
+        if text.len() == 0 { fail Error.Unsupported }
+        let q = bind_partial_expr(def.table, text)?
+        // As in SQLite's CREATE INDEX: a COLLATE over the whole item names the
+        // collation; otherwise a bare column keeps its own and an expression is BINARY.
+        let top: Option<Collation> = match item_collate(b, item.0, end) {
+            .Whole(c) => .Some(c),
+            .Absent => .None,
+            .Inner => fail Error.Unsupported,
+        }
+        if top is .Some(.Unknown) { fail Error.Unsupported }
+        if q.exprs[q.cols[0].expr.raw].kind is .Col(c) {
+            keys.push(IndexKey { column: c, coll: top ?? def.table.cols[c].coll, desc })
+            continue
+        }
+        let coll: Collation = top ?? Collation.Binary
+        // SQLite evaluates a partial index's keys only for rows its WHERE admits,
+        // so an expression that fails elsewhere (abs of the minimum integer) must
+        // not run for the other rows either.
+        let generated: str = if predicate.len() == 0 { text } else { "CASE WHEN ($predicate) THEN ($text) END" }
+        let ci: u64 = def.table.cols.len()
+        def.table.cols.push(ColSpec {
+            name: "\0index expression", decl: "", affinity: .None, coll, has_coll: false,
+            visibility: .Internal, pk: false, integer_pk: false, slot: -1, dflt: .None,
+            generated: true, generated_expr: generated, generated_virtual: true,
+        })
+        def.required.push(false)
+        if def.strict.len() != 0 { def.strict.push(.Any) }
+        keys.push(IndexKey { column: ci.to_u32(), coll, desc })
+        added = true
+    }
+    if !added { fail Error.Unsupported }
+    populate_generated(mut def.table)?
+    DbIndex {
+        name: name.clone(), table: def.table.name.clone(), root: 0, unique: starts_create_unique(sql),
+        layout: IndexLayout { arity: keys.len(), keys }, sql: "", predicate,
+    }
+}
+
+/// The end of an index item's expression and whether a trailing DESC follows it.
+priv fn expr_item_end(b: [u8], item: (u64, u64)) -> (u64, bool) {
+    let at: u64 = item.0
+    let last: Option<Token> = .None
+    while at < item.1 {
+        let t: Token = lex_at(b, at)
+        if t.kind == TK_END || t.off >= item.1 { break }
+        last = .Some(t)
+        at = tok_after(t)
+    }
+    let .Some(t) = last else { return (item.1, false) }
+    if tok_is(b, t, "DESC") { return (t.off, true) }
+    if tok_is(b, t, "ASC") { return (t.off, false) }
+    (item.1, false)
+}
+
+@derive(Copy)
+priv enum ItemColl { Absent, Whole(Collation), Inner }
+
+/// One top-level operand of an index item: a token, or a whole parenthesized group.
+@derive(Copy)
+priv struct ItemUnit { priv tok: Token, priv group: bool }
+
+priv fn item_units(b: [u8], from: u64, to: u64) -> Vec<ItemUnit> {
+    let units: Vec<ItemUnit> = []
+    let depth: u64 = 0
+    let at: u64 = from
+    while at < to {
+        let t: Token = lex_at(b, at)
+        if t.kind == TK_END || t.off >= to { break }
+        if tok_punct(b, t, '(') {
+            if depth == 0 { units.push(ItemUnit { tok: t, group: true }) }
+            depth += 1
+        } else if tok_punct(b, t, ')') {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            units.push(ItemUnit { tok: t, group: false })
+        }
+        at = tok_after(t)
+    }
+    units
+}
+
+/// Whether `units` parse as one operand that a postfix COLLATE would bind to as a whole:
+/// a token, a group, a call or CAST, or one of those after unary -, + or ~.
+priv fn item_primary(b: [u8], units: [ItemUnit]) -> bool {
+    if units.len() == 0 { return false }
+    let u = units[0]
+    if !u.group && u.tok.kind == TK_PUNCT {
+        let c = b[u.tok.off]
+        return u.tok.len == 1 && (c == '-' || c == '+' || c == '~') && item_primary(b, units[1..])
+    }
+    if units.len() == 1 { return !tok_is(b, u.tok, "COLLATE") }
+    units.len() == 2 && !u.group && is_ident_token(u.tok) && units[1].group
+}
+
+/// The COLLATE that applies to a whole index item, if any. Anything harder to
+/// place is `Inner`, and the caller refuses the index rather than guess.
+priv fn item_collate(b: [u8], from: u64, to: u64) -> ItemColl {
+    let units = item_units(b, from, to)
+    let first: Option<u64> = .None
+    for i in 0..units.len() {
+        if !units[i].group && tok_is(b, units[i].tok, "COLLATE") { first = .Some(i); break }
+    }
+    let .Some(k) = first else { return .Absent }
+    if !item_primary(b, units.view_of()[0..k]) { return .Inner }
+    let i = k
+    let coll: Collation = .Binary
+    while i < units.len() {
+        if i + 1 >= units.len() || !tok_is(b, units[i].tok, "COLLATE") || units[i + 1].group ||
+            !is_ident_token(units[i + 1].tok) { return .Inner }
+        coll = collation(span_text(b, units[i + 1].tok))
+        i += 2
+    }
+    .Whole(coll)
+}

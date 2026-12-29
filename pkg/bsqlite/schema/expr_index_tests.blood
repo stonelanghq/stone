@@ -1,0 +1,147 @@
+namespace bsqlite
+
+priv fn ei_patch(path: str, from: [u8], to: [u8]) needs { std.sys.Fs } fails { Error } {
+    let img: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => fail Error.Io }
+    let hits = 0u64
+    let i = 0u64
+    while i + from.len <= img.len() {
+        if img[i..i + from.len].eq(from) {
+            for k in 0..to.len { img[i + k] = to[k] }
+            hits += 1
+        }
+        i += 1
+    }
+    assert hits == 1
+    try { std.sys.Fs.write(path, img)? } catch { _ => fail Error.Io }
+}
+
+priv fn ei_text(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let r = db.query(sql)?
+    assert r.rows.len() == 1 && r.rows[0].vals.len() == 1
+    let .Text(b) = r.rows[0].vals[0] else { fail Error.Mismatch }
+    b.to_str() ?? ""
+}
+
+test "a writer maintains SQLite expression indexes and keeps other tables writable" {
+    provide { std.sys.MemFs } {
+        let path = "/expr-index.db"
+        {
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("
+                CREATE TABLE a(x);
+                CREATE TABLE t(id INTEGER PRIMARY KEY, w TEXT COLLATE NOCASE);
+                CREATE INDEX ie ON t(w         DESC);
+                INSERT INTO t VALUES (1, 'abc'), (2, 'xyz');
+            ")?
+        }
+        // Same length, so the stored entries ('abc', 'xyz') already match lower(w).
+        ei_patch(path, b"(w         DESC)", b"(lower(w) DESC)")?
+        {
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("
+                INSERT INTO a VALUES (1);
+                CREATE TABLE b(y);
+                INSERT INTO t VALUES (3, 'MiXed'), (4, 'ABC');
+                UPDATE t SET w = 'Q' WHERE id = 2;
+                DELETE FROM t WHERE id = 1;
+            ")?
+            assert ei_text(mut db, "SELECT group_concat(id, ',') FROM (SELECT id FROM t WHERE lower(w) = 'abc')")? == "4"
+            // ALTER rewrites table SQL by position, so a table with expression keys refuses it.
+            assert (try db.exec("ALTER TABLE t ADD COLUMN z")) is .Err(.Unsupported)
+            let _ = db.exec("ALTER TABLE a ADD COLUMN z")?
+        }
+        // Reopening proves the index order; the entries must hold lower(w), BINARY DESC.
+        let db = Database.open_writer(path, "/")?
+        defer Database.close(move db)
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let ti = cat.schema.table_index("t") ?? 0
+        let spec = cat.trees[cat.tables[ti].secondaries[0].raw]
+        assert ei_entries(mut db.session.pager, spec)? == "q:2,mixed:3,abc:4"
+    }
+}
+
+/// An index's (key, rowid) entries in tree order.
+priv fn ei_entries(mut p: Pager, spec: TreeSpec) -> str needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let out: str = ""
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, c.at, data, mut d.bytes)?
+        rec_fill(d.bytes.view_of(), 2, mut d.left)?
+        let row: [u8] = d.bytes.view_of()
+        let key = val_bytes(rec_val(row, d.left, 0)?, Buf { row, lits: [], agg: [] })
+        let .Int(id) = rec_val(row, d.left, 1)? else { fail Error.Corrupt }
+        if out.len() > 0 { out.push(",") }
+        out.push(key.to_str() ?? "?")
+        out.push(":$id")
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    out
+}
+
+test "an expression key takes its collation from a COLLATE over the whole item, else BINARY" {
+    let d: WriteDef = write_table("CREATE TABLE t(a TEXT COLLATE NOCASE, b INT)")?
+    let ix = write_expr_index("CREATE INDEX i ON t(CAST(a AS TEXT), lower(a) COLLATE RTRIM DESC, (a), +b)", "i", mut d)?
+    assert ix.layout.keys.len() == 4
+    let k = ix.layout.keys.view_of()
+    assert k[0].column == 2 && k[0].coll is .Binary && !k[0].desc
+    assert k[1].column == 3 && k[1].coll is .RTrim && k[1].desc
+    assert k[2].column == 0 && k[2].coll is .NoCase
+    assert k[3].column == 4 && k[3].coll is .Binary
+    assert d.table.cols.len() == 5 && d.required.len() == 5
+    assert d.table.cols[2].generated_virtual && d.table.cols[2].slot == -1 && d.table.cols[2].affinity is .None
+    // A COLLATE inside the expression does not set the key's collation; one we can't place is refused.
+    assert (try write_expr_index("CREATE INDEX j ON t(a || b COLLATE NOCASE)", "j", mut d)) is .Err(.Unsupported)
+}
+
+test "a partial expression index evaluates its keys only for rows its WHERE admits" {
+    provide { std.sys.MemFs } {
+        let path = "/expr-partial.db"
+        {
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            let _ = db.exec("
+                CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, w TEXT);
+                CREATE INDEX ip ON t(v     ) WHERE w IS NOT NULL;
+                INSERT INTO t VALUES (1, 5, 'a');
+            ")?
+        }
+        ei_patch(path, b"(v     )", b"(abs(v))")?
+        let db = Database.open_writer(path, "/")?
+        defer Database.close(move db)
+        // Outside the index, abs() of the minimum integer never runs, as in SQLite.
+        let _ = db.exec("INSERT INTO t VALUES (2, -9223372036854775808, NULL)")?
+        // Inside it, the key overflows and the insert fails, as in SQLite.
+        assert (try db.exec("INSERT INTO t VALUES (3, -9223372036854775808, 'b')")) is .Err(.IntegerOverflow)
+        let _ = db.exec("INSERT INTO t VALUES (4, -7, 'c')")?
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let ti = cat.schema.table_index("t") ?? 0
+        let spec = cat.trees[cat.tables[ti].secondaries[0].raw]
+        assert ei_int_entries(mut db.session.pager, spec)? == "5:1,7:4"
+    }
+}
+
+/// An index's (integer key, rowid) entries in tree order.
+priv fn ei_int_entries(mut p: Pager, spec: TreeSpec) -> str needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let out: str = ""
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, c.at, data, mut d.bytes)?
+        rec_fill(d.bytes.view_of(), 2, mut d.left)?
+        let .Int(k) = rec_val(d.bytes.view_of(), d.left, 0)? else { fail Error.Corrupt }
+        let .Int(id) = rec_val(d.bytes.view_of(), d.left, 1)? else { fail Error.Corrupt }
+        if out.len() > 0 { out.push(",") }
+        out.push("$k:$id")
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    out
+}
