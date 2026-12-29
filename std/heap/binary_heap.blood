@@ -48,8 +48,9 @@ impl<T: Ord> Ord for std.Reverse<T> {
 /// - Elements are stored densely with no `Option<T>`, `Copy`, `Clone`, `Default`, or `Storable`
 ///   bound on the struct or core mutators; structural `.clone()` follows `Vec<T>` directly when
 ///   `T: Clone`.
-/// - `push`, `pop`, and `replace_top` shift elements along a single root-to-leaf path of height
-///   at most `ceil(log4 n)` (for `n >= 1`) with one move per level (no redundant swaps and no element clones).
+/// - `push`, `pop`, and `replace_top` move elements along a single root-to-leaf path of height
+///   at most `ceil(log4 n)` (for `n >= 1`) with no element clones. `push` and `pop` make one move per
+///   level; `replace_top` swaps on the way down and stops as soon as the item is in place.
 /// - [[std.BinaryHeap.capacity]] delegates to [[std.Vec.cap]] on the backing `Vec<T>` with no
 ///   extra field (`0` when empty with no backing allocation, always `>= len()`). Pushing up to
 ///   `capacity()` on a uniquely owned heap-backed heap performs no allocation, and `.clone()`
@@ -83,9 +84,9 @@ priv fn std.BinaryHeap.max4_idx<T: Ord>(s: [T], c0: u64) -> u64 {
     if std.BinaryHeap.lt<T>(s[a], s[b]) { b } else { a }
 }
 
-/// How a descent picks the greatest of four siblings: the two finalists loaded again, or every pair
-/// at once ([[std.BinaryHeap.max4_idx_descending]]). `replace_top` often stops at the root, where
-/// the second costs a cycle or two and saves nothing.
+/// How [[std.BinaryHeap.sift_down_range4]] picks the greatest of four siblings: the two finalists loaded
+/// again, or every pair at once ([[std.BinaryHeap.max4_idx_descending]]). Building a heap mostly stops at
+/// the first four, where the second costs a cycle or two and saves nothing.
 @derive(Copy)
 priv enum HeapPick { Finalists, EveryPair }
 
@@ -148,13 +149,13 @@ priv impl<F: HeapFloat> HeapFloat for std.Reverse<F> {
     @inline(always) fn numbers(a: Self, b: Self) -> bool { HeapFloat.numbers(b.value, a.value) }
 }
 
-/// Follows the greatest child down from `start` while there are four, or returns the length when it
+/// Follows the greatest child down from the root while there are four, or returns the length when it
 /// meets a NaN. The two finalists are kept as values, so each level waits for one load instead of two.
 @inline(always)
 @overflow(wrap)
-priv fn std.BinaryHeap.descend_floats<F: HeapFloat + Copy>(s: [F], start: u64) -> u64 {
+priv fn std.BinaryHeap.descend_floats<F: HeapFloat + Copy>(s: [F]) -> u64 {
     let n: u64 = s.len
-    let i: u64 = start
+    let i: u64 = 0
     loop {
         let c0: u64 = (i << 2) + 1
         if c0 + 3 >= n { return i }
@@ -171,39 +172,86 @@ priv fn std.BinaryHeap.descend_floats<F: HeapFloat + Copy>(s: [F], start: u64) -
     }
 }
 
-/// [[std.BinaryHeap.descend_floats]] for a `T` that is a float, or `start` for any other.
-@inline(always)
-priv fn std.BinaryHeap.descend_if_floats<T>(s: [T], start: u64) -> u64 {
-    let float: bool = std.mem.same_type<T, f64>() || std.mem.same_type<T, std.Reverse<f64>>() || std.mem.same_type<T, f32>() || std.mem.same_type<T, std.Reverse<f32>>()
-    // The interpreter has no raw memory to see the items as floats through.
-    if !float || std.perf.steps() != 0 { return start }
-    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: s }
-    let at: u64 = sl_slot_addr<T>(slot)
-    let i: u64 = if std.mem.same_type<T, f64>() { std.BinaryHeap.descend_floats<f64>(std.rt.rt_slice_mut_at<f64>(at), start) }
-        else if std.mem.same_type<T, std.Reverse<f64>>() { std.BinaryHeap.descend_floats<std.Reverse<f64>>(std.rt.rt_slice_mut_at<std.Reverse<f64>>(at), start) }
-        else if std.mem.same_type<T, f32>() { std.BinaryHeap.descend_floats<f32>(std.rt.rt_slice_mut_at<f32>(at), start) }
-        else { std.BinaryHeap.descend_floats<std.Reverse<f32>>(std.rt.rt_slice_mut_at<std.Reverse<f32>>(at), start) }
-    // With a NaN in the way, the loop that allows for one starts over.
-    if i < slot.slice.len { i } else { start }
-}
-
-/// Descends from `start` within `s` unconditionally along the greatest child until reaching a leaf.
-/// Caller ensures `start < s.len`.
+/// Sifts `s[start]` down while there are four children, with the finalists kept as values as in
+/// [[std.BinaryHeap.descend_floats]]. Returns the length once the item is in place, or where it is when it
+/// meets a NaN or fewer children.
 @inline(always)
 @overflow(wrap)
-priv fn std.BinaryHeap.descend_leaf4<T: Ord>(s: [T], start: u64, pick: HeapPick) -> u64 {
+priv fn std.BinaryHeap.sift_floats<F: HeapFloat + Copy>(mut s: [F], start: u64) -> u64 {
     let n: u64 = s.len
+    let x: F = s[start]
     let i: u64 = start
+    loop {
+        let c0: u64 = (i << 2) + 1
+        if c0 + 3 >= n { break }
+        let a: F = s[c0]
+        let b: F = s[c0 + 1]
+        let c: F = s[c0 + 2]
+        let d: F = s[c0 + 3]
+        if !HeapFloat.numbers(a, b) || !HeapFloat.numbers(c, d) { break }
+        let second: bool = HeapFloat.less(a, b)
+        let fourth: bool = HeapFloat.less(c, d)
+        let low: F = if second { b } else { a }
+        let high: F = if fourth { d } else { c }
+        let upper: bool = HeapFloat.less(low, high)
+        let best: F = if upper { high } else { low }
+        if !HeapFloat.less(x, best) {
+            if !HeapFloat.numbers(x, best) { break }
+            s[i] = x
+            return n
+        }
+        s[i] = best
+        i = if upper { c0 + 2 + if fourth { 1 } else { 0 } } else { c0 + if second { 1 } else { 0 } }
+    }
+    s[i] = x
+    i
+}
+
+/// Whether `T` is a float, or one in [[std.Reverse]], that can be seen as one. The interpreter has no raw
+/// memory to see the items through.
+@inline(always)
+priv fn std.BinaryHeap.is_float<T>() -> bool {
+    std.BinaryHeap.is_any_of<T, f64, f32, f64, f32>() && std.perf.steps() == 0
+}
+
+/// [[std.BinaryHeap.descend_floats]] for a `T` that is a float, or `0` for any other.
+@inline(always)
+priv fn std.BinaryHeap.descend_if_floats<T>(s: [T]) -> u64 {
+    if !std.BinaryHeap.is_float<T>() { return 0 }
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: s }
+    let at: u64 = sl_slot_addr<T>(slot)
+    let i: u64 = if std.mem.same_type<T, f64>() { std.BinaryHeap.descend_floats<f64>(std.rt.rt_slice_mut_at<f64>(at)) }
+        else if std.mem.same_type<T, std.Reverse<f64>>() { std.BinaryHeap.descend_floats<std.Reverse<f64>>(std.rt.rt_slice_mut_at<std.Reverse<f64>>(at)) }
+        else if std.mem.same_type<T, f32>() { std.BinaryHeap.descend_floats<f32>(std.rt.rt_slice_mut_at<f32>(at)) }
+        else { std.BinaryHeap.descend_floats<std.Reverse<f32>>(std.rt.rt_slice_mut_at<std.Reverse<f32>>(at)) }
+    // With a NaN in the way, the loop that allows for one starts over.
+    if i < slot.slice.len { i } else { 0 }
+}
+
+/// [[std.BinaryHeap.sift_floats]] for a `T` that [[std.BinaryHeap.is_float]].
+@inline(always)
+priv fn std.BinaryHeap.sift_as_floats<T>(mut s: [T], start: u64) -> u64 {
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: s }
+    let at: u64 = sl_slot_addr<T>(slot)
+    if std.mem.same_type<T, f64>() { let f: [f64] = std.rt.rt_slice_mut_at<f64>(at); std.BinaryHeap.sift_floats<f64>(mut f, start) }
+        else if std.mem.same_type<T, std.Reverse<f64>>() { let f: [std.Reverse<f64>] = std.rt.rt_slice_mut_at<std.Reverse<f64>>(at); std.BinaryHeap.sift_floats<std.Reverse<f64>>(mut f, start) }
+        else if std.mem.same_type<T, f32>() { let f: [f32] = std.rt.rt_slice_mut_at<f32>(at); std.BinaryHeap.sift_floats<f32>(mut f, start) }
+        else { let f: [std.Reverse<f32>] = std.rt.rt_slice_mut_at<std.Reverse<f32>>(at); std.BinaryHeap.sift_floats<std.Reverse<f32>>(mut f, start) }
+}
+
+/// Descends from the root of `s` unconditionally along the greatest child until reaching a leaf.
+@inline(always)
+@overflow(wrap)
+priv fn std.BinaryHeap.descend_leaf4<T: Ord>(s: [T]) -> u64 {
+    let n: u64 = s.len
+    let i: u64 = 0
     if n >= 5 {
-        i = std.BinaryHeap.descend_if_floats<T>(s, start)
+        i = std.BinaryHeap.descend_if_floats<T>(s)
         let full: u64 = (n - 1) >> 2
         while i < full {
             let c0: u64 = (i << 2) + 1
             if c0 + 3 >= n { break }
-            i = match pick {
-                .Finalists => std.BinaryHeap.max4_idx<T>(s, c0)
-                .EveryPair => std.BinaryHeap.max4_idx_descending<T>(s, c0)
-            }
+            i = std.BinaryHeap.max4_idx_descending<T>(s, c0)
         }
     }
     if n >= 2 && i < ((n - 2) >> 2) + 1 {
@@ -218,16 +266,16 @@ priv fn std.BinaryHeap.descend_leaf4<T: Ord>(s: [T], start: u64, pick: HeapPick)
     i
 }
 
-/// Replaces `items[0]` by sifting `x` down from `start` (`0` or the selected greatest child of
-/// `0` with `x < items[start]`), using Floyd's bottom-up descent, upward scan and shift back to
-/// `0`; returns the displaced `items[0]`. Caller ensures `start < items.len()`.
+/// Replaces `items[0]` by sifting `x` down with Floyd's bottom-up descent, upward scan and shift back to
+/// `0`; returns the displaced `items[0]`. Meant for an `x` from the bottom of the heap, which goes back
+/// there more often than not. Caller ensures `items` isn't empty.
 @inline(always)
 @overflow(wrap)
-priv fn std.BinaryHeap.sift_down_floyd4<T: Ord>(mut items: buf<T>, start: u64, pick: HeapPick, move x: T) -> T {
+priv fn std.BinaryHeap.sift_down_floyd4<T: Ord>(mut items: buf<T>, move x: T) -> T {
     let n: u64 = items.len()
     let s: [T] = std.buf.slice_mut<T>(mut items, 0, n)
-    let pos: u64 = std.BinaryHeap.descend_leaf4<T>(s, start, pick)
-    while pos > start && pos < n && std.BinaryHeap.lt<T>(s[pos], x) {
+    let pos: u64 = std.BinaryHeap.descend_leaf4<T>(s)
+    while pos > 0 && pos < n && std.BinaryHeap.lt<T>(s[pos], x) {
         pos = (pos - 1) >> 2
     }
     let carry: T = move x
@@ -253,21 +301,28 @@ priv fn std.BinaryHeap.max_root_child4<T: Ord>(s: [T]) -> u64 {
 }
 
 /// Restores the 4-ary max-heap invariant for the subtree rooted at `start` within `s` using
-/// top-down bitwise swaps (fast for shallow subtrees in [[std.BinaryHeap.from_vec]]).
+/// top-down bitwise swaps, stopping as soon as the item is in place.
 /// Caller ensures `start < s.len` and `s.len >= 2`.
-@inline
+@inline(always)
 @overflow(wrap)
-priv fn std.BinaryHeap.sift_down_range4<T: Ord>(mut s: [T], start: u64) {
+priv fn std.BinaryHeap.sift_down_range4<T: Ord>(mut s: [T], start: u64, pick: HeapPick) {
     let n: u64 = s.len
     let full: u64 = (n - 1) >> 2
     let root: u64 = start
+    if std.BinaryHeap.is_float<T>() {
+        root = std.BinaryHeap.sift_as_floats<T>(mut s, start)
+        if root >= n { return }
+    }
     while root < full {
         let c0: u64 = (root << 2) + 1
         if c0 + 3 >= n { break }
-        let pick: u64 = std.BinaryHeap.max4_idx<T>(s, c0)
-        if pick >= n || !std.BinaryHeap.lt<T>(s[root], s[pick]) { return }
-        s.swap(root, pick)
-        root = pick
+        let child: u64 = match pick {
+            .Finalists => std.BinaryHeap.max4_idx<T>(s, c0)
+            .EveryPair => std.BinaryHeap.max4_idx_descending<T>(s, c0)
+        }
+        if child >= n || !std.BinaryHeap.lt<T>(s[root], s[child]) { return }
+        s.swap(root, child)
+        root = child
     }
     if root < ((n - 2) >> 2) + 1 && root < n {
         let c0: u64 = (root << 2) + 1
@@ -338,7 +393,7 @@ pub fn std.BinaryHeap.from_vec<T: Ord>(move xs: Vec<T>) -> std.BinaryHeap<T> {
             let root: u64 = ((s.len - 2) >> 2) + 1
             while root > 0 {
                 root -= 1
-                std.BinaryHeap.sift_down_range4<T>(mut s, root)
+                std.BinaryHeap.sift_down_range4<T>(mut s, root, .Finalists)
             }
         }
     }
@@ -406,31 +461,32 @@ pub fn std.BinaryHeap.pop<T: Ord>(mut h: std.BinaryHeap<T>) -> Option<T> {
     if n == 0 { return .None }
     let last: T = h.data.items.pop()
     if n == 1 { return .Some(last) }
-    .Some(std.BinaryHeap.sift_down_floyd4<T>(mut h.data.items, 0, .EveryPair, move last))
+    .Some(std.BinaryHeap.sift_down_floyd4<T>(mut h.data.items, move last))
 }
 
 /// Replaces the greatest item with `x` and restores heap order in a single `O(log n)`
 /// sift-down, returning the previous maximum without allocating or cloning. When `h` is empty,
 /// inserts `x` as the sole item and returns `None`.
 @inline
+@overflow(wrap)
 pub fn std.BinaryHeap.replace_top<T: Ord>(mut h: std.BinaryHeap<T>, move x: T) -> Option<T> {
     let n: u64 = h.data.items.len()
     if n == 0 {
         h.data.items.push(move x)
         return .None
     }
-    let top_child: u64 = {
-        let s: [T] = std.buf.slice_mut<T>(mut h.data.items, 0, n)
-        if n == 1 {
-            return .Some(std.BinaryHeap.replace_slot<T>(mut s[0], move x))
-        }
-        let tc: u64 = std.BinaryHeap.max_root_child4<T>(s)
-        if tc >= n || !std.BinaryHeap.lt<T>(x, s[tc]) {
-            return .Some(std.BinaryHeap.replace_slot<T>(mut s[0], move x))
-        }
-        tc
+    let s: [T] = std.buf.slice_mut<T>(mut h.data.items, 0, n)
+    if n == 1 {
+        return .Some(std.BinaryHeap.replace_slot<T>(mut s[0], move x))
     }
-    .Some(std.BinaryHeap.sift_down_floyd4<T>(mut h.data.items, top_child, .Finalists, move x))
+    let child: u64 = std.BinaryHeap.max_root_child4<T>(s)
+    if child >= n || !std.BinaryHeap.lt<T>(x, s[child]) {
+        return .Some(std.BinaryHeap.replace_slot<T>(mut s[0], move x))
+    }
+    let up: T = std.BinaryHeap.replace_slot<T>(mut s[child], move x)
+    let top: T = std.BinaryHeap.replace_slot<T>(mut s[0], move up)
+    if (child << 2) + 1 < n { std.BinaryHeap.sift_down_range4<T>(mut s, child, .EveryPair) }
+    .Some(top)
 }
 
 /// Removes every item. On a uniquely owned heap-backed heap, keeps the backing storage and
@@ -453,7 +509,7 @@ pub fn std.BinaryHeap.into_sorted_vec<T: Ord>(move h: std.BinaryHeap<T>) -> Vec<
         let len: u64 = s.len
         let end: u64 = len - 1
         while end > 0 && end < len {
-            let pos: u64 = std.BinaryHeap.descend_leaf4<T>(s[0..end], 0, .EveryPair)
+            let pos: u64 = std.BinaryHeap.descend_leaf4<T>(s[0..end])
             while pos > 0 && pos < end && std.BinaryHeap.lt<T>(s[pos], s[end]) {
                 pos = (pos - 1) >> 2
             }
