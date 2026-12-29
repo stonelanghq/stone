@@ -106,6 +106,40 @@ priv fn read_programs(files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { 
     filled
 }
 
+/// What a whole run found.
+priv struct Tally {
+    priv problems: u64 = 0,
+    /// How many programs ended at each stage.
+    priv stages: Map<str, u64> = Map.new(),
+    /// The seed that first showed each signature.
+    priv first_seeds: Map<str, u64> = Map.new(),
+}
+
+/// Prints what seed `seed` found and saves its program, smaller if nothing like it was found before.
+priv fn keep(bench: Bench, out: str, seed: u64, program: str, found: Find, mut tally: Tally)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, Stopped }
+{
+    tally.problems += 1
+    let known = tally.first_seeds.lookup(found.signature)
+    let same = if known is .Some(first) { " (like seed $first)" } else { "" }
+    std.sys.Stdio.write_out("${found.problem.name()} seed $seed$same: ${found.why}\n")?
+    // A crash says where it happened. Two hangs only look alike, so each one is kept.
+    if known is .Some && found.problem is .Crash | .Internal { return }
+    // Shrinking takes many runs, and a run stopped halfway must not lose the find.
+    let path = std.path.join(out, "${found.problem.name()}-$seed.blood")
+    std.sys.write_text(path, program)?
+    if known is .None {
+        tally.first_seeds.insert(found.signature.clone(), seed)
+        save_smaller(bench, program, found, path)?
+    }
+}
+
+priv fn report(tally: Tally, count: u64, programs: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$count programs from $programs: ${tally.problems} problems, ${tally.first_seeds.len()} different\n")?
+    for (stage, programs_there) in tally.stages.entries() { std.sys.Stdio.write_out("  $stage: $programs_there\n")? }
+}
+
 priv fn fuzz(options: Options, dir: str, stop: Option<view std.sys.SignalWatcher>) -> u8
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, Stopped, Error }
@@ -119,34 +153,18 @@ priv fn fuzz(options: Options, dir: str, stop: Option<view std.sys.SignalWatcher
         stop,
     }
     let usable: Map<u64, bool> = Map.new()
-    let stages: Map<str, u64> = Map.new()
-    let problems: u64 = 0
-    let first_seeds: Map<str, u64> = Map.new()
+    let tally = Tally {}
     for seed in options.from..options.from + options.count {
         let rng = std.rand.seeded(seed)
         let source = pick_program(bench, programs, mut usable, mut rng)?
         let donor = programs[rng.below(programs.len())].clone()
         let program = mutate(source, donor, mut rng)
         let outcome = try_program(bench, program)?
-        stages.insert(outcome.stage.clone(), (stages.lookup(outcome.stage) ?? 0) + 1)
-        let .Some(found) = outcome.find else { continue }
-        problems += 1
-        let known = first_seeds.lookup(found.signature)
-        let same = if known is .Some(first) { " (like seed $first)" } else { "" }
-        std.sys.Stdio.write_out("${found.problem.name()} seed $seed$same: ${found.why}\n")?
-        // A crash says where it happened. Two hangs only look alike, so each one is kept.
-        if known is .Some && found.problem is .Crash | .Internal { continue }
-        // Shrinking takes many runs, and a run stopped halfway must not lose the find.
-        let path = std.path.join(options.out, "${found.problem.name()}-$seed.blood")
-        std.sys.write_text(path, program)?
-        if known is .None {
-            first_seeds.insert(found.signature.clone(), seed)
-            save_smaller(bench, program, found, path)?
-        }
+        tally.stages.insert(outcome.stage.clone(), (tally.stages.lookup(outcome.stage) ?? 0) + 1)
+        if outcome.find is .Some(found) { keep(bench, options.out, seed, program, found, mut tally)? }
     }
-    std.sys.Stdio.write_out("${options.count} programs from ${programs.len()}: $problems problems, ${first_seeds.len()} different\n")?
-    for (stage, programs_there) in stages.into_entries() { std.sys.Stdio.write_out("  $stage: $programs_there\n")? }
-    if problems == 0 { 0 } else { 1 }
+    report(tally, options.count, programs.len())?
+    if tally.problems == 0 { 0 } else { 1 }
 }
 
 priv fn run(options: Options) -> u8
