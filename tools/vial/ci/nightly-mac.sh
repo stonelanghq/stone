@@ -1,5 +1,5 @@
 #!/bin/bash
-# nightly-bench.sh: compares last night's main with tonight's on this Mac, and opens or adds to an issue when
+# nightly-mac.sh: compares last night's main with tonight's on this Mac, and opens or adds to an issue when
 # main got slower, the comparison couldn't run, or the machine never got quiet. launchd starts it at 4:00;
 # docs/vial/ci.md says how to install it. `vial-ci nightly-bench` holds the rules.
 #
@@ -28,7 +28,7 @@ main() {
     # Building a compiler can take 12 GB, so the builds need the slot as much as the measuring does. It
     # waits in line until 6:00, when it's too late anyway. By itself dibs gives up after 8 minutes, with 75.
     dibs run heavy --max-wait 2h -m "compare last night's Vial with tonight's, for speed" -- \
-        /bin/bash "$repo/tools/vial/ci/nightly-bench.sh" --measure > "$log" 2>&1 || code=$?
+        /bin/bash "$repo/tools/vial/ci/nightly-mac.sh" --measure > "$log" 2>&1 || code=$?
     case $code in
         0) ;;
         1) post "$failing" "Main got slower."$'\n\n'"$(cat "$report" 2>/dev/null || tail -n 30 "$log")" ;;

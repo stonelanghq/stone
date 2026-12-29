@@ -57,7 +57,7 @@ To run the full suite on a branch, start `vial-ci` by hand from the repository's
 ## The nightly benchmark
 
 GitHub's machines can't count cycles, so a Mac of ours compares main's speed with the night before.
-[`nightly-bench.sh`](../../tools/vial/ci/nightly-bench.sh) starts at 4:00, takes the `heavy` slot in dibs,
+[`nightly-mac.sh`](../../tools/vial/ci/nightly-mac.sh) starts at 4:00, takes the `heavy` slot in dibs,
 builds both compilers, waits up to 90 minutes for a load of 0.5 or less, and runs `vial-bench` for 10
 rounds. It opens an issue, or comments on the open one, in two cases:
 
@@ -70,12 +70,12 @@ that prints a GitHub token:
 ```sh
 mkdir -p ~/vial-nightly/toolchain
 git clone https://github.com/vial-lang/vial.git ~/vial-nightly/vial
-cp ~/vial-nightly/vial/tools/vial/ci/nightly-bench.plist ~/Library/LaunchAgents/org.vial-lang.nightly-bench.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.vial-lang.nightly-bench.plist
+cp ~/vial-nightly/vial/tools/vial/ci/nightly-mac.plist ~/Library/LaunchAgents/org.vial-lang.nightly-mac.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.vial-lang.nightly-mac.plist
 ```
 
 It keeps everything in `~/vial-nightly`, and downloads the Blood it builds with. The output of the last run is
-in `last-run.log`. To remove it, run `launchctl bootout gui/$(id -u)/org.vial-lang.nightly-bench` and delete
+in `last-run.log`. To remove it, run `launchctl bootout gui/$(id -u)/org.vial-lang.nightly-mac` and delete
 the plist and `~/vial-nightly`.
 
 ## Known gaps
