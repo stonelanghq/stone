@@ -77,6 +77,12 @@ pub fn Semaphore.new(permits: u64) -> Semaphore {
     }
 }
 
+/// Whether a caught trap stopped somebody who held permits. They stay taken, for good.
+pub fn Semaphore.is_poisoned(s: Semaphore) -> bool { mutex_is_poisoned_state(s.poison.load(.Acquire)) }
+
+/// The token of an acquisition that a poisoned semaphore refused ([[OnPoison.Refuse]]).
+priv const SEM_REFUSED: u64 = MUTEX_UNWIND_SKIP - 1
+
 /// Returns the number of currently available permits (`Acquire` ordering). Traps if poisoned.
 @inline
 pub fn Semaphore.available_permits(s: Semaphore) -> u64 {
@@ -89,10 +95,11 @@ pub fn Semaphore.available_permits(s: Semaphore) -> u64 {
 /// Lock-free attempt to take `n` permits (`n > 0`). When `node_a != 0`, links the caller's blank
 /// [[MutexUnwindNode]] immediately before each CAS so a trap right after taking permits cannot
 /// leak them; on success, returns `(true, tok)` with the node still linked until the caller
-/// finishes releasing `n` and passes `tok` to [[std.rt.mutex_unwind_leave]].
-priv fn sem_try_acquire_guarded(s: Semaphore, n: u64, node_a: u64, depth: u64) -> (bool, u64) {
+/// finishes releasing `n` and passes `tok` to [[std.rt.mutex_unwind_leave]]. A poisoned semaphore traps,
+/// or answers `(true, SEM_REFUSED)` if `on` says to refuse.
+priv fn sem_try_acquire_guarded(s: Semaphore, n: u64, node_a: u64, depth: u64, on: OnPoison = .Trap) -> (bool, u64) {
     loop (cur: u64 = s.permits.load(Ordering.Acquire)) {
-        sem_check_unpoisoned(s);
+        if s.is_poisoned() { return (!mutex_refuse_poisoned(on), SEM_REFUSED) }
         if cur < n { return (false, MUTEX_UNWIND_SKIP) }
         let tok: u64 = if node_a != 0u64 {
             sync_unwind_link_waking(
@@ -109,7 +116,7 @@ priv fn sem_try_acquire_guarded(s: Semaphore, n: u64, node_a: u64, depth: u64) -
         if won {
             if mutex_is_poisoned_state(s.poison.load(Ordering.Acquire)) {
                 std.rt.mutex_unwind_leave(tok);
-                mutex_trap_unrecoverable(true);
+                return (!mutex_refuse_poisoned(on), SEM_REFUSED)
             }
             return (true, tok)
         }
@@ -165,7 +172,7 @@ priv fn sem_park_once(seq_addr: u64, expected: u32, fibers: bool) {
 }
 
 @cold
-priv fn sem_acquire_slow(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
+priv fn sem_acquire_slow(s: Semaphore, n: u64, node_a: u64, depth: u64, on: OnPoison = .Trap) -> u64 {
     let seq_addr: u64 = atomic_addr_of(s.seq);
     let fibers: bool = std.rt.fibers_active();
     let _ = s.waiters.fetch_add(1u64, Ordering.SeqCst);
@@ -175,18 +182,17 @@ priv fn sem_acquire_slow(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
     loop {
         let seq: u32 = s.seq.load(Ordering.Acquire);
         fence(Ordering.SeqCst);
-        let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth);
+        let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth, on);
         if got { break tok }
         sem_park_once(seq_addr, seq, fibers);
     }
 }
 
-priv fn sem_acquire_inner(s: Semaphore, n: u64, node_a: u64, depth: u64) -> u64 {
-    sem_check_unpoisoned(s);
-    if n == 0u64 { return MUTEX_UNWIND_SKIP }
-    let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth);
+priv fn sem_acquire_inner(s: Semaphore, n: u64, node_a: u64, depth: u64, on: OnPoison = .Trap) -> u64 {
+    if n == 0 && !s.is_poisoned() { return MUTEX_UNWIND_SKIP }
+    let (got, tok) = sem_try_acquire_guarded(s, n, node_a, depth, on);
     if got { return tok }
-    sem_acquire_slow(s, n, node_a, depth)
+    sem_acquire_slow(s, n, node_a, depth, on)
 }
 
 @cold
@@ -380,6 +386,19 @@ pub fn Semaphore.with_permit<R: ?Discard>(s: view Semaphore, n: u64, body: || ->
     let depth: u64 = if n != 0u64 { mutex_unwind_depth() } else { 0u64 };
     let node_a: u64 = if depth != 0u64 { mutex_unwind_node_addr(node) } else { 0u64 };
     let tok: u64 = sem_acquire_inner(s, n, node_a, depth);
+    defer sem_release_linked(s, n, tok)
+    body()?
+}
+
+/// [[Semaphore.with_permit]] for code that has to go on after a caught trap: fails with [[Poisoned]],
+/// for good, where `with_permit` traps.
+@inline
+pub fn Semaphore.checked_with_permit<R: ?Discard>(s: view Semaphore, n: u64, body: || -> R from { body } fails E) -> R fails { Poisoned, E } {
+    let node = mutex_unwind_blank()
+    let depth = if n != 0 { mutex_unwind_depth() } else { 0 }
+    let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
+    let tok = sem_acquire_inner(s, n, node_a, depth, .Refuse)
+    if tok == SEM_REFUSED { fail Poisoned {} }
     defer sem_release_linked(s, n, tok)
     body()?
 }
