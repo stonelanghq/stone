@@ -1,0 +1,269 @@
+namespace compiler
+
+/// The origin the deferred op carries, and the one the division after it carries.
+priv const DEFER_OP_ORIGIN: u32 = 42
+priv const DEFER_DIV_ORIGIN: u32 = 77
+
+/// Type rows of [[defer_module]].
+priv const DEFER_U64: u32 = 1
+priv const DEFER_BOOL: u32 = 2
+priv const DEFER_I64: u32 = 3
+priv const DEFER_ARRAY: u32 = 4
+priv const DEFER_BUF: u32 = 5
+
+priv fn defer_module() -> BirModule {
+    BirModule {
+        entry: 0, uses_arena: false, uses_process: false,
+        structs: [], struct_order: [], enums: [], enum_order: [],
+        consts: [], const_order: [], functions: [], services: [],
+        names: [], runtime: [], strings: [], refs: [],
+        types: [
+            BirTypeNode.Unit, BirTypeNode.Scalar { scalar: BirScalar.U64 }, BirTypeNode.Bool, BirTypeNode.Scalar { scalar: BirScalar.I64 },
+            BirTypeNode.Array { elem: DEFER_U64, len: 8 }, BirTypeNode.Buf { elem: DEFER_U64 },
+        ],
+        baked: [], bytes: std.buf.new(),
+    }
+}
+
+/// The checked op in the loop body, and what else the body holds.
+@derive(Copy)
+priv enum DeferShape {
+    /// `d = c + s`.
+    Add,
+    /// `d = c + s`, then `t = t / (z - i)`: a division-by-zero trap later in the same iteration,
+    /// so the add stays a branch.
+    Divide,
+    /// `d = c + s`, then a second checked add, `t = t + 1`: two sites, so neither is deferred.
+    TwoChecks,
+    /// `d = c + (i + 1)`, where `i + 1` is a no-wrap op the prover could have proved from the add
+    /// not overflowing, so the add stays a branch.
+    CounterOperand,
+    /// `d = s * 3`, unsigned or signed by the function's value type.
+    MulByThree,
+    /// `d = c + s`, also stored to `h[i]` in a local array: the counter's own element.
+    StoreAtCounter,
+    /// `d = c + s`, also stored to `h[s & 7]`: a scatter LLVM cannot vectorize, so the add stays a
+    /// branch.
+    Scatter,
+    /// `d = c + s`, also stored to `out[i]`, an array the caller lends (`inout`): a caught trap
+    /// would show the extra passes there, so the add stays a branch.
+    StoreToCaller,
+    /// `d = c + s`, stored to `ys[i]` in a buffer the frame owns, then `t = t ^ h[ys[i]]` with
+    /// the index proved: the prover carries `d`'s range through the buffer's elements, so after a
+    /// wrap that read would go unchecked, and the add stays a branch.
+    ThroughBuffer,
+}
+
+/// `t = 0; s = s0; i = 0; nl = n; while i < nl { d = ...; t = t ^ d; ...; s = s +% 1; i = i + 1 }; t`
+/// with the checked op at origin [[DEFER_OP_ORIGIN]]. `t`, `s`, `c` and `d` have type `vt`; the
+/// counter is `u64`. The op's operands come from slots the counter never touches, as a value
+/// loaded from a buffer does in a real loop.
+priv fn defer_fn(shape: DeferShape, vt: u32) -> BirFunction {
+    let vsc = if vt == DEFER_I64 { BirScalar.I64 } else { BirScalar.U64 }
+    let b0 = BirBlock { id: 0, label: "entry", insts: insts_of([
+        BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: vsc, bits: 0 } },
+        BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: 0 },
+        const_u64(1, 0), BirOp.StorePlace { place: BirPlace { root: 0, projections: [] }, src: 1 },
+        load_reg(2, 2), BirOp.StorePlace { place: BirPlace { root: 5, projections: [] }, src: 2 },
+        load_reg(16, 7), BirOp.StorePlace { place: BirPlace { root: 6, projections: [] }, src: 16 },
+    ]), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None }
+    let b1 = BirBlock { id: 1, label: "head", insts: insts_of([
+        load_reg(3, 0), load_reg(4, 5), BirOp.Binary { dst: 5, operand_ty: DEFER_U64, op: BirBinOp.Lt, lhs: 3, rhs: 4 },
+    ]), term: BirTerminator.Branch { cond: 5, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None }
+    let op: BirOp = match shape {
+        .MulByThree => BirOp.Binary { dst: 10, operand_ty: vt, op: BirBinOp.IntMulChecked, lhs: 17, rhs: 20 }
+        .CounterOperand => BirOp.Binary { dst: 10, operand_ty: vt, op: BirBinOp.IntAddChecked, lhs: 9, rhs: 8 }
+        _ => BirOp.Binary { dst: 10, operand_ty: vt, op: BirBinOp.IntAddChecked, lhs: 9, rhs: 17 }
+    }
+    let body: Vec<BirOp> = [
+        load_reg(6, 0), const_u64(7, 1), BirOp.Binary { dst: 8, operand_ty: DEFER_U64, op: BirBinOp.IntAddNoWrap, lhs: 6, rhs: 7 },
+        load_reg(9, 3), load_reg(17, 6), BirOp.Const { dst: 20, value: BirLiteral.Scalar { scalar: vsc, bits: 3 } }, op,
+        load_reg(11, 1), BirOp.Binary { dst: 12, operand_ty: vt, op: BirBinOp.BitXor, lhs: 11, rhs: 10 },
+        BirOp.Const { dst: 18, value: BirLiteral.Scalar { scalar: vsc, bits: 1 } },
+        BirOp.Binary { dst: 19, operand_ty: vt, op: BirBinOp.IntAddWrap, lhs: 17, rhs: 18 },
+        BirOp.StorePlace { place: BirPlace { root: 6, projections: [] }, src: 19 },
+    ]
+    let reg_types: Vec<u32> = Vec.filled(21, vt)
+    for r in [1u64, 2, 3, 4, 6, 7, 8, 13, 14] { reg_types[r] = DEFER_U64 }
+    reg_types[5] = DEFER_BOOL
+    let result = 12u32
+    match shape {
+        .Divide => {
+            body.push(load_reg(13, 4))
+            body.push(BirOp.Binary { dst: 14, operand_ty: DEFER_U64, op: BirBinOp.IntSubWrap, lhs: 13, rhs: 6 })
+            body.push(BirOp.Binary { dst: 15, operand_ty: DEFER_U64, op: BirBinOp.IntDivChecked, lhs: 12, rhs: 14 })
+            result = 15
+        }
+        .TwoChecks => {
+            body.push(BirOp.Binary { dst: 13, operand_ty: DEFER_U64, op: BirBinOp.IntAddChecked, lhs: 12, rhs: 18 })
+            result = 13
+        }
+        .StoreAtCounter => body.push(BirOp.StorePlace { place: BirPlace { root: 8, projections: [BirProj.Index { index: 6, elem_ty: DEFER_U64, bounds: Bounds.Proved }] }, src: 10 })
+        .ThroughBuffer => {
+            body.push(BirOp.BufSet { place: BirPlace { root: 9, projections: [] }, index: 6, elem: 10, bounds: Bounds.Proved, taken: false })
+            body.push(BirOp.BufGet { dst: 13, source: BirBufRead.Place { place: BirPlace { root: 9, projections: [] } }, index: 6, bounds: Bounds.Proved, take: false })
+            body.push(BirOp.LoadPlace { dst: 14, place: BirPlace { root: 8, projections: [BirProj.Index { index: 13, elem_ty: DEFER_U64, bounds: Bounds.Proved }] } })
+            body.push(BirOp.Binary { dst: 15, operand_ty: DEFER_U64, op: BirBinOp.BitXor, lhs: 12, rhs: 14 })
+            result = 15
+        }
+        .StoreToCaller => body.push(BirOp.StorePlace { place: BirPlace { root: 9, projections: [BirProj.Index { index: 6, elem_ty: DEFER_U64, bounds: Bounds.Proved }] }, src: 10 })
+        .Scatter => {
+            body.push(BirOp.Const { dst: 13, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } })
+            body.push(BirOp.Binary { dst: 14, operand_ty: DEFER_U64, op: BirBinOp.BitAnd, lhs: 17, rhs: 13 })
+            body.push(BirOp.StorePlace { place: BirPlace { root: 8, projections: [BirProj.Index { index: 14, elem_ty: DEFER_U64, bounds: Bounds.Proved }] }, src: 10 })
+        }
+        _ => ()
+    }
+    body.push(BirOp.StorePlace { place: BirPlace { root: 1, projections: [] }, src: result })
+    body.push(BirOp.StorePlace { place: BirPlace { root: 0, projections: [] }, src: 8 })
+    let b2 = BirBlock { id: 2, label: "body", insts: insts_of(body), term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None }
+    b2.insts[6].origin = .Some(DEFER_OP_ORIGIN)
+    if shape is .Divide { b2.insts[14].origin = .Some(DEFER_DIV_ORIGIN) }
+    let ret = reg_types.len().to_u32()
+    reg_types.push(vt)
+    let b3 = BirBlock { id: 3, label: "exit", insts: insts_of([load_reg(ret, 1)]), term: BirTerminator.Return { value: ret, origin: Option.None }, loop_origin: Option.None }
+    let params: Vec<BirParam> = [
+        BirParam { name: "n", slot: 2, ty: DEFER_U64, convention: ParamConvention.Read },
+        BirParam { name: "c", slot: 3, ty: vt, convention: ParamConvention.Read },
+        BirParam { name: "z", slot: 4, ty: DEFER_U64, convention: ParamConvention.Read },
+        BirParam { name: "s0", slot: 7, ty: vt, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "i", ty: DEFER_U64, kind: BirSlotKind.Local },
+        BirSlot { id: 1, name: "t", ty: vt, kind: BirSlotKind.Local },
+        BirSlot { id: 2, name: "n", ty: DEFER_U64, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 3, name: "c", ty: vt, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 4, name: "z", ty: DEFER_U64, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 5, name: "nl", ty: DEFER_U64, kind: BirSlotKind.Local },
+        BirSlot { id: 6, name: "s", ty: vt, kind: BirSlotKind.Local },
+        BirSlot { id: 7, name: "s0", ty: vt, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 8, name: "h", ty: DEFER_ARRAY, kind: BirSlotKind.Local },
+    ]
+    if shape is .ThroughBuffer { slots.push(BirSlot { id: 9, name: "ys", ty: DEFER_BUF, kind: BirSlotKind.Local }) }
+    if shape is .StoreToCaller {
+        params.push(BirParam { name: "out", slot: 9, ty: DEFER_ARRAY, convention: ParamConvention.Inout })
+        slots.push(BirSlot { id: 9, name: "out", ty: DEFER_ARRAY, kind: BirSlotKind.ParamInout })
+    }
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params,
+        return_type: vt,
+        slots,
+        reg_types,
+        blocks: [b0, b1, b2, b3],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let own: Vec<BlockOwnership> = [BlockOwnership { dead_on_entry: [], entry: Vec.filled(f.slots.len(), SlotState.Init), insts: Vec.filled(b.insts.len(), InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }) } for b in f.blocks]
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].op is BirOp.LoadPlace { dst, place } {
+                f.blocks[bi].insts[ii].ownership = Option.Some { value: OwnershipOp.Copy { dst, access: BirMem.Root { at: place.clone() } } }
+            }
+        }
+    }
+    f.counted = Option.Some { value: FnOwnership { regs: Vec.filled(f.reg_types.len(), no_rc), slots: Vec.filled(f.slots.len(), no_rc), blocks: own } }
+    f
+}
+
+/// `f`'s unit IR, with `@name(n, c, z, s0)` calling it with the C ABI. A buffer `f` owns is freed
+/// through `std.rt.buf_free_sized`, bound as callee 1.
+priv fn defer_ir(id: u64, name: str, f: BirFunction) -> str fails { InvalidBir, Malformed, BodyGap } {
+    let m = defer_module()
+    m.refs = [tcallee(id), tcallee(id + 0x10000)]
+    verify_fn(m, f)?
+    m.functions.push(BirFunctionEntry { def: 0, function: f.clone() })
+    ir_probe_rt_args(mut m, 1, "std.rt.buf_free_sized", 3)
+    let wire = BirWire { target: ir_judge_host_target(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let ir = emit_fn_unit(ir_probe_unit(wire, ["std.rt.buf_free_sized"])?)?.replace(" = external hidden constant i8", " = internal constant i8 0")
+    ir.push("\ndefine i64 @$name(i64 %n, i64 %c, i64 %z, i64 %s0) {\n  %r = call fastcc i64 ${fn_symbol(tsym(id))}(i64 %n, i64 %c, i64 %z, i64 %s0)\n  ret i64 %r\n}\n")
+    ir
+}
+
+test "a counted loop's one checked op records its overflow in a flag instead of branching" {
+    let add = defer_ir(0x7201, "defer_add", defer_fn(.Add, DEFER_U64))?
+    assert add.contains("%dfo_0 = alloca i1, align 1") && add.contains("store i1 false, ptr %dfo_0")
+    assert add.contains("call { i64, i1 } @llvm.uadd.with.overflow.i64(") && add.contains(" = or i1 %dof_")
+    assert !add.contains("label %ov_trap_")
+    // The exit block raises the flag before anything else runs there, through the unit's helper.
+    assert add.contains("bb_3:\n  call void @__blood_overflow_pending(ptr %dfo_0, ptr ")
+    assert add.contains("define internal void @__blood_overflow_pending(ptr %flag, ptr %site) alwaysinline")
+    // A 64-bit multiply by a constant compares the other operand with the limits instead.
+    let umul = defer_ir(0x7202, "defer_umul", defer_fn(.MulByThree, DEFER_U64))?
+    assert umul.contains("icmp ugt i64 ") && umul.contains(", 6148914691236517205\n") && !umul.contains("call { i64, i1 } @llvm.umul.with.overflow")
+    let smul = defer_ir(0x7203, "defer_smul", defer_fn(.MulByThree, DEFER_I64))?
+    assert smul.contains(", 3074457345618258602\n") && smul.contains(", -3074457345618258602\n") && !smul.contains("call { i64, i1 } @llvm.smul.with.overflow")
+    let at_counter = defer_ir(0x7207, "defer_at_counter", defer_fn(.StoreAtCounter, DEFER_U64))?
+    assert at_counter.contains("%dfo_0 = alloca i1") && !at_counter.contains("label %ov_trap_")
+    // A second check, any other trap, a proved op the overflow could break, a store away from the
+    // counter's element, or a store into memory the caller can see after a caught trap keeps the
+    // branch.
+    for (id, shape) in [(0x7204u64, DeferShape.TwoChecks), (0x7205u64, DeferShape.Divide), (0x7206u64, DeferShape.CounterOperand), (0x7208u64, DeferShape.Scatter), (0x7209u64, DeferShape.StoreToCaller), (0x720au64, DeferShape.ThroughBuffer)] {
+        let kept = defer_ir(id, "defer_kept", defer_fn(shape, DEFER_U64))?
+        assert kept.contains("label %ov_trap_") && !kept.contains("%dfo_")
+    }
+}
+
+/// Runs the driver in `dir` on one case with `n = 8`: `which` is `add`, `div`, `umul` or `smul`.
+priv fn defer_run(dir: str, which: str, c: str, z: str, s0: str) -> str needs { std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
+    shard_test_command(["-c", "\"$$1/check\" $$2 $$3 $$4 $$5", "sh", dir.clone(), which.clone(), c.clone(), z.clone(), s0.clone()])?
+}
+
+test "a deferred overflow traps with the op's own site in the first, middle and last iteration, and a loop with a later trap reports what came first" {
+    provide { std.os.Libc } {
+        if std.os.target_os() == 2u8 { return () }
+        let cc = ir_judge_cc()
+        if cc == "" { return () }
+        let dir = std.os.temp_dir("/tmp", "blood-defer-overflow")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/add.ll", defer_ir(0x7211, "defer_add", defer_fn(.Add, DEFER_U64))?)?
+        shard_test_write("$dir/div.ll", defer_ir(0x7212, "defer_div", defer_fn(.Divide, DEFER_U64))?)?
+        shard_test_write("$dir/umul.ll", defer_ir(0x7213, "defer_umul", defer_fn(.MulByThree, DEFER_U64))?)?
+        shard_test_write("$dir/smul.ll", defer_ir(0x7214, "defer_smul", defer_fn(.MulByThree, DEFER_I64))?)?
+        // The trap's site record is `{ i32 owner offset, i32 expr }`: print the expr it names.
+        let drv = "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n"
+        drv.push("void __blood_trap_integer_overflow(const int32_t *s) { printf(\"overflow %d\\n\", s[1]); fflush(stdout); _exit(0); }\n")
+        drv.push("void __blood_trap_division_by_zero(const int32_t *s) { printf(\"divide %d\\n\", s[1]); fflush(stdout); _exit(0); }\n")
+        drv.push("typedef uint64_t (*loop_fn)(uint64_t, uint64_t, uint64_t, uint64_t);\n")
+        drv.push("extern uint64_t defer_add(uint64_t, uint64_t, uint64_t, uint64_t), defer_div(uint64_t, uint64_t, uint64_t, uint64_t);\n")
+        drv.push("extern uint64_t defer_umul(uint64_t, uint64_t, uint64_t, uint64_t), defer_smul(uint64_t, uint64_t, uint64_t, uint64_t);\n")
+        drv.push("int main(int argc, char **argv) {\n  (void)argc;\n  loop_fn f = !strcmp(argv[1], \"add\") ? defer_add : !strcmp(argv[1], \"div\") ? defer_div : !strcmp(argv[1], \"umul\") ? defer_umul : defer_smul;\n")
+        drv.push("  uint64_t r = f(8, strtoull(argv[2], 0, 10), strtoull(argv[3], 0, 10), strtoull(argv[4], 0, 10));\n  printf(\"ok %llu\\n\", (unsigned long long)r);\n  return 0;\n}\n")
+        shard_test_write("$dir/main.c", drv)?
+        let _ = shard_test_command(["-c", "\"$$1\" -O2 -Wno-override-module \"$$2/add.ll\" \"$$2/div.ll\" \"$$2/umul.ll\" \"$$2/smul.ll\" \"$$2/main.c\" -o \"$$2/check\"", "sh", cc.clone(), dir.clone()])?
+        let max = std.u64.MAX
+        // `c + s` with `s` running 1..8: c = MAX - 8 never overflows (c+1..c+8 share their high
+        // bits and their low three bits run 0..7, so the xor is 0); it overflows at iteration 0, 3, 7.
+        assert defer_run(dir, "add", "${max - 8}", "100", "1")? == "ok 0\n"
+        for c in [max, max - 3, max - 7] { assert defer_run(dir, "add", "$c", "100", "1")? == "overflow 42\n" }
+        // The division by zero at iteration 5 comes after the overflow at iteration 3: the overflow wins.
+        assert defer_run(dir, "div", "${max - 3}", "5", "1")? == "overflow 42\n"
+        // At iteration 2 it comes first, so it is reported, as without the flag.
+        assert defer_run(dir, "div", "${max - 3}", "2", "1")? == "divide 77\n"
+        assert defer_run(dir, "div", "0", "100", "1")? == "ok 0\n"
+        // `s * 3` unsigned: s may reach MAX / 3 = 6148914691236517205; overflow at iteration 0, 3, 7.
+        assert defer_run(dir, "umul", "0", "0", "6148914691236517198")? == "ok 8\n"
+        for s0 in ["6148914691236517206", "6148914691236517203", "6148914691236517199"] { assert defer_run(dir, "umul", "0", "0", s0)? == "overflow 42\n" }
+        // `s * 3` signed: s must stay within MIN / 3 ..= MAX / 3, that is +-3074457345618258602.
+        assert defer_run(dir, "smul", "0", "0", "3074457345618258595")? == "ok 16\n"
+        assert defer_run(dir, "smul", "0", "0", "3074457345618258600")? == "overflow 42\n"
+        assert defer_run(dir, "smul", "0", "0", "${max - 3074457345618258602}")? == "overflow 42\n"
+        assert defer_run(dir, "smul", "0", "0", "${max - 3074457345618258601}")? == "ok 24\n"
+    }
+}
+
+test "the deferred loop vectorizes for the x86-64-v3 target Blood builds for" {
+    provide { std.os.Libc } {
+        if !ir_judge_host_target().starts_with("x86_64") { return () }
+        let cc = ir_judge_cc()
+        if cc == "" { return () }
+        let dir = std.os.temp_dir("/tmp", "blood-defer-vector")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/add.ll", defer_ir(0x7221, "defer_add", defer_fn(.Add, DEFER_U64))?)?
+        shard_test_write("$dir/umul.ll", defer_ir(0x7222, "defer_umul", defer_fn(.MulByThree, DEFER_U64))?)?
+        let add = shard_test_command(["-c", "\"$$1\" -O2 -march=x86-64-v3 -Wno-override-module -S -emit-llvm \"$$2/add.ll\" -o -", "sh", cc.clone(), dir.clone()])?
+        assert add.contains("@llvm.uadd.with.overflow.v4i64")
+        let umul = shard_test_command(["-c", "\"$$1\" -O2 -march=x86-64-v3 -Wno-override-module -S -emit-llvm \"$$2/umul.ll\" -o -", "sh", cc.clone(), dir.clone()])?
+        assert umul.contains("icmp ugt <4 x i64>")
+    }
+}
