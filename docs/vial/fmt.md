@@ -35,7 +35,7 @@ let ports = [
 
 ## In an editor
 
-`vial lsp` and `blood vial lsp` format the open buffer, unsaved edits included, on the editor's format command. The editor's tab settings are ignored. Plain `blood lsp` doesn't offer formatting.
+`vial lsp` and `blood vial lsp` format the open buffer, unsaved edits included, on the editor's format command. The editor's tab settings are ignored. A buffer that doesn't parse, or is over 1 MiB, is left as it is, and the reason goes to the editor's log. Plain `blood lsp` doesn't offer formatting.
 
 ## Speed
 
