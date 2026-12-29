@@ -323,11 +323,22 @@ priv fn Walk.left_in<G: Guide>(mut w: Walk<G>, args: Vec<compiler.BirCallArg>) -
     [match arg { .ByPlace { place, convention: .Inout } => .Some(w.state.read(place)), _ => .None } for arg in args]
 }
 
-/// Shows what the callee needs, and says whether that relied on this function's own `before`.
-priv fn Walk.show_before<G: Guide>(mut w: Walk<G>, callee: u32, needs: Claims, params: Vec<Option<u32>>) -> bool fails { Refused } {
-    w.show_all(needs, Roots { params: params.clone() }, false, { nth => .Before { callee, nth } })?
+/// Runs a call to `callee`: shows what it needs, then takes what it gives as true.
+priv fn Walk.run_call<G: Guide>(
+    mut w: Walk<G>, inst: compiler.BirInst, dst: u32, callee: u32, args: Vec<compiler.BirCallArg>, known: Signature,
+) -> CallCheck {
+    let params = w.arguments(args)
+    let shown = try w.show_all(known.before, Roots { params: params.clone() }, false, { nth => .Before { callee, nth } })
+    let call = CallCheck { callee, good: shown is .Ok(_), relied: shown is .Ok(true) }
+    w.found.calls.push(call)
+    w.state.run(inst, mut w.facts)
+    let exits = w.left_in(args)
+    let roots = Roots { params, exits, result: .Some(w.state.reg(dst)) }
+    w.assume(known.after, roots, .Call { callee }, .Callee { provided: call.good, relied: call.relied })
+    call
 }
 
+/// Checks an instruction's promises, then does what it does.
 priv fn Walk.run_inst<G: Guide>(mut w: Walk<G>, given: Given, block: u32, at: u32, inst: compiler.BirInst) {
     let sites = inst_sites(inst, wraps(given.function), { def => clauses_of(given, def) })
     for part in 0..sites.len() {
@@ -339,16 +350,13 @@ priv fn Walk.run_inst<G: Guide>(mut w: Walk<G>, given: Given, block: u32, at: u3
     }
     let .Call { dst, callee, args } = inst.op else { return w.state.run(inst, mut w.facts) }
     let .Some(known) = given.callees.get_view(callee) else { return w.state.run(inst, mut w.facts) }
-    let params = w.arguments(args)
-    let shown = try w.show_before(callee, known.signature.before, params)
-    w.state.run(inst, mut w.facts)
-    let (provided, relied) = (shown is .Ok(_), shown is .Ok(true))
-    w.found.calls.push(CallCheck { callee, good: provided, relied })
+    let call = w.run_call(inst, dst, callee, args, known.signature)
+    if !call.good { return }
     for part in 0..sites.len() {
-        if provided && sites[part].about is .Rule { w.found.proven.push(Proven { block, inst: at, part: part.to_u32(), relied, rule_of: .Some(callee) }) }
+        if sites[part].about is .Rule {
+            w.found.proven.push(Proven { block, inst: at, part: part.to_u32(), relied: call.relied, rule_of: .Some(callee) })
+        }
     }
-    let exits = w.left_in(args)
-    w.assume(known.signature.after, Roots { params, exits, result: .Some(w.state.reg(dst)) }, .Call { callee }, .Callee { provided, relied })
 }
 
 /// What a function hands back when it returns `value`.
@@ -392,7 +400,7 @@ priv fn Walk.run_block<G: Guide>(mut w: Walk<G>, given: Given, block: u32) {
     w.path.push(block)
     let end = w.point()
     w.ends[block.to_u64()] = .Some(end)
-    for i in 0..w.joins[block.to_u64()].len() { let join = w.joins[block.to_u64()][i]; w.todo.push(Todo { block: join, from: end, taken: .None }) }
+    for join in w.joins[block.to_u64()].clone() { w.todo.push(Todo { block: join, from: end, taken: .None }) }
     w.run_end(given, block, code.insts.len().to_u32(), code.term)
 }
 
@@ -415,8 +423,31 @@ priv fn ways_into(f: compiler.BirFunction) -> Vec<u32> {
     ways
 }
 
+/// For each block, the ones with several ways in that go on from its end. One that goes on from nowhere
+/// is never walked, and `show_entry` refuses every way into it.
+priv fn joins_after(given: Given, ways: Vec<u32>) -> Vec<Vec<u32>> {
+    let joins: Vec<Vec<u32>> = [[] for _ in ways]
+    for b in 1..ways.len() {
+        if ways[b] != 1 && given.entries.get_view(b.to_u32()) is .Some(entry) && entry.after.to_u64() < joins.len() {
+            joins[entry.after.to_u64()].push(b.to_u32())
+        }
+    }
+    joins
+}
+
+/// How many `requires` clauses a call to `def` owes, as `promises_of` counts them.
 priv fn clauses_of(given: Given, def: u32) -> u64 {
     match given.callees.get_view(def) { .Some(known) => known.clauses, .None => 1 }
+}
+
+/// Puts the arguments in their slots, and takes what the callers provide as true.
+priv fn Walk.start<G: Guide>(mut w: Walk<G>, given: Given) {
+    for p in given.function.params {
+        let value = w.state.values.of_type(given.around.types, p.ty)
+        w.params.push(.Some(value))
+        w.state.set_slot(p.slot, value)
+    }
+    w.assume(given.signature.before, Roots { params: w.params.clone() }, .Start, .Callers)
 }
 
 /// Checks a function against its signature and its blocks' claims, taking the callees' signatures as
@@ -426,21 +457,9 @@ pub fn check_function<G: Guide>(given: Given, move guide: G) -> (Checked, G) {
     let ways = ways_into(f)
     // Coming back to the first block would need claims about a call that has already started.
     if ways.is_empty() || ways[0] != 1 || !is_readable(f, given.around.types) { return (Checked { sound: false }, move guide) }
-    let joins: Vec<Vec<u32>> = [[] for _ in f.blocks]
-    for b in 1..f.blocks.len() {
-        // One that goes on from nowhere is never walked, and `show_entry` refuses every way into it.
-        if ways[b] != 1 && given.entries.get_view(b.to_u32()) is .Some(entry) && entry.after.to_u64() < joins.len() {
-            joins[entry.after.to_u64()].push(b.to_u32())
-        }
-    }
-    let ends: Vec<Option<Point>> = Vec.filled(f.blocks.len(), .None)
-    let w = Walk { guide: move guide, state: State.start(f, given.around), ways: move ways, joins: move joins, ends: move ends }
-    for p in f.params {
-        let value = w.state.values.of_type(given.around.types, p.ty)
-        w.params.push(.Some(value))
-        w.state.set_slot(p.slot, value)
-    }
-    w.assume(given.signature.before, Roots { params: w.params.clone() }, .Start, .Callers)
+    let joins = joins_after(given, ways)
+    let w = Walk { guide: move guide, state: State.start(f, given.around), ways: move ways, joins: move joins, ends: Vec.filled(f.blocks.len(), .None) }
+    w.start(given)
     w.run_block(given, 0)
     loop {
         let next = w.todo.pop() ?? break
