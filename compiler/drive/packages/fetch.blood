@@ -287,7 +287,7 @@ priv fn pkg_fetch_one(cache: str, dep: blood.drive_core.LockedDep, is_direct: bo
 
 /// `pkg_fetch_one` inside a fetch pass: a dependency whose `(url, rev)` an earlier one of `pass`
 /// already checked out selects its subtree from that checkout rather than cloning again.
-pub fn pkg_fetch_in(cache: str, dep: blood.drive_core.LockedDep, is_direct: bool, mut pass: PkgCheckouts) -> blood.drive_core.LockedDep needs { std.os.Libc } fails { PkgFault } {
+priv fn pkg_fetch_in(cache: str, dep: blood.drive_core.LockedDep, is_direct: bool, mut pass: PkgCheckouts) -> blood.drive_core.LockedDep needs { std.os.Libc } fails { PkgFault } {
     pkg_fetch_in_with(cache, dep, is_direct, false, "", mut pass)?
 }
 
@@ -301,26 +301,28 @@ priv fn pkg_official_tag_receipt_backfill(cache: str, dep_name: str, url: str, t
     } catch {
         std.sys.IoError { kind, path } => {
             if !pkg_git_lock_write_denied(kind) { fail std.sys.IoError { kind, path } }
-            fail PkgFault { why: "cannot write release tag receipt '$path' for '$dep_name' in read-only cache '$cache'; make the cache writable or run blood pkg fetch with a writable BLOOD_PKG_CACHE" }
+            fail PkgFault { why: "cannot write release tag receipt '$path' for '$dep_name' in read-only cache '$cache'; make the cache writable or run ${pkg_fetch_command()} with a writable BLOOD_PKG_CACHE" }
         }
     }
 }
 
 /// Refuses `d`, a package of ours that only a commit names, unless our branch has that commit. It looks before
-/// anything is fetched by ID, and at GitHub again when the copy in `cache` doesn't have it.
+/// anything is fetched by ID, and at GitHub again when the copy in `cache` doesn't have it. `from_git`: a
+/// package.blood names the commit, so `pkg update` can't change it.
 priv fn pkg_vial_commit_check(
     cache: str,
     d: blood.drive_core.LockedDep,
     offline: bool,
     allow_file: bool,
     access: blood.host.CacheAccess,
+    from_git: bool,
 ) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
     let fetch_url = pkg_fetch_url(d.url)
     let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
     let within: PkgGitMirrorQuery = .Within { commit: d.rev.clone(), tip: VIAL_BRANCH }
     let on_branch = pkg_git_lookup_mirror_shared(cache, fetch_url, within, access)? is .Hit(_)
     if !on_branch {
-        if offline { fail PkgFault { why: "can't tell offline whether '${d.name}' is from Vial's main branch; run vial pkg fetch" } }
+        if offline { fail PkgFault { why: "can't tell offline whether '${d.name}' is from Vial's main branch; run `${pkg_fetch_command()}` online" } }
         if access is .ReadOnly { fail pkg_readonly_pass_fault(cache, d.name) }
         let _ = pkg_git_redacted(d.url, fetch_url, "failed to fetch ${PKG_OFFICIAL_OVERRIDE_LABEL}", try pkg_git_resolve_rev(cache, fetch_url, VIAL_BRANCH, offline, local, access))?
         on_branch = pkg_git_lookup_mirror_shared(cache, fetch_url, within, access)? is .Hit(_)
@@ -330,7 +332,8 @@ priv fn pkg_vial_commit_check(
         if d.rev == VIAL_PACKAGES_COMMIT {
             fail PkgFault { why: "this Vial was built beside packages that aren't on its main branch yet ($short), so nobody can fetch them" }
         }
-        fail PkgFault { why: "'${d.name}' is at commit $short, which isn't on Vial's main branch, so it could be from anybody's fork; run vial pkg update" }
+        let fix = if from_git { "pin another commit in the package.blood that names it" } else { "run `${pkg_update_command()}`" }
+        fail PkgFault { why: "'${d.name}' is at commit $short, which isn't on Vial's main branch, so it could be from anybody's fork; $fix" }
     }
     match access {
         .ReadOnly => fail pkg_readonly_pass_fault(cache, d.name)
@@ -349,10 +352,11 @@ priv fn pkg_official_tag_check(
     offline: bool,
     allow_file: bool,
     access: blood.host.CacheAccess,
+    from_git: bool = false,
 ) needs { std.os.Libc, std.sys.Fs } fails { PkgFault, std.sys.IoError } {
     if !pkg_official_tag_needs_check(d) { return }
     if d.ref == "" {
-        if !pkg_official_tag_receipt_matches(cache, d) { pkg_vial_commit_check(cache, d, offline, allow_file, access)? }
+        if !pkg_official_tag_receipt_matches(cache, d) { pkg_vial_commit_check(cache, d, offline, allow_file, access, from_git)? }
         return
     }
     if d.ref.len() <= 10u64 || !blood.drive_core.pkg_git_ref_name_ok(d.ref[10u64..d.ref.len()]) {
@@ -396,7 +400,7 @@ priv fn pkg_official_tag_check(
 /// when `require_commit` is true and `dep` carries a symbolic `rev` with no recorded full
 /// `commit`, skip the warm-cache fast path so `pkg_checkout` resolves the exact commit, verifies
 /// any inline `hash`, and writes the commit-keyed receipt.
-priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct: bool, require_commit: bool, parent_name: str, mut pass: PkgCheckouts) -> blood.drive_core.LockedDep needs { std.os.Libc } fails { PkgFault } {
+priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct: bool, require_commit: bool, parent_name: str, mut pass: PkgCheckouts, from_git: bool = false) -> blood.drive_core.LockedDep needs { std.os.Libc } fails { PkgFault } {
     provide { std.sys.SystemFs } { try {
         let d = dep.clone()
         if d.url.starts_with("github:") {
@@ -417,7 +421,7 @@ priv fn pkg_fetch_in_with(cache: str, dep: blood.drive_core.LockedDep, is_direct
         }
         pkg_commit_pin_check(d)?
         let allow_file = pkg_checkout_allow_file(d, is_direct, parent_name)?
-        pkg_official_tag_check(cache, d, pass.offline, allow_file, pass.access)?
+        pkg_official_tag_check(cache, d, pass.offline, allow_file, pass.access, from_git)?
         let unresolved_ref = d.ref != "" && !blood.drive_core.pkg_commit_sha_ok(d.rev)
         let need_commit = require_commit && d.commit == "" && !blood.drive_core.pkg_commit_sha_ok(d.rev)
         // Recheck policy even for a known checkout: a direct edge's local access never

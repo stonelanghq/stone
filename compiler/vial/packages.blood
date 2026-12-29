@@ -75,7 +75,7 @@ pub fn PackagePin.for_lock(wanted: PackagePin, lock: blood.drive_core.PackageLoc
 pub fn official_row_problem(dep: blood.drive_core.LockedDep) -> Option<str> {
     if PackageSource.at(dep.url) is .Some(.Vial) {
         if dep.ref == "" || dep.ref.starts_with(VIAL_TAGS) { return .None }
-        return .Some("the ref pin (${dep.ref} is no Vial release; run vial pkg update)")
+        return .Some("the ref pin (${dep.ref} is no Vial release; run `${pkg_update_command()}`)")
     }
     let want = PackageSource.Anomaly.pin().git_ref()
     if dep.ref == want { return .None }
@@ -94,31 +94,56 @@ pub fn mixed_sources(lock: blood.drive_core.PackageLock) -> Option<str> {
 /// The packages for `vial` and `blood vial`, or for `blood`.
 priv fn package_pin(vial_command: bool) -> PackagePin { if vial_command { PackageSource.Vial.pin() } else { PackageSource.Anomaly.pin() } }
 
-/// Whether our commit `old` came before `new`, going by the copy of our repository in the package cache. A copy
-/// without `new` was made before it. `false` when the cache can't tell.
-priv fn is_older_commit(cache: str, old: str, new: str) -> bool needs { std.os.Libc } {
+/// Whether our commit `old` came before `new`, and whether that can never change: Git found one of them in the
+/// other's history. Anything else depends on how fresh the copy of our repository in the package cache is.
+priv fn ask_older_commit(cache: str, old: str, new: str) -> (bool, bool) needs { std.os.Libc } {
     let url = pkg_fetch_url(VIAL_PACKAGES_URL)
     try {
         provide { std.sys.SystemFs } {
-            if pkg_git_lookup_mirror_shared(cache, url, .Within { commit: old.clone(), tip: new.clone() }, .ReadOnly)? is .Hit(_) { return true }
-            if pkg_git_lookup_mirror_shared(cache, url, .Commit(new.clone()), .ReadOnly)? is .Hit(_) { return false }
-            pkg_git_lookup_mirror_shared(cache, url, .Within { commit: old.clone(), tip: VIAL_BRANCH }, .ReadOnly)? is .Hit(_)
+            if !(pkg_git_lookup_mirror_shared(cache, url, .Commit(new.clone()), .ReadOnly)? is .Hit(_)) {
+                // A copy without `new` was made before it.
+                return (pkg_git_lookup_mirror_shared(cache, url, .Within { commit: old.clone(), tip: VIAL_BRANCH }, .ReadOnly)? is .Hit(_), false)
+            }
+            if pkg_git_lookup_mirror_shared(cache, url, .Within { commit: old.clone(), tip: new.clone() }, .ReadOnly)? is .Hit(_) { return (true, true) }
+            // Git failing looks the same as Git saying no, so only the opposite settles it.
+            (false, pkg_git_lookup_mirror_shared(cache, url, .Within { commit: new.clone(), tip: old.clone() }, .ReadOnly)? is .Hit(_))
         }
-    } catch { PkgFault { .. } => false }
+    } catch { PkgFault { .. } => (false, false) }
 }
 
-/// The line for a project around `start_dir` whose lock has older packages of ours than `commit`, the ones this
-/// compiler was built beside. It still builds. Anything odd about the lock is left for the command to report.
-priv fn old_packages_hint(start_dir: str, commit: str) -> Option<str> needs { std.os.Libc } {
-    if commit == "" { return .None }
-    let disk = blood.drive_core.system_disk()
-    let root = blood.drive_core.pkg_root_above(mut disk, start_dir)?
-    let path = std.path.join(root, "package.lock")
-    let (lock, cache) = try { (pkg_parse_lock(path, pkg_manifest_text(path)?)?, pkg_cache_root_for(root, .ReadOnly)?) } catch { PkgFault { .. } => return .None }
-    for dep in lock.deps {
-        if !(PackageSource.at(dep.url) is .Some(.Vial)) || dep.ref != "" || dep.rev == commit { continue }
-        if !is_older_commit(cache, dep.rev, commit) { return .None }
-        return .Some("package.lock has the packages of an older Vial; `vial pkg update` takes this one's")
+/// [[ask_older_commit]] for the project at `root`. Asking takes several runs of Git, and a project with an older
+/// lock needs the answer for every command, so the package cache keeps the last one that can't change. It's a
+/// single file, so there's nothing to clean up.
+priv fn is_older_commit(root: str, old: str, new: str) -> bool needs { std.os.Libc } {
+    // `old` comes from a lock, and Git would take a branch there.
+    if !blood.drive_core.pkg_commit_sha_ok(old) { return false }
+    let cache = try { pkg_cache_root_for(root, .ReadOnly)? } catch { PkgFault { .. } => return false }
+    provide { std.sys.SystemFs } {
+        let known = std.sys.Fs.read_text("$cache/$OLDER_ANSWER") ?? ""
+        if known == "$old $new yes" { return true }
+        if known == "$old $new no" { return false }
+        let (older, settled) = ask_older_commit(cache, old, new)
+        if settled {
+            // A cache that can't be written to only means asking again.
+            let writable = try { pkg_cache_root_for(root, .ReadWrite)? } catch { PkgFault { .. } => return older }
+            blood.host.replace_file("$writable/$OLDER_ANSWER", "$old $new ${if older { "yes" } else { "no" }}") ?? ()
+        }
+        older
     }
-    .None
+}
+
+priv const OLDER_ANSWER: str = ".vial-older-commit"
+
+/// Whether the project around `start_dir` has a lock with older packages of ours than `commit`, the ones this
+/// compiler was built beside. It still builds. Anything odd about the lock is left for the command to report.
+priv fn has_old_packages(start_dir: str, commit: str) -> bool needs { std.os.Libc } {
+    if commit == "" { return false }
+    let disk = blood.drive_core.system_disk()
+    let .Some(root) = blood.drive_core.pkg_root_above(mut disk, start_dir) else { return false }
+    let path = std.path.join(root, "package.lock")
+    let lock = try { pkg_parse_lock(path, pkg_manifest_text(path)?)? } catch { PkgFault { .. } => return false }
+    for dep in lock.deps {
+        if PackageSource.at(dep.url) is .Some(.Vial) && dep.ref == "" && dep.rev != commit { return is_older_commit(root, dep.rev, commit) }
+    }
+    false
 }
