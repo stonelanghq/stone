@@ -172,7 +172,7 @@ error: expected `u64`, found `str` [type_mismatch]
 1 definition refused
 ```
 
-`blood` and `blood vial` print the same refusal as Blood does, starting with `[check] rejected type_mismatch:`, because tools and about 200 of Anomaly's own test lines read that. `--json` is the same in all three. In a color terminal all three draw the same frames.
+`blood` and `blood vial` print the same refusal as Blood does, starting with `[check] rejected type_mismatch:`, because tools and about 200 of Anomaly's own test lines read that. `--json` is the same in all three. In a color terminal all three draw the same frames. `vial` never puts an em dash in a refusal: it writes a colon, or a semicolon if the sentence already has a colon.
 
 The Vial flag line, the version text, the pin line and the `update` refusal are all that `blood` itself says differently, apart from the reworded messages in the [release notes](#for-the-release-notes). Hints inside other messages keep saying `blood check`, even in `vial`. They're on 101 lines in 40 of Anomaly's files, and the commands they name work.
 
