@@ -1,0 +1,93 @@
+/// Where a declaration writes the type that has the wrong number of type arguments. The checker knows
+/// the type and the count, but not the place, so its refusal is for the whole declaration.
+namespace blood.diag
+
+/// Where `d` points: its site, or the type it's about when the site is only the declaration's header.
+pub fn resolve_diag_site(ctx: DiagSpanContext, d: blood.Diag, item_name: str) -> Option<ResolvedSpan> {
+    let .Some(found) = resolve_site_ctx_item(ctx, d.site, item_name) else { return .None }
+    if d.site != .Decl(.Header) { return .Some(found) }
+    .Some(written_type_span(ctx, d, item_name, found) ?? found)
+}
+
+/// [resolve_diag_site] of the refusal that `site` was taken from, or `site` itself for any other `why`.
+pub fn resolve_why_site(ctx: DiagSpanContext, why: blood.drive.Why, site: blood.Site, item_name: str) -> Option<ResolvedSpan> {
+    if why is .Rejected { diags } && diags.len() > 0 && diags[0].site == site { return resolve_diag_site(ctx, diags[0], item_name) }
+    resolve_site_ctx_item(ctx, site, item_name)
+}
+
+/// The full name that `used` stands for in the namespace `ns`, tried in the order that
+/// `blood.resolve.lookup` tries them. `known` holds every name the declaration refers to, so a name
+/// that would win but isn't there doesn't exist.
+priv fn full_name_of(used: str, ns: str, own: str, known: Vec<str>) -> Option<str> {
+    let tries: Vec<str> = []
+    if !used.starts_with("std.") {
+        if ns != "" { tries.push("$ns.$used") }
+        if blood.drive_core.name_home(own) != "" { tries.push("${blood.drive_core.name_home(own)}.$used") }
+    }
+    tries.push(used.clone())
+    for name in tries { if known.contains(name) { return .Some(name.clone()) } }
+    if used.contains(".") { return .None }
+    // The prelude: `Vec` for `std.Vec`, whichever part of `std` declares it.
+    for name in known { if name.starts_with("std.") && name.ends_with(".$used") { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn holds(outer: blood.TextSpan, at: u64) -> bool { outer.lo.to_u64() <= at && at < outer.hi.to_u64() }
+
+/// The members of a trait, service, layer or impl.
+priv fn members_of(surf: blood.Surface, it: blood.SurfaceItem) -> Vec<blood.SurfaceItem> {
+    match it.kind {
+        .Trait { members, .. } | .Service { members, .. } | .Layer { members, .. } | .Impl { members, .. } =>
+            [surf.members[id.index()].clone() for id in members]
+        _ => []
+    }
+}
+
+/// Whether a refusal at `at`, for the definition `item_name`, is about the member `m` of `it` alone.
+priv fn is_refused_member(m: blood.SurfaceItem, it: blood.SurfaceItem, item_name: str, at: u64) -> bool {
+    holds(m.span, at) || (m.name != "" && m.name != it.name && blood.ingest.vis_label(item_name).ends_with(".${m.name}"))
+}
+
+priv fn has_type_param(it: blood.SurfaceItem, name: str) -> bool {
+    match it.kind {
+        .Fn { generics, .. } | .Sig { generics, .. } | .Trait { generics, .. } | .Impl { generics, .. } => generics.any({ g => g.name == name })
+        _ => it.generics.any({ g => g.name == name })
+    }
+}
+
+/// The first place in the declaration at `found` that writes the type `d` is about, as `d` saw it.
+/// Nothing when the source doesn't spell that type: then the whole header is the honest answer.
+priv fn written_type_span(ctx: DiagSpanContext, d: blood.Diag, item_name: str, found: ResolvedSpan) -> Option<ResolvedSpan> {
+    let names = diag_span_names(ctx)
+    let .Some(wrong) = blood.drive_core.wrong_type_use(d, names) else { return .None }
+    let .Some(pres) = names.pres else { return .None }
+    let own = blood.ingest.vis_label(pres.name)
+    let known: Vec<str> = [blood.ingest.vis_label(slot) for slot in pres.slots if slot != ""]
+    known.push(own.clone())
+    // A stored declaration's text starts with its `namespace` line, which `found` leaves out.
+    let (parsed, shift): (Option<blood.Surface>, u64) = match ctx {
+        .Store { ctx: stored, .. } => (parse_surface_for_path(stored.path, stored.item_text), store_body_lo(stored.item_text, stored.smap))
+        .Text { path, source, default_ns, .. } => (parse_surface_for_path(path, source, default_ns), 0)
+        .Presented { path, source, .. } => (parse_surface_for_path(path, source), 0)
+    }
+    let .Some(surf) = parsed else { return .None }
+    let at = found.span.start + shift
+    let first: Option<blood.TextSpan> = .None
+    for it in surf.items {
+        if !holds(it.span, at) { continue }
+        let members = members_of(surf, it)
+        let refused = members.any({ m => is_refused_member(m, it, item_name, at) })
+        for t in surf.types {
+            if t.span.lo < it.span.lo || t.span.hi > it.span.hi { continue }
+            let .Path { name: used, args } = t.kind else { continue }
+            if args.len() != wrong.written || (first is .Some(f) && f.lo <= t.span.lo) || has_type_param(it, used) { continue }
+            let elsewhere = members.any({ m => holds(m.span, t.span.lo.to_u64()) && (has_type_param(m, used) || (refused && !is_refused_member(m, it, item_name, at))) })
+            if elsewhere { continue }
+            if full_name_of(used, it.ns, own, known) == .Some(wrong.name.clone()) { first = .Some(t.span) }
+        }
+    }
+    let .Some(f) = first else { return .None }
+    let span = SourceSpan.new(found.span.path, f.lo.to_u64() - shift, f.hi.to_u64() - shift)
+    let loc = blood.drive_core.byte_to_line_col_at(found.source, span.start, found.start_line, found.start_col)
+    .Some(ResolvedSpan { span, loc, ..found.clone() })
+}
