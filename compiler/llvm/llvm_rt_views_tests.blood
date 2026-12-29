@@ -84,36 +84,155 @@ test "clang-23 accepts a located (dwarfd) unit whose body writes ~~, ~h and its 
 
 priv const STR_PUSH_FAST_EDGE_C: str = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\ntypedef struct { uint64_t w[3]; } S;\nextern void sp_view(S *, const char *, uint64_t);\nstatic int slow_calls;\nstatic uint64_t last_n;\nvoid c_push_slow(S *out, uint64_t place, uint64_t q, uint64_t n, uint64_t site) {\n  (void)q; (void)site; slow_calls++; last_n = n;\n  *out = *(S *)(uintptr_t)place;\n}\nint main(void) {\n  char *buf = malloc(16);\n  memcpy(buf, \"ab\", 2);\n  S s = {{(uintptr_t)buf, 2, 16}};\n  sp_view(&s, NULL, 0);\n  if (slow_calls != 0 || s.w[1] != 2) return 1;\n  sp_view(&s, \"c\", 1);\n  if (slow_calls != 0 || s.w[1] != 3 || memcmp(buf, \"abc\", 3) != 0) return 2;\n  sp_view(&s, buf, 3);\n  if (slow_calls != 0 || s.w[1] != 6 || memcmp(buf, \"abcabc\", 6) != 0) return 3;\n  sp_view(&s, \"x\", UINT64_MAX);\n  if (slow_calls != 1 || last_n != UINT64_MAX || s.w[1] != 6) return 4;\n  sp_view(&s, \"x\", UINT64_MAX - 5ULL);\n  if (slow_calls != 2 || last_n != UINT64_MAX - 5ULL || s.w[1] != 6) return 5;\n  sp_view(&s, \"0123456789\", 10);\n  if (slow_calls != 2 || s.w[1] != 16 || memcmp(buf, \"abcabc0123456789\", 16) != 0) return 6;\n  sp_view(&s, \"!\", 1);\n  if (slow_calls != 3 || s.w[1] != 16) return 7;\n  S nul = {{0, 0, 16}};\n  sp_view(&nul, \"z\", 1);\n  if (slow_calls != 4) return 8;\n  S bad = {{(uintptr_t)buf, 20, 16}};\n  sp_view(&bad, \"z\", 1);\n  if (slow_calls != 5) return 9;\n  S stat = {{(uintptr_t)\"hi\", 2, 0}};\n  sp_view(&stat, \"z\", 1);\n  if (slow_calls != 6) return 10;\n  S sso = {{0x6968ULL, 0, 0x8200000000000000ULL}};\n  sp_view(&sso, \"z\", 1);\n  if (slow_calls != 7) return 11;\n  free(buf);\n  return 0;\n}\n"
 
-test "clang-23 -O2 ASan+UBSan verifies dynamic StrPush fast path, self-push alias, null data, and overflow guards" {
-    provide { Arena, std.os.Libc } {
+/// `sp_view(s, p, n)`, which pushes a `view str` onto `s` as the second of `insts`, with both runtime
+/// calls handed to C as `c_push_slow`.
+priv fn str_push_view_ir(move insts: Vec<BirInst>, ptr_width: PtrWidth = .B64) -> str fails { BodyGap } {
+    let m = empty_module()
+    m.types = [BirTypeNode.Str, BirTypeNode.View { elem: 0 }]
+    m.refs = [tcallee(1), tcallee(2)]
+    m.runtime = [BirName { def: 0, name: "std.rt.str_push_bytes" }, BirName { def: 1, name: "std.rt.str_push_ascii" }]
+    let f = BirFunction { def: 0, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None, params: [], return_type: 0, slots: [BirSlot { id: 0, name: "s", ty: 0, kind: BirSlotKind.Local }], reg_types: [0, 1], blocks: [BirBlock { id: 0, label: "entry", insts: move insts, term: BirTerminator.Return { value: 0, origin: Option<u32>.None }, loop_origin: Option<u32>.None }], uses_arena: false, fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [] }
+    let memo = emit_memo(m)
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [fl], regs: [fl, fl], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0", "%r_1"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 1, origin: Option<u32>.Some(1) }), ptr_width }
+    let pb_s = rt_symbol_in(m, memo, "std.rt.str_push_bytes")?
+    let ascii_s = rt_symbol_in(m, memo, "std.rt.str_push_ascii")?
+    let body = ""
+    push_rt_view(mut body, mut fe, c, m, mut memo, BirOp.StrPush { place: BirPlace { root: 0, projections: [] }, src: 1 })?
+    let allocas = ""
+    push_ir_allocas(mut allocas, take_entry_allocas(mut fe))
+    let ir = "@.fn_01000000000000000000000000000000 = private constant i8 0\ndeclare void @llvm.assume(i1 noundef)\ndeclare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\ndeclare void @c_push_slow(ptr, i64, i64, i64, i64)\n"
+    let seen_sites: Vec<str> = []
+    push_trap_site_defs(mut ir, sorted_defs(fe.traps.sites), mut seen_sites)
+    ir.push("define fastcc { ptr, i64, i64 } ${pb_s}(i64 %place, i64 %q, i64 %n, i64 %st) {\n  %o = alloca { ptr, i64, i64 }, align 8\n  call void @c_push_slow(ptr %o, i64 %place, i64 %q, i64 %n, i64 %st)\n  %v = load { ptr, i64, i64 }, ptr %o, align 8\n  ret { ptr, i64, i64 } %v\n}\ndefine void @sp_view(ptr %slot_0, ptr %vp, i64 %vl) {\nentry:\n${allocas}  %v0 = insertvalue { ptr, i64 } poison, ptr %vp, 0\n  %r_1 = insertvalue { ptr, i64 } %v0, i64 %vl, 1\n${body}  ret void\n}\n")
+    ir.push("""
+define fastcc { ptr, i64, i64 } ${ascii_s}(i64 %p, i64 %n, i64 %c, i64 %b, i64 %st) {
+  %text = alloca [3 x i64], align 8
+  %byte = alloca i64, align 8
+  %len = getelementptr i64, ptr %text, i64 1
+  %cap = getelementptr i64, ptr %text, i64 2
+  store i64 %p, ptr %text, align 8
+  store i64 %n, ptr %len, align 8
+  store i64 %c, ptr %cap, align 8
+  store i64 %b, ptr %byte, align 8
+  %place = ptrtoint ptr %text to i64
+  %q = ptrtoint ptr %byte to i64
+  %v = call fastcc { ptr, i64, i64 } ${pb_s}(i64 %place, i64 %q, i64 1, i64 %st)
+  ret { ptr, i64, i64 } %v
+}
+
+""")
+    ir.push(COLD_PROF_THEN_ROW); ir.push(COLD_PROF_ELSE_ROW)
+    ir
+}
+
+/// Runs `main_c` against the push `ir` defines, and compiles it for x86-64 and arm64 Linux.
+priv fn str_push_view_run(ir: str, main_c: str) needs { Arena } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""
-        let m = empty_module()
-        m.types = [BirTypeNode.Str, BirTypeNode.View { elem: 0 }]
-        m.refs = [tcallee(1)]
-        m.runtime = [BirName { def: 0, name: "std.rt.str_push_bytes" }]
-        let f = BirFunction { def: 0, always_inline: false, budget: Option<BirBudget>.None, overflow: Option<Overflow>.None, params: [], return_type: 0, slots: [BirSlot { id: 0, name: "s", ty: 0, kind: BirSlotKind.Local }], reg_types: [0, 1], blocks: [BirBlock { id: 0, label: "entry", insts: Vec.new(), term: BirTerminator.Return { value: 0, origin: Option<u32>.None }, loop_origin: Option<u32>.None }], uses_arena: false, fails: Option<BirEnumDef>.None, wired: [], needs: [], call_caps: [] }
-        let memo = emit_memo(m)
-        let fl = RcFlags { needs_zero: false, borrowed: false }
-        let c = FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [fl], regs: [fl, fl], blocks: [] }, strings: static_strings() }
-        let fe = FnEmitter { frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0", "%r_1"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option<InstPosition>.Some(InstPosition { block: 0, index: 1, origin: Option<u32>.Some(1) }) }
-        let pb_s = rt_symbol_in(m, memo, "std.rt.str_push_bytes")?
-        let body = ""
-        push_rt_view(mut body, mut fe, c, m, mut memo, BirOp.StrPush { place: BirPlace { root: 0, projections: [] }, src: 1 })?
-        let allocas = ""
-        push_ir_allocas(mut allocas, take_entry_allocas(mut fe))
-        let ir = "@.fn_01000000000000000000000000000000 = private constant i8 0\ndeclare void @llvm.assume(i1 noundef)\ndeclare void @llvm.memmove.p0.p0.i64(ptr nocapture writeonly, ptr nocapture readonly, i64, i1 immarg)\ndeclare void @c_push_slow(ptr, i64, i64, i64, i64)\n"
-        let seen_sites: Vec<str> = []
-        push_trap_site_defs(mut ir, sorted_defs(fe.traps.sites), mut seen_sites)
-        ir.push("define fastcc { ptr, i64, i64 } ${pb_s}(i64 %place, i64 %q, i64 %n, i64 %st) {\n  %o = alloca { ptr, i64, i64 }, align 8\n  call void @c_push_slow(ptr %o, i64 %place, i64 %q, i64 %n, i64 %st)\n  %v = load { ptr, i64, i64 }, ptr %o, align 8\n  ret { ptr, i64, i64 } %v\n}\ndefine void @sp_view(ptr %slot_0, ptr %vp, i64 %vl) {\nentry:\n${allocas}  %v0 = insertvalue { ptr, i64 } poison, ptr %vp, 0\n  %r_1 = insertvalue { ptr, i64 } %v0, i64 %vl, 1\n${body}  ret void\n}\n")
-        ir.push(COLD_PROF_THEN_ROW); ir.push(COLD_PROF_ELSE_ROW)
         let dir = std.os.temp_dir("/tmp", "blood-strpush-fast")?
         shard_test_write("$dir/u.ll", ir)?
-        shard_test_write("$dir/main.c", STR_PUSH_FAST_EDGE_C)?
+        shard_test_write("$dir/main.c", main_c)?
         let san: str = if std.os.linux() { "-fsanitize=address,undefined" } else { "" }
         let out = shard_test_command(["-c", "\"$$1\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O3 -march=x86-64-v3 -c -x ir \"$$2/u.ll\" -o \"$$2/x86.o\" && \"$$1\" --target=aarch64-unknown-linux-gnu -Wno-override-module -O3 -march=armv8-a+crypto -c -x ir \"$$2/u.ll\" -o \"$$2/arm.o\" && \"$$1\" -Wno-override-module -O2 $$3 -c -x ir \"$$2/u.ll\" -o \"$$2/u.o\" && \"$$1\" -O2 $$3 \"$$2/main.c\" \"$$2/u.o\" -o \"$$2/t\" && ASAN_OPTIONS=detect_stack_use_after_return=1 UBSAN_OPTIONS=halt_on_error=1 \"$$2/t\" && rm -rf \"$$2\" && echo SP_FAST_OK", "sh", cc, dir, san])?
         assert out.contains("SP_FAST_OK")
     }
+}
+
+test "clang-23 -O2 ASan+UBSan verifies dynamic StrPush fast path, self-push alias, null data, and overflow guards" {
+    provide { Arena } { str_push_view_run(str_push_view_ir([])?, STR_PUSH_FAST_EDGE_C)? }
+}
+
+/// Fills every position of an inline `str` one byte at a time, over junk that must survive, then
+/// pushes onto a literal and a heap block.
+priv const STR_PUSH_BYTE_C: str = """
+#include <stdint.h>
+#include <string.h>
+typedef union { uint64_t w[3]; unsigned char b[24]; } S;
+extern void sp_view(S *, const char *, uint64_t);
+extern void sp_byte(S *, const char *);
+static int slow_calls;
+void c_push_slow(S *out, uint64_t place, uint64_t q, uint64_t n, uint64_t site) {
+  (void)q; (void)n; (void)site; slow_calls++;
+  *out = *(S *)(uintptr_t)place;
+}
+int main(void) {
+  S s, want;
+  memset(s.b, 0xAA, 23); s.b[23] = 0x80;
+  want = s;
+  for (int i = 0; i < 23; i++) {
+    char c = (char)('A' + i);
+    sp_byte(&s, &c);
+    want.b[i] = (unsigned char)c; want.b[23] = (unsigned char)(0x81 + i);
+    if (slow_calls != 0 || memcmp(&s, &want, 24) != 0) return 10 + i;
+  }
+  sp_byte(&s, "z");
+  if (slow_calls != 1 || memcmp(&s, &want, 24) != 0) return 1;
+  S literal = {{(uintptr_t)"hi", 2, 0}};
+  sp_byte(&literal, "z");
+  if (slow_calls != 2) return 2;
+  S room = {{0x6968ULL, 0, 0x8200000000000000ULL}};
+  sp_view(&room, "z", 1);
+  if (slow_calls != 3) return 3;
+  char block[4] = "ab";
+  S heap = {{(uintptr_t)block, 2, 3}};
+  sp_byte(&heap, "c");
+  if (slow_calls != 3 || heap.w[1] != 3 || memcmp(block, "abc", 4) != 0) return 4;
+  sp_byte(&heap, "d");
+  if (slow_calls != 4 || heap.w[1] != 3 || memcmp(block, "abc", 4) != 0) return 5;
+  return 0;
+}
+"""
+
+test "a push of one just-cut byte fills an inline str in place, and its other pushes still call the runtime" {
+    let cut: Vec<BirInst> = [ir_probe_inst(.StrSlice { dst: 1, src: 0, start: 0, end: 0, bounds: .Proved })]
+    let ir = str_push_view_ir(cut.clone())?
+    ir.push("define void @sp_byte(ptr %s, ptr %p) {\n  call void @sp_view(ptr %s, ptr %p, i64 1) alwaysinline\n  ret void\n}\n")
+    provide { Arena } { str_push_view_run(ir, STR_PUSH_BYTE_C)? }
+    // A 32-bit `str` keeps its bytes in other words.
+    assert !str_push_view_ir(move cut, .B32)?.contains("@llvm.is.constant")
+}
+
+test "a one-byte push is small enough for LLVM to inline push_byte into push_scalar" {
+    let ir = str_push_view_ir([ir_probe_inst(.StrSlice { dst: 1, src: 0, start: 0, end: 0, bounds: .Proved })])?
+    ir.push("define void @sp_byte(ptr %s, ptr %p) {\n  call void @sp_view(ptr %s, ptr %p, i64 1)\n  ret void\n}\n")
+    provide { Arena, std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "blood-strpush-cost")?
+        shard_test_write("$dir/u.ll", ir)?
+        // LLVM's limit in `push_scalar` is 325, and what isn't the push costs 90 there.
+        let remarks = shard_test_command([
+            "-c", "for target in x86_64 aarch64; do \"$$1\" --target=$$target-unknown-linux-gnu -Wno-override-module -O3 -mllvm -inline-threshold=235 -Rpass=inline -c -x ir \"$$2/u.ll\" -o /dev/null 2>&1; done; rm -rf \"$$2\"",
+            "sh", ir_judge_cc(), dir,
+        ])?
+        assert remarks.split("'sp_view' inlined into 'sp_byte'").len() == 3
+    }
+}
+
+/// The code `text[lo..hi]` becomes, with `text` a literal in a register.
+priv fn cut_literal_ir(text: str) -> str fails { BodyGap } {
+    let m = empty_module()
+    m.types = [.Str, .View { elem: 0 }, ty_scalar(.U64)]
+    let f = plain_bir_function(0, [], 0, [], [0, 2, 2, 1], [quiet_block(0, [
+        ir_probe_inst(.StrConst { dst: 0, value: text.clone() }),
+        ir_probe_inst(.StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked }),
+    ], return_bir_term(0))])
+    let memo = emit_memo(m)
+    let c = FnCtx { f: f.clone(), target: .X86_64Linux, abi: for_function(m, mut memo.abi, f), ownership: plain_function_ownership(f, []), strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r_0", "%r_1", "%r_2", "%r_3"], next: 0 }, key: tsym(1), traps: trap_table(), glue: [], states: [], moved: [], at: .Some(InstPosition { block: 0, index: 1, origin: .None }) }
+    fe.frame.str_lits.insert(0, StrLit { sym: "@.lit", len: text.len(), ascii: std.bytes.is_ascii(text) })
+    let out = ""
+    push_rt_view(mut out, mut fe, c, m, mut memo, .StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked })?
+    out
+}
+
+test "cutting an ASCII literal checks the range but not for split characters" {
+    let ascii = cut_literal_ir("0123456789abcdef")?
+    assert ascii.contains("__blood_trap_bounds_check")
+    assert !ascii.contains("__blood_trap_utf8_boundary")
+    // Between its two bytes, the last character here can be split.
+    assert cut_literal_ir("0123456789abcd\u{e9}")?.contains("__blood_trap_utf8_boundary")
 }
 
 test "StrSlice (-> str) and StrConcat over view str stage STR_CAP_BORROWED entry alloca with zero retain" {

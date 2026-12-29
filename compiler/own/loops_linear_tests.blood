@@ -189,6 +189,85 @@ test "check_linear_temps: returning one linear sibling of a plain struct still o
     assert p.verdict == "linear_not_consumed"
 }
 
+priv const FIELD_TAKE_DEFS: str = """
+struct Conn { fd: Fd, id: u64 }
+struct Pair { a: Fd, b: Fd }
+struct Pair3 { a: Fd, b: Fd, n: u64 }
+struct Outer { pair: Pair, n: u64 }
+struct Named { fd: Fd, name: str }
+struct Box<T> { v: T, n: u64 }
+fn conn() -> Conn { Conn { fd: open(), id: 7 } }
+fn pair() -> Pair { Pair { a: open(), b: open() } }
+fn pair3() -> Pair3 { Pair3 { a: open(), b: open(), n: 1 } }
+fn outer() -> Outer { Outer { pair: pair(), n: 1 } }
+fn named() -> Named { Named { fd: open(), name: "x" } }
+fn boxed() -> Box<Pair> { Box<Pair> { v: pair(), n: 1 } }
+fn some() -> std.Option<Fd> { .Some { value: open() } }
+"""
+
+/// Each case whose verdict is not `want`, as `body: verdict`.
+priv fn field_take_misses(bodies: [str], want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let out = ""
+    for body in bodies {
+        let got = compile_probe_closed("${STRICT_STD}${STRICT_LIN}${FIELD_TAKE_DEFS}fn f() { ${body} }", ".f")?.verdict
+        if got != want { out.push("${body}: ${got}\n") }
+    }
+    out
+}
+
+test "reading a plain field of a fresh value still owes the linear one beside it" {
+    let misses = field_take_misses([
+        "let id = conn().id",
+        "let _ = conn().id",
+        "let id: u64 = 0\n id = conn().id",
+        "let ids: [u64; 1] = [conn().id]",
+        "let b = Box<u64> { v: conn().id, n: 1 }",
+        "let id = { conn() }.id",
+        "let n = outer().n",
+        "let name = named().name",
+        "let n = (open(), 1u64).1",
+        "let n = boxed().n",
+        "let raw = open().raw",
+    ], "linear_not_consumed")?
+    assert misses == ""
+}
+
+test "taking one linear field of a fresh value still owes the other" {
+    let misses = field_take_misses([
+        "let a = pair().a\n let _ = close(move a)",
+        "let _ = close(move pair().a)",
+        "let a = outer().pair.a\n let _ = close(move a)",
+        "let a = (open(), open()).0\n let _ = close(move a)",
+        "let a = boxed().v.a\n let _ = close(move a)",
+        "let t = ((pair(), 1u64), open()).0.0\n let Pair { a, b } = move t\n let _ = close(move a)\n let _ = close(move b)",
+    ], "linear_not_consumed")?
+    assert misses == ""
+}
+
+test "taking everything linear out of a fresh value uses it up" {
+    let misses = field_take_misses([
+        "let fd = conn().fd\n let _ = close(move fd)",
+        "let _ = close(move conn().fd)",
+        "let fd = named().fd\n let _ = close(move fd)",
+        "let fd = (open(), 1u64).0\n let _ = close(move fd)",
+        "let o = Pair3 { n: 4, ..pair3() }\n let Pair3 { a, b, n: _ } = move o\n let _ = close(move a)\n let _ = close(move b)",
+        "let p = outer().pair\n let Pair { a, b } = move p\n let _ = close(move a)\n let _ = close(move b)",
+        "match move (some(), some()) { (.Some { value: x }, .Some { value: y }) => { let _ = close(move x)\n let _ = close(move y) }, (.Some { value: x }, .None) => { let _ = close(move x) }, (.None, .Some { value: y }) => { let _ = close(move y) }, (.None, .None) => () }",
+    ], "accepted")?
+    assert misses == ""
+}
+
+test "a field take whose type has no such field leaves the value owed" {
+    let p = compile_probe_closed("${STRICT_STD}${STRICT_LIN}${FIELD_TAKE_DEFS}fn f() { let fd = conn().fd\n let _ = close(move fd) }", ".f")?
+    let g = p.cfg
+    let d = build_body_domains_with(g, p.env, p.callees)?
+    let field: OwnPathId = for i in 0..d.tree.paths.len() { if d.tree.paths[i].steps == [.Field(0)] { break blood.Ordinal.of(i) } } else { fail NotFound {} }
+    let plain: blood.TyId = for i in 0..g.types.nodes.len() { if g.types.nodes[i] is .Int { break blood.Ordinal.of(i) } } else { fail NotFound {} }
+    let grants = type_grants(g.header.hash, g.types, p.env, g.evidence, g.header.linear_params)
+    let memo = type_memo_new()
+    assert check_take_leaves_linear(grants, g, p.env, d, mut memo, plain, field)
+}
+
 test "check_linear_temps: a reachable fill shared with an unreachable block still owes its join slot" {
     let p = linear_fixture()?
     assert p.verdict == "accepted"
