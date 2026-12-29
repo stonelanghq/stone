@@ -1,0 +1,285 @@
+/// A stable merge sort for shuffled lists. It sorts indexes, so items stay where they are until the end,
+/// however wide they are and whatever their comparison does.
+///
+/// A merge waits for every comparison, because it decides what to load next: about 13 cycles each. So
+/// this runs two merges at once, each from both ends, and has four comparisons under way instead of one.
+/// Nothing in it branches on an answer. In a shuffled list that's a guess, and half of those are wrong.
+namespace std;
+
+/// A list that starts with this many items in order isn't taken for a shuffled one, though 1 shuffled
+/// list in 60 does.
+priv const SHUFFLED_START_MAX: u64 = 5;
+
+/// Lists up to this long are looked at from the start, longer ones all over.
+priv const LOOKS_SHORT: u64 = 128;
+
+/// How long the runs are when [[mostly_alike]] looks at one.
+priv const ALIKE_RUN: u64 = 64;
+
+/// Shorter merges aren't cut in two to run in step.
+priv const MERGE_CUT_MIN: u64 = 64;
+
+/// Whether `xs`, whose first `ordered` items are in order and the next one isn't, looks shuffled. In a
+/// shuffled list the order turns at 2 items in 3, and seldom in one made of long runs or with a few items
+/// out of place. Each turn counts for shuffled and each straight three against, and a lead of 3 for or 4
+/// against settles it, usually within 10 looks.
+@overflow(wrap)
+priv fn looks_shuffled<T, O: SortOrder<T>>(xs: [T], ordered: u64, ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E requires ordered >= 2 {
+    if ordered >= SHUFFLED_START_MAX { return false };
+    if xs.len > LOOKS_SHORT { return looks_shuffled_long<T, O>(xs, ord, cmp)? };
+    // The first items all went one way, and item `ordered` the other.
+    let fell: bool = !(order_cmp<T, O>(ord, xs[1], xs[0], cmp)? is Ordering.Less);
+    let lead: i64 = 3 - ordered.to_i64();
+    for i in ordered + 1..std.num.min(xs.len, 32) {
+        let falls: bool = order_cmp<T, O>(ord, xs[i], xs[i - 1], cmp)? is Ordering.Less;
+        lead = lead + (if falls != fell { 1i64 } else { -1i64 });
+        fell = falls;
+        if lead == 3 { return true };
+        if lead == -4 { return false }
+    };
+    lead > 0
+}
+
+/// [[looks_shuffled]] for a long list, which can afford to be surer: three neighbours at a time, spread
+/// evenly, and a lead of 5 for or 7 against. It takes 1 shuffled list in 100 for an ordered one.
+@overflow(wrap)
+priv fn looks_shuffled_long<T, O: SortOrder<T>>(xs: [T], ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E requires xs.len > LOOKS_SHORT {
+    let step: u64 = (xs.len - 2) / 63;
+    let lead: i64 = 0;
+    for look in 0u64..63 {
+        let three: [T] = xs[look * step..look * step + 3];
+        let first: bool = order_cmp<T, O>(ord, three[1], three[0], cmp)? is Ordering.Less;
+        let second: bool = order_cmp<T, O>(ord, three[2], three[1], cmp)? is Ordering.Less;
+        lead = lead + (if first != second { 1i64 } else { -1i64 });
+        if lead == 5 { return true };
+        if lead == -7 { return false }
+    };
+    lead > 0
+}
+
+/// Whether item `a` of `xs` sorts before item `b`.
+@inline(always)
+priv fn sorts_before<T, O: SortOrder<T>>(xs: [T], a: u32, b: u32, ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E {
+    order_cmp<T, O>(ord, xs[a.to_u64()], xs[b.to_u64()], cmp)? is Ordering.Less
+}
+
+/// Two sorted runs being merged from both ends: `w[i..i_end]` and `w[j..j_end]` are left, and go to
+/// `w[k..k_end]`.
+@derive(Copy)
+priv struct IndexMerge { i: u64, i_end: u64, j: u64, j_end: u64, k: u64, k_end: u64 }
+
+/// Sorts `xs`, keeping equal items in order. `w` is scratch for two indexes an item. A `cmp` that fails
+/// leaves `xs` as it was.
+priv fn sort_shuffled<T, O: SortOrder<T>>(mut xs: [T], mut w: [u32], ord: O, cmp: |T, T| -> Ordering fails E) fails E requires w.len == 2 * xs.len {
+    sort_fours<T, O>(xs, mut w, ord, cmp)?;
+    merge_shuffled<T, O>(mut xs, mut w, 4, ord, cmp)?
+}
+
+/// The rest of [[sort_shuffled]], once the first half of `w` has the indexes in sorted runs of `sorted`.
+@overflow(wrap)
+priv fn merge_shuffled<T, O: SortOrder<T>>(mut xs: [T], mut w: [u32], sorted: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E requires w.len == 2 * xs.len && sorted > 0 {
+    let n: u64 = xs.len;
+    // The runs move from one half of `w` to the other and back.
+    let from: u64 = 0;
+    let run: u64 = sorted;
+    while run < n {
+        if run >= ALIKE_RUN && run < 2 * ALIKE_RUN && mostly_alike<T, O>(xs, w[from..from + run], ord, cmp)? { return merge_ordered<T, O>(mut xs, mut w, run, from, ord, cmp)? };
+        merge_level<T, O>(xs, mut w, run, from, n - from, ord, cmp)?;
+        from = n - from;
+        run = 2 * run
+    };
+    if from != 0 { copy_indexes(mut w, n, 0, n) };
+    apply_perm_u32_range<T>(mut xs, mut w[0..n], 0, n)
+}
+
+/// Whether 3 in 4 neighbours of a sorted run are equal. Longer runs then have long stretches of equal items, where
+/// the next answer is easy to guess after all, and branching on it is faster.
+@overflow(wrap)
+priv fn mostly_alike<T, O: SortOrder<T>>(xs: [T], sorted: [u32], ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E requires sorted.len >= ALIKE_RUN {
+    let alike: u64 = 0;
+    for look in 0u64..16 {
+        let at: u64 = look * (sorted.len / 16);
+        if !sorts_before<T, O>(xs, sorted[at], sorted[at + 1], ord, cmp)? { alike = alike + 1 }
+    };
+    alike >= 12
+}
+
+/// Puts the indexes of `xs` in the first half of `w`, each four of them in order, and the up to three
+/// that are left.
+@overflow(wrap)
+priv fn sort_fours<T, O: SortOrder<T>>(xs: [T], mut w: [u32], ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let at: u64 = 0;
+    while at + 4 <= xs.len {
+        let four: [u32; 4] = sort_four<T, O>(xs, at.to_u32(), ord, cmp)?;
+        for i in 0u64..4 { w[at + i] = four[i] };
+        at = at + 4
+    };
+    for i in at..xs.len {
+        let hole: u64 = i;
+        while hole > at && sorts_before<T, O>(xs, i.to_u32(), w[hole - 1], ord, cmp)? {
+            w[hole] = w[hole - 1];
+            hole = hole - 1
+        };
+        w[hole] = i.to_u32()
+    }
+}
+
+/// The four indexes from `first` on in order, with five comparisons and no branch: two pairs, then the
+/// smallest and largest of the four, then the two left between them. Whatever `cmp` answers, each comes
+/// out exactly once.
+@inline(always)
+priv fn sort_four<T, O: SortOrder<T>>(xs: [T], first: u32, ord: O, cmp: |T, T| -> Ordering fails E) -> [u32; 4] fails E {
+    let swap_low: bool = sorts_before<T, O>(xs, first + 1, first, ord, cmp)?;
+    let swap_high: bool = sorts_before<T, O>(xs, first + 3, first + 2, ord, cmp)?;
+    let (a, b): (u32, u32) = if swap_low { (first + 1, first) } else { (first, first + 1) };
+    let (c, d): (u32, u32) = if swap_high { (first + 3, first + 2) } else { (first + 2, first + 3) };
+    let c_first: bool = sorts_before<T, O>(xs, c, a, ord, cmp)?;
+    let b_last: bool = sorts_before<T, O>(xs, d, b, ord, cmp)?;
+    let left: u32 = if c_first { a } else if b_last { c } else { b };
+    let right: u32 = if b_last { d } else if c_first { b } else { c };
+    let swapped: bool = sorts_before<T, O>(xs, right, left, ord, cmp)?;
+    [
+        if c_first { c } else { a },
+        if swapped { right } else { left },
+        if swapped { left } else { right },
+        if b_last { b } else { d },
+    ]
+}
+
+/// Merges the runs of `run` indexes in the half of `w` at `from`, two by two, to the half at `to`.
+@inline(always)
+@overflow(wrap)
+priv fn merge_level<T, O: SortOrder<T>>(xs: [T], mut w: [u32], run: u64, from: u64, to: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let n: u64 = w.len / 2;
+    let at: u64 = 0;
+    while n - at >= 4 * run {
+        merge_even<T, O>(xs, mut w, run, from + at, to + at, ord, cmp)?;
+        at = at + 4 * run
+    };
+    let left: u64 = n - at;
+    if left > 3 * run {
+        let first: IndexMerge = index_merge(from + at, run, 2 * run, to + at);
+        let second: IndexMerge = index_merge(from + at + 2 * run, run, left - 2 * run, to + at + 2 * run);
+        return merge_in_step<T, O>(xs, mut w, first, second, ord, cmp)?
+    };
+    if left > run {
+        let len: u64 = std.num.min(left, 2 * run);
+        let whole: IndexMerge = index_merge(from + at, run, len, to + at);
+        if len >= MERGE_CUT_MIN {
+            let (first, second): (IndexMerge, IndexMerge) = cut_merge<T, O>(xs, w, whole, ord, cmp)?;
+            merge_in_step<T, O>(xs, mut w, first, second, ord, cmp)?
+        } else {
+            merge_rest<T, O>(xs, mut w, whole, ord, cmp)?
+        };
+        at = at + len
+    };
+    copy_indexes(mut w, from + at, to + at, n - at)
+}
+
+priv fn copy_indexes(mut w: [u32], from: u64, to: u64, count: u64) {
+    for i in 0..count { w[to + i] = w[from + i] }
+}
+
+/// The merge of `w[from..from + run]` and the rest of `w[from..from + len]` to `w[to..]`.
+@inline(always)
+@overflow(wrap)
+priv fn index_merge(from: u64, run: u64, len: u64, to: u64) -> IndexMerge {
+    IndexMerge { i: from, i_end: from + run, j: from + run, j_end: from + len, k: to, k_end: to + len }
+}
+
+/// Cuts a merge into two that each write half of it. The cut is where the first half's items end in
+/// both runs, found by halving.
+@overflow(wrap)
+priv fn cut_merge<T, O: SortOrder<T>>(xs: [T], w: [u32], m: IndexMerge, ord: O, cmp: |T, T| -> Ordering fails E) -> (IndexMerge, IndexMerge) fails E {
+    let half: u64 = (m.k_end - m.k) / 2;
+    let lefts: u64 = m.i_end - m.i;
+    let rights: u64 = m.j_end - m.j;
+    let least: u64 = if half > rights { half - rights } else { 0 };
+    let most: u64 = if half < lefts { half } else { lefts };
+    while least < most {
+        let taken: u64 = (least + most) / 2;
+        // The left item is in the first half unless the right one that would replace it is less.
+        if sorts_before<T, O>(xs, w[m.j + (half - taken) - 1], w[m.i + taken], ord, cmp)? { most = taken } else { least = taken + 1 }
+    };
+    let i: u64 = m.i + least;
+    let j: u64 = m.j + (half - least);
+    (
+        IndexMerge { i: m.i, i_end: i, j: m.j, j_end: j, k: m.k, k_end: m.k + half },
+        IndexMerge { i, i_end: m.i_end, j, j_end: m.j_end, k: m.k + half, k_end: m.k_end },
+    )
+}
+
+/// Runs two merges at once, each from both ends. A merge waits for every comparison, because it decides
+/// what to load next, so this has four of them under way instead of one.
+@inline(always)
+@overflow(wrap)
+priv fn merge_in_step<T, O: SortOrder<T>>(xs: [T], mut w: [u32], first: IndexMerge, second: IndexMerge, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let a: IndexMerge = first;
+    let b: IndexMerge = second;
+    while a.i + 1 < a.i_end && a.j + 1 < a.j_end && b.i + 1 < b.i_end && b.j + 1 < b.j_end {
+        step_front<T, O>(xs, mut w, mut a, ord, cmp)?;
+        step_front<T, O>(xs, mut w, mut b, ord, cmp)?;
+        step_back<T, O>(xs, mut w, mut a, ord, cmp)?;
+        step_back<T, O>(xs, mut w, mut b, ord, cmp)?
+    };
+    merge_rest<T, O>(xs, mut w, a, ord, cmp)?;
+    merge_rest<T, O>(xs, mut w, b, ord, cmp)?
+}
+
+/// Merges four runs that are all `run` long into two, like [[merge_in_step]]. Each end writes `run` indexes
+/// and can't use up a run before, so nothing has to check for that. Where a run ends is one more guess.
+/// If `cmp` contradicts itself the ends don't meet, and `w` has some indexes twice. That only makes a poor
+/// order: [[apply_perm_u32_range]] swaps items, and so never loses one.
+@inline(always)
+@overflow(wrap)
+priv fn merge_even<T, O: SortOrder<T>>(xs: [T], mut w: [u32], run: u64, from: u64, to: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let a: IndexMerge = index_merge(from, run, 2 * run, to);
+    let b: IndexMerge = index_merge(from + 2 * run, run, 2 * run, to + 2 * run);
+    for _ in 0..run {
+        step_front<T, O>(xs, mut w, mut a, ord, cmp)?;
+        step_front<T, O>(xs, mut w, mut b, ord, cmp)?;
+        step_back<T, O>(xs, mut w, mut a, ord, cmp)?;
+        step_back<T, O>(xs, mut w, mut b, ord, cmp)?
+    }
+}
+
+/// Moves the lesser of the two first items, the left one if they're equal.
+@inline(always)
+@overflow(wrap)
+priv fn step_front<T, O: SortOrder<T>>(xs: [T], mut w: [u32], mut m: IndexMerge, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let left: u32 = w[m.i];
+    let right: u32 = w[m.j];
+    let from_right: bool = sorts_before<T, O>(xs, right, left, ord, cmp)?;
+    w[m.k] = if from_right { right } else { left };
+    let one: u64 = if from_right { 1 } else { 0 };
+    m.j = m.j + one;
+    m.i = m.i + (one ^ 1);
+    m.k = m.k + 1
+}
+
+/// Moves the greater of the two last items, the right one if they're equal.
+@inline(always)
+@overflow(wrap)
+priv fn step_back<T, O: SortOrder<T>>(xs: [T], mut w: [u32], mut m: IndexMerge, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let left: u32 = w[m.i_end - 1];
+    let right: u32 = w[m.j_end - 1];
+    let from_left: bool = sorts_before<T, O>(xs, right, left, ord, cmp)?;
+    w[m.k_end - 1] = if from_left { left } else { right };
+    let one: u64 = if from_left { 1 } else { 0 };
+    m.i_end = m.i_end - one;
+    m.j_end = m.j_end - (one ^ 1);
+    m.k_end = m.k_end - 1
+}
+
+/// Finishes a merge on its own.
+@overflow(wrap)
+priv fn merge_rest<T, O: SortOrder<T>>(xs: [T], mut w: [u32], rest: IndexMerge, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let m: IndexMerge = rest;
+    while m.i + 1 < m.i_end && m.j + 1 < m.j_end {
+        step_front<T, O>(xs, mut w, mut m, ord, cmp)?;
+        step_back<T, O>(xs, mut w, mut m, ord, cmp)?
+    };
+    while m.i < m.i_end && m.j < m.j_end { step_front<T, O>(xs, mut w, mut m, ord, cmp)? };
+    while m.i < m.i_end { w[m.k] = w[m.i]; m.i = m.i + 1; m.k = m.k + 1 };
+    while m.j < m.j_end { w[m.k] = w[m.j]; m.j = m.j + 1; m.k = m.k + 1 }
+}
