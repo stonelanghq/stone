@@ -487,12 +487,6 @@ priv fn temp_entry_bits_csr(bi: u64, pred: TempPredCsr, flow: TempFlowBits, entr
     row
 }
 
-priv fn temp_occurrences(ids: Vec<TempId>, id: TempId) -> u64 {
-    let n: u64 = 0
-    for i in 0..ids.len() { if ids[i] == id { n += 1 } }
-    n
-}
-
 /// Invalid layouts produce an empty, unsealable plan. Kinds come from the producer's type
 /// storage table; Scalar.Text must explicitly be Static and Counted. No writer calls this.
 pub fn plan_temps(g: Cfg, move layout: TempLayout) -> TempPlan {
@@ -754,31 +748,66 @@ priv fn temp_touches_valid(g: Cfg, op: Op) -> bool {
     true
 }
 
-priv fn temp_expansion_valid(g: Cfg, e: TempExpansion, count: u64) -> bool {
+/// One fact about temps, recorded for one expansion at a time. A temp has it when its stamp
+/// equals the set's epoch, so clearing the set for the next expansion is O(1).
+priv struct TempFactSet {
+    stamps: compiler.StampBuf = compiler.StampBuf.new()
+    epoch: u32 = 0u32
+}
+
+priv fn TempFactSet.clear(mut set: TempFactSet, count: u64) {
+    set.epoch = set.stamps.alloc(count, 1, 0)
+}
+
+priv fn TempFactSet.add(mut set: TempFactSet, id: TempId) {
+    set.stamps.set(blood.Ordinal.index(id), set.epoch)
+}
+
+priv fn TempFactSet.has(set: TempFactSet, id: TempId) -> bool {
+    set.stamps.get(blood.Ordinal.index(id)) == set.epoch
+}
+
+/// What one expansion's op and steps do with each temp. Looking these up instead of searching
+/// the operand list keeps the check linear: a Vec literal's single op reads one temp per
+/// element, so a search per operand is quadratic in the literal's length. One value serves every
+/// expansion of a layout.
+priv struct ExpansionFacts {
+    op_reads: TempFactSet = TempFactSet {}
+    step_reads: TempFactSet = TempFactSet {}
+    step_defs: TempFactSet = TempFactSet {}
+}
+
+priv fn ExpansionFacts.begin(mut facts: ExpansionFacts, count: u64) {
+    facts.op_reads.clear(count)
+    facts.step_reads.clear(count)
+    facts.step_defs.clear(count)
+}
+
+/// Whether `e.steps` faithfully replace op `e.op`: each step reads only the op's operands or a
+/// temp an earlier step defined, no temp is defined twice, a step defines a graph temp only when
+/// it is the op's own result, and together the steps read every operand and define that result.
+priv fn temp_expansion_valid(g: Cfg, e: TempExpansion, count: u64, mut facts: ExpansionFacts) -> bool {
     if blood.Ordinal.index(e.op) >= g.ops.rows.len() || e.steps.len() == 0 { return false }
     let is_assert = g.op_view(e.op) is Op.Assert
     let base = temp_operands(g, g.op_view(e.op))
-    let reads: Vec<TempId> = []
-    let defs: Vec<TempId> = []
+    facts.begin(count)
+    for id in base.reads { facts.op_reads.add(id) }
     let valid: bool = for step in e.steps {
         if !temp_ids_valid(step, count) { break false }
         let available: bool = for id in step.reads {
-            if !base.reads.contains(id) && !defs.contains(id) && !(is_assert && temp_in(g, id)) { break false }
+            if !facts.op_reads.has(id) && !facts.step_defs.has(id) && !(is_assert && temp_in(g, id)) { break false }
+            facts.step_reads.add(id)
         } else { true }
         if !available { break false }
-        reads.append_copy(step.reads)
         if step.def is .Some(value) {
-            if defs.contains(value) { break false }
-            defs.push(value)
+            let foreign = temp_in(g, value) && !(base.def is .Some(own) && own == value)
+            if foreign || facts.step_defs.has(value) { break false }
+            facts.step_defs.add(value)
         }
     } else { true }
     if !valid { return false }
-    if base.def is .Some(value) && temp_occurrences(defs, value) != 1 { return false }
-    let uses: bool = for id in base.reads { if !reads.contains(id) { break false } } else { true }
-    let defines: bool = for id in defs {
-        if blood.Ordinal.index(id) < g.temps.rows.len() && !(base.def is .Some(value) && value == id) { break false }
-    } else { true }
-    uses && defines
+    if base.def is .Some(value) && !facts.step_defs.has(value) { return false }
+    for id in base.reads { if !facts.step_reads.has(id) { break false } } else { true }
 }
 
 /// `extra[i].ty` indexes `WriteEnv.types` (not `g.types.nodes`; `lower_env_ty` / `lower_ty_of_bir`
@@ -819,11 +848,12 @@ priv fn temp_layout_valid_core(g: Cfg, layout: TempLayout) -> bool {
     let nexp = layout.expansions.len()
     let count = layout.kinds.len() + layout.extra.len()
     if nexp == 0 { return true }
-    if nexp == 1 { return temp_expansion_valid(g, layout.expansions[0], count) }
+    let facts = ExpansionFacts {}
+    if nexp == 1 { return temp_expansion_valid(g, layout.expansions[0], count, mut facts) }
     let seen = Vec.filled(no, false)
     for ei in 0..nexp {
         let oi = blood.Ordinal.index(layout.expansions[ei].op)
-        if oi >= no || seen[oi] || !temp_expansion_valid(g, layout.expansions[ei], count) { return false }
+        if oi >= no || seen[oi] || !temp_expansion_valid(g, layout.expansions[ei], count, mut facts) { return false }
         seen[oi] = true
     }
     true
