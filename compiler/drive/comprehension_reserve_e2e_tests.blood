@@ -1,0 +1,217 @@
+namespace blood.drive
+
+/// Stages std beside an `app` package in `dir`.
+priv fn cr_workspace(dir: str) -> (QueryStd, blood.emit.BinaryIdentity)
+    needs { std.os.Libc, std.sys.Fs }
+    fails { std.sys.IoError, blood.emit.EmitFault }
+{
+    let (lib, id, mounted) = drive_stage_std(dir)?
+    tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }" } else { "Workspace { members: [\"std\", \"app\"] }" })?
+    tgt_write("$dir/app/package.blood", "Package { name: \"app\", src: \"src\" }\n")?
+    (lib, id)
+}
+
+/// Builds `app` with `main.blood` holding `source` into `out`: IR shards when `emit_ir`, else a
+/// binary.
+priv fn cr_build(dir: str, source: str, out: str, emit_ir: bool, dev: bool)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, blood.emit.EmitFault, blood.drive_core.IoFailed, blood.drive_core.BackingRefused }
+{
+    let (lib, id) = cr_workspace(dir)?
+    tgt_write("$dir/app/src/main.blood", source)?
+    k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: out.clone(), emit_ir, dev }, mut lib, id)?
+}
+
+/// Occurrences of `pattern` in the IR of the function whose `define` line contains `name` (`$$`
+/// spells `$`), or `None` when no shard under `ir_dir` defines one.
+priv fn cr_ir_count(ir_dir: str, name: str, pattern: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for shard in tgt_manifest_shards(tgt_read("$ir_dir/MANIFEST.txt")?) {
+        let ir = tgt_read("$ir_dir/$shard")?
+        let at: u64 = 0
+        while at < ir.len() {
+            let .Some(start) = ir.find_sub_in(at, ir.len(), "\ndefine ") else { break }
+            let .Some(end) = ir.find_sub_in(start + 1, ir.len(), "\n}") else { break }
+            let header_end = ir.find_sub_in(start + 1, end, "\n") ?? end
+            if ir[start..header_end].contains(name) {
+                let n: u64 = 0
+                let i = start
+                while i < end {
+                    let .Some(hit) = ir.find_sub_in(i, end, pattern) else { break }
+                    n += 1
+                    i = hit + pattern.len()
+                }
+                return .Some(n)
+            }
+            at = end
+        }
+    }
+    .None
+}
+
+/// Loops that push into a Vec: two whose every iteration pushes once, and three that may push
+/// fewer times than they count.
+priv const CR_SHAPES: str = """
+namespace app
+
+@inline(never)
+pub fn squares(xs: Vec<u64>) -> Vec<u64> { [x * 3 for x in xs] }
+
+@inline(never)
+pub fn ranged(n: u64) -> Vec<u64> { [i * 2 for i in 0..n] }
+
+@inline(never)
+pub fn evens(xs: Vec<u64>) -> Vec<u64> { [x for x in xs if x % 2 == 0] }
+
+@inline(never)
+pub fn thirds(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n { if i % 3 == 0 { v.push(i) } }
+    v
+}
+
+@inline(never)
+pub fn early(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n {
+        v.push(i)
+        if i == 3 { break }
+    }
+    v
+}
+
+pub fn main() -> u8 {
+    let xs: Vec<u64> = [1, 2, 3]
+    let t = squares(xs).len() + ranged(4).len() + evens(xs).len() + thirds(9).len() + early(9).len()
+    if t == 99 { 1 } else { 0 }
+}
+"""
+
+/// Comprehensions and counted push loops whose results `main` checks element by element. `main`
+/// exits with the number of the first check that fails.
+priv const CR_READBACK: str = """
+namespace app
+
+struct P { a: u64, b: u64 }
+
+@inline(never)
+priv fn squares(xs: Vec<u64>) -> Vec<u64> { [x * 3 for x in xs] }
+
+@inline(never)
+priv fn ranged(n: u64) -> Vec<u64> { [i * 2 for i in 0..n] }
+
+@inline(never)
+priv fn bumped(bytes: Vec<u8>) -> Vec<u8> { [b + 1 for b in bytes] }
+
+@inline(never)
+priv fn pairs(xs: Vec<u64>) -> Vec<P> { [P { a: x, b: x + 1 } for x in xs] }
+
+@inline(never)
+priv fn appended(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = [7, 8, 9]
+    for i in 0..n { v.push(i) }
+    v
+}
+
+@inline(never)
+priv fn twins(n: u64) -> (Vec<u64>, Vec<u64>) {
+    let a: Vec<u64> = []
+    let b: Vec<u64> = []
+    for i in 0..n {
+        a.push(i)
+        b.push(i * 5)
+    }
+    (a, b)
+}
+
+priv fn source(n: u64) -> Vec<u64> {
+    let xs: Vec<u64> = []
+    for i in 0..n { xs.push(i * 7 + 1) }
+    xs
+}
+
+priv fn squares_ok(n: u64) -> bool {
+    let xs = source(n)
+    let ys = squares(xs)
+    if ys.len() != n { return false }
+    for i in 0..n { if ys[i] != (i * 7 + 1) * 3 { return false } }
+    true
+}
+
+priv fn ranged_ok(n: u64) -> bool {
+    let ys = ranged(n)
+    if ys.len() != n { return false }
+    for i in 0..n { if ys[i] != i * 2 { return false } }
+    true
+}
+
+priv fn bumped_ok(n: u64) -> bool {
+    let bytes: Vec<u8> = []
+    for i in 0..n { bytes.push((i % 200).to_u8()) }
+    let ys = bumped(bytes)
+    if ys.len() != n { return false }
+    for i in 0..n { if ys[i].to_u64() != i % 200 + 1 { return false } }
+    true
+}
+
+priv fn pairs_ok(n: u64) -> bool {
+    let ys = pairs(source(n))
+    if ys.len() != n { return false }
+    for i in 0..n { if ys[i].a != i * 7 + 1 || ys[i].b != i * 7 + 2 { return false } }
+    true
+}
+
+priv fn appended_ok(n: u64) -> bool {
+    let v = appended(n)
+    if v.len() != n + 3 || v[0] != 7 || v[2] != 9 { return false }
+    for i in 0..n { if v[i + 3] != i { return false } }
+    true
+}
+
+priv fn twins_ok(n: u64) -> bool {
+    let (a, b) = twins(n)
+    if a.len() != n || b.len() != n { return false }
+    for i in 0..n { if a[i] != i || b[i] != i * 5 { return false } }
+    true
+}
+
+pub fn main() -> u8 {
+    if !squares_ok(0) || !squares_ok(1) || !squares_ok(16) || !squares_ok(10000) { return 1 }
+    if !ranged_ok(0) || !ranged_ok(5000) { return 2 }
+    if !bumped_ok(0) || !bumped_ok(3000) { return 3 }
+    if !pairs_ok(0) || !pairs_ok(2000) { return 4 }
+    if !appended_ok(0) || !appended_ok(1000) { return 5 }
+    if !twins_ok(0) || !twins_ok(1000) { return 6 }
+    0
+}
+"""
+
+test "a loop that pushes once on every iteration reserves its count before it, and other push loops keep their checks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        cr_build(dir, CR_SHAPES, "$dir/ir", true, false)?
+        // One grow before the loop, and no push asks whether the buffer is full.
+        assert cr_ir_count("$dir/ir", "_app.squares$$", "@blood$$std.rt.buf_regrow_u8_val")? == .Some(1)
+        assert cr_ir_count("$dir/ir", "_app.squares$$", "%bpfull_")? == .Some(0)
+        assert cr_ir_count("$dir/ir", "_app.ranged$$", "@blood$$std.rt.buf_regrow_u8_val")? == .Some(1)
+        assert cr_ir_count("$dir/ir", "_app.ranged$$", "%bpfull_")? == .Some(0)
+        // A filter, a skipped push and a `break` may push fewer times than the loop counts.
+        for name in ["_app.evens$$", "_app.thirds$$", "_app.early$$"] {
+            assert cr_ir_count("$dir/ir", name, "@blood$$std.rt.buf_regrow_u8_val")? == .Some(0)
+            assert cr_ir_count("$dir/ir", name, "%bpfull_")? != .Some(0)
+        }
+    }
+}
+
+test "loops that reserve before pushing read back exactly in release and dev builds" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        cr_build(dir, CR_READBACK, "$dir/release.bin", false, false)?
+        cr_build(dir, CR_READBACK, "$dir/dev.bin", false, true)?
+        let release = std.sys.Process.run_status(std.sys.argv_command(["$dir/release.bin"]))?
+        let dev = std.sys.Process.run_status(std.sys.argv_command(["$dir/dev.bin"]))?
+        assert blood.drive_core.exit_code(release.status) == 0
+        assert blood.drive_core.exit_code(dev.status) == 0
+    }
+}
