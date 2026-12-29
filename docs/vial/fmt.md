@@ -22,6 +22,8 @@ With `--format json`, changed files and refusals come back as separate `changed`
 
 Before it writes a file, `vial fmt` parses its own output and refuses to save it unless the output has the same tokens, the same comment bytes between the same tokens, the same syntax tree, and formats to itself again. Unchanged files are never written. A changed file is replaced in one step, keeping its owner and permissions, and only if nobody edited it in the meantime. Extended attributes and ACLs aren't kept. A read-only file is refused. So is a file with more than one hard link, since a new file would leave its other names with the old text.
 
+Line endings follow the file: the first line break between two tokens sets them for the whole file, and one inside a string literal doesn't count.
+
 It never adds or removes a comma. A list that already ends in a comma stays one item per line:
 
 ```blood
