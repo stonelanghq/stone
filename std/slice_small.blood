@@ -1,0 +1,117 @@
+/// The sort for lists of up to [[SORT_SMALL_MAX]] items that are too long for [[sort_tiny]].
+///
+/// Like that one it's inlined where it's called, together with the comparison. It inserts short runs and merges them, on
+/// indexes, so that an item only moves once and a comparison that fails leaves the list as it was.
+namespace std;
+
+/// The most items sorted this way. Longer lists gain less from an inlined comparison than from running merges in step.
+priv const SORT_SMALL_MAX: u64 = 64;
+
+/// The most items in a run that's inserted, before runs are merged.
+priv const SMALL_RUN: u64 = 16;
+
+/// Whether item `a` of `xs` sorts before item `b`.
+@inline(always)
+priv fn small_before<T>(xs: [T], a: u8, b: u8, cmp: |T, T| -> Ordering fails E) -> bool fails E { cmp(xs[a.to_u64()], xs[b.to_u64()])? is Ordering.Less }
+
+@inline(always)
+priv fn one_if(yes: bool) -> u64 { if yes { 1 } else { 0 } }
+
+/// Sorts more than [[SORT_TINY_MAX]] and up to [[SORT_SMALL_MAX]] items, keeping equal ones in order. A `cmp` that
+/// fails leaves `xs` as it was.
+///
+/// `w` holds the indexes: the runs are in one half, and merge into the other. It's always read and written at a masked
+/// place, so a comparison that contradicts itself may give the wrong order but never leaves `w`.
+@inline(always)
+@overflow(wrap)
+priv fn sort_small<T>(mut xs: [T], cmp: |T, T| -> Ordering fails E) fails E requires xs.len > SORT_TINY_MAX && xs.len <= SORT_SMALL_MAX {
+    let n: u64 = xs.len;
+    let falls: bool = small_before<T>(xs, 1, 0, cmp)?;
+    let ordered: u64 = 2;
+    while ordered < n && small_before<T>(xs, ordered.to_u8(), (ordered - 1).to_u8(), cmp)? == falls { ordered = ordered + 1 };
+    if ordered == n {
+        if falls { reverse_items<T>(mut xs) };
+        return
+    };
+    // Halves and quarters, and not runs of a fixed length: two that merge then differ by one item at most.
+    let runs: u64 = if n > 2 * SMALL_RUN { 4 } else { 2 };
+    let w: [u8; 128] = [0; 128];
+    for run in 0..runs { insert_small<T>(xs, mut w, n * run / runs, n * (run + 1) / runs, cmp)? };
+    let from: u64 = 0;
+    while runs > 1 {
+        for pair in 0..runs / 2 { merge_small<T>(xs, mut w, from, n * 2 * pair / runs, n * (2 * pair + 1) / runs, n * (2 * pair + 2) / runs, cmp)? };
+        from = SORT_SMALL_MAX - from;
+        runs = runs / 2
+    };
+    place_small<T>(mut xs, mut w, from)
+}
+
+/// Puts the indexes `lo..hi` in `w` in the order of their items. A run that starts out falling is turned around first.
+@inline(always)
+@overflow(wrap)
+priv fn insert_small<T>(xs: [T], mut w: [u8; 128], lo: u64, hi: u64, cmp: |T, T| -> Ordering fails E) fails E {
+    let first: u64 = lo + 1;
+    while first < hi && small_before<T>(xs, first.to_u8(), (first - 1).to_u8(), cmp)? { first = first + 1 };
+    for i in lo..first { w[i & 127] = (first - 1 - (i - lo)).to_u8() };
+    for i in first..hi {
+        let to: u64 = i;
+        while to > lo && small_before<T>(xs, i.to_u8(), w[(to - 1) & 127], cmp)? {
+            w[to & 127] = w[(to - 1) & 127];
+            to = to - 1
+        };
+        w[to & 127] = i.to_u8()
+    }
+}
+
+/// Merges the runs `lo..mid` and `mid..hi` of the half of `w` at `from` into the other half: from both ends at once,
+/// so that two comparisons are under way, and without a branch on their answers.
+@inline(always)
+@overflow(wrap)
+priv fn merge_small<T>(xs: [T], mut w: [u8; 128], from: u64, lo: u64, mid: u64, hi: u64, cmp: |T, T| -> Ordering fails E) fails E {
+    let put: u64 = SORT_SMALL_MAX - from;
+    let left: u64 = from + lo;
+    let right: u64 = from + mid;
+    let left_last: u64 = right - 1;
+    let right_last: u64 = from + hi - 1;
+    if !small_before<T>(xs, w[right & 127], w[left_last & 127], cmp)? {
+        for i in lo..hi { w[(put + i) & 127] = w[(from + i) & 127] };
+        return
+    };
+    // All of the right run comes first, as in a list that falls.
+    if small_before<T>(xs, w[right_last & 127], w[left & 127], cmp)? {
+        for i in 0..hi - mid { w[(put + lo + i) & 127] = w[(right + i) & 127] };
+        for i in 0..mid - lo { w[(put + lo + hi - mid + i) & 127] = w[(left + i) & 127] };
+        return
+    };
+    for step in 0..(hi - lo) / 2 {
+        let a: u8 = w[left & 127];
+        let b: u8 = w[right & 127];
+        let b_first: bool = small_before<T>(xs, b, a, cmp)?;
+        w[(put + lo + step) & 127] = if b_first { b } else { a };
+        right = right + one_if(b_first);
+        left = left + one_if(!b_first);
+        let c: u8 = w[left_last & 127];
+        let d: u8 = w[right_last & 127];
+        let c_last: bool = small_before<T>(xs, d, c, cmp)?;
+        w[(put + hi - 1 - step) & 127] = if c_last { c } else { d };
+        left_last = left_last - one_if(c_last);
+        right_last = right_last - one_if(!c_last)
+    };
+    if (hi - lo) & 1 != 0 { w[(put + (lo + hi) / 2) & 127] = if left <= left_last { w[left & 127] } else { w[right & 127] } }
+}
+
+/// Puts item `w[from + i]` at `i`, for all of `xs`. It only swaps, so whatever `w` holds, no item is lost.
+@inline(never)
+@overflow(wrap)
+priv fn place_small<T>(mut xs: [T], mut w: [u8; 128], from: u64) {
+    for i in 0..xs.len {
+        let at: u64 = i;
+        loop {
+            let next: u64 = w[(from + at) & 127].to_u64();
+            w[(from + at) & 127] = at.to_u8();
+            if next == i || next == at { break };
+            slice_swap_raw<T>(xs, at, next);
+            at = next
+        }
+    }
+}
