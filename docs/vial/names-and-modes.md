@@ -36,6 +36,7 @@ Only features. Every bug fix, crash fix and speedup applies in all three modes, 
 | JSON objects built to collide are refused | #8 | Yes |
 | Ownership holes closed | #12, `ownership/fresh-field-read` | Yes |
 | `check --proof` | #30 | **No** |
+| `fmt`, and formatting over `lsp` | `tooling/fmt` | **No** |
 | `build --proof` | Planned in #21 | **No** |
 
 ### For the release notes

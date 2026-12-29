@@ -1,0 +1,72 @@
+namespace blood.lsp
+
+priv const FMT_INIT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+
+priv fn fmt_open(text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":${std.json.encode<str>(text)}}}}"
+}
+
+priv fn fmt_change(version: u64, text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.blood\",\"version\":$version},\"contentChanges\":[{\"text\":${std.json.encode<str>(text)}}]}}"
+}
+
+/// Editors send their indentation settings; a tab of two must not change the result.
+priv fn fmt_request(id: u64, uri: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":\"$uri\"},\"options\":{\"tabSize\":2,\"insertSpaces\":false}}}"
+}
+
+/// The one response a request gets, decoded.
+priv fn fmt_response(replies: Vec<str>) -> RpcResponse fails { std.json.Bad } {
+    assert replies.len() == 1
+    std.json.decode<RpcResponse>(replies[0])?
+}
+
+test "lsp formatting is advertised only by a server that formats" {
+    let host = lsp_test_host()
+    let vial = Server.new("0.0.5", true)
+    let replies = lsp_test_step(mut vial, mut host, FMT_INIT)
+    assert replies.len() == 1 && replies[0].contains("\"documentFormattingProvider\":true")
+    let blood = Server.new("0.0.5")
+    let plain = lsp_test_step(mut blood, mut host, FMT_INIT)
+    assert plain.len() == 1 && !plain[0].contains("documentFormattingProvider")
+    let _ = lsp_test_step(mut blood, mut host, fmt_open("fn f(){g(1,2)}"))
+    let refused = fmt_response(lsp_test_step(mut blood, mut host, fmt_request(2, "file:///w/a.blood")))?
+    assert refused.error is .Some(err) && err.code == ERR_METHOD_NOT_FOUND
+}
+
+test "lsp formatting edits the unsaved text in UTF-16 positions" {
+    let host = lsp_test_host()
+    let s = Server.new("0.0.5", true)
+    let _ = lsp_test_step(mut s, mut host, FMT_INIT)
+    let _ = lsp_test_step(mut s, mut host, fmt_open("fn f() {}\n"))
+    // Unsaved: the edit must follow the buffer, not the file or the opened text.
+    let _ = lsp_test_step(mut s, mut host, fmt_change(2, "fn f(){\ng(\"é😀\",2)}"))
+    let resp = fmt_response(lsp_test_step(mut s, mut host, fmt_request(3, "file:///w/a.blood")))?
+    let edits = std.json.decode<Vec<TextEdit>>(resp.result)?
+    let end = Position { line: 1, character: 11 }
+    assert edits == [TextEdit {
+        range: Range { start: Position { line: 0, character: 0 }, end },
+        new_text: "fn f() {\n    g(\"é😀\", 2)\n}\n",
+    }]
+}
+
+test "lsp formatting answers no edits for clean text and unknown documents" {
+    let host = lsp_test_host()
+    let s = Server.new("0.0.5", true)
+    let _ = lsp_test_step(mut s, mut host, FMT_INIT)
+    let _ = lsp_test_step(mut s, mut host, fmt_open("fn f() {\n    g(1, 2)\n}\n"))
+    assert fmt_response(lsp_test_step(mut s, mut host, fmt_request(2, "file:///w/a.blood")))?.result == "[]"
+    assert fmt_response(lsp_test_step(mut s, mut host, fmt_request(3, "file:///w/other.blood")))?.result == "[]"
+}
+
+test "lsp formatting refuses invalid text with the parser's location" {
+    let host = lsp_test_host()
+    let s = Server.new("0.0.5", true)
+    let _ = lsp_test_step(mut s, mut host, FMT_INIT)
+    let _ = lsp_test_step(mut s, mut host, fmt_open("fn f() {\n    g(\n}\n"))
+    let resp = fmt_response(lsp_test_step(mut s, mut host, fmt_request(2, "file:///w/a.blood")))?
+    assert resp.result == ""
+    let .Some(err) = resp.error else { assert false; return }
+    assert err.code == ERR_REQUEST_FAILED
+    assert err.message == "2:6: unclosed delimiter (missing `)` before `}`)"
+}
