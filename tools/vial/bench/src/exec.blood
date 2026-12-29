@@ -1,0 +1,165 @@
+/// Runs `blood-dev bench-run` and turns its comparison into the gate's verdict.
+namespace vial_bench
+
+/// A finished `bench-run`; `stdout` is empty unless it was captured.
+priv struct BenchOutput {
+    priv code: u8,
+    priv stdout: str,
+}
+
+/// Runs `argv`, with its progress on our stderr.
+priv fn run_bench(argv: [str], env: Option<Vec<str>>, stdout: std.sys.Stream) -> BenchOutput needs { std.sys.Process } fails { Error } {
+    let command = std.sys.command(argv[0])
+    for argument in argv[1..] { std.sys.arg(mut command, argument) }
+    command.env = env.clone()
+    command.stdout = stdout.clone()
+    command.stderr = .Inherit
+    let output = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't run ${argv[0]}: ${kind}" },
+    }
+    match output.status {
+        .Code { code } => BenchOutput { code, stdout: output.stdout },
+        .Signal { number } => fail Error { code: 2, message: "${argv[0]} was stopped by signal ${number}" },
+        .Unknown => fail Error { code: 2, message: "${argv[0]} ended without an exit code" },
+    }
+}
+
+/// This process's environment with `profile` as the `blood-test` suite's.
+priv fn bench_env(profile: BloodTestProfile) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        if name != "BENCH_BLOOD_TEST_PROFILE" { env.push("${name}=${value}") }
+    }
+    env.push("BENCH_BLOOD_TEST_PROFILE=${profile.name()}")
+    env
+}
+
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Error } {
+    try {
+        std.json.decode<T>(std.sys.Fs.read_text(path)?)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't read ${path}: ${kind}" },
+        std.Malformed { .. } => fail Error { code: 2, message: "${path} isn't UTF-8" },
+        std.json.Bad { at, expected, .. } => fail Error { code: 2, message: "${path}: expected ${expected} at byte ${at}" },
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Error } {
+    try { std.sys.Stdio.write_out(text)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't write to stdout: ${kind}" },
+    }
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let folder = std.path.parent(path) ?? ""
+        if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_atomic(path, text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't write ${path}: ${kind}" },
+    }
+}
+
+/// `path` with links, `.` and `..` followed, or as given when that fails.
+priv fn resolved(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+priv fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether two paths name one file, also through links or, where case is ignored, other letters.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let first = resolved(a)
+    let second = resolved(b)
+    if first == second { return true }
+    let .Some(id) = file_id(first) else { return false }
+    file_id(second) == .Some(id)
+}
+
+/// Refuses files that would overwrite each other. A failing run that replaced its own baseline
+/// would pass the next time, and Markdown is removed before the reports are read.
+priv fn check_separate_files(options: Options, mode: Mode) needs { std.sys.Fs } fails { Error } {
+    let files: Vec<(str, str)> = match mode {
+        .DryRun => return,
+        .Run { base } => match base {
+            .Some(path) => [("--compare", path.clone()), ("--out", options.out.clone())],
+            .None => return,
+        },
+        .Compare { base, candidate } => [("--compare", base.clone()), ("--candidate", candidate.clone())],
+    }
+    if options.markdown_out is .Some(path) { files.push(("--markdown-out", path.clone())) }
+    for i in 0..files.len() {
+        for j in 0..i {
+            if same_file(files[j].1, files[i].1) {
+                fail usage_error("${files[j].0} and ${files[i].0} name the same file: ${files[i].1}")
+            }
+        }
+    }
+}
+
+/// Removes an earlier call's Markdown, so a call that stops early leaves none that says PASS.
+priv fn remove_stale(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't remove the old ${path}: ${kind}" },
+    }
+}
+
+/// Finds a baseline that can't gate `suites` before minutes of benchmarks do.
+priv fn check_baseline(path: str, suites: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    let baseline = read_json<Baseline>(path)?
+    for suite in suites {
+        if !baseline.suites.any({ entry => entry.id == suite }) {
+            fail Error { code: 1, message: "baseline ${path} has no result for gated suite ${suite}" }
+        }
+    }
+}
+
+/// Judges a finished comparison with the report at `candidate`, and shows it as `options` ask.
+priv fn finish_comparison(
+    options: Options,
+    suites: Vec<str>,
+    bench: BenchOutput,
+    candidate: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    if !options.markdown { write_stdout(bench.stdout)? }
+    if bench.code > 1 { return bench.code }
+    let comparison = parse_comparison(bench.stdout)?
+    check_compared(comparison.rows, suites)?
+    if options.markdown || options.markdown_out is .Some(_) {
+        let detail = if options.all_rows { Detail.Every } else { Detail.Folded }
+        let markdown = render_markdown(comparison, read_json<Report>(candidate)?, bench.code, detail)
+        if options.markdown { write_stdout(markdown)? }
+        if options.markdown_out is .Some(path) { write_file(path, markdown)? }
+    }
+    bench.code
+}
+
+priv fn run_suites(options: Options, suites: Vec<str>, base: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let argv = run_argv(options, suites, base)
+    let env = bench_env(options.blood_test_profile)
+    let .Some(path) = base else { return run_bench(argv, .Some(env), .Inherit)?.code }
+    check_baseline(path, suites)?
+    finish_comparison(options, suites, run_bench(argv, .Some(env), .Capture)?, options.out)?
+}
+
+priv fn execute(options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let mode = mode_of(options)?
+    let suites = selected_suites(options)
+    check_separate_files(options, mode)?
+    if options.markdown_out is .Some(path) { remove_stale(path)? }
+    if options.runs is .Some(runs) {
+        check_paired_runs(read_json<Manifest>(std.path.join(options.repo, "bench/manifest.json"))?, suites, runs)?
+    }
+    match mode {
+        .DryRun => run_bench(dry_run_argv(options, suites), .None, .Inherit)?.code,
+        .Run { base } => run_suites(options, suites, base)?,
+        .Compare { base, candidate } => {
+            let bench = run_bench(compare_argv(options, base, candidate), .None, .Capture)?
+            finish_comparison(options, suites, bench, candidate)?
+        },
+    }
+}

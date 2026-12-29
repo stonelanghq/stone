@@ -1,0 +1,364 @@
+namespace vial_bench
+
+/// What a stand-in `blood-dev bench-run` measures and how it ends.
+priv struct BenchScript {
+    priv report: str,
+    /// How it ends when it stops before measuring anything.
+    priv stop: Option<std.sys.Exit>,
+}
+
+/// A `blood-dev bench-run` that keeps the real one's contract: `--compare` reads the baseline
+/// before `--out` is written, a suite either report lacks is skipped, and a stopped run writes
+/// nothing. A report that differs from the baseline is a regression. `/spawned` logs each command.
+priv layer std.sys.Process.BenchRun(move script: BenchScript): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        log_command(command)?
+        if script.stop is .Some(status) { return std.sys.Output { status, stdout: "", stderr: "" } }
+        let code: u8 = 0
+        let candidate = match argument_after(command.args, "--in") {
+            .Some(path) => read_fixture(path)?,
+            .None => script.report.clone(),
+        }
+        let table: str = ""
+        if argument_after(command.args, "--compare") is .Some(path) {
+            let base = read_fixture(path)?
+            table = comparison_table(base, candidate)
+            if base != candidate { code = 1 }
+        }
+        if argument_after(command.args, "--out") is .Some(path) { save_fixture(path, script.report)? }
+        bench_output(code, table)
+    }
+    ..
+}
+
+priv fn measures(report: str) -> BenchScript {
+    BenchScript { report: report.clone(), stop: .None }
+}
+
+priv fn bench_output(code: u8, stdout: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: "" }
+}
+
+priv fn log_command(command: std.sys.Command) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let earlier = if std.sys.Fs.exists("/spawned")? { read_fixture("/spawned")? } else { "" }
+    save_fixture("/spawned", "${earlier}${command.program} ${std.text.join(command.args, " ")}\n")?
+}
+
+priv fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        e => fail e,
+    }
+}
+
+/// Writes `text` to `path`, creating its folder as `bench-run` does for `--out`.
+priv fn save_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn argument_after(args: Vec<str>, flag: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == flag { return args.get_cloned(i + 1) }
+    }
+    .None
+}
+
+/// The rows `bench-run` prints for the suites both reports have.
+priv fn comparison_table(base: str, candidate: str) -> str {
+    let table: str = ""
+    for line in (if base == candidate { SAME_TABLE } else { WORSE_TABLE }).lines() {
+        let suite = std.text.split_whitespace(line)[0]
+        let entry = "{\"id\":\"${suite}\"}"
+        if !GATE_SUITES.to_vec().contains(suite) || (base.contains(entry) && candidate.contains(entry)) { table.push("${line}\n") }
+    }
+    table
+}
+
+/// A report of `suites` from `commit`, shaped as `bench-run` writes it.
+priv fn report_text(suites: [str], commit: str) -> str {
+    let entries: Vec<str> = []
+    for suite in suites { entries.push("{\"id\":\"${suite}\"}") }
+    "{\"schema\":1,\"git\":{\"sha\":\"${commit}\",\"dirty\":false},\"machine\":{\"os\":\"Darwin\",\"arch\":\"arm64\",\"cpu\":\"Apple M6\",\"load_1m\":0.42,\"load_1m_end\":1.5},\"runner\":{\"check_quiet\":true,\"max_load\":0.5},\"suites\":[${std.text.join(entries, ",")}]}"
+}
+
+/// Refuses an empty folder path as the system does and `MemFs` doesn't.
+priv layer std.sys.Fs.RefuseEmptyPath: std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if path.is_empty() { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    ..
+}
+
+/// The in-memory host every gate test runs on.
+priv bundle GateHost = { std.sys.MemFs, std.sys.Fs.RefuseEmptyPath, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Process.Test }
+
+/// Runs `vial-bench ARGS` against `script` and answers its exit code.
+priv fn run_gate(args: [str], move script: BenchScript) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage } {
+    let options = cli.parse<Options>(args.to_vec())?
+    provide { std.sys.Process.BenchRun(move script) } { run_cli(options) }
+}
+
+/// The code and message `vial-bench ARGS` is refused with before anything runs.
+priv fn refusal(args: [str]) -> (u8, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { cli.Usage, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stderr()
+    let code = run_gate(args, measures(""))?
+    (code, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+test "a slower run leaves the baseline as it was, so running again fails again" {
+    provide { GateHost } {
+        let baseline = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/base.json", baseline)?
+        let args = ["--compare", "/base.json", "--out", "/gate.json"]
+        assert run_gate(args, measures(report_text(GATE_SUITES, "bbbb")))? == 1
+        assert run_gate(args, measures(report_text(GATE_SUITES, "bbbb")))? == 1
+        assert read_fixture("/base.json")? == baseline
+    }
+}
+
+test "a baseline without a gated suite is refused before anything runs" {
+    provide { GateHost } {
+        let fresh = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/base.json", report_text(["blood-test", "compress", "bsqlite", "cli-bgrep", "cli-bjq"], "aaaa"))?
+        assert run_gate(["--compare", "/base.json", "--markdown"], measures(fresh))? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: baseline /base.json has no result for gated suite ui\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Fs.exists("/spawned")?
+    }
+}
+
+test "a saved candidate without a gated suite fails, and no Markdown says PASS" {
+    provide { GateHost } {
+        save_fixture("/base.json", report_text(GATE_SUITES, "aaaa"))?
+        save_fixture("/candidate.json", report_text(["ui"], "aaaa"))?
+        let args = ["--compare", "/base.json", "--candidate", "/candidate.json", "--markdown", "--markdown-out", "/pr.md"]
+        assert run_gate(args, measures(""))? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("gated suite blood-test wasn't compared")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Fs.exists("/pr.md")?
+    }
+}
+
+test "only the suites asked for must be in both reports" {
+    provide { GateHost } {
+        let report = report_text(["ui"], "aaaa")
+        save_fixture("/base.json", report)?
+        assert run_gate(["--suites", "ui", "--compare", "/base.json"], measures(report))? == 0
+    }
+}
+
+test "a run bench-run refuses keeps its exit code and passes nothing old off as new" {
+    provide { GateHost } {
+        let old = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/base.json", old)?
+        save_fixture("/gate.json", old)?
+        save_fixture("/pr.md", "### Vial benchmark gate: PASS\n")?
+        let args = ["--compare", "/base.json", "--out", "/gate.json", "--markdown-out", "/pr.md"]
+        assert run_gate(args, BenchScript { report: report_text(GATE_SUITES, "bbbb"), stop: .Some(.Code(3)) })? == 3
+        assert read_fixture("/gate.json")? == old
+        assert !std.sys.Fs.exists("/pr.md")?
+    }
+}
+
+test "a benchmark killed by a signal is an error, not a pass" {
+    provide { GateHost } {
+        save_fixture("/base.json", report_text(GATE_SUITES, "aaaa"))?
+        for args in [["--suites", "ui"], ["--compare", "/base.json"]] {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_gate(args, BenchScript { report: "", stop: .Some(.Signal(9)) })? == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: blood-dev was stopped by signal 9\n"
+        }
+    }
+}
+
+test "the Markdown verdict is the gate's own exit status" {
+    provide { GateHost } {
+        let base = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/base.json", base)?
+        let args = ["--compare", "/base.json", "--out", "/gate.json", "--markdown", "--markdown-out", "/out/pr.md"]
+        assert run_gate(args, measures(base))? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("### Vial benchmark gate: PASS\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_gate(args, measures(report_text(GATE_SUITES, "bbbb")))? == 1
+        let markdown = std.sys.Stdio.Capture.stdout_text()?
+        assert markdown.starts_with("### Vial benchmark gate: FAIL\n")
+        assert read_fixture("/out/pr.md")? == markdown
+    }
+}
+
+test "the Markdown file may be a bare name in the current folder" {
+    provide { GateHost } {
+        let report = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/base.json", report)?
+        assert run_gate(["--compare", "/base.json", "--out", "/r.json", "--markdown-out", "pr.md"], measures(report))? == 0
+        assert read_fixture("pr.md")?.starts_with("### Vial benchmark gate: PASS\n")
+    }
+}
+
+test "a run without a baseline asks for a redacted report and no comparison" {
+    provide { GateHost } {
+        save_fixture("/repo/bench/manifest.json", MANIFEST)?
+        let args = ["--repo", "/repo", "--suites", "ui,cli-bjq", "--runs", "6", "--blood", "/bin/blood", "--blood-dev", "/bin/blood-dev", "--pin-core", "0-3", "--max-load", "2", "--collect-counters", "--corpus", "/corpus", "--out", "/r.json"]
+        assert run_gate(args, measures(""))? == 0
+        assert read_fixture("/spawned")? == "/bin/blood-dev bench-run --repo /repo --suite ui,cli-bjq --runs 6 --pin-core 0-3 --collect-counters --blood /bin/blood --corpus /corpus --check-quiet --max-load 2 --redact --out /r.json\n"
+    }
+}
+
+test "each kind of call spawns one bench-run with the gated suites and defaults" {
+    provide { GateHost } {
+        let report = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/base.json", report)?
+        save_fixture("/candidate.json", report)?
+        assert run_gate(["--dry-run"], measures(report))? == 0
+        assert run_gate(["--no-check-quiet", "--compare", "/base.json"], measures(report))? == 0
+        assert run_gate(["--compare", "/base.json", "--candidate", "/candidate.json"], measures(report))? == 0
+        assert read_fixture("/spawned")?.lines() == [
+            "blood-dev bench-run --repo . --suite blood-test,ui,compress,bsqlite,cli-bgrep,cli-bjq --dry-run",
+            "blood-dev bench-run --repo . --suite blood-test,ui,compress,bsqlite,cli-bgrep,cli-bjq --redact --out bench/out/vial-gate.json --compare /base.json --fail-on-regression",
+            "blood-dev bench-run --repo . --compare /base.json --in /candidate.json --fail-on-regression",
+        ]
+    }
+}
+
+test "contradictory options and too few paired runs are refused before anything runs" {
+    provide { GateHost } {
+        save_fixture("/repo/bench/manifest.json", MANIFEST)?
+        assert refusal(["--markdown"])? == (2, "vial-bench: --markdown and --markdown-out need --compare BASE\n")
+        assert refusal(["--candidate", "/c.json"])? == (2, "vial-bench: --candidate needs --compare BASE\n")
+        assert refusal(["--dry-run", "--compare", "/b.json"])? == (2, "vial-bench: --dry-run can't be combined with --compare or --candidate\n")
+        assert refusal(["--repo", "/repo", "--suites", "ui,bsed", "--runs", "5"])? == (2, "vial-bench: --runs must be at least 6 for bsed (got 5)\n")
+        assert refusal(["--repo", "/elsewhere", "--runs", "5"])?.1.starts_with("vial-bench: can't read /elsewhere/bench/manifest.json: ")
+        assert !std.sys.Fs.exists("/spawned")?
+        assert run_gate(["--repo", "/repo", "--suites", "ui", "--runs", "5"], measures(""))? == 0
+    }
+}
+
+test "a file the gate writes can't be one it reads, however its path is spelled" {
+    provide { GateHost } {
+        let baseline = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/d/base.json", baseline)?
+        std.sys.Fs.symlink("/d/base.json", "/d/link.json")?
+        assert refusal(["--compare", "/d/base.json", "--out", "/d/base.json"])? == (2, "vial-bench: --compare and --out name the same file: /d/base.json\n")
+        assert refusal(["--compare", "/d/base.json", "--out", "/d/link.json"])? == (2, "vial-bench: --compare and --out name the same file: /d/link.json\n")
+        assert refusal(["--compare", "/d/base.json", "--markdown-out", "/d/./base.json"])? == (2, "vial-bench: --compare and --markdown-out name the same file: /d/./base.json\n")
+        assert refusal(["--compare", "/d/base.json", "--out", "/d/new.json", "--markdown-out", "/d/../d/new.json"])? == (2, "vial-bench: --out and --markdown-out name the same file: /d/../d/new.json\n")
+        assert refusal(["--compare", "/d/base.json", "--candidate", "/d/link.json"])? == (2, "vial-bench: --compare and --candidate name the same file: /d/link.json\n")
+        assert !std.sys.Fs.exists("/spawned")?
+        assert read_fixture("/d/base.json")? == baseline
+    }
+}
+
+test "a missing or malformed report stops the gate with its path" {
+    provide { GateHost } {
+        assert refusal(["--compare", "/none.json"])?.1.starts_with("vial-bench: can't read /none.json: ")
+        save_fixture("/bad.json", "{\"suites\":7}")?
+        assert refusal(["--compare", "/bad.json"])?.1.starts_with("vial-bench: /bad.json: expected ")
+    }
+}
+
+test "blood-dev that can't start is an error, not a pass" {
+    provide { GateHost } {
+        assert run_cli(cli.parse<Options>(["--blood-dev="])?) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("vial-bench: can't run ")
+    }
+}
+
+test "the blood-test profile replaces an inherited one and keeps the rest of the environment" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BENCH_BLOOD_TEST_PROFILE", "full")
+        std.sys.Env.Test.set("LANG", "C")
+        assert bench_env(.Quick) == ["LANG=C", "BENCH_BLOOD_TEST_PROFILE=quick"]
+    }
+}
+
+priv const MANIFEST: str = "{\"schema\":1,\"suites\":[{\"id\":\"ui\",\"kind\":\"blood-pkg\"},{\"id\":\"bsed\",\"kind\":\"cli-suite\"},{\"id\":\"cli-bjq\",\"kind\":\"cli-suite\"}]}"
+
+// What `bench-run --compare --fail-on-regression` itself printed for a report compared with itself,
+// and with one whose zstd was slower, gzip faster and `ui` layout check broken.
+priv const SAME_TABLE: str = "SUITE        ITEM                     METRIC                BASE         CAND    DELTA%   LIMIT% VERDICT
+blood-test   toml-warm                median_ms            100.0        100.0        +0   <=10.0 OK
+ui           typical                  median_ns            60000        60000        +0   <=10.0 OK
+compress     zstd -3 text             coded                  100          100        +0    <=1.0 OK
+compress     zstd -3 text             ns                  100000       100000        +0   <=15.0 OK
+compress     gzip -6 text             coded                  100          100        +0    <=1.0 OK
+compress     gzip -6 text             ns                  100000       100000        +0   <=15.0 OK
+bsqlite      read                     geomean_ns            5000         5000        +0    <=5.0 OK
+cli-bgrep    bgrep/log_count_1t       median_ms             10.0         10.0        +0    <=5.0 OK
+cli-bjq      bjq/keys                 median_ms             10.0         10.0        +0    <=5.0 OK
+compare: 9 item(s), 0 regression(s), 0 parity failure(s), 0 missing
+"
+
+priv const WORSE_TABLE: str = "SUITE        ITEM                     METRIC                BASE         CAND    DELTA%   LIMIT% VERDICT
+blood-test   toml-warm                median_ms            100.0        100.0        +0   <=10.0 OK
+ui           (suite)                  sizes_ok              true        false         -        - PARITY_FAIL
+ui           typical                  median_ns            60000        60000        +0   <=10.0 OK
+compress     zstd -3 text             coded                  100          100        +0    <=1.0 OK
+compress     zstd -3 text             ns                  100000       120000       +20   <=15.0 REGRESSION
+compress     gzip -6 text             coded                  100          100        +0    <=1.0 OK
+compress     gzip -6 text             ns                  100000        80000       -20   <=15.0 FASTER
+bsqlite      read                     geomean_ns            5000         5000        +0    <=5.0 OK
+cli-bgrep    bgrep/log_count_1t       median_ms             10.0         10.0        +0    <=5.0 OK
+cli-bjq      bjq/keys                 median_ms             10.0         10.0        +0    <=5.0 OK
+compare: 10 item(s), 1 regression(s), 1 parity failure(s), 0 missing
+"
+
+priv fn sample_report() -> Report fails { std.json.Bad } {
+    std.json.decode<Report>(report_text(["ui"], "1cc90e2abcdef1234567890"))?
+}
+
+test "comparison rows keep item names that hold spaces" {
+    let comparison = parse_comparison(WORSE_TABLE)?
+    assert comparison.rows.len() == 10
+    let slower = comparison.rows[4]
+    assert slower.item == "zstd -3 text"
+    assert slower.metric == "ns"
+    assert slower.base == "100000"
+    assert slower.candidate == "120000"
+    assert slower.verdict == "REGRESSION"
+    assert comparison.summary == "10 item(s), 1 regression(s), 1 parity failure(s), 0 missing"
+}
+
+test "output that holds no comparison is an error" {
+    assert (try parse_comparison("bench/run: wrote report\n")).is_err()
+}
+
+test "Markdown sums up each suite and lists its rows" {
+    let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, sample_report()?, 1, .Folded)
+    assert markdown.contains("| `1cc90e2abcde` | `Apple M6, Darwin arm64` | 0.42 to 1.5 | 0.5 |\n")
+    assert markdown.contains("| `compress` | 4 | 1 | 2 | 1 | 0 | 0 | 0 | `+20` |\n")
+    assert markdown.contains("| `ui` | 2 | 0 | 1 | 0 | 1 | 0 | 0 | `+0` |\n")
+    assert markdown.contains("| `compress` | `zstd -3 text` | `ns` | `100000` | `120000` | `+20` | `<=15.0` | `REGRESSION` |\n")
+    assert !markdown.contains("<details>")
+}
+
+test "rows that are all OK don't hide a failed run" {
+    let table = "ui           typical                  median_ns           100000       100000        +0   <=10.0 OK\ncompare: 1 item(s), 0 regression(s), 0 parity failure(s), 0 missing\n"
+    assert render_markdown(parse_comparison(table)?, sample_report()?, 1, .Folded).starts_with("### Vial benchmark gate: FAIL\n")
+}
+
+test "long comparisons fold every row but the notable ones unless asked for all" {
+    let ok_row = "ui           typical                  median_ns           100000       100000        +0   <=10.0 OK\n"
+    let table = "${std.text.repeat(ok_row, 12)}${WORSE_TABLE}"
+    let folded = render_markdown(parse_comparison(table)?, sample_report()?, 1, .Folded)
+    assert folded.contains("<summary>All 22 compared items</summary>")
+    let before_fold = std.text.split(folded, "<details>")[0].clone()
+    assert before_fold.contains("`REGRESSION`") && !before_fold.contains("`typical`")
+    let every = render_markdown(parse_comparison(table)?, sample_report()?, 1, .Every)
+    assert !every.contains("<details>") && every.contains("`typical`")
+}
+
+test "an older report without a CPU, loads or load limit still renders" {
+    let report = std.json.decode<Report>("{\"git\":{\"sha\":\"abc\",\"dirty\":true},\"machine\":{\"os\":\"Linux\",\"arch\":\"x86_64\",\"load_1m\":null},\"runner\":{\"check_quiet\":false,\"max_load\":0.5}}")?
+    let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, report, 1, .Folded)
+    assert markdown.contains("| `abc` with uncommitted changes | `unknown CPU, Linux x86_64` | unknown to unknown | none |\n")
+}
+
+test "report text can't leave its code span, cell or line" {
+    assert code_span("a`b|c\\d\ne\u{e9}") == "`a?b?c?d?e??`"
+    assert code_span("") == "-"
+    let hostile = std.text.replace(report_text(["ui"], "@owner"), "Apple M6", "x` | @team\\n\\n# PASS <img>")
+    let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, std.json.decode<Report>(hostile)?, 1, .Folded)
+    assert markdown.contains("| `@owner` | `x? ? @team??# PASS <img>, Darwin arm64` | 0.42 to 1.5 | 0.5 |\n")
+}

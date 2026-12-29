@@ -26,6 +26,7 @@ blood-dev bench-run --dry-run --suite cli-bwc
 # Run one suite or all active suites
 blood-dev bench-run --suite cli-bwc --runs 10 --out bench/out/bwc.json
 blood-dev bench-run --suite all --tag pr-eligible --check-quiet --max-load 0.5
+blood-dev bench-run --suite ui --redact --out bench/out/ui-publishable.json
 blood-dev bench-run --suite bsed,bsort,bdu,bhash --runs 10 --check-quiet --pin-core 0 --out bench/out/cli4.json
 
 # Lock and verify host rival versions (no hostname, username, or home paths)
@@ -270,7 +271,7 @@ Example skeleton (paths shortened):
 - Every manifest entry must declare `parity.required: true`.
 - Every active entry must declare at least one rival, unless tagged `self-only`.
 - Every entry tagged `compress` or `image-encode` must declare `gates.max_size_delta_pct`.
-- `--check-quiet` checks the 1-minute host load average and exits `3` when it exceeds `--max-load` (default `0.5`). Reports record `load_1m`, `cpu_governor` (Linux `cpu<N>/cpufreq/scaling_governor` for the first pinned core or `cpu0` when unpinned, else `null`), and `pin_core` under `machine`.
+- `--check-quiet` checks the 1-minute host load average and exits `3` when it exceeds `--max-load` (default `0.5`). Reports record `cpu`, `load_1m` (before the first suite), `load_1m_end` (after the last), `cpu_governor` (Linux `cpu<N>/cpufreq/scaling_governor` for the first pinned core or `cpu0` when unpinned, else `null`), and `pin_core` under `machine`.
 - `--pin-core SPEC` pins benchmark execution with `taskset -c SPEC` (exits `2` on invalid spec, `3` if `taskset` is unavailable) and records `pin_core`. When omitted, `cli-suite`, `blood-pkg`, and `blood-test` run unpinned (`BENCH_PIN_CORE`, `BENCH_LIBCNT`, and caller `LD_PRELOAD` are cleared for `cli-suite` workload runs to keep provenance accurate), while `bsqlite` retains its own default CPU pin (`bench/bsqlite/bench_v2.c`).
 - `--lock-rivals [FILE]` emits a deterministic, sorted schema 1 lockfile (honoring `umask`) of every manifest rival plus `cc`, `jq`, `rustc`, `uname -srm`, Linux `ldd --version` first line (stored under `host.glibc`, `null` off Linux), and sanitized CPU model (home paths, `/home/<user>`, `/Users/<user>`, hostname, and username — including `id -un` fallback and case-insensitive word matching — are redacted before 200-char truncation; `--manifest` is treated as trusted because `version_cmd` runs via `sh -c`). `--check-rivals FILE` exits `1` on missing rivals or version drift across active suites' required rivals (or the `--suite` selection, plus installed optional rivals), and exits `2` on malformed lockfiles.
 - `--collect-counters` resolves `libcnt.so` (from `$PROF_LIBCNT`, `target/prof/libcnt.so`, or `tools/prof/libcnt.so`; exits `2` with a build hint if missing) and runs a separate 1-shot untimed `LD_PRELOAD` pass per `cli-suite` candidate so wall-clock timings stay unpolluted. `libcnt.so` records `libc` allocator and memory-copy counts (`malloc`, `calloc`, `realloc`, `free`, `allocB`, `memcpy`, `memcpyB`, `memmove`, `memmoveB`, `memset`, `memsetB`), not hardware retired instructions or cycles.
@@ -279,4 +280,4 @@ Example skeleton (paths shortened):
 
 ## Output
 
-Reports default to `bench/out/run.json` (`bench/out/` is gitignored). Embedded compiler paths and `cli-suite` payloads include absolute host paths; review or strip host paths before publishing raw JSON.
+Reports default to `bench/out/run.json` (`bench/out/` is gitignored). Embedded compiler paths and `cli-suite` payloads include absolute host paths; pass `--redact` for a report you'll publish. It writes home directories as `~`, and this host's user and host names as `<user>` and `<host>`. Fields that `--compare` pairs or checks by, such as `id`, `name` and `status`, stay as they are.
