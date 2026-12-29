@@ -1,0 +1,73 @@
+/// The code of `std.rt.trust_claim`: its failing side traps, unless the build believes claims.
+namespace compiler;
+
+/// `fn(claim: bool) { if !claim { trap } }`, which is what `assert claim` becomes.
+priv fn claim_fn(def: u32) -> BirFunction fails { BodyGap } {
+    let at = BirPlace { root: 0, projections: [] }
+    let read = BirInst {
+        origin: .None, op: .LoadPlace { dst: 0, place: at.clone() }, body_start: 0, body_len: 0
+        ownership: .Some(.Read { dst: 0, access: .Root { at }, loan: 0 })
+    }
+    let f = ir_probe_fn(
+        def, [BirParam { name: "claim", slot: 0, ty: 1, convention: .Read }],
+        [BirSlot { id: 0, name: "claim", ty: 1, kind: .ParamValue }], 0, [1, 0], [read], 0
+    )
+    f.blocks[0].term = .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .Some(BirBranchWeights { then_ppm: 10000, else_ppm: 1 }) }
+    f.blocks.push(BirBlock { id: 1, label: "", insts: [ir_probe_const(1, .Unit)], term: .Return { value: 1, origin: .None }, loop_origin: .None })
+    f.blocks.push(BirBlock { id: 2, label: "", insts: [], term: .Trap { kind: .AssertionFailed, origin: .None }, loop_origin: .None })
+    let counted = std.mem.take(mut f.counted) ?? fail BodyGap { reason: "a probe function has no ownership rows" }
+    counted.blocks[0].entry = [.Init]
+    let row = counted.blocks[0].clone()
+    counted.blocks.push(row.clone())
+    row.insts = []
+    row.entry = [.Maybe]
+    counted.blocks.push(move row)
+    f.counted = .Some(move counted)
+    f.always_inline = true
+    f
+}
+
+/// Whether the code of `claim_fn`, linked as `name`, still traps on a false claim. With `called`,
+/// it's the copy a caller inlines.
+priv fn claim_traps(name: str, called: bool, trust_claims: bool, sanitizer: Sanitizer) -> bool fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [.Unit, .Bool]
+    let names: Vec<str> = if called { ["std.rt.caller_probe", name.clone()] } else { [name.clone()] }
+    m.refs = [BirRef.Callee { sym: symbol_hash(public_symbol(n)) } for n in names]
+    m.names = [BirName { def: i.to_u32(), name: names[i].clone() } for i in 0..names.len()]
+    if called {
+        let call = ir_probe_inst(.Call { dst: 1, callee: 1, args: [.ByValue { reg: 0, convention: .Read }] })
+        let caller = ir_probe_fn(0, [], [], 0, [1, 0], [ir_probe_const(0, .Bool { value: true }), call], 1)
+        m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    }
+    let claim = claim_fn((names.len() - 1).to_u32())?
+    m.functions.push(BirFunctionEntry { def: claim.def, function: claim.clone() })
+    let wire = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
+    let input = fixture_unit_input(wire, 0, .Off, false)?
+    if called {
+        // The caller doesn't trap itself, so it only declares what the copy inside it calls.
+        input.rt_decls = fixture_unit_input(wire, claim.def, .Off, false)?.rt_decls
+        let callee = input.callees[0]
+        claim.def = callee.def
+        input = unit_input_with_leaves(input, [UnitLeaf { sym: unit_sym_text(callee.syms.fn_sym), function: claim }])
+    }
+    input.trust_claims = trust_claims
+    input.sanitizer = sanitizer
+    let ir = emit_fn_unit(check_unit_input(input)?)?
+    let traps = ir.contains("call void @__blood_trap_assertion_failed(")
+    if !traps { assert ir.contains("\n  unreachable\n") }
+    traps
+}
+
+test "a false claim traps unless the build believes claims, and only std.rt.trust_claim is believed" {
+    let claim = "std.rt.trust_claim"
+    for called in [false, true] {
+        assert claim_traps(claim, called, false, .None)?
+        assert !claim_traps(claim, called, true, .None)?
+        // A sanitizer build looks for false claims.
+        assert claim_traps(claim, called, true, .Undefined)?
+        assert claim_traps("std.rt.other_claim", called, true, .None)?
+        // What a program's own function of that name links as.
+        assert claim_traps("app:std.rt.trust_claim", called, true, .None)?
+    }
+}
