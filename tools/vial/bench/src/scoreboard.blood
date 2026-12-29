@@ -13,8 +13,8 @@ priv struct Sample {
 /// A workload's runs, one of each compiler's per round.
 priv struct Score {
     priv id: str,
-    priv blood: Vec<Sample>,
-    priv vial: Vec<Sample>,
+    priv base: Vec<Sample>,
+    priv candidate: Vec<Sample>,
 }
 
 @derive(Copy, Eq, std.Name)
@@ -35,19 +35,19 @@ priv fn median_cycles(samples: Vec<Sample>) -> f64 { median([sample.cycles for s
 
 priv fn median_instructions(samples: Vec<Sample>) -> f64 { median([sample.instructions for sample in samples]) }
 
-/// Vial's median cycles over Blood's: below 1 is faster.
-priv fn cycle_ratio(result: Score) -> f64 { median_cycles(result.vial) / median_cycles(result.blood) }
+/// The candidate's median cycles over the base's: below 1 is faster.
+priv fn cycle_ratio(result: Score) -> f64 { median_cycles(result.candidate) / median_cycles(result.base) }
 
 /// Which side leads. The medians must differ by more than [[LEVEL_BAND]] and nine rounds in ten
 /// must point the same way, so a few noisy rounds decide nothing.
 priv fn standing_of(result: Score) -> Standing {
     let ratio = cycle_ratio(result)
-    let rounds = result.blood.len()
+    let rounds = result.base.len()
     let faster: u64 = 0
     let slower: u64 = 0
     for i in 0..rounds {
-        if result.vial[i].cycles < result.blood[i].cycles { faster += 1 }
-        if result.vial[i].cycles > result.blood[i].cycles { slower += 1 }
+        if result.candidate[i].cycles < result.base[i].cycles { faster += 1 }
+        if result.candidate[i].cycles > result.base[i].cycles { slower += 1 }
     }
     if ratio < 1.0 - LEVEL_BAND && faster * 10 >= rounds * 9 { return .Ahead }
     if ratio > 1.0 + LEVEL_BAND && slower * 10 >= rounds * 9 { return .Behind }
@@ -67,8 +67,12 @@ priv fn spread(samples: Vec<Sample>) -> str {
     "${(cycles[cycles.len() - 1] - cycles[0]) * 100 / cycles[0]}%"
 }
 
-/// A workload left out of the table, and why its numbers would mean nothing.
-priv struct Exclusion {
+/// More instructions than this many times the other side's fail a row. Two builds of one compiler stay
+/// within 1%, however busy the machine.
+priv const MOST_INSTRUCTIONS: f64 = 1.03
+
+/// A workload named outside the table, and why: it's slower, or its numbers would mean nothing.
+priv struct RowNote {
     priv id: str,
     priv reason: str,
 }
@@ -87,6 +91,8 @@ priv struct Conditions {
     priv load: f64,
     priv load_end: f64,
     priv max_load: Option<f64>,
+    /// Whether cycles can fail a row: only from a quiet machine, over [[MIN_ROUNDS]].
+    priv cycles_count: bool,
     priv rounds: u64,
     priv programs: ProgramsSource,
     /// The `--rows` asked for, out of `total`.
@@ -94,11 +100,46 @@ priv struct Conditions {
     priv total: u64,
 }
 
-/// What a reader has to know before repeating the table's numbers.
+/// Why `result` counts as slower, if it does. Instructions decide, because they hold on a busy machine
+/// too, unless the cycles are clearly ahead in spite of them. Cycles decide as well where they can be
+/// trusted: code can wait longer without running more of it.
+priv fn slowdown(result: Score, cycles_count: bool) -> Option<str> {
+    let instructions = median_instructions(result.candidate) / median_instructions(result.base)
+    let standing = standing_of(result)
+    if instructions > MOST_INSTRUCTIONS && standing != .Ahead { return .Some("${two_decimals(instructions)} times the instructions") }
+    if cycles_count && standing == .Behind { return .Some("${two_decimals(cycle_ratio(result))} times the cycles") }
+    .None
+}
+
+priv fn slower_rows(scores: Vec<Score>, cycles_count: bool) -> Vec<RowNote> {
+    let slower: Vec<RowNote> = []
+    for result in scores {
+        if slowdown(result, cycles_count) is .Some(reason) { slower.push(RowNote { id: result.id.clone(), reason }) }
+    }
+    slower
+}
+
+/// The rows that got slower, and the ones `--allow` accepts anyway.
+priv struct Slower {
+    priv rows: Vec<RowNote>,
+    priv allowed: Vec<str>,
+}
+
+/// The verdict of the whole comparison, first thing in the file.
+priv fn push_slower(mut out: str, slower: Slower, conditions: Conditions) {
+    if slower.rows.is_empty() { out.push("**No row is slower.**\n\n") } else { out.push("**Slower:**\n\n") }
+    for row in slower.rows {
+        out.push("- ${code_span(row.id)}: ${row.reason}${if slower.allowed.contains(row.id) { ", allowed" } else { "" }}\n")
+    }
+    if !slower.rows.is_empty() { out.push("\n") }
+    if !conditions.cycles_count { out.push("Only instructions decided this: cycles need a quiet machine and ${MIN_ROUNDS} rounds, so a row that's `behind` may be noise.\n\n") }
+}
+
+/// What a reader has to know before repeating a table's numbers about Blood.
 priv fn warnings(blood: Toolchain, vial: Toolchain, conditions: Conditions) -> Vec<str> {
     let found: Vec<str> = []
     let built_on_blood = match (blood.source, vial.source) {
-        (.Some(theirs), .Some(ours)) => theirs.commit == ours.anomaly_commit,
+        (.Some(theirs), .Some(ours)) => (ours.anomaly_commit ?? "") == theirs.commit,
         _ => false,
     }
     if !built_on_blood {
@@ -113,12 +154,13 @@ priv fn warnings(blood: Toolchain, vial: Toolchain, conditions: Conditions) -> V
     found
 }
 
-priv fn push_toolchain_row(mut out: str, label: str, toolchain: Toolchain) {
-    out.push("| ${label} | ${code_span(toolchain.version)} ")
-    match toolchain.source {
-        .Some(source) => out.push("| ${short_commit(source.commit)} | ${short_commit(source.anomaly_commit)} |\n"),
-        .None => out.push("| unknown | unknown |\n"),
+priv fn push_toolchain_row(mut out: str, toolchain: Toolchain) {
+    let commit = match toolchain.source { .Some(source) => short_commit(source.commit), .None => "unknown" }
+    let anomaly = match toolchain.source {
+        .Some(source) => match source.anomaly_commit { .Some(commit) => short_commit(commit), .None => "-" },
+        .None => "unknown",
     }
+    out.push("| ${toolchain.name} | ${code_span(toolchain.version)} | ${commit} | ${anomaly} |\n")
 }
 
 priv fn push_conditions(mut out: str, conditions: Conditions) {
@@ -130,33 +172,36 @@ priv fn push_conditions(mut out: str, conditions: Conditions) {
     out.push("| ${code_span(conditions.machine)} | ${std.time.format_rfc3339(second)} | ${conditions.load} to ${conditions.load_end} | ${limit} | ${commit_text(conditions.programs.commit, conditions.programs.dirty)} | ${rows} |\n\n")
 }
 
-/// The rows, Vial's worst first, under one line that sums them up.
-priv fn push_scores(mut out: str, move scores: Vec<Score>, rounds: u64) requires !scores.is_empty() {
+/// The rows, the worst for `name` first, under one line that sums them up.
+priv fn push_scores(mut out: str, move scores: Vec<Score>, base: str, name: str, rounds: u64) requires !scores.is_empty() {
     scores.sort_by { a, b => cycle_ratio(b).cmp(cycle_ratio(a)) }
     let product: f64 = 1.0
     let share = 1.0 / scores.len().to_f64()
     let counts: [u64; 3] = [0, 0, 0]
-    let table: str = "| Workload | Blood Mcycles | Vial Mcycles | Vial / Blood | Instructions | Spread, Blood and Vial | Vial is |\n"
+    let table: str = "| Workload | $base Mcycles | $name Mcycles | $name / $base | Instructions | Spread, $base and $name | $name is |\n"
     table.push("| --- | ---: | ---: | ---: | ---: | ---: | --- |\n")
     for result in scores {
         let standing = standing_of(result)
         counts[match standing { .Ahead => 0, .Level => 1, .Behind => 2 }] += 1
         product = product * cycle_ratio(result).pow(share)
-        let instructions = median_instructions(result.vial) / median_instructions(result.blood)
-        table.push("| ${code_span(result.id)} | ${two_decimals(median_cycles(result.blood) / 1000000.0)} | ${two_decimals(median_cycles(result.vial) / 1000000.0)} ")
-        table.push("| ${two_decimals(cycle_ratio(result))} | ${two_decimals(instructions)} | ${spread(result.blood)}, ${spread(result.vial)} | ${standing.name()} |\n")
+        let instructions = median_instructions(result.candidate) / median_instructions(result.base)
+        table.push("| ${code_span(result.id)} | ${two_decimals(median_cycles(result.base) / 1000000.0)} | ${two_decimals(median_cycles(result.candidate) / 1000000.0)} ")
+        table.push("| ${two_decimals(cycle_ratio(result))} | ${two_decimals(instructions)} | ${spread(result.base)}, ${spread(result.candidate)} | ${standing.name()} |\n")
     }
-    out.push("Vial is ahead on ${counts[0]} of ${scores.len()} workloads, level on ${counts[1]} and behind on ${counts[2]}. ")
-    out.push("Geometric mean of Vial / Blood: ${two_decimals(product)}. Median of $rounds interleaved runs each, or ${rounds * 2} where the first $rounds showed a lead; below 1.00 is faster.\n\n$table")
+    out.push("$name is ahead on ${counts[0]} of ${scores.len()} workloads, level on ${counts[1]} and behind on ${counts[2]}. ")
+    out.push("Geometric mean of $name / $base: ${two_decimals(product)}. Median of $rounds interleaved runs each, or ${rounds * 2} where the first $rounds showed a lead; below 1.00 is faster.\n\n$table")
 }
 
 /// The scoreboard as Markdown, with everything needed to check or repeat it.
-priv fn render_scoreboard(move scores: Vec<Score>, excluded: Vec<Exclusion>, bench: Workbench, conditions: Conditions) -> str {
+priv fn render_scoreboard(move scores: Vec<Score>, excluded: Vec<RowNote>, slower: Slower, bench: Workbench, conditions: Conditions) -> str {
     let out: str = ""
-    for warning in warnings(bench.blood, bench.vial, conditions) { out.push("**${warning}**\n\n") }
+    push_slower(mut out, slower, conditions)
+    if bench.base.name == "Blood" {
+        for warning in warnings(bench.base, bench.candidate, conditions) { out.push("**${warning}**\n\n") }
+    }
     out.push("| Compiler | Version | Commit | Newest Anomaly commit in it |\n| --- | --- | --- | --- |\n")
-    push_toolchain_row(mut out, "Blood", bench.blood)
-    push_toolchain_row(mut out, "Vial", bench.vial)
+    push_toolchain_row(mut out, bench.base)
+    push_toolchain_row(mut out, bench.candidate)
     out.push("\n")
     push_conditions(mut out, conditions)
     if !excluded.is_empty() {
@@ -164,6 +209,6 @@ priv fn render_scoreboard(move scores: Vec<Score>, excluded: Vec<Exclusion>, ben
         for row in excluded { out.push("- ${code_span(row.id)}: ${row.reason}\n") }
         out.push("\n")
     }
-    if !scores.is_empty() { push_scores(mut out, move scores, conditions.rounds) }
+    if !scores.is_empty() { push_scores(mut out, move scores, bench.base.name, bench.candidate.name, conditions.rounds) }
     out
 }
