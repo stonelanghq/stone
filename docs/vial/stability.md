@@ -21,7 +21,8 @@ tests hold thousands of small ones. A file with none counts as a program itself.
 refuses as they are get skipped.
 
 **The changed tests really run**, with your permissions and no sandbox. Only give it files whose code you'd
-run yourself. Both limits below also stop what a run starts, and Ctrl-C cleans up before it ends.
+run yourself. Both limits below also stop what a run starts, and Ctrl-C cleans up before it ends. One
+thing can stay behind: a process that a test puts in a group of its own, when the test then ends by itself.
 
 These count as problems:
 
@@ -35,11 +36,13 @@ These count as problems:
 
 Refusing a bad program isn't a problem. Neither is a changed test that fails, never ends, prints or grows
 without end, or calls itself until the stack is full: that's the program's own doing. A run that does is
-stopped at the same limits.
+stopped at the same limits. So if the compiler turns a good program into one that loops or calls itself
+without end, this tool doesn't see it.
 
 Each find is saved as `PROBLEM-SEED.blood` in `--out`, and the first of its kind is then cut down to the
-part that causes it. Crashes and internal errors are told apart by their message, so later ones with the
-same message are only listed. Hangs and memory finds have no message, so each one is saved.
+part that causes it. Crashes of the compiler are told apart by the top of their stack, and other crashes
+and internal errors by their message. Later ones that look the same are only listed. Hangs and memory
+finds say nothing about their cause, so each one is saved.
 
 A seed always makes the same program from the same files, so `--from SEED --count 1` repeats one. To use
 more cores, run several with different `--from` values. The last lines say how many programs each stage
