@@ -31,18 +31,17 @@ Build and try it from the repository root:
 
    | Changed | Tests |
    | --- | --- |
+   | `std/` | All of std's |
+   | `compiler/drive/` | All of the compiler driver's |
+   | Another folder of `compiler/`, `pkg/`, `apps/`, `bench/` or `docs/` | That folder's |
    | Only `*_tests.blood` files | The folders they're in |
-   | `std/` | std, packages and apps |
-   | `pkg/` | Packages and apps |
-   | `compiler/` | The compiler's |
-   | `apps/`, `bench/`, `docs/` | Apps, benchmarks and docs |
    | CI itself | std's, to try the change out |
    | Only `docs/vial/` or Vial's other tools | None |
    | Anything else | All |
 
 2. Once `vial-ci ok` passes, the pull request can join the merge queue. The queue merges it with main and
    whatever is ahead of it, then runs all tests and the compiler's self-build on that commit. This is
-   where a std change that breaks the compiler's tests shows up. When the queue builds a pull request
+   where a change that breaks the tests of code using it shows up. When the queue builds a pull request
    again, because one ahead of it left, the new build cancels the old one.
 3. If everything passes, that commit becomes main, and the push builds the compiler from nothing and has it
    build itself. If something fails, the pull request leaves the queue.
