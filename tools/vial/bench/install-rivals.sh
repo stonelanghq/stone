@@ -43,6 +43,21 @@ fetch benchmarksgame.zip aabcf6726cdc14f0f45b99e5daba48584f94bbb48883fd3711a1d04
 unzip -q -o "$dir/benchmarksgame.zip" -d "$dir/benchmarksgame"
 clone klib 97a0fcb790b43b9e5da8994f4671021fec036f19 https://github.com/attractivechaos/klib
 
+# LangArena, with the libraries its makefiles would fetch without a version.
+clone LangArena 644f21748789036a9b8fd11322396fffa8b86d93 https://github.com/kostya/LangArena
+for language in c cpp; do
+    clone LangArena/$language/deps/base64 096abd8427f802643a700abd0c578b682d8c64b2 https://github.com/aklomp/base64
+done
+clone LangArena/c/deps/yyjson 2c91a2b5061a0572d5fe8c36e7072aa401e0c9da https://github.com/ibireme/yyjson
+fetch LangArena/cpp/deps/lazycsv.hpp 36ab2d3b92c425f25181df6c2b5232869c3c34adb6a1a26c701d67ec41ddb797 \
+    https://raw.githubusercontent.com/ashtum/lazycsv/refs/heads/master/include/lazycsv.hpp
+mkdir -p "$dir/LangArena/cpp/deps/simdjson"
+for file in "simdjson.h 32ace8e818e47a9202539fbd7768c93ca9228f84c64ce0e6e7983f831181de4a" \
+    "simdjson.cpp cbc8e29213bcc634a137667cdb1b50cf51ce4708334a6db9aec5e69f92f007fe"; do
+    fetch "LangArena/cpp/deps/simdjson/${file% *}" "${file#* }" \
+        "https://github.com/simdjson/simdjson/releases/download/v5.5.0/${file% *}"
+done
+
 # The DNA the Benchmarks Game's programs read, written by one of them.
 "$dir/llvm/bin/clang" -x c -O2 -w -o "$dir/fasta" "$dir/benchmarksgame/fasta/fasta.gcc-3.gcc" -lm
 for n in 5000000 25000000; do "$dir/fasta" "$n" > "$dir/fasta-$n.txt"; done
