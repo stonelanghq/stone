@@ -12,8 +12,11 @@ pub enum NofullLimit {
 
 /// Room for `limit` more elements in the buffer at `place`, made at the end of `block`, the
 /// preheader of a counted loop that pushes into it once on every iteration and leaves only through
-/// its header. That loop pushes exactly `limit` times, so with the room made first none of its
-/// pushes (`push`, a flat op index) can find the buffer full.
+/// its header or into a block that traps. Such a loop pushes exactly `limit` times unless a trap
+/// stops it, so with the room made first none of its pushes (`push`, a flat op index) can find the
+/// buffer full. The preheader jumps straight to the header, and `limit` is a small constant or a
+/// buffer's or slice's length ([[nofull_reserve_bound_ok]]), so the room is never made for a loop
+/// that doesn't run or before a trap the loop would hit first.
 pub struct NofullReserve {
     pub block: u64
     pub place: BirPlace
@@ -1129,6 +1132,32 @@ priv fn nofull_reg_is_zero_in_ph(
     nofull_const_none(f, ctx, ops, mut st, src) is Option.Some(0u64)
 }
 
+/// The largest constant bound reserved for: a grow this small can't fail ahead of a trap the loop's
+/// own body would hit.
+priv const NOFULL_RESERVE_CONST_MAX: u64 = 4096
+
+/// Whether making room for `limit` elements before the loop can't trap or allocate ahead of the
+/// loop's own body: a constant up to [[NOFULL_RESERVE_CONST_MAX]], or a bound the preheader stores
+/// from a buffer's or slice's length (`BufLen`, `SliceLen`), so the loop runs at most as many times
+/// as something already in memory holds items. For any other bound a large value would allocate,
+/// or trap out of memory, first: `for i in 0..n { v.push(xs[i]) }` with `n = 1 << 61` and three
+/// items must trap on `xs[3]`, not on the reserve.
+priv fn nofull_reserve_bound_ok(
+    f: BirFunction, ctx: CounterIndex, ops: Vec<BirOp>, mut st: CounterScanState,
+    ph: u64, ph_start: u64, ph_end: u64, limit: NofullLimit, mut writes: Vec<u32>,
+) -> bool {
+    match limit {
+        NofullLimit.Const { value } => value <= NOFULL_RESERVE_CONST_MAX
+        NofullLimit.Slot { slot } => {
+            let .Some(w) = nofull_last_write_in_block(f, ctx, ops, mut st, ph, ph_start, ph_end - 1u64, slot, mut writes) else { return false }
+            let BirOp.StorePlace { place, src } = ops[w] else { return false }
+            if place.root != slot || place.projections.len() != 0u64 { return false }
+            let .Some(d) = nofull_def_at(f, ctx, ops, mut st, src) else { return false }
+            ops[d.flat] is BirOp.BufLen { .. } || ops[d.flat] is BirOp.SliceLen { .. }
+        }
+    }
+}
+
 /// Whether the push at flat op `push_flat` runs exactly once on every iteration of the loop at
 /// `hdr`: its block is in the body (not the header), every path from the header's body successor
 /// to a latch passes through it, and no body block leaves the loop except into a block that traps.
@@ -1153,19 +1182,20 @@ priv fn nofull_push_every_iteration(
         }
     }
     if hdr.then_bb == pb { return true }
-    // Walk the body from the header's successor without entering the push's block: reaching a
-    // latch means some iteration skips the push.
-    let seen: Vec<u64> = [hdr.then_bb]
+    // Walk the body from the header's successor without entering the push's block: an edge back
+    // to the header (a latch) means some iteration skips the push.
+    let gen = st.nf_walk_mark.alloc(ctx.nb, 1u64, ctx.nb)
+    st.nf_walk_mark.set(hdr.then_bb, gen)
     let work: Vec<u64> = [hdr.then_bb]
     while work.len() > 0 {
         let u = work.pop() ?? break
-        if st.latches.contains(u.to_u32()) { return false }
         if u >= blocks.len() { return false }
         for t in blocks[u].edges {
             if !nofull_charge(mut st, 1u64) { return false }
             let tu = t.to_u64()
-            if tu == pb || tu == hdr.header || tu >= ctx.nb || st.body_mark.get(tu) != body_gen || seen.contains(tu) { continue }
-            seen.push(tu)
+            if tu == hdr.header { return false }
+            if tu == pb || tu >= ctx.nb || st.body_mark.get(tu) != body_gen || st.nf_walk_mark.get(tu) == gen { continue }
+            st.nf_walk_mark.set(tu, gen)
             work.push(tu)
         }
     }
@@ -1268,7 +1298,9 @@ priv fn collect_nofull_pushes(
                 bitset_set(mut nofull_out, ops.len(), pend.flat)
             } else if st.nofull_rem == 0u64 {
                 return
-            } else if nofull_push_every_iteration(f, ctx, mut st, hdr, body_gen, blocks, pend.flat)
+            } else if f.blocks[ph].term is BirTerminator.Jump { target } && target.to_u64() == hdr.header
+                && nofull_reserve_bound_ok(f, ctx, ops, mut st, ph, ph_start, ph_end, limit, mut writes)
+                && nofull_push_every_iteration(f, ctx, mut st, hdr, body_gen, blocks, pend.flat)
                 && ops[pend.flat] is BirOp.BufPush { place, .. } {
                 reserves.push(NofullReserve { block: ph, place: place.clone(), push: pend.flat, limit })
                 bitset_set(mut nofull_out, ops.len(), pend.flat)
