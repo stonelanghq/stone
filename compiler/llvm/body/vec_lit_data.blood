@@ -28,6 +28,32 @@ priv fn VecLitChunk.offset(chunk: VecLitChunk) -> u64 {
     match chunk { .Int { offset, .. } => offset, .Addr { offset, .. } => offset }
 }
 
+/// The flat op defining each register, [[VEC_LIT_NO_DEF]] or [[VEC_LIT_MANY_DEFS]]: one scan of
+/// a function's ops, made the first time one of its literals is long enough to read from data and
+/// shared by every literal after it, in planning and in emission.
+pub struct VecLitDefs {
+    priv built: bool = false
+    priv defs: Vec<u64> = []
+}
+
+priv fn VecLitDefs.ensure(mut d: VecLitDefs, ops: Vec<BirOp>, nregs: u64) {
+    if d.built { return }
+    d.built = true
+    let defs = Vec.filled(nregs, VEC_LIT_NO_DEF)
+    let sc_defs: Vec<u32> = []
+    let sc_reads: Vec<u32> = []
+    let sc_slots: Vec<u32> = []
+    for i in 0..ops.len() {
+        sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+        home_push_operands(ops[i], mut sc_defs, mut sc_reads, mut sc_slots)
+        for r in sc_defs {
+            let ru = r.to_u64()
+            if ru < defs.len() { defs[ru] = if defs[ru] == VEC_LIT_NO_DEF { i } else { VEC_LIT_MANY_DEFS } }
+        }
+    }
+    d.defs = move defs
+}
+
 /// Reads an element's bytes from what the emitter already knows about its registers: the
 /// constants and static strings bound in `frame`, and, for structs and tuples, the op that
 /// builds each one.
@@ -36,26 +62,9 @@ priv struct VecLitReader {
     frame: view ValueFrame
     ops: view Vec<BirOp>
     reg_types: view Vec<u32>
-    /// The flat op defining each register, [[VEC_LIT_NO_DEF]] or [[VEC_LIT_MANY_DEFS]].
-    defs: Vec<u64>
+    defs: view Vec<u64>
     /// A static string's handle is written as 64-bit words; 32-bit targets keep their stores.
     ptr64: bool
-}
-
-priv fn VecLitReader.new(m: view BirModule, frame: view ValueFrame, ops: view Vec<BirOp>, reg_types: view Vec<u32>, ptr64: bool) -> VecLitReader {
-    let defs = Vec.filled(reg_types.len(), VEC_LIT_NO_DEF)
-    let sc_defs: Vec<u32> = []
-    let sc_reads: Vec<u32> = []
-    let sc_slots: Vec<u32> = []
-    for i in 0..ops.len() {
-        sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
-        home_push_operands(ops[i], mut sc_defs, mut sc_reads, mut sc_slots)
-        for d in sc_defs {
-            let du = d.to_u64()
-            if du < defs.len() { defs[du] = if defs[du] == VEC_LIT_NO_DEF { i } else { VEC_LIT_MANY_DEFS } }
-        }
-    }
-    VecLitReader { m, frame, ops, reg_types, defs, ptr64 }
 }
 
 /// The runs of bytes in register `reg`'s constant value, sorted by offset, or `None` when the
@@ -116,9 +125,10 @@ priv fn VecLitReader.add_fields(r: VecLitReader, mut abi: AbiMemo, fields: Vec<u
 /// How the `count` pushes starting at flat op `first_push` write their elements: from data when
 /// the literal is long enough and every element is a constant, else one store each. Elements share
 /// the literal's type, whose layout places every run, so one LLVM type spells them all.
-pub fn vec_lit_elems(m: BirModule, mut abi: AbiMemo, frame: ValueFrame, ops: Vec<BirOp>, reg_types: Vec<u32>, first_push: u64, count: u64) -> VecLitElems {
+pub fn vec_lit_elems(m: BirModule, mut abi: AbiMemo, frame: ValueFrame, ops: Vec<BirOp>, reg_types: Vec<u32>, mut defs: VecLitDefs, first_push: u64, count: u64) -> VecLitElems {
     if count < VEC_LIT_DATA_MIN_LEN { return .Stored }
-    let r = VecLitReader.new(m, frame, ops, reg_types, abi.ptr is PtrWidth.B64)
+    defs.ensure(ops, reg_types.len())
+    let r = VecLitReader { m, frame, ops, reg_types, defs: defs.defs, ptr64: abi.ptr is PtrWidth.B64 }
     for i in 0..count {
         let BirOp.BufPush { elem, .. } = ops[first_push + i] else { return .Stored }
         if r.element(mut abi, elem) is .None { return .Stored }
@@ -140,8 +150,10 @@ pub fn vec_lit_const_bits(frame: ValueFrame, reg: u32) -> Option<u64> {
 /// Copies the `count` elements pushed from flat op `first_push` on, each `size` bytes, into `dst`
 /// from a private global. Integers are written at their width, so a float keeps its exact bits,
 /// NaN payloads and signed zero included.
-pub fn emit_vec_lit_data(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, first_push: u64, count: u64, size: u64, align: u64, dst: str) fails { BodyGap } {
-    let r = VecLitReader.new(m, fe.frame, ops, c.f.reg_types, abi.ptr is PtrWidth.B64)
+/// `defs` is the table planning built when it chose data for this literal.
+pub fn emit_vec_lit_data(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, defs: VecLitDefs, first_push: u64, count: u64, size: u64, align: u64, dst: str) fails { BodyGap } {
+    if !defs.built { fail BodyGap { reason: "VecLit data planned without its defs" } }
+    let r = VecLitReader { m, frame: fe.frame, ops, reg_types: c.f.reg_types, defs: defs.defs, ptr64: abi.ptr is PtrWidth.B64 }
     let elements: Vec<Vec<VecLitChunk>> = Vec.with_capacity(count)
     for i in 0..count {
         let BirOp.BufPush { elem, .. } = ops[first_push + i] else { fail BodyGap { reason: "VecLit data expected BufPush" } }
