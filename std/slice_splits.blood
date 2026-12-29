@@ -1,0 +1,202 @@
+/// A stable quicksort for shuffled lists. It sorts indexes, so items stay where they are until the end,
+/// however wide they are and whatever their comparison does.
+///
+/// Merging indexes makes every comparison wait for the one before, which decides what to load next:
+/// about 13 cycles. A pass around a pivot loads the items in an order that's known, and only where each
+/// index goes waits for its comparison.
+namespace std;
+
+/// Parts this small are merged instead of being split further. A split makes about one comparison more
+/// for each item than merging does, which only longer parts win back.
+priv const SPLIT_SMALL: u64 = 128;
+
+/// A list that starts with this many items in order isn't taken for a shuffled one, though 1 shuffled
+/// list in 60 does.
+priv const SHUFFLED_START_MAX: u64 = 5;
+
+/// Whether `xs` looks shuffled, so that splitting beats merging. Looks at three neighbours at a time,
+/// spread evenly: their order turns 2 times in 3 in a shuffled list, and seldom in one made of long
+/// runs or with a few items out of place. Each turn counts for it and each straight three against, and
+/// a lead of 3 for or 4 against settles it, usually within 10 looks.
+@overflow(wrap)
+priv fn looks_shuffled<T, O: SortOrder<T>>(xs: [T], ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E requires xs.len > 32 {
+    let step: u64 = (xs.len - 2) / 31;
+    let lead: i64 = 0;
+    for look in 0u64..31 {
+        let three: [T] = xs[look * step..look * step + 3];
+        let first: bool = order_cmp<T, O>(ord, three[1], three[0], cmp)? is Ordering.Less;
+        let second: bool = order_cmp<T, O>(ord, three[2], three[1], cmp)? is Ordering.Less;
+        lead = lead + (if first != second { 1i64 } else { -1i64 });
+        if lead == 3 { return true };
+        if lead == -4 { return false }
+    };
+    lead > 0
+}
+
+/// Whether item `a` of `xs` sorts before item `b`.
+@inline(always)
+priv fn sorts_before<T, O: SortOrder<T>>(xs: [T], a: u32, b: u32, ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E {
+    order_cmp<T, O>(ord, xs[a.to_u64()], xs[b.to_u64()], cmp)? is Ordering.Less
+}
+
+/// Sorts `xs`, keeping equal items in order. `w` is scratch for two indexes an item. A `cmp` that fails
+/// leaves `xs` as it was.
+@overflow(wrap)
+priv fn split_sort<T, O: SortOrder<T>>(mut xs: [T], mut w: [u32], ord: O, cmp: |T, T| -> Ordering fails E) fails E requires w.len == 2 * xs.len {
+    let n: u64 = xs.len;
+    for i in 0..n { w[i] = i.to_u32() };
+    split_range<T, O>(xs, mut w, 0, n, 2 * (64 - n.leading_zeros()), ord, cmp)?;
+    apply_perm_u32_range<T>(mut xs, mut w[0..n], 0, n)
+}
+
+/// Sorts the indexes `w[from..hi]` by the items they stand for; the second half of `w` is scratch.
+/// Splits around pivots while the part is long, then merges the rest. `splits` bounds the depth, so bad
+/// pivots end in a longer merge and never in more than `O(n log n)` comparisons.
+///
+/// Everything it calls has one call site and is inlined, so that `cmp` becomes part of the loops. Out of
+/// line it would stay a call through a pointer, about 5 cycles for every comparison.
+@overflow(wrap)
+priv fn split_range<T, O: SortOrder<T>>(xs: [T], mut w: [u32], from: u64, hi: u64, splits: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let lo: u64 = from;
+    let left_splits: u64 = splits;
+    let equal_too: bool = false;
+    while hi - lo > SPLIT_SMALL && left_splits > 0 {
+        left_splits = left_splits - 1;
+        let pivot: u32 = choose_pivot<T, O>(xs, w, lo, hi, ord, cmp)?;
+        let front: u64 = split_part<T, O>(xs, mut w, lo, hi, pivot, equal_too, ord, cmp)?;
+        if equal_too {
+            // Nothing was less than the pivot, so these equal it and are in place.
+            lo = lo + front;
+            equal_too = false
+        } else if front == 0 {
+            equal_too = true
+        } else {
+            split_range<T, O>(xs, mut w, lo, lo + front, left_splits, ord, cmp)?;
+            lo = lo + front
+        }
+    };
+    if hi - lo >= 2 { merge_part<T, O>(xs, mut w, lo, hi, ord, cmp)? }
+}
+
+/// The middle one of three items spread over `w[lo..hi]`, or of three such middles in a longer part.
+@inline(always)
+@overflow(wrap)
+priv fn choose_pivot<T, O: SortOrder<T>>(xs: [T], w: [u32], lo: u64, hi: u64, ord: O, cmp: |T, T| -> Ordering fails E) -> u32 fails E {
+    let step: u64 = (hi - lo) / 8;
+    if hi - lo < SORT_NINTHER_MIN { return middle_of<T, O>(xs, w[lo], w[lo + 4 * step], w[lo + 7 * step], ord, cmp)? };
+    let near: u64 = step / 2;
+    let a: u32 = middle_of<T, O>(xs, w[lo], w[lo + near], w[lo + step], ord, cmp)?;
+    let b: u32 = middle_of<T, O>(xs, w[lo + 4 * step - near], w[lo + 4 * step], w[lo + 4 * step + near], ord, cmp)?;
+    let c: u32 = middle_of<T, O>(xs, w[lo + 7 * step], w[lo + 7 * step + near], w[hi - 1], ord, cmp)?;
+    middle_of<T, O>(xs, a, b, c, ord, cmp)?
+}
+
+@inline(always)
+priv fn middle_of<T, O: SortOrder<T>>(xs: [T], a: u32, b: u32, c: u32, ord: O, cmp: |T, T| -> Ordering fails E) -> u32 fails E {
+    let b_a: bool = sorts_before<T, O>(xs, b, a, ord, cmp)?;
+    let c_a: bool = sorts_before<T, O>(xs, c, a, ord, cmp)?;
+    if b_a != c_a { return a };
+    if sorts_before<T, O>(xs, c, b, ord, cmp)? == b_a { b } else { c }
+}
+
+/// Moves the indexes in `w[lo..hi]` of items less than the pivot to the front, or with `equal_too` of
+/// those that aren't greater, and answers how many. Both sides keep their order: the front closes up in
+/// place, the others go to the scratch half and come back behind it.
+@inline(always)
+@overflow(wrap)
+priv fn split_part<T, O: SortOrder<T>>(xs: [T], mut w: [u32], lo: u64, hi: u64, pivot: u32, equal_too: bool, ord: O, cmp: |T, T| -> Ordering fails E) -> u64 fails E {
+    let scratch: u64 = w.len / 2;
+    let front: u64 = lo;
+    let back: u64 = scratch;
+    for i in lo..hi {
+        let item: u32 = w[i];
+        let goes_front: bool = if equal_too { !sorts_before<T, O>(xs, pivot, item, ord, cmp)? } else { sorts_before<T, O>(xs, item, pivot, ord, cmp)? };
+        w[if goes_front { front } else { back }] = item;
+        let one: u64 = if goes_front { 1 } else { 0 };
+        front = front + one;
+        back = back + (one ^ 1)
+    };
+    for i in 0..back - scratch { w[front + i] = w[scratch + i] };
+    front - lo
+}
+
+/// Sorts `w[lo..hi]` by merging longer and longer runs, back and forth between it and the scratch half.
+@inline(always)
+@overflow(wrap)
+priv fn merge_part<T, O: SortOrder<T>>(xs: [T], mut w: [u32], lo: u64, hi: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let n: u64 = hi - lo;
+    let from: u64 = w.len / 2;
+    let to: u64 = lo;
+    sort_fours<T, O>(xs, mut w, lo, hi, from, ord, cmp)?;
+    let run: u64 = 4;
+    while run < n {
+        let at: u64 = 0;
+        while at < n {
+            let mid: u64 = if at + run < n { at + run } else { n };
+            let end: u64 = if at + 2 * run < n { at + 2 * run } else { n };
+            merge_runs<T, O>(xs, mut w, from + at, from + mid, from + end, to + at, ord, cmp)?;
+            at = end
+        };
+        let was: u64 = from;
+        from = to;
+        to = was;
+        run = 2 * run
+    };
+    if from != lo { for i in 0..n { w[lo + i] = w[from + i] } }
+}
+
+/// Sorts each four of `w[lo..hi]` to `w[to..]`, and the up to three that are left.
+@inline(always)
+@overflow(wrap)
+priv fn sort_fours<T, O: SortOrder<T>>(xs: [T], mut w: [u32], lo: u64, hi: u64, to: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let at: u64 = lo;
+    let out: u64 = to;
+    while at + 4 <= hi {
+        let four: [u32; 4] = sort_four<T, O>(xs, [w[at], w[at + 1], w[at + 2], w[at + 3]], ord, cmp)?;
+        for i in 0u64..4 { w[out + i] = four[i] };
+        at = at + 4;
+        out = out + 4
+    };
+    for i in at..hi {
+        let item: u32 = w[i];
+        let hole: u64 = out + (i - at);
+        while hole > out && sorts_before<T, O>(xs, item, w[hole - 1], ord, cmp)? {
+            w[hole] = w[hole - 1];
+            hole = hole - 1
+        };
+        w[hole] = item
+    }
+}
+
+/// Sorts four indexes with five comparisons and no branch: two pairs, then the smallest and largest of the
+/// four, then the two left between them. Whatever `cmp` answers, each comes out exactly once.
+@inline(always)
+priv fn sort_four<T, O: SortOrder<T>>(xs: [T], v: [u32; 4], ord: O, cmp: |T, T| -> Ordering fails E) -> [u32; 4] fails E {
+    let swap_low: bool = sorts_before<T, O>(xs, v[1], v[0], ord, cmp)?;
+    let swap_high: bool = sorts_before<T, O>(xs, v[3], v[2], ord, cmp)?;
+    let (a, b): (u32, u32) = if swap_low { (v[1], v[0]) } else { (v[0], v[1]) };
+    let (c, d): (u32, u32) = if swap_high { (v[3], v[2]) } else { (v[2], v[3]) };
+    let c_first: bool = sorts_before<T, O>(xs, c, a, ord, cmp)?;
+    let b_last: bool = sorts_before<T, O>(xs, d, b, ord, cmp)?;
+    let left: u32 = if c_first { a } else if b_last { c } else { b };
+    let right: u32 = if b_last { d } else if c_first { b } else { c };
+    let swapped: bool = sorts_before<T, O>(xs, right, left, ord, cmp)?;
+    [
+        if c_first { c } else { a },
+        if swapped { right } else { left },
+        if swapped { left } else { right },
+        if b_last { b } else { d },
+    ]
+}
+
+/// Merges `w[lo..mid]` and `w[mid..hi]` to `w[to..]`, from both ends at once: neither end waits for the
+/// other's comparison, and which side an index comes from is arithmetic, not a branch to guess.
+@inline(always)
+@overflow(wrap)
+priv fn merge_runs<T, O: SortOrder<T>>(xs: [T], mut w: [u32], lo: u64, mid: u64, hi: u64, to: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    if mid >= hi {
+        for i in 0..hi - lo { w[to + i] = w[lo + i] };
+        return
+    };
+    merge_idx_bidir<T, O>(mut w, lo, mid, hi, to, to + (hi - lo), xs, ord, cmp)?
+}
