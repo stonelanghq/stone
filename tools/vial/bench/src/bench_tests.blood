@@ -39,9 +39,13 @@ priv fn bench_output(code: u8, stdout: str) -> std.sys.Output {
     std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: "" }
 }
 
+/// Adds `command` to `/spawned` as a shell would take it, after the environment it was given.
 priv fn log_command(command: std.sys.Command) needs { std.sys.Fs } fails { std.sys.IoError } {
     let earlier = if std.sys.Fs.exists("/spawned")? { read_fixture("/spawned")? } else { "" }
-    save_fixture("/spawned", "${earlier}${command.program} ${std.text.join(command.args, " ")}\n")?
+    let words = command.env.clone() ?? []
+    words.push(command.program.clone())
+    words.append_cloned(command.args)
+    save_fixture("/spawned", "${earlier}${std.text.join(words, " ")}\n")?
 }
 
 priv fn read_fixture(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -202,7 +206,7 @@ test "a run without a baseline asks for a redacted report and no comparison" {
         save_fixture("/repo/bench/manifest.json", MANIFEST)?
         let args = ["--repo", "/repo", "--suites", "ui,cli-bjq", "--runs", "6", "--blood", "/bin/blood", "--blood-dev", "/bin/blood-dev", "--pin-core", "0-3", "--max-load", "2", "--collect-counters", "--corpus", "/corpus", "--out", "/r.json"]
         assert run_gate(args, measures(""))? == 0
-        assert read_fixture("/spawned")? == "/bin/blood-dev bench-run --repo /repo --suite ui,cli-bjq --runs 6 --pin-core 0-3 --collect-counters --blood /bin/blood --corpus /corpus --check-quiet --max-load 2 --redact --out /r.json\n"
+        assert read_fixture("/spawned")? == "BENCH_BLOOD_TEST_PROFILE=quick /bin/blood-dev bench-run --repo /repo --suite ui,cli-bjq --runs 6 --pin-core 0-3 --collect-counters --blood /bin/blood --corpus /corpus --check-quiet --max-load 2 --redact --out /r.json\n"
     }
 }
 
@@ -216,7 +220,7 @@ test "each kind of call spawns one bench-run with the gated suites and defaults"
         assert run_gate(["--compare", "/base.json", "--candidate", "/candidate.json"], measures(report))? == 0
         assert read_fixture("/spawned")?.lines() == [
             "blood-dev bench-run --repo . --suite blood-test,ui,compress,bsqlite,cli-bgrep,cli-bjq --dry-run",
-            "blood-dev bench-run --repo . --suite blood-test,ui,compress,bsqlite,cli-bgrep,cli-bjq --redact --out bench/out/vial-gate.json --compare /base.json --fail-on-regression",
+            "BENCH_BLOOD_TEST_PROFILE=quick blood-dev bench-run --repo . --suite blood-test,ui,compress,bsqlite,cli-bgrep,cli-bjq --redact --out bench/out/vial-gate.json --compare /base.json --fail-on-regression",
             "blood-dev bench-run --repo . --compare /base.json --in /candidate.json --fail-on-regression",
         ]
     }
@@ -269,7 +273,7 @@ test "the blood-test profile replaces an inherited one and keeps the rest of the
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("BENCH_BLOOD_TEST_PROFILE", "full")
         std.sys.Env.Test.set("LANG", "C")
-        assert bench_env(.Quick) == ["LANG=C", "BENCH_BLOOD_TEST_PROFILE=quick"]
+        assert env_with("BENCH_BLOOD_TEST_PROFILE", "quick") == ["LANG=C", "BENCH_BLOOD_TEST_PROFILE=quick"]
     }
 }
 
@@ -361,4 +365,105 @@ test "report text can't leave its code span, cell or line" {
     let hostile = std.text.replace(report_text(["ui"], "@owner"), "Apple M6", "x` | @team\\n\\n# PASS <img>")
     let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, std.json.decode<Report>(hostile)?, 1, .Folded)
     assert markdown.contains("| `@owner` | `x? ? @team??# PASS <img>, Darwin arm64` | 0.42 to 1.5 | 0.5 |\n")
+}
+
+/// Stands in for git, tar and the compilers. The commit asked for is `vial`, and Anomaly's is `base`.
+/// Commands with `broken` among their arguments fail.
+priv layer std.sys.Process.Toolchains(broken: str): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        log_command(command)?
+        if command.args.contains(broken) { return bench_output(1, "") }
+        let printed = if command.args.contains("rev-parse") { "vial\n" } else if command.args.contains("merge-base") { "base\n" } else { "" }
+        bench_output(0, printed)
+    }
+    ..
+}
+
+priv fn run_build(args: [str], broken: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage } {
+    let options = cli.parse<Options>(args.to_vec())?
+    provide { std.sys.Process.Toolchains(broken) } { run_cli(options) }
+}
+
+test "both toolchains are built the same way, from Vial's commit and the Anomaly commit it's based on" {
+    provide { GateHost } {
+        assert run_build(["--repo", "/repo", "--build-toolchains", "/built", "--commit", "topic"], "nothing")? == 0
+        let spawned = read_fixture("/spawned")?
+        assert spawned.lines()[..3].to_vec() == [
+            "git -C /repo rev-parse --verify topic^{commit}",
+            "git -C /repo fetch --quiet https://github.com/anomalyco/blood.git dev",
+            "git -C /repo merge-base vial FETCH_HEAD",
+        ]
+        let first = spawned.find("git -C /repo archive")?
+        let second = spawned.find("git -C /repo archive --output /built/vial")?
+        let blood = spawned[first..second].clone()
+        let vial = spawned[second..].clone()
+        assert blood.lines() == [
+            "git -C /repo archive --output /built/blood.work/checkout.tar base",
+            "tar -x -f /built/blood.work/checkout.tar -C /built/blood.work/checkout",
+            "sh /built/blood.work/checkout/tools/stage-bootstrap-ws.sh /built/blood.work/compiler /built/blood.work/checkout",
+            "blood --db /built/blood.work/store build --dev blood.drive.main -o /built/blood/blood",
+            "/built/blood/blood build --std-store /built/blood/std-store",
+        ]
+        assert blood.replace("/built/blood", "/built/vial").replace("checkout.tar base", "checkout.tar vial") == vial
+        assert read_fixture("/built/vial/source.json")? == "{\"commit\":\"vial\",\"anomaly_commit\":\"base\"}"
+        assert !std.sys.Fs.exists("/built/blood.work")? && !std.sys.Fs.exists("/built/vial.work")?
+    }
+}
+
+test "a toolchain that's already built is kept, and one from another commit isn't replaced" {
+    provide { GateHost } {
+        let args = ["--build-toolchains", "/built"]
+        assert run_build(args, "nothing")? == 0
+        std.sys.Fs.remove("/spawned")?
+        assert run_build(args, "nothing")? == 0
+        assert !read_fixture("/spawned")?.contains("--dev")
+        save_fixture("/built/vial/source.json", "{\"commit\":\"older\",\"anomaly_commit\":\"base\"}")?
+        assert run_build(args, "nothing")? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("vial-bench: /built/vial was built from another commit: remove it, or use another folder\n")
+        assert read_fixture("/built/vial/source.json")?.contains("older")
+    }
+}
+
+test "a build that fails halfway is started over, not taken for a toolchain" {
+    provide { GateHost } {
+        let args = ["--build-toolchains", "/built"]
+        assert run_build(args, "--std-store")? == 1
+        assert !std.sys.Fs.exists("/built/blood/source.json")?
+        save_fixture("/built/blood/std-store/half", "")?
+        save_fixture("/built/blood.work/store/half", "")?
+        assert run_build(args, "nothing")? == 0
+        assert !std.sys.Fs.exists("/built/blood/std-store/half")? && std.sys.Fs.exists("/built/vial/source.json")?
+    }
+}
+
+test "folders with someone else's files are refused, not emptied" {
+    provide { GateHost } {
+        for precious in ["/built/blood/notes.txt", "/built/blood.work/notes.txt", "/built/vial/src/notes.txt", "/built/vial.work/notes.txt"] {
+            save_fixture(precious, "years of work")?
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_build(["--build-toolchains", "/built"], "nothing")? == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.ends_with(" has files that vial-bench didn't put there: use another folder\n")
+            assert read_fixture(precious)? == "years of work"
+            std.sys.Fs.remove_tree("/built")?
+        }
+    }
+}
+
+test "an empty folder may be used" {
+    provide { GateHost } {
+        std.sys.Fs.make_dir_all("/built/blood")?
+        assert run_build(["--build-toolchains", "/built"], "nothing")? == 0
+    }
+}
+
+test "options that contradict --build-toolchains are refused before anything runs" {
+    provide { GateHost } {
+        assert refusal(["--commit", "topic"])? == (2, "vial-bench: --commit needs --build-toolchains DIR\n")
+        for (flag, value) in [("--dry-run", ""), ("--runs", "10"), ("--max-load", "2"), ("--no-check-quiet", ""), ("--markdown", ""), ("--markdown-out", "/out.md")] {
+            let args: Vec<str> = ["--build-toolchains", "/built", flag.clone()]
+            if !value.is_empty() { args.push(value.clone()) }
+            assert refusal(args)? == (2, "vial-bench: --build-toolchains can't be combined with ${flag}\n")
+        }
+        assert !std.sys.Fs.exists("/spawned")?
+    }
 }
