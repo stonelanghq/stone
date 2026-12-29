@@ -4804,6 +4804,61 @@ test "rt_prof_try_lock returns Timeout when held and handles budget-0 lock state
     }
 }
 
+/// Turns allocation counting on with another thread holding the profiler's lock and one allocation
+/// of this thread's not flushed yet.
+priv fn prof_test_hold_lock() {
+    atomic_store_at<u64>(root_at(ROOT_PROF_CTL), PROF_CTL_COUNTERS, .Release)
+    atomic_store_at<u64>(root_at(ROOT_PROF_EMITTED), 0, .Release)
+    atomic_store_at<u32>(root_at(ROOT_PROF_LOCK), PROF_LOCK_HELD, .Release)
+    tls_set(TLS_PROF_STATE, PROF_TLS_OWNER)
+    let _ = prof_counter_worker_alloc(64)
+    assert !prof_test_incomplete()
+}
+
+priv fn prof_test_incomplete() -> bool {
+    (atomic_load_at<u64>(root_at(ROOT_PROF_EMITTED), .Acquire) & PROF_EMIT_INCOMPLETE) != 0
+}
+
+test "a profile keeps a thread's counts when the profiler's lock stays held for 50 ms" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.test.TrapChild, std.sys.Threads.Live } {
+        let (status, _) = std.test.child_report({ =>
+            prof_test_hold_lock()
+            let counted = atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), .Acquire)
+            let holder = std.sys.Thread.spawn(5u64, { move naps =>
+                for _ in 0..naps { fallback_sleep_ns(10_000_000) }
+                rt_prof_unlock(PROF_LOCK_UNLOCKED)
+            })
+            rt_prof_flush_thread(false)
+            let flushed = atomic_load_at<u64>(root_at(ROOT_PROF_ALLOCS), .Acquire)
+            match holder {
+                .Ok(thread) => std.sys.Thread.join(move thread)
+                .Err(_) => assert false
+            }
+            assert !prof_test_incomplete()
+            assert flushed > counted
+        })?
+        assert status == 0
+    }
+}
+
+test "only the first flush waits long for a profiler lock nobody releases" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report({ =>
+            prof_test_hold_lock()
+            let start = std.perf.now_ns()
+            rt_prof_flush_thread(false)
+            let first = std.perf.now_ns() - start
+            assert prof_test_incomplete()
+            rt_prof_flush_thread(false)
+            let second = std.perf.now_ns() - start - first
+            assert first > second + 500_000_000
+        })?
+        assert status == 0
+    }
+}
+
 test "rt_prof_init_retain guards ROOT_PROF_RETAIN publish and marks incomplete on missing retain" {
     if std.os.target_os() >= 2 { return }
     provide { std.os.Libc, std.test.TrapChild } {

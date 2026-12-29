@@ -3602,6 +3602,10 @@ priv const PROF_OUT_CAP: u64 = 4096u64;
 priv const PROF_MAX_TOTAL_BYTES: u64 = 65536u64;
 priv const PROF_FIELD_MAX: u64 = 256u64;
 priv const PROF_LOCK_SPINS: u64 = 65536u64;
+/// How often, and how far apart, a flush tries `ROOT_PROF_LOCK` again after `PROF_LOCK_SPINS`
+/// (~1 s in total).
+priv const PROF_FLUSH_RETRIES: u64 = 1000
+priv const PROF_FLUSH_RETRY_NS: u64 = 1_000_000
 /// Bounded attempt budget for a per-shard live lock with pause, yield, and 50 us backoff sleep.
 priv const PROF_LIVE_LOCK_SPINS: u64 = 8192u64;
 /// Shared worst-case backoff budget across `ROOT_PROF_LOCK` and all 64 shards at process exit
@@ -5093,7 +5097,7 @@ priv fn rt_prof_global_table() -> u64 {
 
 /// Bounded lock over `ROOT_PROF_*` totals and `ROOT_PROF_SITES` (`0` unlocked, `1` held,
 /// `2` exiting/frozen). Uses `.YieldOnly` so non-exit callers stay within ~1 ms of spin/yield
-/// (zero sleeps) instead of deadlocking if another thread abandoned the lock.
+/// (zero sleeps) on an idle machine instead of deadlocking if another thread abandoned the lock.
 @overflow(trap)
 priv fn rt_prof_try_lock(max_spins: u64) -> ProfLockResult {
     if std.os.target_os() >= 2 { return .Timeout }
@@ -5190,6 +5194,21 @@ pub fn rt_prof_snapshot_allocs() -> std.Option<(u64, u64)> {
     if complete { .Some((allocs, bytes)) } else { .None }
 }
 
+/// Takes `ROOT_PROF_LOCK` for a flush, which loses this thread's counts if it gives up, so it
+/// outlasts a holder the OS has paused. Nobody waits longer once the snapshot is incomplete: an
+/// abandoned lock costs ~1 s, until the first flush gives up on it, and not that long every time.
+@overflow(trap)
+priv fn rt_prof_flush_lock() -> ProfLockResult {
+    let got = rt_prof_try_lock(PROF_LOCK_SPINS)
+    for _ in 0..PROF_FLUSH_RETRIES {
+        let emitted = atomic_load_at<u64>(root_at(ROOT_PROF_EMITTED), .Acquire)
+        if !(got is .Timeout) || (emitted & PROF_EMIT_INCOMPLETE) != 0 { break }
+        fallback_sleep_ns(PROF_FLUSH_RETRY_NS)
+        got = rt_prof_try_lock(0)
+    }
+    got
+}
+
 /// Flushes this thread's monotonic TLS counter deltas (`STATE_HEAP_ALLOCS`, `STATE_HEAP_BYTES`,
 /// `STATE_BUFFER_COPIES`) and any per-site table entries together under `ROOT_PROF_LOCK` so exit
 /// never observes split scalars or scalars without their matching site table.
@@ -5206,7 +5225,7 @@ pub fn rt_prof_flush_thread(free_table: bool) {
         || rt_state_get(STATE_HEAP_BYTES) != tls_get(TLS_PROF_FLUSHED_BYTES)
         || rt_state_get(STATE_BUFFER_COPIES) != tls_get(TLS_PROF_FLUSHED_COPIES);
     if !has_scalars && tbl == 0u64 { return () }
-    let lk: ProfLockResult = rt_prof_try_lock(PROF_LOCK_SPINS);
+    let lk: ProfLockResult = rt_prof_flush_lock();
     if lk is .Acquired {
         let gtbl: u64 = if tbl != 0u64 { rt_prof_global_table() } else { 0u64 };
         if tbl != 0u64 && gtbl == 0u64 {
