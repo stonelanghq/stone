@@ -218,10 +218,109 @@ priv fn plan_op_names_slot(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, oi: u64, s
     plan_op_scan(g, Option.Some(env), oi, PlanOpQuery.NamesSlot { slot }, mut empty)
 }
 
+@inline
+priv fn plan_named_temp(env: blood.cfg.WriteEnv, temp: blood.cfg.TempId, mut out: Vec<u64>) {
+    if env.temp_slots.len() > 0 && env.temp_slots.get_cloned(temp) is .Some(value) { out.push(value.to_u64()) }
+}
+
+@inline
+priv fn plan_named_place(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, place: blood.cfg.PlaceId, mut out: Vec<u64>) {
+    if plan_place_slot(g, env, place) is .Some(value) { out.push(value) }
+}
+
+@inline
+priv fn plan_named_args(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, args: Vec<blood.cfg.Arg>, mut out: Vec<u64>) {
+    for a in args {
+        match a {
+            blood.cfg.Arg.Site { site } => plan_named_place(g, env, g.use_site(site).place, mut out)
+            blood.cfg.Arg.Temp { temp } => plan_named_temp(env, temp, mut out)
+        }
+    }
+}
+
+/// Every slot `plan_op_names_slot` finds in op `oi`, pushed onto `out` (a slot may repeat). The
+/// match mirrors `plan_op_scan`'s `NamesSlot` arms; the all-variants alignment test holds the two
+/// together.
+priv fn plan_op_named_slots(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, oi: u64, mut out: Vec<u64>) {
+    match g.ops.rows[oi] {
+        blood.cfg.Op.SpliceMut { site } => plan_named_place(g, env, g.use_site(site).place, mut out)
+        blood.cfg.Op.Read { dst, site, .. } => { plan_named_place(g, env, g.use_site(site).place, mut out); plan_named_temp(env, dst, mut out) }
+        blood.cfg.Op.Fill { dst, src, .. } => { plan_named_place(g, env, dst, mut out); plan_named_temp(env, src, mut out) }
+        blood.cfg.Op.Bind { local, site, .. } => { out.push(blood.Ordinal.index(local)); plan_named_place(g, env, g.use_site(site).place, mut out) }
+        blood.cfg.Op.Make { dst, parts, .. } => {
+            plan_named_temp(env, dst, mut out)
+            for p in parts { plan_named_temp(env, p, mut out) }
+        }
+        blood.cfg.Op.Call { dst, callee, args, .. } => {
+            plan_named_temp(env, dst, mut out)
+            if callee is blood.Callee.Local { local } { out.push(local.to_u64()) }
+            plan_named_args(g, env, args, mut out)
+        }
+        blood.cfg.Op.Intrinsic { dst, args, .. } | blood.cfg.Op.Pure { dst, args, .. } => {
+            plan_named_temp(env, dst, mut out)
+            plan_named_args(g, env, args, mut out)
+        }
+        blood.cfg.Op.Closure { dst, captures, .. } => {
+            plan_named_temp(env, dst, mut out)
+            for c in captures { plan_named_place(g, env, g.use_site(c).place, mut out) }
+        }
+        blood.cfg.Op.Assert { cond, .. } => plan_named_temp(env, cond, mut out)
+        blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd => ()
+    }
+}
+
+/// Per slot below `ns`, the ops naming it (`plan_op_names_slot`) as `(block << 32) | position`
+/// keys, ascending: built once per body the first time a drop asks, so finding the first one
+/// after a drop is a binary search, not a walk of the rest of the block.
+priv struct PlanSlotNamers {
+    priv built: bool = false
+    priv off: Vec<u32> = []
+    priv keys: Vec<u64> = []
+}
+
+priv fn plan_slot_namers_ensure(mut nm: PlanSlotNamers, g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ns: u64) {
+    if nm.built { return }
+    nm.built = true
+    let counts: Vec<u32> = Vec.filled(ns, 0u32)
+    let pairs: Vec<(u32, u64)> = []
+    let named: Vec<u64> = []
+    for bi in 0..g.blocks.rows.len() {
+        for k in 0..g.blocks.rows[bi].ops.len() {
+            named.clear()
+            plan_op_named_slots(g, env, blood.Ordinal.index(g.blocks.rows[bi].ops[k]), mut named)
+            for s in named {
+                if s < ns {
+                    counts[s] += 1u32
+                    pairs.push((s.to_u32(), (bi << 32) | k))
+                }
+            }
+        }
+    }
+    let off: Vec<u32> = Vec.with_capacity(ns + 1u64)
+    let sum = 0u32
+    for s in 0..ns {
+        off.push(sum)
+        let c = counts[s]
+        counts[s] = sum
+        sum += c
+    }
+    off.push(sum)
+    let keys: Vec<u64> = Vec.filled(pairs.len(), 0u64)
+    for (s, key) in pairs {
+        let si = s.to_u64()
+        keys[counts[si].to_u64()] = key
+        counts[si] += 1u32
+    }
+    nm.off = move off
+    nm.keys = move keys
+}
+
 /// Whether a store later in the drop's block overwrites the dropped place with nothing naming
 /// the slot in between. That store finds the old value in place and replaces it, so
 /// the drop would free it a second time. A slot a closure captures can change at any call.
-priv fn plan_store_overwrites(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ix: PlanOrder, captured: Vec<bool>, slot: u64, steps: Vec<blood.cfg.Step>, at: blood.cfg.Point) -> bool {
+/// Only the first op at or after the drop that names the slot decides: a store or `Bind` of the
+/// slot names it too.
+priv fn plan_store_overwrites(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ix: PlanOrder, captured: Vec<bool>, mut nm: PlanSlotNamers, slot: u64, steps: Vec<blood.cfg.Step>, at: blood.cfg.Point) -> bool {
     if slot < captured.len() && captured[slot] { return false }
     let (bi, from): (u64, u64) = match at {
         blood.cfg.Point.BlockEntry { block } => (blood.Ordinal.index(block), 0u64)
@@ -230,22 +329,28 @@ priv fn plan_store_overwrites(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ix: Pla
         blood.cfg.Point.BeforeTerm => return false
     }
     if bi >= g.blocks.rows.len() { return false }
-    let olen = g.blocks.rows[bi].ops.len()
-    for k in from..olen {
-        let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[k])
-        match g.ops.rows[oi] {
-            blood.cfg.Op.Fill { dst, .. } => {
-                if plan_place_slot(g, env, dst) is .Some(value) && value == slot {
-                    let tsteps = g.place_view(dst).steps
-                    return plan_direct(tsteps) && plan_steps_prefix(tsteps, steps)
-                }
+    plan_slot_namers_ensure(mut nm, g, env, env.header.slots.len())
+    if slot + 1u64 >= nm.off.len() { return false }
+    let want = (bi << 32) | from
+    let lo = nm.off[slot].to_u64()
+    let hi = nm.off[slot + 1u64].to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if nm.keys[mid] < want { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo >= nm.off[slot + 1u64].to_u64() || (nm.keys[lo] >> 32) != bi { return false }
+    let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[nm.keys[lo] & 0xFFFF_FFFFu64])
+    match g.ops.rows[oi] {
+        blood.cfg.Op.Fill { dst, .. } => {
+            if plan_place_slot(g, env, dst) is .Some(value) && value == slot {
+                let tsteps = g.place_view(dst).steps
+                return plan_direct(tsteps) && plan_steps_prefix(tsteps, steps)
             }
-            blood.cfg.Op.Bind { local, site, .. } => if blood.Ordinal.index(local) == slot {
-                return !plan_site_is_slot(g, env, site, slot)
-            }
-            _ => ()
         }
-        if plan_op_names_slot(g, env, oi, slot) { return false }
+        blood.cfg.Op.Bind { local, site, .. } => if blood.Ordinal.index(local) == slot {
+            return !plan_site_is_slot(g, env, site, slot)
+        }
+        _ => ()
     }
     false
 }
@@ -881,6 +986,7 @@ priv fn plan_actions(g: blood.cfg.Cfg, source: blood.cfg.Cfg, env: blood.cfg.Wri
     let own_of_ready = false
     let unknown: Vec<Option<(u64, bool)>> = []
     let captured: Vec<bool> = []
+    let namers = PlanSlotNamers {}
     for oi in 0..g.ops.rows.len() {
         let blood.cfg.Op.Closure { captures, .. } = g.ops.rows[oi] else { continue }
         compiler.ensure_vec(mut captured, ns, false)
@@ -907,7 +1013,7 @@ priv fn plan_actions(g: blood.cfg.Cfg, source: blood.cfg.Cfg, env: blood.cfg.Wri
         if split is .Some(exits) {
             for ei in 0..exits.len() {
                 let at = exits[ei]
-                if plan_store_overwrites(g, env, ix, captured, slot, g.places.rows[dpi].steps, at) { continue }
+                if plan_store_overwrites(g, env, ix, captured, mut namers, slot, g.places.rows[dpi].steps, at) { continue }
                 plan_push_action_drop(source, g, ctx, drop, dpi, slot, slen, at, requires_s2, mut out, mut unknown, mut own_of, mut own_of_ready)
             }
         } else {
@@ -915,7 +1021,7 @@ priv fn plan_actions(g: blood.cfg.Cfg, source: blood.cfg.Cfg, env: blood.cfg.Wri
                 blood.cfg.Point.BlockEntry { block } => plan_entry_after_unwrap(source, g, block)
                 _ => mapped
             }
-            if plan_store_overwrites(g, env, ix, captured, slot, g.places.rows[dpi].steps, at) { continue }
+            if plan_store_overwrites(g, env, ix, captured, mut namers, slot, g.places.rows[dpi].steps, at) { continue }
             plan_push_action_drop(source, g, ctx, drop, dpi, slot, slen, at, requires_s2, mut out, mut unknown, mut own_of, mut own_of_ready)
         }
     }
