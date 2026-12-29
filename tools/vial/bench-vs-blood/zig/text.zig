@@ -58,6 +58,13 @@ noinline fn countByte(text: []const u8, byte: u8) u64 {
     return std.mem.countScalar(u8, text, byte);
 }
 
+/// The loop the other languages write for str_byte_loop. count_byte compares the library calls.
+noinline fn countByteLoop(text: []const u8, byte: u8) u64 {
+    var n: u64 = 0;
+    for (text) |b| n += @intFromBool(b == byte);
+    return n;
+}
+
 const Pieces = std.ArrayList([]const u8);
 
 noinline fn splitLines(gpa: Allocator, text: []const u8) !Pieces {
@@ -242,7 +249,7 @@ fn scan(workload: Workload, text: []const u8, round: u64) !u64 {
         .count_byte => countByte(text, '\n'),
         .check_utf8 => @intFromBool(std.unicode.utf8ValidateSlice(text)),
         .decode_chars => sumCharacters(text),
-        .str_byte_loop => countByte(text, 'a' + @as(u8, @intCast(round % 26))),
+        .str_byte_loop => countByteLoop(text, 'a' + @as(u8, @intCast(round % 26))),
         .find_text => std.mem.count(u8, text, "fmt h"),
         .crc32 => std.hash.Crc32.hash(text),
         .wyhash => @min(std.hash.Wyhash.hash(1, text), 1),
