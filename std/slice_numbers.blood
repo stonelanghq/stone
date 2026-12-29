@@ -1,0 +1,180 @@
+/// A stable sort for numbers that are mostly in order. It moves the numbers themselves, which are no bigger than
+/// the indexes that other items are sorted by, and only those that aren't in their place.
+namespace std;
+
+/// The longest run of numbers that's put in order by inserting them one by one, before runs are merged.
+priv const NUMBER_RUN: u64 = 31;
+
+/// The question a sort asks, as one compare instruction: with floats, `cmp` takes a few to get all three answers.
+priv trait NumberOrder {
+    /// Whether `std.Ord.cmp(a, b)` is `Less`, for an `a` that isn't NaN.
+    fn number_before(a: Self, b: Self) -> bool;
+    fn is_nan(x: Self) -> bool;
+}
+
+impl NumberOrder for f64 {
+    @inline(always) fn number_before(a: Self, b: Self) -> bool { !(a >= b) }
+    @inline(always) fn is_nan(x: Self) -> bool { x != x }
+}
+
+impl NumberOrder for f32 {
+    @inline(always) fn number_before(a: Self, b: Self) -> bool { !(a >= b) }
+    @inline(always) fn is_nan(x: Self) -> bool { x != x }
+}
+
+/// Whether [[sort_as_floats]] takes a `T`. Not in the interpreter, which has no addresses to read a list through as
+/// another type.
+@inline(always)
+priv fn sorts_as_floats<T: ?Discard>() -> bool { is_float<T>() && std.perf.steps() == 0 }
+
+/// [[insert_numbers]] for a `T` that [[sorts_as_floats]] accepts.
+@inline(always)
+priv fn insert_as_floats<T>(mut xs: [T]) {
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
+    let at: u64 = sl_slot_addr<T>(slot);
+    if std.mem.same_type<T, f64>() {
+        let floats: [f64] = std.rt.rt_slice_mut_at<f64>(at);
+        insert_numbers<f64>(mut floats);
+    } else {
+        let floats: [f32] = std.rt.rt_slice_mut_at<f32>(at);
+        insert_numbers<f32>(mut floats);
+    };
+    let _ = slot.slice.len
+}
+
+/// Sorts a list of `T`, which [[sorts_as_floats]] accepts, if it has more than [[NUMBER_RUN]] floats and no NaN.
+/// Otherwise it answers false and `xs` is as it was.
+priv fn sort_as_floats<T>(mut xs: [T]) -> bool {
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
+    let at: u64 = sl_slot_addr<T>(slot);
+    let sorted: bool = if std.mem.same_type<T, f64>() {
+        let floats: [f64] = std.rt.rt_slice_mut_at<f64>(at);
+        sort_floats<f64>(mut floats)
+    } else {
+        let floats: [f32] = std.rt.rt_slice_mut_at<f32>(at);
+        sort_floats<f32>(mut floats)
+    };
+    let _ = slot.slice.len;
+    sorted
+}
+
+/// [[sort_as_floats]] by the name of its type. Past [[SORT_STACK_MAX]] it allocates, once, room for the list and
+/// about half of it again.
+priv fn sort_floats<N: NumberOrder + std.Copy + RadixWord>(mut xs: [N]) -> bool requires xs.len > NUMBER_RUN {
+    if xs.len <= SORT_STACK_MAX {
+        let copy: [N; 384] = [RadixWord.zero_word(); 384];
+        sort_float_copy<N>(mut xs, mut copy[0..384])
+    } else {
+        // Found any later, a NaN would send the list on to a sort that allocates again.
+        if has_nan<N>(xs) { return false };
+        let room: u64 = xs.len + number_runs(xs.len).longest_left;
+        let copy: buf<N> = std.buf.filled<N>(room, RadixWord.zero_word());
+        sort_float_copy<N>(mut xs, mut copy.slice_mut(0, room))
+    }
+}
+
+priv fn sort_float_copy<N: NumberOrder + std.Copy + RadixWord>(mut xs: [N], mut copy: [N]) -> bool requires xs.len > NUMBER_RUN && copy.len >= xs.len {
+    for i in 0..xs.len { copy[i] = copy_number<N>(xs[i]) };
+    if !sort_ordered_numbers<N>(mut copy, xs.len) { return false };
+    for i in 0..xs.len { xs[i] = copy_number<N>(copy[i]) };
+    true
+}
+
+@overflow(wrap)
+priv fn has_nan<N: NumberOrder>(xs: [N]) -> bool {
+    // Counts them all, because a loop that never leaves early runs on vectors.
+    let nans: u64 = 0;
+    for i in 0..xs.len { if NumberOrder.is_nan(xs[i]) { nans = nans + 1 } };
+    nans != 0
+}
+
+/// Sorts `xs` by inserting its numbers one by one, and answers how many are NaN. A NaN goes after everything, so
+/// it stays where it is when its turn comes.
+@inline(always)
+@overflow(wrap)
+priv fn insert_numbers<N: NumberOrder + std.Copy>(mut xs: [N]) -> u64 requires xs.len > 0 {
+    let nans: u64 = if NumberOrder.is_nan(xs[0]) { 1 } else { 0 };
+    for i in 1..xs.len {
+        let item: N = xs[i];
+        if NumberOrder.is_nan(item) { nans = nans + 1; continue };
+        let hole: u64 = i;
+        while hole > 0 && NumberOrder.number_before(item, xs[hole - 1]) {
+            xs[hole] = xs[hole - 1];
+            hole = hole - 1
+        };
+        if hole != i { xs[hole] = item }
+    };
+    nans
+}
+
+/// How a list is cut into runs of `run`, and how long the left run of a merge can get.
+@derive(Copy)
+priv struct NumberRuns { run: u64, longest_left: u64 }
+
+/// Halving, and not runs of a fixed length, keeps the last merge's left run to about half of the `n` numbers.
+@overflow(wrap)
+priv fn number_runs(n: u64) -> NumberRuns requires n > NUMBER_RUN {
+    let run: u64 = n;
+    let halvings: u64 = 0;
+    while run > NUMBER_RUN { run = (run + 1) >> 1; halvings = halvings + 1 };
+    NumberRuns { run, longest_left: run << (halvings - 1) }
+}
+
+/// Sorts the first `n` numbers of `w` as `std.Ord.cmp` does, keeping equal ones in order. The rest of `w` is scratch
+/// for the longest left run. With a NaN among the numbers it stops halfway and answers false.
+@overflow(wrap)
+priv fn sort_ordered_numbers<N: NumberOrder + std.Copy>(mut w: [N], n: u64) -> bool requires n > NUMBER_RUN && n <= w.len {
+    let run: u64 = number_runs(n).run;
+    let nans: u64 = 0;
+    let from: u64 = 0;
+    while from < n {
+        nans = nans + insert_numbers<N>(mut w[from..std.num.min(from + run, n)]);
+        from = from + run
+    };
+    if nans != 0 { return false };
+    while run < n {
+        let lo: u64 = 0;
+        while lo + run < n {
+            merge_numbers<N>(mut w, lo, lo + run, std.num.min(lo + 2 * run, n), n);
+            lo = lo + 2 * run
+        };
+        run = 2 * run
+    };
+    true
+}
+
+/// Merges the sorted runs `w[lo..mid]` and `w[mid..hi]`, taking the left one on ties. What's in its place already
+/// doesn't move, and the rest of the left run waits in `w` from `spare` on.
+@overflow(wrap)
+priv fn merge_numbers<N: NumberOrder + std.Copy>(mut w: [N], lo: u64, mid: u64, hi: u64, spare: u64) requires lo < mid && mid < hi && hi <= spare && spare <= w.len {
+    let right_item: N = w[mid];
+    if !NumberOrder.number_before(right_item, w[mid - 1]) { return };
+    let to: u64 = lo;
+    while !NumberOrder.number_before(right_item, w[to]) { to = to + 1 };
+    let left_end: u64 = spare + mid - to;
+    for i in 0..mid - to { w[spare + i] = w[to + i] };
+    let left: u64 = spare;
+    let right: u64 = mid;
+    let left_item: N = w[left];
+    loop {
+        if NumberOrder.number_before(right_item, left_item) {
+            w[to] = right_item;
+            to = to + 1;
+            right = right + 1;
+            if right == hi { break };
+            right_item = w[right]
+        } else {
+            w[to] = left_item;
+            to = to + 1;
+            left = left + 1;
+            if left == left_end { return };
+            left_item = w[left]
+        }
+    };
+    for i in left..left_end { w[to + i - left] = w[i] }
+}
+
+/// `x` by its bits, NaN included. The compiler takes an item of a generic slice for a borrow of that slice, and
+/// then wouldn't let one be stored in another.
+@inline(always)
+priv fn copy_number<N: RadixWord>(x: N) -> N { RadixWord.from_raw(RadixWord.to_raw(x)) }
