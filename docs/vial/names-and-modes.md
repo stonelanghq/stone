@@ -45,6 +45,7 @@ These differ from Anomaly's Blood in every mode:
 - **#11 is a breaking change.** `Fs.write` to a link now saves to the file it leads to, where it used to replace the link. `std.sim.SimOp` also gains a `Replace` case, so a `match` that listed every case stops compiling.
 - **Some programs are refused.** The ownership fixes refuse code that could use freed memory or never close a file. The JSON limit refuses an object once 2,048 of its keys hash alike.
 - **Some error text changed.** A program that compares the text of a JSON error will notice.
+- **Some refusals are worded differently**, in every mode. They no longer mention expression numbers such as `(moved at expr 5)`. A broken ownership rule now says what to change first, with the rule's name at the end. A few others use plainer words, and a wrong type in a signature now shows the line. Rule names, exit codes and the fields in `--json` haven't changed.
 - **`std` has a few extra functions**, such as `Semaphore.acquire_cancel` in #16. Code that uses them won't build with Anomaly's Blood.
 
 `std` never depends on the mode. It ships prebuilt, so a second version would mean a second copy and a second run of every test that uses it.
@@ -159,7 +160,21 @@ unknown flag '--proof'
 `--proof` is a Vial feature: run `vial check --proof` or `blood vial check --proof`
 ```
 
-That line, the version text, the pin line and the `update` refusal are all that `blood` itself says differently. Hints inside other messages keep saying `blood check`, even in `vial`. They're on 101 lines in 40 of Anomaly's files, and the commands they name work.
+`vial` also prints refusals its own way. It starts with what's wrong and points at the code, and the rule's name goes last:
+
+```text
+error: expected `u64`, found `str` [type_mismatch]
+ --> src/main.blood:4:18
+  |
+4 |     let n: u64 = "seven"
+  |                  ^^^^^^^
+
+1 definition refused
+```
+
+`blood` and `blood vial` print the same refusal as Blood does, starting with `[check] rejected type_mismatch:`, because tools and about 200 of Anomaly's own test lines read that. `--json` is the same in all three. In a color terminal all three draw the same frames.
+
+The Vial flag line, the version text, the pin line and the `update` refusal are all that `blood` itself says differently, apart from the reworded messages in the [release notes](#for-the-release-notes). Hints inside other messages keep saying `blood check`, even in `vial`. They're on 101 lines in 40 of Anomaly's files, and the commands they name work.
 
 ## Which names are interchangeable
 
@@ -182,7 +197,7 @@ A Blood project has nothing to rename, and builds with Vial as it is.
 
 ## In the code
 
-The mode, Vial's flags and the version text are in `compiler/vial/names.blood`. The pin rule is beside it in `pins.blood`, and the two package sources in `packages.blood`.
+The mode, Vial's flags and the version text are in `compiler/vial/names.blood`. Beside it are the pin rule in `pins.blood`, the two package sources in `packages.blood`, and the layout of `vial`'s refusals in `refusals.blood`. That layout is built from the same data as Blood's terminal view, so a refusal Anomaly adds needs nothing from us.
 
 **`command_line()`** reads the raw command line and returns the mode and the arguments with the extra `vial` removed. Four files read the arguments, and a test fails if any file in the driver goes around it. One that did would take `vial` for the verb: in `blood vial lsp`, the cache warning would no longer see `lsp` and would stop keeping quiet. (`rewrite.blood` also reads the raw bytes, but only to check that they're valid text, so an extra word does no harm.)
 
@@ -209,7 +224,7 @@ Everything below the command line gets ordinary options, such as "report proofs,
 |---|---|---|
 | `blood` | The default. Refusing `update` and printing the pin line | The existing suite, plus those two |
 | `blood vial` | Dropping one word. Taking out Vial's flags | One accept and one refuse test per flag |
-| `vial` | Its own help and version text | One test per piece of text |
+| `vial` | Its own help, version and refusal text | One test per piece of text, and one for each common refusal |
 
 ## CI
 
