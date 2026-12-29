@@ -23,16 +23,18 @@
 ///   `CryptoSha256Blocks`). When `h.len == 272`, `h` carries a precomputed table laid out as
 ///   raw SP 800-38D big-endian `H` in `h[0..16]` followed by the 16 Gueron-Kounavis reflected
 ///   powers `H^1..H^16` (`mulX_GHASH(bswap16(H^k))` as little-endian `<2 x i64>` lanes) in
-///   `h[16..272]`, and lowering dispatches to `@__blood_ghash_pows_{arm,x86}` to load powers
-///   directly instead of recomputing them. Any other `h.len >= 16` reads only raw `h[0..16]`.
+///   `h[16..272]`, and lowering dispatches to `@__blood_ghash_pows_arm` or, on x86-64,
+///   `@__blood_ghash_pows_x86` (through `@__blood_ghash_pows_x86_wide` where the 512-bit path is
+///   emitted) to load powers directly instead of recomputing them. Any other `h.len >= 16`
+///   reads only raw `h[0..16]`.
 ///
 /// Attribute groups and deduplication:
 /// - x86-64 AES-NI appends `+aes` to inherited `TargetCpuAttrs` in `attributes #4` (via `target_feature_attr_row`)
 ///   and a cached `@__blood_has_aesni` probe (CPUID leaf 1 ECX bit 25).
 /// - x86-64 GHASH reuses `attributes #3` with `+pclmul` appended to inherited `TargetCpuAttrs`
 ///   and `@__blood_has_pclmul` from `probes.blood` / `crc32.blood`. Where the target attributes
-///   allow AVX-512, precomputed-table GHASH of 16+ blocks runs 512-bit `vpclmulqdq` in
-///   `attributes #6` behind the cached `@__blood_cpuid_vpclmul512` probe.
+///   allow AVX-512 and `VPCLMULQDQ`, precomputed-table GHASH of 16+ blocks runs 512-bit
+///   `vpclmulqdq` in [[GHASH_WIDE_ATTR_GROUP]] behind the cached `@__blood_has_vpclmul512` probe.
 /// - AArch64 AES-CTR and GHASH both reuse `attributes #3` with `+aes` appended to inherited `TargetCpuAttrs`
 ///   (direct on `SimdIsa.NeonCrypto`; cached `getauxval(16)` `HWCAP_AES=8` /
 ///   `HWCAP_PMULL=16` on Linux; `IsProcessorFeaturePresent(30)` on Windows).
@@ -475,7 +477,7 @@ priv fn push_ghash_fold4(mut out: str, dst: str, v: str) {
 /// the caller hashes the rest. Branches only on the public block count.
 priv fn ghash_pows_x86z_ir() -> str {
     let out: str = ""
-    out.push("define internal fastcc i64 @__blood_ghash_pows_x86z(ptr noalias %tag, ptr readonly %h_ptr, ptr readonly %blocks, i64 %nblocks) noinline nofree nosync #6 {\n")
+    out.push("define internal fastcc i64 @__blood_ghash_pows_x86z(ptr noalias %tag, ptr readonly %h_ptr, ptr readonly %blocks, i64 %nblocks) noinline nofree nosync #${GHASH_WIDE_ATTR_GROUP} {\n")
     out.push("entry:\n  %n16 = and i64 %nblocks, -16\n  %y_raw = load <2 x i64>, ptr %tag, align 1\n  %y0 = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %y_raw)\n")
     // Lane `l` of power vector `j` multiplies block `4j + l`, so it holds `H^(16 - 4j - l)`:
     // slots `13 - 4j ..= 16 - 4j` loaded in ascending order, then reversed lane for lane.
@@ -517,10 +519,9 @@ priv fn ghash_pows_x86z_ir() -> str {
 /// and OS support 512-bit `vpclmulqdq`, then hashes the remaining `< 16` blocks (or all of them
 /// otherwise) with `@__blood_ghash_pows_x86`.
 priv fn ghash_pows_x86_wide_ir() -> str {
-    let probe = x86_vpclmul512_probe_ir()
     let out = "define internal fastcc void @__blood_ghash_pows_x86_wide(ptr noalias %tag, ptr readonly %h_ptr, ptr readonly %blocks, i64 %nblocks) nofree nosync #0 {\nentry:\n"
-    out.push(probe)
-    out.push("  %has_wide512 = icmp eq i8 %cur, 2\n  %big = icmp uge i64 %nblocks, 16\n  %use_wide = and i1 %has_wide512, %big\n  br i1 %use_wide, label %wide, label %narrow\n")
+    out.push("  %big = icmp uge i64 %nblocks, 16\n  br i1 %big, label %probe, label %narrow\n")
+    out.push("probe:\n  %has_wide = call fastcc i1 @__blood_has_vpclmul512()\n  br i1 %has_wide, label %wide, label %narrow\n")
     out.push("wide:\n  %done = call fastcc i64 @__blood_ghash_pows_x86z(ptr %tag, ptr %h_ptr, ptr %blocks, i64 %nblocks)\n  %rest = sub i64 %nblocks, %done\n")
     out.push("  %off = shl i64 %done, 4\n  %bp = getelementptr inbounds i8, ptr %blocks, i64 %off\n")
     out.push("  tail call fastcc void @__blood_ghash_pows_x86(ptr %tag, ptr %h_ptr, ptr %bp, i64 %rest)\n  ret void\n")
@@ -528,13 +529,13 @@ priv fn ghash_pows_x86_wide_ir() -> str {
     out
 }
 
-/// Registers the 512-bit GHASH path: its `llvm.x86.pclmulqdq.512` decl, `attributes #6`
-/// (inherited `TargetCpuAttrs` plus `+pclmul,+avx512f,+avx512bw,+evex512,+vpclmulqdq`), the cached
-/// `@__blood_cpuid_vpclmul512` probe word, and both helpers.
+/// Registers the 512-bit GHASH path: its `llvm.x86.pclmulqdq.512` decl, attribute group
+/// [[GHASH_WIDE_ATTR_GROUP]] (inherited `TargetCpuAttrs` plus
+/// `+pclmul,+avx512f,+avx512bw,+evex512,+vpclmulqdq`), its cached CPUID probe, and both helpers.
 priv fn push_ghash_x86_wide(attrs: TargetCpuAttrs, mut traps: TrapSiteTable) {
     traps.sites.push(c_decl("llvm.x86.pclmulqdq.512", "declare <8 x i64> @llvm.x86.pclmulqdq.512(<8 x i64>, <8 x i64>, i8 immarg) nounwind readnone"))
-    traps.sites.push(target_feature_attr_row("#6", "+pclmul,+avx512f,+avx512bw,+evex512,+vpclmulqdq", attrs))
-    traps.sites.push(global_row("@__blood_cpuid_vpclmul512", "@__blood_cpuid_vpclmul512 = internal global i8 0, align 1\n", true))
+    traps.sites.push(target_feature_attr_row("#${GHASH_WIDE_ATTR_GROUP}", "+pclmul,+avx512f,+avx512bw,+evex512,+vpclmulqdq", attrs))
+    push_x86_has_vpclmul512(mut traps)
     traps.allocs.push(text_def_row("@__blood_ghash_pows_x86z", ghash_pows_x86z_ir(), true))
     traps.allocs.push(text_def_row("@__blood_ghash_pows_x86_wide", ghash_pows_x86_wide_ir(), true))
 }
@@ -685,6 +686,7 @@ pub fn emit_crypto_ghash_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
         push_ghash_common_helpers("@__blood_ghash_x86", "@__blood_ghash_pows_x86", "@__blood_crc32_x86_clmul", false, mut fe.traps)
         // The 512-bit path is emitted only where the target attributes leave AVX-512 to the probe.
         let wide = x86_target_feature_effective(c.target, c.target_attrs, c.simd_isa, TARGET_FEATURE_AVX512_V4) != 0u16
+            && !vpclmul_hw_disabled(c.target, c.target_attrs)
         if wide { push_ghash_x86_wide(c.target_attrs, mut fe.traps) }
         let pows_hw = if wide { "@__blood_ghash_pows_x86_wide" } else { "@__blood_ghash_pows_x86" }
         push_ghash_dispatch_pair("@__blood_has_pclmul", "@__blood_ghash_x86", pows_hw, mut fe.traps)
