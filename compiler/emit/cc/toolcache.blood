@@ -510,7 +510,7 @@ priv struct ClangProbe {
     priv target_config: Option<ClangTargetConfig> = .None
     /// Two-stream (`stdout` + `stderr`) `--version` Clang classification; `.None` when absent
     /// (seeded/legacy entry) or when both streams were blank (unverified).
-    priv is_clang: Option<bool> = .None
+    priv is_clang: Option<bool>
 }
 
 /// Persisted `cc-identity.v6.cache` record: an optional compiler identity probe (absent when only
@@ -540,14 +540,6 @@ priv fn cc_version_from_streams(stdout: str, stderr: str) -> (str, Option<bool>)
     if out_blank { return (stderr.clone(), .Some(err_clang)) }
     if err_clang { return ("$stdout\n$stderr", .Some(true)) }
     (stdout.clone(), .Some(false))
-}
-
-/// Whether `p` is an explicit path (not a bare command name) under `style`.
-priv fn cc_path_is_explicit(p: str, style: blood.drive_core.PathStyle) -> bool {
-    match style {
-        .Posix => p.contains("/"),
-        .Windows => blood.drive_core.path_has_sep_or_drive(p),
-    }
 }
 
 /// Resolve `cc_prog` to its canonical filesystem path, returning `.None` on error.
@@ -686,9 +678,14 @@ priv fn cc_probe_cache_load(store_dir: str) -> (bool, str, ClangProbeCache) need
 /// persist only when the single `ClangProbe` slot is empty or already holds `cc_prog` (so a
 /// secondary driver path re-probes instead of evicting the primary slot). Returns `.None` (fail
 /// closed) on bare names, failed or blank `--version` probes, or compiler drift during the probe.
-priv fn probe_cc_is_clang_cached(store_dir: str, cc_prog: str, content: blood.Hash) -> Option<bool> needs { std.os.Libc } {
+priv fn probe_cc_is_clang_cached(
+    store_dir: str,
+    cc_prog: str,
+    content: blood.Hash,
+    timeout_ns: u64 = blood.drive_core.CLANG_PROBE_TIMEOUT_NS,
+) -> Option<bool> needs { std.os.Libc } {
     let style = blood.drive_core.host_path_style()
-    if !cc_path_is_explicit(cc_prog, style) { return .None }
+    if !blood.drive_core.path_is_explicit(cc_prog, style) { return .None }
     let canon_before = cc_resolve_canon(cc_prog)
     let (allow_fast, cache, canon, updated) = cc_probe_cache_load_for(store_dir, cc_prog, canon_before, style)
     if allow_fast && updated.probe is .Some(hit)
@@ -696,14 +693,20 @@ priv fn probe_cc_is_clang_cached(store_dir: str, cc_prog: str, content: blood.Ha
     {
         if hit.is_clang is .Some(ic) { return .Some(ic) }
     }
-    let .Ok((v_out, v_err)) = try emit_cc_output(cc_prog, "--version") else { return .None }
+    let .Ok((v_out, v_err)) = try emit_cc_output(cc_prog, "--version", timeout_ns) else {
+        blood.drive_core.clang_config_warn_unverified(cc_prog, "--version probe failed", "caching disabled")
+        return .None
+    }
     if !(tool_content(store_dir, cc_prog, "clang") is .Some(found) && found.eq(content))
         || !cc_canon_unchanged(cc_prog, canon_before)
     {
         return .None
     }
     let (saved_v, is_clang_opt) = cc_version_from_streams(v_out, v_err)
-    let .Some(is_clang) = is_clang_opt else { return .None }
+    let .Some(is_clang) = is_clang_opt else {
+        blood.drive_core.clang_config_warn_unverified(cc_prog, "--version produced blank output", "caching disabled")
+        return .None
+    }
     let replace_probe = match updated.probe {
         .None => true,
         .Some(prev) => prev.path == cc_prog,
@@ -725,7 +728,7 @@ priv fn probe_cc_is_clang_cached(store_dir: str, cc_prog: str, content: blood.Ha
 priv fn probe_cc_clang_config_cached(store_dir: str, cc_prog: str, content: blood.Hash, target_flag: str) -> blood.drive_core.ClangConfigState needs { std.os.Libc } {
     if blood.drive_core.clang_default_config_disabled() { return .Absent }
     let style = blood.drive_core.host_path_style()
-    if !cc_path_is_explicit(cc_prog, style) {
+    if !blood.drive_core.path_is_explicit(cc_prog, style) {
         blood.drive_core.clang_config_warn_unverified(
             cc_prog, "compiler path has no directory separator", "caching disabled",
         )
@@ -910,7 +913,8 @@ priv fn probe_cc_meta_with(
             {
                 fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
             }
-            dirty = true
+            // Do not overwrite a valid cached slot with an unclassified blank `--version` probe.
+            dirty = v_is_clang is .Some
             let saved_target: Option<str> = .None
             let saved_tcfg: Option<ClangTargetConfig> = .None
             if move raw_t is .Some(t) {
@@ -965,6 +969,9 @@ priv fn probe_cc_meta_with(
     let trust = CcTrust.Verified
     if probe.is_clang is .None {
         trust = CcTrust.Unverified
+        blood.drive_core.clang_config_warn_unverified(
+            path, "--version produced blank output", "compiler caches disabled",
+        )
     } else if probe.is_clang ?? false {
         if blood.drive_core.clang_default_config_disabled() {
             version.push("\nclang-cfg:disabled")
