@@ -203,26 +203,33 @@ pub fn std.rt.mutex_unlock_raw(state_a: u64) {
     }
 }
 
-@inline
+/// Takes the lock at `state_a` for this thread. The lock checker's path stays out of line, so an
+/// unwatched lock costs one compare-and-swap.
+@inline(always)
 priv fn mutex_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool) {
-    let ld_ts = if std.rt.lockdep_maybe_on() {
-        if id_a != 0u64 { std.rt.lockdep_before_lock_id(id_a, std.dbg_site()) }
-        else { std.rt.lockdep_before_lock(state_a, std.dbg_site()) }
-    } else { 0u64 };
-    let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
+    if std.rt.lockdep_maybe_on() { mutex_lock_watched(state_a, owner_a, id_a, suspendable); return () }
     let (cur, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
     if won {
-        std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release);
-        if ld_ts != 0u64 {
-            let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
-            if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
-        }
+        std.rt.atomic_store_at<u64>(owner_a, if suspendable { mutex_self_tid() } else { mutex_os_tid() }, Ordering.Release);
         return ()
     }
     mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable);
-    if ld_ts != 0u64 {
+}
+
+/// [[mutex_lock_impl]] while the lock checker may be on: reports the wait, then the lock.
+@cold
+priv fn mutex_lock_watched(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool) {
+    let started = if id_a != 0u64 { std.rt.lockdep_before_lock_id(id_a, std.dbg_site()) }
+        else { std.rt.lockdep_before_lock(state_a, std.dbg_site()) };
+    let (cur, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
+    if won {
+        std.rt.atomic_store_at<u64>(owner_a, if suspendable { mutex_self_tid() } else { mutex_os_tid() }, Ordering.Release)
+    } else {
+        mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable)
+    }
+    if started != 0u64 {
         let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
-        if key != 0u64 { std.rt.lockdep_after_acquire(ld_ts, key, std.dbg_site()) }
+        if key != 0u64 { std.rt.lockdep_after_acquire(started, key, std.dbg_site()) }
     }
 }
 
@@ -333,16 +340,22 @@ pub fn std.rt.mutex_try_lock_at(state_a: u64, owner_a: u64) -> bool {
     mutex_try_lock_impl(state_a, owner_a, 0u64, false)
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn mutex_unlock_notify(state_a: u64, id_a: u64) {
-    if std.rt.lockdep_active_tls() && std.rt.tls_get(std.rt.TLS_UNWIND_TRAP_CODE) == 0u64 {
-        let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
-        if key != 0u64 { std.rt.lockdep_on_unlock(key) }
-    }
+    if std.rt.lockdep_active_tls() { mutex_unlock_notify_watched(state_a, id_a) }
 }
 
-@inline
+/// Tells the lock checker that this thread let go of the lock, unless a trap is unwinding.
+@cold
+@overflow(wrap)
+priv fn mutex_unlock_notify_watched(state_a: u64, id_a: u64) {
+    if std.rt.tls_get(std.rt.TLS_UNWIND_TRAP_CODE) != 0u64 { return () }
+    let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
+    if key != 0u64 { std.rt.lockdep_on_unlock(key) }
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn mutex_unlock_impl(state_a: u64, owner_a: u64, id_a: u64) {
     let cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Relaxed);
@@ -482,7 +495,7 @@ pub fn std.rt.mutex_unwind_leave(token: u64) {
 /// Acquires `(state_a, owner_a, id_a)` and links the caller-frame [[MutexUnwindNode]] at `node_a`
 /// when `depth != 0` inside one non-closure-taking uncounted unit, leaving no step-check gap
 /// between lock acquisition and unwind-node registration.
-@inline
+@inline(always)
 priv fn mutex_lock_linked(
     state_a: u64, owner_a: u64, id_a: u64, node_a: u64, depth: u64,
 ) -> u64 {
@@ -518,7 +531,7 @@ priv fn mutex_try_lock_linked(
 
 /// Unlinks `tok` and releases `(state_a, owner_a, id_a)` inside one non-closure-taking uncounted
 /// unit, leaving no step-check gap between unlink and unlock.
-@inline
+@inline(always)
 priv fn mutex_unlock_linked(state_a: u64, owner_a: u64, id_a: u64, tok: u64) {
     std.rt.mutex_unwind_leave(tok)
     mutex_unlock_impl(state_a, owner_a, id_a)
