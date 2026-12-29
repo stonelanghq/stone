@@ -3,11 +3,23 @@ namespace vial_fuzz;
 
 @derive(Copy, Eq, std.Name, Show)
 priv enum Problem {
+    /// The compiler, or a program it built, ended on a signal.
     Crash,
     Hang,
     Memory,
+    /// It printed without end.
+    Output,
     /// It ended by itself but blames itself.
     Internal,
+}
+
+/// A problem, and what tells it from another of its kind.
+@derive(Eq, Show)
+priv struct Find {
+    priv problem: Problem,
+    /// What gave it away, without the names and places that change as a program shrinks.
+    priv signature: str,
+    priv why: str,
 }
 
 /// What Blood prints when the fault is its own.
@@ -15,22 +27,52 @@ priv const INTERNAL_MARKS: [str; 6] = [
     "internal_error", "invalid_bir", "blood trap", "cache fault", "unavailable cold program", "BIR verifier",
 ]
 
-/// How a line that reports something starts. The source lines Blood quotes under it can hold any word.
-priv const REPORT_STARTS: [str; 4] = ["[", "error", "refused", "blood"]
-
-priv fn holds_any(line: str, marks: [str]) -> bool {
-    for mark in marks { if line.contains(mark) { return true } }
-    false
+/// Whether Blood wrote `line` about the program rather than quoting its source, as in `3 | let x = 1`.
+priv fn is_quote(line: str) -> bool {
+    let bar = line.find("|") ?? return false
+    for i in 0..bar { if line.byte(i) != ' ' && !(line.byte(i) >= '0' && line.byte(i) <= '9') { return false } }
+    true
 }
 
-priv fn is_report(line: str) -> bool {
-    for start in REPORT_STARTS { if line.starts_with(start) { return true } }
-    false
+/// `line` without what stands in quotes or backticks: a message can quote any word of the program.
+priv fn unquoted(line: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let tick = line.find_from("`", from) ?? line.len()
+        let quote = line.find_from("\"", from) ?? line.len()
+        let open = std.num.min(tick, quote)
+        if open == line.len() { break }
+        out.push(line[from..open])
+        let close = line.find_from(if tick < quote { "`" } else { "\"" }, open + 1) ?? return out
+        from = close + 1
+    }
+    out.push(line[from..])
+    out
+}
+
+/// A test of the program that failed or ran too long. That's the program's own doing.
+priv fn is_own_failure(line: str) -> bool {
+    let text = line.trim()
+    (text.starts_with("fail cases=") && !text.contains("internal_error")) || text.starts_with("timeout cases=")
 }
 
 /// The first line in which Blood blames itself.
 priv fn internal_line(output: str) -> Option<str> {
-    for line in output.lines() { if is_report(line) && holds_any(line, INTERNAL_MARKS) { return .Some(line.clone()) } }
+    for line in output.lines() {
+        if is_quote(line) || is_own_failure(line) { continue }
+        let said = unquoted(line)
+        for mark in INTERNAL_MARKS { if said.contains(mark) { return .Some(line.trim().clone()) } }
+    }
+    .None
+}
+
+/// The line in which `blood test` says that a program it built ended on a signal. A program that calls
+/// itself without end does too, and that's its own doing.
+priv fn crash_line(output: str) -> Option<str> {
+    for line in output.lines() {
+        if line.trim().starts_with("crash cases=") && !line.contains("stack overflow") { return .Some(line.trim().clone()) }
+    }
     .None
 }
 
@@ -43,13 +85,34 @@ priv fn refused_by(output: str) -> str {
     "other"
 }
 
-priv fn judge(run: Run) -> Option<Problem> {
+/// `why` without quoted words, names like `t.f` or `(t:t.f)`, places like `main.blood:3:1`, and
+/// `(expr 4)`.
+priv fn signature_of(why: str) -> str {
+    let words: Vec<str> = []
+    let skip = false
+    for word in std.text.split_whitespace(unquoted(why)) {
+        if skip { skip = false; continue }
+        if word == "(expr" { skip = true; continue }
+        if (std.text.strip_suffix(word, ".") ?? word).contains(".") || word.starts_with("0x") || word == "at" { continue }
+        words.push(word.clone())
+    }
+    std.text.join(words, " ")
+}
+
+priv fn find(problem: Problem, why: str) -> Find { Find { problem, signature: signature_of(why), why: why.clone() } }
+
+/// What's wrong with a run of `blood VERB`, if anything.
+priv fn judge(run: Run, verb: str) -> Option<Find> {
+    let said = crash_line(run.output) ?? internal_line(run.output) ?? ""
     match run.end {
-        .TimedOut => .Some(.Hang),
-        .OutOfMemory => .Some(.Memory),
-        .Signalled => .Some(.Crash),
+        .TimedOut => .Some(find(.Hang, "blood $verb hung")),
+        .OutOfMemory => .Some(find(.Memory, "blood $verb ran out of memory")),
+        // A changed program may well fill memory or print for ever by itself.
+        .ProgramOutOfMemory => .None,
+        .TooMuchOutput => if verb == "test" { .None } else { .Some(find(.Output, "blood $verb printed without end")) },
+        .Signalled { number } => .Some(find(.Crash, "blood $verb ended on signal $number $said")),
         // `blood` refuses with 1 or 2. A trap leaves with another code.
-        .Exited { code } if code > 2 => .Some(.Crash),
-        .Exited => if internal_line(run.output) is .Some { .Some(.Internal) } else { .None },
+        .Exited { code } if code > 2 => .Some(find(.Crash, "blood $verb exited with $code $said")),
+        .Exited => if said == "" { .None } else { .Some(find(if said.starts_with("crash") { .Crash } else { .Internal }, said)) },
     }
 }

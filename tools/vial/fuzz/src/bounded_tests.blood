@@ -8,28 +8,82 @@ priv fn shell(script: str) -> std.sys.Command {
 }
 
 test "a run that ends by itself keeps its exit code and both streams" {
-    provide { std.sys.Clock.Live, std.sys.SystemProcess } {
-        let run = run_bounded(shell("echo out; echo err >&2; exit 3"), Limits { seconds: 60, megabytes: 4096 })?
+    provide { std.sys.Clock.Live, std.sys.Signals.Live, std.sys.SystemProcess } {
+        let run = run_bounded(shell("echo out; echo err >&2; exit 3"), Limits { seconds: 60, megabytes: 4096 }, .None)?
         assert run.end == .Exited { code: 3 }
         assert run.output == "out\nerr\n"
     }
 }
 
 test "a run killed by a signal isn't an exit" {
-    provide { std.sys.Clock.Live, std.sys.SystemProcess } {
-        assert run_bounded(shell("kill -SEGV $$$$"), Limits { seconds: 60, megabytes: 4096 })?.end == .Signalled { number: 11 }
+    provide { std.sys.Clock.Live, std.sys.Signals.Live, std.sys.SystemProcess } {
+        assert run_bounded(shell("kill -SEGV $$$$"), Limits { seconds: 60, megabytes: 4096 }, .None)?.end == .Signalled { number: 11 }
     }
 }
 
 test "a run is stopped at its time limit" {
-    provide { std.sys.Clock.Live, std.sys.SystemProcess } {
-        assert run_bounded(shell("sleep 100"), Limits { seconds: 0, megabytes: 4096 })?.end == .TimedOut
+    provide { std.sys.Clock.Live, std.sys.Signals.Live, std.sys.SystemProcess } {
+        assert run_bounded(shell("sleep 100"), Limits { seconds: 0, megabytes: 4096 }, .None)?.end == .TimedOut
     }
 }
 
 test "a run is stopped at its memory limit, which counts what it started too" {
-    provide { std.sys.Clock.Live, std.sys.SystemProcess } {
-        assert run_bounded(shell("sleep 100; true"), Limits { seconds: 60, megabytes: 0 })?.end == .OutOfMemory
+    provide { std.sys.Clock.Live, std.sys.Signals.Live, std.sys.SystemProcess } {
+        assert run_bounded(shell("sleep 100; true"), Limits { seconds: 60, megabytes: 0 }, .None)?.end == .OutOfMemory
     }
-    assert group_megabytes("   7   2048\n  71 4096\n   7 1024\n", 7) == 3
+}
+
+test "a run's memory is its own and that of what it started outside its group, apart" {
+    // 7 started 8 in its group and 9 outside it. 10 came from 9. 11 is someone else's.
+    let processes = parse_processes(" 0 0 0 1\n 1 0 1 9999\n 7 1 7 2048\n 8 7 7 1024\n 9 7 9 4096\n 10 9 9 1024\n 11 1 11 9999\n x 7 7 9999\n")
+    let usage = usage_of(processes, 7)
+    usage.outside_pids.sort()
+    assert usage.own == 3 && usage.outside == 5 && usage.outside_pids == [9, 10]
+    // A child that has ended has pid 0, and every process descends from 0 and 1.
+    for ended in [0u32, 1] {
+        let none = usage_of(processes, ended)
+        assert none.own == 0 && none.outside == 0 && none.outside_pids.is_empty()
+    }
+}
+
+/// A shell that puts `sleep` in a group of its own (`set -m`), writes its pid to `pid_file`, and goes on
+/// with `then`.
+priv fn with_far_child(pid_file: str, then: str) -> std.sys.Command { shell("set -m; sleep 1000 & echo $$! > '$pid_file'; $then") }
+
+priv fn is_alive(pid_file: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let check = shell("kill -0 ${std.sys.Fs.read_text(pid_file)?.trim()} 2>/dev/null")
+    std.sys.Process.run_status(check)?.status is .Code { code: 0 }
+}
+
+test "nothing a run started outlives it, whatever group it's in" {
+    provide { std.sys.Clock.Live, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let folder = std.r#test.TempDir.with_prefix("vial-fuzz-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let far = folder.join("far")?
+        assert run_bounded(with_far_child(far, "sleep 1000"), Limits { seconds: 1, megabytes: 4096 }, .None)?.end == .TimedOut
+        assert !is_alive(far)?
+        // One in its own group, still holding its output, after it ends by itself.
+        let near = folder.join("near")?
+        let run = run_bounded(shell("sleep 1000 & echo $$! > '$near'; echo done"), Limits { seconds: 60, megabytes: 4096 }, .None)?
+        assert run.end == .Exited { code: 0 } && run.output == "done\n"
+        assert !is_alive(near)?
+    }
+}
+
+test "a run that prints without end is stopped and the next one still runs" {
+    provide { std.sys.Clock.Live, std.sys.Signals.Live, std.sys.SystemProcess } {
+        assert run_bounded(shell("yes"), Limits { seconds: 60, megabytes: 4096 }, .None)?.end == .TooMuchOutput
+    }
+}
+
+test "a signal stops the run it arrives in" {
+    provide { std.sys.Clock.Live, std.sys.Signals.Live, std.sys.SystemProcess } {
+        let stop = std.sys.Signals.open([.Usr1])?
+        defer { stop.close() ?? () }
+        let stopped: bool = try {
+            let _ = run_bounded(shell("kill -USR1 $$PPID; sleep 1000"), Limits { seconds: 60, megabytes: 4096 }, .Some(stop))?
+            false
+        } catch { Stopped {} => true, _ => ? }
+        assert stopped
+    }
 }

@@ -29,42 +29,37 @@ priv struct Bench {
     priv blood: str,
     priv dir: str,
     priv limits: Limits,
+    /// Hears Ctrl-C, so a run can be cleaned up first.
+    priv stop: Option<view std.sys.SignalWatcher> = .None,
 }
 
 /// What became of one program.
 priv struct Outcome {
     /// The stage that refused it, or `accepted`.
     priv stage: str,
-    priv problem: Option<Problem>,
-    /// The line that gave the problem away, or its name.
-    priv why: str,
+    priv find: Option<Find>,
 }
 
 /// Runs `blood VERB` on the package.
-priv fn run_blood(bench: Bench, verb: str) -> Run needs { std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_blood(bench: Bench, verb: str) -> Run needs { std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, Stopped } {
     let cmd = std.sys.command(bench.blood)
     std.sys.in_dir(mut cmd, bench.dir)
     for a in ["--db", "store"] { std.sys.arg(mut cmd, a) }
     std.sys.arg(mut cmd, verb)
-    run_bounded(cmd, bench.limits)?
+    run_bounded(cmd, bench.limits, bench.stop)?
 }
 
 priv fn try_program(bench: Bench, source: str) -> Outcome
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
-    fails { std.sys.IoError }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError, Stopped }
 {
     std.sys.write_text(std.path.join(bench.dir, "package.blood"), "Package { name: \"${package_of(source)}\" }\n")?
     std.sys.write_text(std.path.join(bench.dir, "main.blood"), source)?
     let run = run_blood(bench, "check")?
     let accepted = run.end == .Exited { code: 0 }
     let stage = if accepted { "accepted" } else { refused_by(run.output) }
-    if accepted && source.contains("test \"") { run = run_blood(bench, "test")? }
-    let problem = judge(run)
-    let why = match problem {
-        .Some(p) => internal_line(run.output) ?? p.name(),
-        .None => "",
-    }
-    Outcome { stage, problem, why }
+    if accepted && source.contains("test \"") { return Outcome { stage, find: judge(run_blood(bench, "test")?, "test") } }
+    Outcome { stage, find: judge(run, "check") }
 }
 
 /// How many programs in a row may be unusable before the files are taken for the wrong ones.
@@ -73,14 +68,14 @@ priv const MAX_MISSES: u64 = 500
 /// A random program that gets through the compiler as it is, or already breaks it. One it refuses would
 /// be refused for the same reason after most mutations. `usable` remembers the answers.
 priv fn pick_program(bench: Bench, programs: Vec<str>, mut usable: Map<u64, bool>, mut rng: std.rand.Rng) -> str
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
-    fails { std.sys.IoError, Error }
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError, Stopped, Error }
 {
     for _ in 0..MAX_MISSES {
         let i = rng.below(programs.len())
         let known = usable.lookup(i) ?? {
             let outcome = try_program(bench, programs[i])?
-            let answer = outcome.stage == "accepted" || outcome.problem is .Some
+            let answer = outcome.stage == "accepted" || outcome.find is .Some
             usable.insert(i, answer)
             answer
         }
@@ -89,17 +84,17 @@ priv fn pick_program(bench: Bench, programs: Vec<str>, mut usable: Map<u64, bool
     fail Error { message: "the compiler refuses the programs in these files" }
 }
 
-/// How many smaller programs to try. Each one that still hangs takes the whole time limit.
-priv fn shrink_tries(found: Problem) -> u64 { if found == .Hang { 20 } else { 300 } }
+/// How many smaller programs to try. One that still hangs or grows takes up to a whole limit.
+priv fn shrink_tries(problem: Problem) -> u64 { if problem is .Hang | .Memory | .Output { 20 } else { 300 } }
 
-/// Saves `source`, which failed as `found` did, at `path`, then puts a smaller one that still does in its
-/// place. Shrinking a slow one takes long, so a run stopped halfway keeps the first.
-priv fn save(bench: Bench, source: str, found: Problem, path: str)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
-    fails { std.sys.IoError }
+/// Puts a smaller program that fails as `wanted` does in place of `source` at `path`.
+priv fn save_smaller(bench: Bench, source: str, wanted: Find, path: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError, Stopped }
 {
-    std.sys.write_text(path, source)?
-    let small = shrink(source, shrink_tries(found)) { candidate => try_program(bench, candidate)?.problem == .Some(found) }?
+    let small = shrink(source, shrink_tries(wanted.problem)) { candidate =>
+        try_program(bench, candidate)?.find is .Some(f) && f.problem == wanted.problem && f.signature == wanted.signature
+    }?
     std.sys.write_text(path, small)?
 }
 
@@ -111,9 +106,9 @@ priv fn read_programs(files: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { 
     filled
 }
 
-priv fn fuzz(options: Options, dir: str) -> u8
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.Malformed, Error }
+priv fn fuzz(options: Options, dir: str, stop: Option<view std.sys.SignalWatcher>) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Stopped, Error }
 {
     let programs = read_programs(options.files)?
     std.sys.Fs.make_dir_all(options.out)?
@@ -121,11 +116,12 @@ priv fn fuzz(options: Options, dir: str) -> u8
         blood: std.path.resolve(options.blood)?,
         dir: dir.clone(),
         limits: Limits { seconds: options.seconds, megabytes: options.megabytes },
+        stop,
     }
     let usable: Map<u64, bool> = Map.new()
     let stages: Map<str, u64> = Map.new()
     let problems: u64 = 0
-    let seen: Set<str> = Set.new()
+    let first_seeds: Map<str, u64> = Map.new()
     for seed in options.from..options.from + options.count {
         let rng = std.rand.seeded(seed)
         let source = pick_program(bench, programs, mut usable, mut rng)?
@@ -133,23 +129,37 @@ priv fn fuzz(options: Options, dir: str) -> u8
         let program = mutate(source, donor, mut rng)
         let outcome = try_program(bench, program)?
         stages.insert(outcome.stage.clone(), (stages.lookup(outcome.stage) ?? 0) + 1)
-        let found = match outcome.problem { .Some(p) => p, .None => continue }
+        let .Some(found) = outcome.find else { continue }
         problems += 1
-        if !seen.insert(outcome.why.clone()) { continue }
-        std.sys.Stdio.write_out("${found.name()} seed $seed: ${outcome.why}\n")?
-        save(bench, program, found, std.path.join(options.out, "${found.name()}-$seed.blood"))?
+        let known = first_seeds.lookup(found.signature)
+        let same = if known is .Some(first) { " (like seed $first)" } else { "" }
+        std.sys.Stdio.write_out("${found.problem.name()} seed $seed$same: ${found.why}\n")?
+        // A crash says where it happened. Two hangs only look alike, so each one is kept.
+        if known is .Some && found.problem is .Crash | .Internal { continue }
+        // Shrinking takes many runs, and a run stopped halfway must not lose the find.
+        let path = std.path.join(options.out, "${found.problem.name()}-$seed.blood")
+        std.sys.write_text(path, program)?
+        if known is .None {
+            first_seeds.insert(found.signature.clone(), seed)
+            save_smaller(bench, program, found, path)?
+        }
     }
-    std.sys.Stdio.write_out("${options.count} programs from ${programs.len()}: $problems problems, ${seen.len()} different\n")?
+    std.sys.Stdio.write_out("${options.count} programs from ${programs.len()}: $problems problems, ${first_seeds.len()} different\n")?
     for (stage, programs_there) in stages.into_entries() { std.sys.Stdio.write_out("  $stage: $programs_there\n")? }
     if problems == 0 { 0 } else { 1 }
 }
 
-priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn run(options: Options) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+{
     try {
+        let stop = std.sys.Signals.open([.Int, .Term, .Hup])?
+        defer { stop.close() ?? () }
         let dir = std.r#test.TempDir.with_prefix("vial-fuzz")?
         defer std.r#test.TempDir.close_quiet(move dir)
-        fuzz(options, dir.path())?
+        fuzz(options, dir.path(), .Some(stop))?
     } catch {
+        Stopped {} => { std.sys.Stdio.eprintln("vial-fuzz: stopped"); 130 },
         Error { message } => { std.sys.Stdio.eprintln("vial-fuzz: $message"); 2 },
         std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("vial-fuzz: $path: $kind"); 2 },
         std.Malformed { .. } => { std.sys.Stdio.eprintln("vial-fuzz: expected UTF-8 text"); 2 },
@@ -157,7 +167,7 @@ priv fn run(options: Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.SystemStdio } {
         cli.run_as<Options>("vial-fuzz", "", { options: Options => run(options) })
     }
 }

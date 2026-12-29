@@ -20,20 +20,30 @@ It takes its programs from the string literals in the files it's given, because 
 tests hold thousands of small ones. A file with none counts as a program itself. Programs the compiler
 refuses as they are get skipped.
 
+**The changed tests really run**, with your permissions and no sandbox. Only give it files whose code you'd
+run yourself. Both limits below also stop what a run starts, and Ctrl-C cleans up before it ends.
+
 These count as problems:
 
 | Problem | What happened |
 | --- | --- |
-| `Crash` | A signal ended the run, or an exit code above 2 did. |
+| `Crash` | A signal ended the compiler or a program it built, or it left with an exit code above 2. |
 | `Hang` | It was still running after `--seconds` (60). |
-| `Memory` | It went over `--megabytes` (4096), counting every process it started. |
+| `Memory` | The compiler's own processes went over `--megabytes` (4096). |
+| `Output` | `blood check` printed more than 128 MB. |
 | `Internal` | It ended by itself but reported a fault of its own, such as `internal_error`. |
 
-Refusing a bad program isn't a problem. Each different problem is cut down to the part that causes it
-and saved as `PROBLEM-SEED.blood` in `--out`.
+Refusing a bad program isn't a problem. Neither is a changed test that fails, never ends, prints or grows
+without end, or calls itself until the stack is full: that's the program's own doing. A run that does is
+stopped at the same limits.
+
+Each find is saved as `PROBLEM-SEED.blood` in `--out`, and the first of its kind is then cut down to the
+part that causes it. Crashes and internal errors are told apart by their message, so later ones with the
+same message are only listed. Hangs and memory finds have no message, so each one is saved.
 
 A seed always makes the same program from the same files, so `--from SEED --count 1` repeats one. To use
 more cores, run several with different `--from` values. The last lines say how many programs each stage
-of the compiler refused. If most stop at `load`, start from other files.
+of the compiler refused. About 60% stop at `load` when it starts from the compiler's own tests. If nearly
+all do, start from other files.
 
 The memory limit is checked five times a second, so a run can go past it for a moment.
