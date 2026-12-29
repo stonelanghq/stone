@@ -350,9 +350,18 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
         let .Some(doc) = s.docs.get_cloned(params.text_document.uri) else {
             return send_event(encode_rpc_response(rpc_ok(id, "[]")))
         }
+        let uri = doc.uri.clone()
         return match formatting_edits(doc, s.encoding) {
             .Ok(edits) => send_event(encode_rpc_response(rpc_ok(id, std.json.encode<Vec<TextEdit>>(edits)))),
-            .Err(why) => single_err_reply(id, ERR_REQUEST_FAILED, why),
+            // Editors format on save, often mid-edit, so a refusal leaves the buffer as it is and
+            // goes to the log instead of showing an error.
+            .Err(why) => {
+                let note = std.json.encode<ShowMessageParams>(ShowMessageParams { kind: message_type_code(.Log), message: "$uri: $why" })
+                [
+                    LspEvent.Send { frame: encode_rpc_response(rpc_ok(id, "[]")) },
+                    LspEvent.Send { frame: encode_rpc_notification(rpc_notification("window/logMessage", move note)) },
+                ]
+            },
         }
     }
     if method == "textDocument/foldingRange" {
@@ -869,10 +878,17 @@ pub fn run_stdio(mut s: Server, handle: |move LspAction| -> LspReply from { hand
     s.exit_code
 }
 
+/// The largest buffer the server formats. The request is answered on the thread that reads every
+/// message, so a larger file is left to `vial fmt`. Every file in this repository is under it. The
+/// slowest 1 MiB measured, one unformatted `a+a+...` chain, takes about 520 ms in a release build.
+priv const FORMAT_EDITOR_MAX_BYTES: u64 = 1_048_576
+
 /// The edit that formats `doc` as it stands, unsaved changes included: none when it is already
 /// formatted, otherwise one replacement of the whole text. The request is answered before the
 /// next message is read, so the edit always applies to the text it was made from.
 priv fn formatting_edits(doc: OpenDoc, enc: PositionEncoding) -> Result<Vec<TextEdit>, str> {
+    if doc.text.len() > blood.print.FORMAT_MAX_BYTES { return .Err("is over 16 MiB, more than the formatter takes") }
+    if doc.text.len() > FORMAT_EDITOR_MAX_BYTES { return .Err("is over 1 MiB, so only `vial fmt` formats it") }
     // The last segment of the URI picks the grammar; an untitled buffer is ordinary source.
     let text = try { blood.print.format_document(doc.text, blood.print.SourceKind.of_path(doc.uri))? } catch {
         blood.Rejected { diags } => return .Err(blood.drive_core.pkg_rejected_at(doc.text, diags, "cannot be formatted"))

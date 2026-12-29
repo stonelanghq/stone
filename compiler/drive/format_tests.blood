@@ -25,7 +25,7 @@ test "fmt formats in place, keeps permissions and leaves formatted files untouch
         fmt_put("$dir/b.blood", FMT_CLEAN)?
         let clean = std.sys.Fs.lstat("$dir/b.blood")?
         let run = fmt_run([dir.clone()], false)
-        assert run.code == 0 && run.listed == "" && run.errors == ""
+        assert run.code == 0 && run.changed == ["$dir/a.blood"] && fmt_errors(run) == ""
         assert fmt_text("$dir/a.blood")? == FMT_CLEAN
         assert (std.sys.Fs.lstat("$dir/a.blood")?.mode & 0o777) == 0o640
         assert std.sys.Fs.lstat("$dir/b.blood")? == clean
@@ -42,11 +42,11 @@ test "fmt --check lists each changed path once in byte order and writes nothing"
         fmt_put("$dir/a.blood", FMT_UGLY)?
         fmt_put("$dir/m.blood", FMT_CLEAN)?
         let run = fmt_run([dir.clone(), "$dir/z.blood", "$dir/m.blood"], true)
-        assert run.listed == "$dir/a.blood\n$dir/z.blood\n"
-        assert run.code == 1 && run.errors == ""
+        assert fmt_listed(run) == "$dir/a.blood\n$dir/z.blood\n"
+        assert run.code == 1 && fmt_errors(run) == ""
         assert fmt_text("$dir/a.blood")? == FMT_UGLY && fmt_text("$dir/z.blood")? == FMT_UGLY
         let clean = fmt_run(["$dir/m.blood"], true)
-        assert clean.code == 0 && clean.listed == ""
+        assert clean.code == 0 && fmt_listed(clean) == ""
     }
 }
 
@@ -59,10 +59,10 @@ test "fmt refusals win over changes and leave the other replacements standing" {
         fmt_put("$dir/ugly.blood", FMT_UGLY)?
         std.sys.Fs.write("$dir/bytes.blood", [0xffu8, 0xfeu8])?
         let check = fmt_run([dir.clone()], true)
-        assert check.code == 2 && check.listed == "$dir/ugly.blood\n"
+        assert check.code == 2 && fmt_listed(check) == "$dir/ugly.blood\n"
         let run = fmt_run([dir.clone(), "$dir/missing.blood"], false)
-        assert run.code == 2 && run.listed == ""
-        let lines = run.errors.lines()
+        assert run.code == 2 && run.changed == ["$dir/ugly.blood"]
+        let lines = fmt_errors(run).lines()
         assert lines.len() == 3
         assert lines[0] == "fmt: $dir/bad.blood: 2:6: unclosed delimiter (missing `)` before `}`)"
         assert lines[1] == "fmt: $dir/bytes.blood: is not UTF-8"
@@ -77,7 +77,9 @@ test "fmt walks source files only, never follows links and refuses a named link"
     provide { std.os.Libc, std.sys.SystemFs } {
         let dir = std.os.temp_dir("/tmp", "vial-fmt-walk")?
         defer { std.os.remove_all(dir) ?? () }
-        for sub in ["sub", ".hidden", "target"] {
+        // Only the package's own `target` is its build directory.
+        fmt_put("$dir/package.blood", "Package {\n    name: \"x\"\n    caps: [.Fs, .Net]\n}\n")?
+        for sub in ["sub", ".hidden", "target", "sub/target"] {
             std.sys.Fs.create_dir("$dir/$sub")?
             fmt_put("$dir/$sub/x.blood", FMT_UGLY)?
         }
@@ -86,9 +88,11 @@ test "fmt walks source files only, never follows links and refuses a named link"
         std.sys.Fs.symlink("sub/x.blood", "$dir/link.blood")?
         std.sys.Fs.symlink("sub", "$dir/linked")?
         let run = fmt_run([dir.clone(), "$dir/sub/x.blood"], true)
-        assert run.listed == "$dir/sub/x.blood\n" && run.code == 1 && run.errors == ""
+        assert fmt_listed(run) == "$dir/sub/target/x.blood\n$dir/sub/x.blood\n" && run.code == 1 && fmt_errors(run) == ""
+        // A file named on the command line is formatted whatever its extension.
+        assert fmt_listed(fmt_run(["$dir/notes.txt"], true)) == "$dir/notes.txt\n"
         let named = fmt_run(["$dir/link.blood"], true)
-        assert named.code == 2 && named.errors == "fmt: $dir/link.blood: is a symbolic link\n"
+        assert named.code == 2 && fmt_errors(named) == "fmt: $dir/link.blood: is a symbolic link\n"
     }
 }
 
@@ -118,7 +122,98 @@ test "fmt reads manifests with the data grammar" {
         defer { std.os.remove_all(dir) ?? () }
         fmt_put("$dir/package.blood", "Package {\nname:\"x\"\ncaps:[.Fs,.Net]\n}")?
         let run = fmt_run([dir.clone()], false)
-        assert run.code == 0 && run.errors == ""
+        assert run.code == 0 && fmt_errors(run) == ""
         assert fmt_text("$dir/package.blood")? == "Package {\n    name: \"x\"\n    caps: [.Fs, .Net]\n}\n"
     }
+}
+
+test "fmt formats a tree named twice once" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "vial-fmt-alias")?
+        defer { std.os.remove_all(dir) ?? () }
+        // The same directory through a link in the middle of the path, as `src` and `$PWD/src` are.
+        let alias = if std.os.target() is .Linux { "/proc/self/root$dir" } else { "/private$dir" }
+        if !(std.sys.Fs.exists(alias) ?? false) { return }
+        fmt_put("$dir/a.blood", FMT_UGLY)?
+        let run = fmt_run([dir.clone(), alias], false)
+        assert run.code == 0 && fmt_errors(run) == "" && run.changed.len() == 1
+        assert fmt_text("$dir/a.blood")? == FMT_CLEAN
+    }
+}
+
+test "fmt refuses to replace a file it can't replace whole, and says why" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "vial-fmt-keep")?
+        defer { std.os.remove_all(dir) ?? () }
+        fmt_put("$dir/linked.blood", FMT_UGLY)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$dir/linked.blood"), std.path.OsPath.from_str("$dir/other.blood"))?
+        let linked = fmt_run(["$dir/linked.blood"], false)
+        assert linked.code == 2 && fmt_errors(linked) == "fmt: $dir/linked.blood: has 2 hard links, and replacing it would split them\n"
+        assert fmt_text("$dir/other.blood")? == FMT_UGLY
+        // Still listed by `--check`, which replaces nothing.
+        assert fmt_run(["$dir/linked.blood"], true).code == 1
+
+        fmt_put("$dir/ro.blood", FMT_UGLY)?
+        fmt_chmod("$dir/ro.blood", 0o444)?
+        let ro = fmt_run(["$dir/ro.blood"], false)
+        assert ro.code == 2 && fmt_errors(ro) == "fmt: $dir/ro.blood: is read-only\n"
+
+        std.sys.Fs.create_dir("$dir/shut")?
+        fmt_put("$dir/shut/a.blood", FMT_UGLY)?
+        fmt_chmod("$dir/shut", 0o555)?
+        defer { fmt_chmod("$dir/shut", 0o755) ?? () }
+        let shut = fmt_run(["$dir/shut/a.blood"], false)
+        // Root may write anywhere, so the refusal shows only for other users.
+        if blood.drive_core.host_geteuid() != 0u32 {
+            assert shut.code == 2 && fmt_errors(shut) == "fmt: $dir/shut/a.blood: could not be replaced: its directory is not writable\n"
+            assert fmt_text("$dir/shut/a.blood")? == FMT_UGLY
+        }
+    }
+}
+
+test "fmt reports a name that isn't UTF-8 instead of skipping it" {
+    if std.os.target() is .Windows | .Wasm | .MacOs { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "vial-fmt-name")?
+        defer { std.os.remove_all(dir) ?? () }
+        let name: Vec<u8> = std.bytes.of_str("$dir/bad")
+        name.push(0xffu8)
+        for b in std.bytes.of_str(".blood") { name.push(b) }
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(name.view_of()), std.bytes.of_str(FMT_CLEAN))?
+        // Other files are not fmt's to report, whatever their names.
+        let png: Vec<u8> = std.bytes.of_str("$dir/caf")
+        png.push(0xe9u8)
+        for b in std.bytes.of_str(".png") { png.push(b) }
+        std.sys.Fs.write_os(std.path.OsPath.from_bytes(png.view_of()), std.bytes.of_str("not blood"))?
+        let run = fmt_run([dir.clone()], true)
+        assert run.code == 2 && fmt_errors(run) == "fmt: $dir/bad\u{FFFD}.blood: has a name that is not UTF-8\n"
+        std.sys.Fs.remove_os(std.path.OsPath.from_bytes(name.view_of()))?
+        assert fmt_run([dir.clone()], true).code == 0
+        // A directory might hold source, so it is reported.
+        let sub: Vec<u8> = std.bytes.of_str("$dir/d")
+        sub.push(0xe9u8)
+        std.os.mkdir_bytes(sub.view_of(), 0o755)?
+        assert fmt_errors(fmt_run([dir.clone()], true)) == "fmt: $dir/d\u{FFFD}: has a name that is not UTF-8\n"
+    }
+}
+
+test "fmt --format json keeps changed files and refusals apart" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = std.os.temp_dir("/tmp", "vial-fmt-json")?
+        defer { std.os.remove_all(dir) ?? () }
+        fmt_put("$dir/ugly.blood", FMT_UGLY)?
+        let out = exec_fmt([dir.clone(), "$dir/missing.blood"], true, .Json)
+        assert out.code == 2
+        let want = "{\"ok\":false,\"verb\":\"fmt\",\"code\":2,\"changed\":[\"$dir/ugly.blood\"],\"refused\":[{\"path\":\"$dir/missing.blood\",\"error\":\"No such file or directory\"}]}\n"
+        assert out.text == want
+    }
+}
+
+priv fn fmt_chmod(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+    defer { std.os.close_quiet(move fd) }
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
 }
