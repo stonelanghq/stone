@@ -1,0 +1,62 @@
+/// `std.rt.pick_unpredictable` reaches LLVM with its branch marked, in its own definition and in the
+/// copy a caller inlines. The same body under another name isn't marked.
+namespace compiler;
+
+priv const UNPREDICTABLE_MARK: str = ", !unpredictable !{}"
+
+/// A function that branches on its `bool` parameter and returns nothing.
+priv fn pick_fn(def: u32) -> BirFunction fails { BodyGap } {
+    let at = BirPlace { root: 0, projections: [] }
+    let read = BirInst {
+        origin: .None, op: .LoadPlace { dst: 0, place: at.clone() }, body_start: 0, body_len: 0
+        ownership: .Some(.Read { dst: 0, access: .Root { at }, loan: 0 })
+    }
+    let f = ir_probe_fn(
+        def, [BirParam { name: "cond", slot: 0, ty: 1, convention: .Read }],
+        [BirSlot { id: 0, name: "cond", ty: 1, kind: .ParamValue }], 0, [1, 0, 0], [read], 0
+    )
+    f.blocks[0].term = .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None }
+    let counted = std.mem.take(mut f.counted) ?? fail BodyGap { reason: "a probe function has no ownership rows" }
+    counted.blocks[0].entry = [.Init]
+    for id: u32 in 1..3 {
+        f.blocks.push(BirBlock { id, label: "", insts: [ir_probe_const(id, .Unit)], term: .Return { value: id, origin: .None }, loop_origin: .None })
+        let row = counted.blocks[0].clone()
+        counted.blocks.push(move row)
+    }
+    f.counted = .Some(move counted)
+    f.always_inline = true
+    f
+}
+
+/// The code of a function called `name`, or of one that calls it with a copy to inline.
+priv fn pick_ir(name: str, called: bool) -> str fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [.Unit, .Bool]
+    let names: Vec<str> = if called { ["std.rt.caller_probe", name.clone()] } else { [name.clone()] }
+    m.refs = [BirRef.Callee { sym: symbol_hash(public_symbol(n)) } for n in names]
+    m.names = [BirName { def: i.to_u32(), name: names[i].clone() } for i in 0..names.len()]
+    if called {
+        let call = ir_probe_inst(.Call { dst: 1, callee: 1, args: [.ByValue { reg: 0, convention: .Read }] })
+        let caller = ir_probe_fn(0, [], [], 0, [1, 0], [ir_probe_const(0, .Bool { value: true }), call], 1)
+        m.functions.push(BirFunctionEntry { def: 0, function: caller })
+    }
+    let pick = pick_fn((names.len() - 1).to_u32())?
+    m.functions.push(BirFunctionEntry { def: pick.def, function: pick.clone() })
+    let wire = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
+    let input = fixture_unit_input(wire, 0, .Off, false)?
+    if called {
+        let callee = input.callees[0]
+        pick.def = callee.def
+        input = unit_input_with_leaves(input, [UnitLeaf { sym: unit_sym_text(callee.syms.fn_sym), function: pick }])
+    }
+    emit_fn_unit(check_unit_input(input)?)?
+}
+
+test "only std.rt.pick_unpredictable has its branch marked, on its own and inlined into a caller" {
+    for called in [false, true] {
+        assert std.text.count(pick_ir("std.rt.pick_unpredictable", called)?, UNPREDICTABLE_MARK) == 1
+        assert !pick_ir("std.rt.pick_other", called)?.contains(UNPREDICTABLE_MARK)
+        // What a program's own function of that name links as.
+        assert !pick_ir("app:std.rt.pick_unpredictable", called)?.contains(UNPREDICTABLE_MARK)
+    }
+}
