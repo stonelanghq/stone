@@ -1,0 +1,127 @@
+/// `sort_by` on numbers whose closure asks for plain rising or falling order, as nearly all do.
+///
+/// Sorting with a closure calls it `log2(n)` times for each item. Numbers sort several times faster
+/// without one, so [[sort_plain_as]] does that to a copy and then only asks the closure whether it agrees.
+namespace std;
+
+/// Shortest list this is worth a copy for.
+priv const PLAIN_ORDER_MIN: u64 = 32;
+
+/// The most neighbours compared both ways before the copy is made: 1 in 4 of a short list's. A closure
+/// that orders by something else hardly ever agrees with one direction on all of them.
+priv const PLAIN_ORDER_LOOKS: u64 = 16;
+
+/// Whether [[sort_plain_as]] takes a `T`. Not in the interpreter, which has no addresses to read a list
+/// through as another type.
+@inline(always)
+priv fn is_plain_number<T: ?Discard>() -> bool { (sl_u64_radix_kind<T>() != 0 || sl_u32_radix_kind<T>() != 0) && std.perf.steps() == 0 }
+
+/// [[sort_plain_as]] by the name of `T`, which is one that [[is_plain_number]] accepts.
+@inline(always)
+priv fn sort_by_plain_order<T>(mut xs: [T], shuffled: bool, cmp: |T, T| -> Ordering fails E) -> bool fails E {
+    if std.mem.same_type<T, u64>() { sort_plain_as<T, u64>(mut xs, shuffled, cmp)? }
+    else if std.mem.same_type<T, i64>() { sort_plain_as<T, i64>(mut xs, shuffled, cmp)? }
+    else if std.mem.same_type<T, f64>() { sort_plain_as<T, f64>(mut xs, shuffled, cmp)? }
+    else if std.mem.same_type<T, u32>() { sort_plain_as<T, u32>(mut xs, shuffled, cmp)? }
+    else if std.mem.same_type<T, i32>() { sort_plain_as<T, i32>(mut xs, shuffled, cmp)? }
+    else { sort_plain_as<T, f32>(mut xs, shuffled, cmp)? }
+}
+
+/// Sorts `xs` in the plain order of its numbers, rising or falling, if that's what `cmp` asks for, and
+/// answers whether it did. If not, or if `cmp` fails, `xs` is as it was. `shuffled` only settles which sort
+/// is quicker. `W` is `T` by a name whose numbers can be copied and compared.
+@inline(never)
+priv fn sort_plain_as<T, W: NumberOrder + RadixWord + std.Copy + std.Ord>(mut xs: [T], shuffled: bool, cmp: |T, T| -> Ordering fails E) -> bool fails E requires xs.len >= PLAIN_ORDER_MIN {
+    let direction: Ordering = plain_direction<T, W>(xs, cmp)?;
+    if direction is Ordering.Equal { return false };
+    if xs.len <= SORT_STACK_MAX {
+        let copy: [W; 384] = [RadixWord.zero_word(); 384];
+        sort_plain_copy<T, W>(mut xs, mut copy[0..384], shuffled, direction, cmp)?
+    } else {
+        let room: u64 = if shuffled { xs.len } else { xs.len + number_runs(xs.len).longest_left };
+        let copy: buf<W> = std.buf.filled<W>(room, RadixWord.zero_word());
+        sort_plain_copy<T, W>(mut xs, mut copy.slice_mut(0, room), shuffled, direction, cmp)?
+    }
+}
+
+/// The rest of [[sort_plain_as]], with room in `w` for the copy and what [[sort_ordered_numbers]] needs.
+priv fn sort_plain_copy<T, W: NumberOrder + RadixWord + std.Copy + std.Ord>(mut xs: [T], mut w: [W], shuffled: bool, direction: Ordering, cmp: |T, T| -> Ordering fails E) -> bool fails E requires w.len >= xs.len {
+    let n: u64 = xs.len;
+    copy_out<T, W>(xs, mut w[0..n]);
+    // One that mostly falls sorts faster turned around.
+    if !shuffled && std.Ord.cmp(w[1], w[0]) is Ordering.Less { reverse_items<W>(mut w[0..n]) };
+    if shuffled || !sort_ordered_numbers<W>(mut w, n) { std.slice.sort_unstable<W>(mut w[0..n]) };
+    if direction is Ordering.Greater { reverse_items<W>(mut w[0..n]) };
+    if !in_order_of<T, W>(w[0..n], cmp)? { return false };
+    copy_back<T, W>(mut xs, w[0..n]);
+    true
+}
+
+/// Which way `cmp` seems to order these numbers: [[Ordering.Less]] when smaller ones come first,
+/// [[Ordering.Greater]] when larger ones do, and [[Ordering.Equal]] when it's neither, or when equal floats
+/// have to stay in the order they came.
+@overflow(wrap)
+priv fn plain_direction<T, W: NumberOrder + RadixWord + std.Ord>(xs: [T], cmp: |T, T| -> Ordering fails E) -> Ordering fails E requires xs.len >= PLAIN_ORDER_MIN {
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
+    let numbers: [W] = std.rt.rt_slice_mut_at<W>(sl_slot_addr<T>(slot));
+    let looks: u64 = std.num.min(xs.len / 4, PLAIN_ORDER_LOOKS);
+    let step: u64 = (xs.len - 1) / looks;
+    let direction: Ordering = Ordering.Equal;
+    for look in 0..looks {
+        let at: u64 = look * step;
+        let plain: Ordering = std.Ord.cmp(numbers[at], numbers[at + 1]);
+        if plain is Ordering.Equal { continue };
+        let asked: Ordering = cmp(xs[at], xs[at + 1])?;
+        if asked is Ordering.Equal { return Ordering.Equal };
+        let this_way: Ordering = if asked == plain { Ordering.Less } else { Ordering.Greater };
+        if direction is Ordering.Equal { direction = this_way } else if direction != this_way { return Ordering.Equal }
+    };
+    let tied: bool = is_float<W>() && has_unlike_ties<W>(numbers);
+    let _ = slot.slice.len;
+    if tied { Ordering.Equal } else { direction }
+}
+
+/// Whether some of `xs` are equal but not the same bits: zeros of both signs, or different NaNs.
+@overflow(wrap)
+priv fn has_unlike_ties<W: NumberOrder + RadixWord>(xs: [W]) -> bool {
+    let zero: W = RadixWord.zero_word();
+    // The bits that some of them have, and those that all of them have.
+    let (some_zero, every_zero, some_nan, every_nan): (u64, u64, u64, u64) = (0, std.u64.MAX, 0, std.u64.MAX);
+    for i in 0..xs.len {
+        let bits: u64 = RadixWord.to_raw(xs[i]);
+        if NumberOrder.is_nan(xs[i]) { some_nan = some_nan | bits; every_nan = every_nan & bits };
+        // Neither comes before the other.
+        if !NumberOrder.number_before(xs[i], zero) && !NumberOrder.number_before(zero, xs[i]) { some_zero = some_zero | bits; every_zero = every_zero & bits }
+    };
+    some_zero & ~every_zero != 0 || some_nan & ~every_nan != 0
+}
+
+/// Whether `cmp` puts every number of `sorted` before the next one, so that all of them are in its order.
+/// That's also the stable order, because the only neighbours it isn't asked about are the same bits.
+@overflow(wrap)
+priv fn in_order_of<T, W: RadixWord + std.Copy>(sorted: [W], cmp: |T, T| -> Ordering fails E) -> bool fails E {
+    let slot: SlSliceSlot<W> = SlSliceSlot<W> { slice: sorted };
+    let items: [T] = std.rt.rt_slice_mut_at<T>(sl_slot_addr<W>(slot));
+    let agrees: bool = for i in 1..sorted.len {
+        let same: bool = RadixWord.to_raw(sorted[i - 1]) == RadixWord.to_raw(sorted[i]);
+        if !same && !(cmp(items[i - 1], items[i])? is Ordering.Less) { break false }
+    } else { true };
+    let _ = slot.slice.len;
+    agrees
+}
+
+/// Copies the numbers of `xs` to `to`, bit by bit: a float keeps its NaN.
+priv fn copy_out<T, W: RadixWord + std.Copy>(xs: [T], mut to: [W]) {
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
+    let numbers: [W] = std.rt.rt_slice_mut_at<W>(sl_slot_addr<T>(slot));
+    for i in 0..to.len { to[i] = RadixWord.from_raw(RadixWord.to_raw(numbers[i])) };
+    let _ = slot.slice.len
+}
+
+/// Copies `numbers` to `xs`, the other way around from [[copy_out]].
+priv fn copy_back<T, W: RadixWord + std.Copy>(mut xs: [T], numbers: [W]) {
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
+    let to: [W] = std.rt.rt_slice_mut_at<W>(sl_slot_addr<T>(slot));
+    for i in 0..numbers.len { to[i] = RadixWord.from_raw(RadixWord.to_raw(numbers[i])) };
+    let _ = slot.slice.len
+}
