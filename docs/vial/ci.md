@@ -47,6 +47,10 @@ Build and try it from the repository root:
 4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens. A run
    that never got a runner is noted in a standing issue of its own.
 
+`vial-macos` runs std's tests, and those of the packages that talk to the system, on Apple silicon every
+night at 08:47 UTC. It doesn't run on pull requests, because GitHub rarely has such a machine free and drops
+the jobs untested, so start it by hand for a change to macOS code.
+
 To run the full suite on a branch, start `vial-ci` by hand from the repository's Actions page.
 
 ## Known gaps
