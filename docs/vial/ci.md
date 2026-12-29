@@ -43,8 +43,8 @@ Build and try it from the repository root:
    whatever is ahead of it, then runs all tests and the compiler's self-build on that commit. This is
    where a change that breaks the tests of code using it shows up. When the queue builds a pull request
    again, because one ahead of it left, the new build cancels the old one.
-3. If everything passes, that commit becomes main, and the push builds the compiler from nothing and has it
-   build itself. If something fails, the pull request leaves the queue.
+3. If everything passes, that commit becomes main, and the push only builds the compiler, for pull requests
+   to start from. If something fails, the pull request leaves the queue.
 4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens. A run
    that never got a runner is noted in a standing issue of its own.
 
