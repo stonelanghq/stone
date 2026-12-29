@@ -72,8 +72,8 @@ priv fn completion_context(text: str, offset: u64) -> Option<CompletionContext> 
         i -= 1
         word_lo = tokens[i].span.lo.to_u64()
         prefix = head[word_lo..offset].clone()
-    } else if i > 0 && tokens[i - 1].span.hi.to_u64() != offset && !completion_blank(head, tokens[i - 1].span.hi.to_u64()) {
-        // A comment ends the text before the cursor.
+    } else if !completion_gap(head, if i > 0 { tokens[i - 1].span.hi.to_u64() } else { 0 }) {
+        // The cursor is in a comment.
         return .None
     }
     let ns = completion_namespace(head, tokens)
@@ -110,10 +110,19 @@ priv fn completion_word(kind: blood.Tok) -> bool {
     kind is .Word | .Keyword | .ExprHead | .TypeHead | .Context
 }
 
-priv fn completion_blank(text: str, from: u64) -> bool {
-    for i in from..text.len() {
+/// Whether `text` from `from` on holds only whitespace and `//` comments that a line break ends.
+priv fn completion_gap(text: str, from: u64) -> bool {
+    let i = from
+    while i < text.len() {
         let b = text.byte(i)
-        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { return false }
+        if b == '/' {
+            let nl = std.text.find_byte_in(text, i, text.len(), '\n')
+            if nl == text.len() { return false }
+            i = nl
+        } else if !std.text.is_ascii_space(b) {
+            return false
+        }
+        i += 1
     }
     true
 }
@@ -124,8 +133,12 @@ priv fn lsp_complete(mut be: LspBackend, doc: blood.lsp.OpenDoc, offset: u64) ->
 {
     let empty = blood.lsp.CompletionList { is_incomplete: false, items: [] }
     let .Some(cx) = completion_context(doc.text, offset) else { return empty }
-    let origin = be.origin_by_uri.get_cloned_str(doc.uri) ?? LspNavOrigin { rel: "", pkg: "" }
-    let probe_text = "${doc.text[0..cx.word_lo]}$COMPLETION_STAND_IN${doc.text[offset..doc.text.len()]}"
+    // A document the last index didn't include still knows its own path.
+    let origin = be.origin_by_uri.get_cloned_str(doc.uri) ?? LspNavOrigin { rel: lsp_rel_path(be.cfg.root, doc.uri) ?? "", pkg: "" }
+    // The stand-in replaces the whole word, also the part after a cursor inside it.
+    let word_hi = offset
+    while word_hi < doc.text.len() && (std.text.is_ascii_alnum(doc.text.byte(word_hi)) || doc.text.byte(word_hi) == '_') { word_hi += 1 }
+    let probe_text = "${doc.text[0..cx.word_lo]}$COMPLETION_STAND_IN${doc.text[word_hi..doc.text.len()]}"
     // A file with another error still gets names from the last index, without its locals.
     let hit = lsp_probe_doc(origin, probe_text, be.resolver, COMPLETION_STAND_IN)
         ?? LspProbeHit { locals: [], item_ns: cx.ns.clone(), receiver: cx.receiver.clone() }
@@ -167,7 +180,7 @@ priv fn completion_names_in(be: LspBackend, rel: str, ns: str, mut out: Completi
     let .Some(ids) = be.defs_by_parent.get_view_str(ns) else { return }
     for di in ids {
         let d = be.defs[di]
-        if d.is_upstream_std || (d.is_private && d.path != rel) { continue }
+        if d.is_upstream_std || !completion_visible(d.is_private, d.path, rel) { continue }
         let rank: CompletionRank = if d.path == rel { .SameFile } else if ns.len() != 0 { .Namespace } else { .Workspace }
         out.offer(completion_leaf(d.display), completion_kind(d.tag), rank, d.sig, d.doc)
     }
@@ -204,7 +217,7 @@ priv fn completion_scope_defs(be: LspBackend, rel: str, scope: str, mut out: Com
         for di in ids {
             let d = be.defs[di]
             if d.display != scope { continue }
-            if d.is_private && d.path != rel {
+            if !completion_visible(d.is_private, d.path, rel) {
                 hidden = true
                 continue
             }
@@ -217,7 +230,7 @@ priv fn completion_scope_defs(be: LspBackend, rel: str, scope: str, mut out: Com
     if be.defs_by_parent.get_view_str(scope) is .Some(ids) {
         for di in ids {
             let d = be.defs[di]
-            if d.is_private && d.path != rel { continue }
+            if !completion_visible(d.is_private, d.path, rel) { continue }
             let kind = if d.tag == "fn" && on_type { blood.lsp.COMPLETION_METHOD } else { completion_kind(d.tag) }
             let rank: CompletionRank = if d.is_upstream_std { .Std } else { .Workspace }
             out.offer(completion_leaf(d.display), kind, rank, d.sig, d.doc)
@@ -276,12 +289,11 @@ priv fn completion_type_members(be: LspBackend, rel: str, d: LspDefInfo, mut out
     let text = completion_source(be, d.path) ?? return
     let surf = blood.resolve.parse_for_path(d.path, text) ?? return
     let label = completion_leaf(d.display)
-    let mine = d.path == rel
     for it in surf.items {
         if it.name != label { continue }
         match it.kind {
-            .Struct { fields } => for f in fields { if mine || !f.private { out.offer(f.name, blood.lsp.COMPLETION_FIELD, .Workspace) } },
-            .Enum { variants } => for v in variants { if mine || !v.private { out.offer(v.name, blood.lsp.COMPLETION_ENUM_MEMBER, .Workspace) } },
+            .Struct { fields } => for f in fields { if completion_visible(f.private, d.path, rel) { out.offer(f.name, blood.lsp.COMPLETION_FIELD, .Workspace) } },
+            .Enum { variants } => for v in variants { if completion_visible(v.private, d.path, rel) { out.offer(v.name, blood.lsp.COMPLETION_ENUM_MEMBER, .Workspace) } },
             _ => (),
         }
     }
@@ -293,6 +305,12 @@ priv fn completion_source(be: LspBackend, rel: str) -> Option<str> needs { std.s
         return .Some(open.text.clone())
     }
     .Some(std.sys.Fs.read_text(std.path.join(be.cfg.root, rel)) ?? return .None)
+}
+
+/// A name declared in `path` is visible from the file `rel` unless it is private to another file.
+/// `rel` is empty for a document outside the workspace, which owns no private names.
+priv fn completion_visible(private: bool, path: str, rel: str) -> bool {
+    !private || (rel.len() != 0 && path == rel)
 }
 
 /// `a.b.c` -> `a.b`; `c` -> ``.
