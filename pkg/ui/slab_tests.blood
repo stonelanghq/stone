@@ -1729,6 +1729,116 @@ test "rows share the frame's style palette and copy a style only to change it" {
     assert !w.slab.shown.styles[0u64].pad.specified && w.slab.shown.styles[1u64].pad == ui.Insets.xy(10.0, 5.0)
 }
 
+priv struct StyleRowsApp {
+    shift: u64 = 0u64
+    fade: f32 = 1.0
+}
+
+priv fn style_rows_on(mut _s: StyleRowsApp, move _m: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> { cmds }
+
+/// Interns 50 styles with `View.style` but declares only two nodes.
+priv fn many_styles_draw(_s: StyleRowsApp, mut v: ui.View<u64>) {
+    for k in 1..51u64 { let _ = v.style(ui.Style { radius: k.to_f32() }) }
+    let last = v.style(ui.Style { radius: 50.0 })
+    v.col("root", ui.Box {}, |mut v| { v.rect("only", ui.Box { style: last, h: .Fixed(10.0) }) })
+}
+
+test "a frame that interns more styles than the scene has nodes still commits" {
+    let w = ui.Scene.open<u64>(16u64, 200.0, 100.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(StyleRowsApp {}, mut shell, ui.OutlineText {}, many_styles_draw)
+    assert w.slab.v.decl.styles.len() == 51u64 && w.slab.shown.palette_len == 51u32
+    assert w.slab.shown.styles[w.slab.shown.style_ix[1u64]].radius == 50.0
+}
+
+/// Fifteen rows under a right-to-left root, keyed `first..first + 15`, each fading in and out
+/// and coloured by its key and `shift`, so a rebuild that moves `first` re-colours the rows that
+/// stay, fades the dropped ones out and the new ones in.
+priv fn rtl_rows_draw(s: StyleRowsApp, mut v: ui.View<u64>) {
+    let root = v.style(ui.Style { direction: .RightToLeft })
+    let first = s.shift * 4u64
+    v.col("root", ui.Box { style: root }, |mut v| {
+        for k in first..first + 15u64 {
+            let c = (((k + s.shift * 7u64) % 16u64) * 15u64).to_u8()
+            let st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(c, 40u8, 90u8, 1.0)), radius: 2.0, animate: true, fade_enter: true, fade_exit: true,
+            })
+            v.col_ix(k, ui.Box { style: st, h: .Fixed(4.0) }, |mut _v| {})
+        }
+    })
+}
+
+test "animated right-to-left rows at full capacity outgrow the starting style room and still commit" {
+    let app = StyleRowsApp {}
+    let w = ui.Scene.open<u64>(16u64, 200.0, 100.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, rtl_rows_draw)
+    app.shift = 1u64
+    w.invalidate()
+    w.input_with(mut app, ui.Input.Tick { now_ns: 8_000_000u64 }, rtl_rows_draw, style_rows_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, rtl_rows_draw)
+    // Sixteen nodes fit the scene, but the right-to-left palette plus a copy for every re-coloured,
+    // entering and exiting row is more than three per node.
+    assert w.slab.v.decl.len() == 16u64 && w.slab.shown.ghost_cap == 16u64
+    assert w.slab.shown.styles.len() > ui.engine.shown_styles_cap(16u64)
+    for j in 0u64..15u64 {
+        let k = 4u64 + j
+        let c = (((k + 7u64) % 16u64) * 15u64).to_u8()
+        assert w.slab.v.decl.style_of(j + 1u64).bg == .Some(ui.Color.srgb(c, 40u8, 90u8, 1.0))
+    }
+}
+
+/// Two rows; `a` and `b` declare the same style once `fade` reaches it, but start from different opacities.
+priv fn fade_pair_draw(s: StyleRowsApp, mut v: ui.View<u64>) {
+    let target = ui.Style { bg: .Some(ui.Color.srgb(200u8, 30u8, 30u8, 1.0)), opacity: 0.0, animate: true }
+    let a = v.style(if s.fade < 1.0 { target } else { ui.Style { opacity: 1.0, ..target } })
+    let b = v.style(if s.fade < 1.0 { target } else { ui.Style { opacity: 0.5, ..target } })
+    v.col("root", ui.Box {}, |mut v| {
+        v.rect("a", ui.Box { style: a, h: .Fixed(10.0) })
+        v.rect("b", ui.Box { style: b, h: .Fixed(10.0) })
+    })
+}
+
+test "two fading rows that share a palette entry keep their own opacity mid-fade" {
+    let app = StyleRowsApp {}
+    let w = ui.Scene.open<u64>(16u64, 200.0, 100.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, fade_pair_draw)
+    app.fade = 0.0
+    w.invalidate()
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, fade_pair_draw)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 50_000_000u64 }, fade_pair_draw, style_rows_on)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, fade_pair_draw)
+    // Both rows now declare one interned style; each fades from its own start through its own copy.
+    assert w.slab.v.decl.style[1u64] == w.slab.v.decl.style[2u64]
+    let sh = w.slab.shown
+    let oa = sh.styles[sh.style_ix[1u64]].opacity
+    let ob = sh.styles[sh.style_ix[2u64]].opacity
+    assert oa > 0.0 && oa < 1.0 && ob > 0.0 && ob < 0.5 && oa > ob
+    assert sh.style_ix[1u64] != sh.style_ix[2u64]
+    assert sh.styles[w.slab.v.decl.style[1u64].to_u64()].opacity == 0.0
+}
+
+/// One style shown twice: once inside a half-size group, once outside it.
+priv fn scaled_pair_draw(_s: StyleRowsApp, mut v: ui.View<u64>) {
+    let card = v.style(ui.Style { radius: 8.0, border_w: 2.0, bg: .Some(ui.Color.srgb(20u8, 20u8, 20u8, 1.0)) })
+    let half = v.style(ui.Style { scale: 0.5 })
+    v.col("root", ui.Box {}, |mut v| {
+        v.col("small", ui.Box { style: half }, |mut v| { v.rect("in", ui.Box { style: card, h: .Fixed(20.0) }) })
+        v.rect("out", ui.Box { style: card, h: .Fixed(20.0) })
+    })
+}
+
+test "a row drawn at half scale scales its own copy and leaves the shared style alone" {
+    let w = ui.Scene.open<u64>(16u64, 200.0, 100.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(StyleRowsApp {}, mut shell, ui.OutlineText {}, scaled_pair_draw)
+    let sh = w.slab.shown
+    assert w.slab.v.decl.style[2u64] == w.slab.v.decl.style[3u64]
+    assert sh.styles[sh.style_ix[2u64]].radius == 4.0 && sh.styles[sh.style_ix[2u64]].border_w == 1.0
+    assert sh.styles[sh.style_ix[3u64]].radius == 8.0 && sh.styles[sh.style_ix[3u64]].border_w == 2.0
+}
+
 test "Box.pad lays out children, projects into shown.style, invalidates on change, and warms with zero allocs" {
     let app = PadApp { pad: ui.Insets.xy(10.0, 5.0) }
     let w = ui.Scene.open<u64>(16u64, 200.0, 100.0)
