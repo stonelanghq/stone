@@ -230,7 +230,7 @@ pub fn std.slice.sort<T: std.Ord>(mut xs: [T]) {
         slice_insertion_sort_plain<T, UseOrd<T>>(mut xs, 0, n, ord, |_a: T, _b: T| -> Ordering { Ordering.Equal });
         return
     };
-    if finish_trivial_ord<T>(mut xs) { return };
+    if finish_ordered<T, UseOrd<T>>(mut xs, ord, |_a: T, _b: T| -> Ordering { Ordering.Equal }) { return };
     if std.mem.size_of<T>() <= 16 {
         if n <= SORT_STACK_MAX {
             sort_stack_direct_u8<T>(mut xs)
@@ -260,7 +260,7 @@ pub fn std.slice.sort_by<T>(mut xs: [T], cmp: |T, T| -> Ordering fails E) fails 
         slice_insertion_sort_plain<T, UseClosure<T>>(mut xs, 0, n, ord, cmp)?;
         return
     };
-    if finish_trivial_by<T>(mut xs, cmp)? { return };
+    if finish_ordered<T, UseClosure<T>>(mut xs, ord, cmp)? { return };
     if n <= SORT_STACK_MAX {
         sort_by_stack<T, UseClosure<T>>(mut xs, ord, cmp)?
     } else {
@@ -281,48 +281,49 @@ pub fn std.slice.sort_indexed_by<T>(mut xs: [T], cmp: |T, T| -> Ordering fails E
         slice_insertion_sort_plain<T, UseClosure<T>>(mut xs, 0, n, ord, cmp)?;
         return
     };
-    if finish_trivial_by<T>(mut xs, cmp)? { return };
+    if finish_ordered<T, UseClosure<T>>(mut xs, ord, cmp)? { return };
     sort_indexed_core<T, UseClosure<T>>(mut xs, ord, cmp)?
 }
 
-/// Returns `true` if `xs` is already sorted by `std.Ord.cmp`, or reverses strictly descending
-/// `xs` in place (clearing `desc` on equal adjacent items so reversal stays stable).
+/// How many integers [[finish_ordered]] looks at one by one. A slice in no order nearly always shows
+/// it within these, without paying for a whole [[ORDERED_BLOCK]].
+priv const ORDERED_HEAD: u64 = 8;
+/// How many integers [[finish_ordered]] checks for each branch after that: enough that vector
+/// instructions do the work, about 2.5 instructions a `u64` where one by one takes 13.
+priv const ORDERED_BLOCK: u64 = 64;
+
+/// Finishes a slice that needs no sorting and answers whether it did: one already in order stays as it
+/// is, and one that only falls is reversed. Equal neighbours aren't a fall, because reversing would
+/// swap them. The first pair settles which of the two `xs` can be.
 @overflow(wrap)
-priv fn finish_trivial_ord<T: std.Ord>(mut xs: [T]) -> bool {
+priv fn finish_ordered<T, O: SortOrder<T>>(mut xs: [T], ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E requires xs.len >= 2 {
     let n: u64 = xs.len;
-    let asc: bool = true;
-    let desc: bool = true;
-    let ti: u64 = 1;
-    while ti < n && (asc || desc) {
-        if std.Ord.cmp(xs[ti], xs[ti - 1]) is Ordering.Less { asc = false } else { desc = false };
-        ti = ti + 1
+    let falling: bool = order_cmp<T, O>(ord, xs[1], xs[0], cmp)? is Ordering.Less;
+    let head: u64 = if sl_is_eq_int<T>() && n > ORDERED_HEAD { ORDERED_HEAD } else { n };
+    for i in 2..head {
+        let fell: bool = order_cmp<T, O>(ord, xs[i], xs[i - 1], cmp)? is Ordering.Less;
+        if fell != falling { return false }
     };
-    if asc { return true };
-    if desc {
-        for rk in 0..(n >> 1) { slice_swap_raw<T>(xs, rk, n - 1 - rk) };
-        return true
+    let at: u64 = head;
+    while at < n {
+        let end: u64 = if n - at > ORDERED_BLOCK { at + ORDERED_BLOCK } else { n };
+        let expected: u64 = if falling { end - at } else { 0 };
+        if count_falls<T, O>(xs, at, end, ord, cmp)? != expected { return false };
+        at = end
     };
-    false
+    if falling { for i in 0..(n >> 1) { slice_swap_raw<T>(xs, i, n - 1 - i) } };
+    true
 }
 
-/// Returns `true` if `xs` is already sorted by `cmp`, or reverses strictly descending `xs` in
-/// place (clearing `desc` on equal adjacent items so reversal stays stable).
+/// How many of the items `from..to` are less than the one before them.
+@inline(always)
 @overflow(wrap)
-priv fn finish_trivial_by<T>(mut xs: [T], cmp: |T, T| -> Ordering fails E) -> bool fails E {
-    let n: u64 = xs.len;
-    let asc: bool = true;
-    let desc: bool = true;
-    let ti: u64 = 1;
-    while ti < n && (asc || desc) {
-        if cmp(xs[ti], xs[ti - 1])? is Ordering.Less { asc = false } else { desc = false };
-        ti = ti + 1
+priv fn count_falls<T, O: SortOrder<T>>(xs: [T], from: u64, to: u64, ord: O, cmp: |T, T| -> Ordering fails E) -> u64 fails E requires from > 0 && to <= xs.len {
+    let falls: u64 = 0;
+    for i in from..to {
+        if order_cmp<T, O>(ord, xs[i], xs[i - 1], cmp)? is Ordering.Less { falls = falls + 1 }
     };
-    if asc { return true };
-    if desc {
-        for rk in 0..(n >> 1) { slice_swap_raw<T>(xs, rk, n - 1 - rk) };
-        return true
-    };
-    false
+    falls
 }
 
 /// Applies the global `u32` permutation `perm[lo..hi]` to `xs[lo..hi]` in place via cycle swaps,
@@ -3582,9 +3583,7 @@ priv fn stable_radix_run<T: RadixWord + std.Copy + std.Ord>(mut xs: [T]) {
     let n: u64 = xs.len;
     if n < 2u64 { return };
     if n >= 256u64 && n <= std.u32.MAX_U64 {
-        if finish_trivial_ord<T>(mut xs) {
-            return
-        };
+        if finish_ordered<T, UseOrd<T>>(mut xs, UseOrd<T> {}, |_a: T, _b: T| -> Ordering { Ordering.Equal }) { return };
         let scratch: buf<T> = std.buf.filled<T>(n, RadixWord.zero_word());
         let sc: [T] = scratch.slice_mut(0, n);
         if std.mem.size_of<T>() == 4u64 {
