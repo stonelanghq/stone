@@ -9,7 +9,7 @@ Status: the modes, the pin rule and the refusals are built. `--proof` still has 
 | You type | Vial's flags | Output and defaults |
 |---|---|---|
 | `blood` | Refused | Blood's |
-| `blood vial` | Accepted | Blood's |
+| `blood vial` | Accepted | Blood's, except what `new` prints: [it says Vial](#what-you-see) |
 | `vial` | Accepted | Vial's |
 
 Two yes/no answers cover it: are Vial's flags allowed, and is the output Vial's?
@@ -151,6 +151,8 @@ Anomaly's own Blood refuses a lock with our packages in it. `blood pkg update` m
 Vial goes last because scripts read the start: Anomaly's CI looks for `blood X.Y.Z`, and `bench/tui-stack/run.sh` takes the compiler's hash from right after the bracket. The ending tells us a bug report came from Vial. `--json` gains one field, `vial`. `dev` becomes a number at Vial's first release.
 
 `blood vial check --help` prints Blood's help. `vial check --help` says `vial` and lists Vial's flags too. The title of `vial --help` has the same version as `vial --version`.
+
+`new` suggests the command you typed: `vial new hello` ends with `vial check`, and `blood vial new hello` with `blood vial check`. Both say "created Vial package". `blood new hello` is unchanged. All three write the same files, so either compiler can build the project.
 
 In `blood` mode a Vial flag gives Blood's own error and exit code, plus one line:
 
