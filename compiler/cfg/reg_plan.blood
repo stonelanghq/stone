@@ -748,37 +748,39 @@ priv fn temp_touches_valid(g: Cfg, op: Op) -> bool {
     true
 }
 
-/// What an expansion's steps do with one temp.
-@derive(Copy)
-priv enum TempFact { OpRead, StepRead, StepDef }
-
-priv const TEMP_FACT_KINDS: u64 = 3
-
-/// The facts recorded while checking one expansion, one stamp per temp and fact. A stamp left by
-/// an earlier expansion differs from the current epoch and reads as unset, so starting the next
-/// expansion clears the table in O(1) and one table serves a whole layout. Looking facts up here
-/// instead of searching the operand list keeps the check linear: a Vec literal's single op reads
-/// one temp per element, so a search per operand is quadratic in the literal's length.
-priv struct ExpansionFacts {
+/// One fact about temps, recorded for one expansion at a time. A temp has it when its stamp
+/// equals the set's epoch, so clearing the set for the next expansion is O(1).
+priv struct TempFactSet {
     stamps: compiler.StampBuf = compiler.StampBuf.new()
     epoch: u32 = 0u32
 }
 
+priv fn TempFactSet.clear(mut set: TempFactSet, count: u64) {
+    set.epoch = set.stamps.alloc(count, 1, 0)
+}
+
+priv fn TempFactSet.add(mut set: TempFactSet, id: TempId) {
+    set.stamps.set(blood.Ordinal.index(id), set.epoch)
+}
+
+priv fn TempFactSet.has(set: TempFactSet, id: TempId) -> bool {
+    set.stamps.get(blood.Ordinal.index(id)) == set.epoch
+}
+
+/// What one expansion's op and steps do with each temp. Looking these up instead of searching
+/// the operand list keeps the check linear: a Vec literal's single op reads one temp per
+/// element, so a search per operand is quadratic in the literal's length. One value serves every
+/// expansion of a layout.
+priv struct ExpansionFacts {
+    op_reads: TempFactSet = TempFactSet {}
+    step_reads: TempFactSet = TempFactSet {}
+    step_defs: TempFactSet = TempFactSet {}
+}
+
 priv fn ExpansionFacts.begin(mut facts: ExpansionFacts, count: u64) {
-    facts.epoch = facts.stamps.alloc(count * TEMP_FACT_KINDS, 1, 0)
-}
-
-priv fn ExpansionFacts.record(mut facts: ExpansionFacts, id: TempId, fact: TempFact) {
-    facts.stamps.set(temp_fact_index(id, fact), facts.epoch)
-}
-
-priv fn ExpansionFacts.holds(facts: ExpansionFacts, id: TempId, fact: TempFact) -> bool {
-    facts.stamps.get(temp_fact_index(id, fact)) == facts.epoch
-}
-
-priv fn temp_fact_index(id: TempId, fact: TempFact) -> u64 {
-    let offset: u64 = match fact { TempFact.OpRead => 0, TempFact.StepRead => 1, TempFact.StepDef => 2 }
-    blood.Ordinal.index(id) * TEMP_FACT_KINDS + offset
+    facts.op_reads.clear(count)
+    facts.step_reads.clear(count)
+    facts.step_defs.clear(count)
 }
 
 /// Whether `e.steps` faithfully replace op `e.op`: each step reads only the op's operands or a
@@ -789,23 +791,23 @@ priv fn temp_expansion_valid(g: Cfg, e: TempExpansion, count: u64, mut facts: Ex
     let is_assert = g.op_view(e.op) is Op.Assert
     let base = temp_operands(g, g.op_view(e.op))
     facts.begin(count)
-    for id in base.reads { facts.record(id, TempFact.OpRead) }
+    for id in base.reads { facts.op_reads.add(id) }
     let valid: bool = for step in e.steps {
         if !temp_ids_valid(step, count) { break false }
         let available: bool = for id in step.reads {
-            if !facts.holds(id, TempFact.OpRead) && !facts.holds(id, TempFact.StepDef) && !(is_assert && temp_in(g, id)) { break false }
-            facts.record(id, TempFact.StepRead)
+            if !facts.op_reads.has(id) && !facts.step_defs.has(id) && !(is_assert && temp_in(g, id)) { break false }
+            facts.step_reads.add(id)
         } else { true }
         if !available { break false }
         if step.def is .Some(value) {
             let foreign = temp_in(g, value) && !(base.def is .Some(own) && own == value)
-            if foreign || facts.holds(value, TempFact.StepDef) { break false }
-            facts.record(value, TempFact.StepDef)
+            if foreign || facts.step_defs.has(value) { break false }
+            facts.step_defs.add(value)
         }
     } else { true }
     if !valid { return false }
-    if base.def is .Some(value) && !facts.holds(value, TempFact.StepDef) { return false }
-    for id in base.reads { if !facts.holds(id, TempFact.StepRead) { break false } } else { true }
+    if base.def is .Some(value) && !facts.step_defs.has(value) { return false }
+    for id in base.reads { if !facts.step_reads.has(id) { break false } } else { true }
 }
 
 /// `extra[i].ty` indexes `WriteEnv.types` (not `g.types.nodes`; `lower_env_ty` / `lower_ty_of_bir`
