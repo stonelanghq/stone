@@ -2,7 +2,7 @@
 
 What `blood`, `blood vial` and `vial` each do, and which names can stand in for each other.
 
-Status: design, nothing built yet. "Today" means `main` on December 28, 2026. Counts leave out tests and comments.
+Status: the modes, the pin rule and the refusals are built. `--proof` still has to move into Vial's flags, and the [later phase](#later-phase-settings-and-source-files) is design only. "Today" means `main` on December 28, 2026. Counts leave out tests and comments.
 
 ## Three modes
 
@@ -62,7 +62,7 @@ These differ from Anomaly's Blood in every mode:
 
 The command you type is the only thing that sets it.
 
-1. If the program was started under a name that begins with `vial`, the mode is `vial`. So `vial-0.1` counts. Windows ignores case, and `VIAL.EXE` counts there.
+1. If the program was started under a name that begins with `vial`, the mode is `vial`. So `vial-0.1` counts. Case never matters, so `VIAL` counts too: disks on macOS and Windows usually ignore it, and a different mode with no warning would be worse than an odd spelling.
 2. If the first word after `blood` is `vial`, the mode is `blood vial`, and that word is dropped.
 3. Anything else is `blood`, including renamed copies such as `blood-new`.
 
@@ -70,7 +70,7 @@ The command you type is the only thing that sets it.
 - The word has to come first. `blood --json vial check`, `vial vial` and `vial blood` stay unknown commands.
 - Scripts work as they do now. `#!/usr/bin/env vial` runs in `vial` mode, `#!/usr/bin/env blood` in `blood` mode.
 
-**Some tools resolve links.** `vial` is a link to a program called `blood` (a copy on Windows). A tool that follows the link and starts the real file gets `blood` mode. It should run `blood vial` instead.
+**Some tools resolve links.** `vial` is a link to a program called `blood` (a copy on Windows). A tool that follows the link and starts the real file gets `blood` mode. It should run `blood vial` instead. So should a wrapper that renames the program to something like `.vial-wrapped`, because that name doesn't begin with `vial`.
 
 **Editors stay in `blood` mode until you change them.** Our Neovim guide starts `blood lsp`. Change that, and the command in any other editor's settings, to `blood vial lsp` or `vial lsp`. Our Zed extension only does highlighting, so there's nothing to change in it.
 
@@ -84,16 +84,18 @@ A project can say `toolchain: "0.0.26"`. Blood then downloads that release from 
 
 So in `vial` and `blood vial`, Vial never hands over:
 
-| Pin | Most commands | `lsp` and `--version` |
+| Pin | Most commands | Help, `--version` and `lsp` |
 |---|---|---|
 | Newer than the Blood that Vial is built on | Refused, exit code 2 | Run, and print the line below |
 | The same version, or older | Run, and print the line below | Same |
+
+Blood's parser decides which column a command is in, so `vial run app -- --help` is work, not a request for help. `toolchain` ignores the pin.
 
 ```text
 blood: package.blood pins Blood 0.0.25; running Vial, built on Blood 0.0.25 plus unreleased changes
 ```
 
-The line goes to stderr, so `lsp` and `--json` output stay clean. It's skipped only when the match is exact, which it isn't today even for a 0.0.25 pin. `main` still calls itself 0.0.25, but it's 1,665 commits past that release: 1,647 of Anomaly's and 18 of ours. A constant in `names.blood` says whether the Blood underneath is a release, and CI compares it with the release tag.
+The line goes to stderr, so help, `lsp` and `--json` output stay clean. It's skipped only when the match is exact, which it isn't today even for a 0.0.25 pin. `main` still calls itself 0.0.25, but it's 1,665 commits past that release: 1,647 of Anomaly's and 18 of ours. A constant in `pins.blood` says whether the Blood underneath is a release. CI asks Git, and fails if the constant is wrong: it's a release only when the tag `v0.0.25` is in our history and none of Anomaly's commits we've merged came after it.
 
 Plain `blood` hands over exactly as Blood does. The one pin it doesn't hand over is its own version, 0.0.25, and there it prints the same line.
 
@@ -118,12 +120,12 @@ This stops a handover. It doesn't pick which `blood` is on `PATH`.
 
 | Command | Prints |
 |---|---|
-| `blood --version`, `blood vial --version` | `blood 0.0.25 (vial dev, #1a2b3c4d, store vintage #e480e909)` |
+| `blood --version`, `blood vial --version` | `blood 0.0.25 (#1a2b3c4d, store vintage #e480e909) vial dev` |
 | `vial --version` | `vial dev (blood 0.0.25, #1a2b3c4d, store vintage #e480e909)` |
 
-`blood X.Y.Z` stays at the front because scripts look for it, Anomaly's own CI included. The part in parentheses tells us which compiler a bug report came from. `--json` gains one field, `vial`. `dev` becomes a number at Vial's first release.
+Vial goes last because scripts read the start: Anomaly's CI looks for `blood X.Y.Z`, and `bench/tui-stack/run.sh` takes the compiler's hash from right after the bracket. The ending tells us a bug report came from Vial. `--json` gains one field, `vial`. `dev` becomes a number at Vial's first release.
 
-`blood vial check --help` prints Blood's help. `vial check --help` says `vial` and lists Vial's flags too.
+`blood vial check --help` prints Blood's help. `vial check --help` says `vial` and lists Vial's flags too. The title of `vial --help` has the same version as `vial --version`.
 
 In `blood` mode a Vial flag gives Blood's own error and exit code, plus one line:
 
@@ -149,34 +151,31 @@ A Blood project has nothing to rename, and builds with Vial as it is.
 
 **Project files** keep one name. (There's no `blood.toml`: Blood's project files are `package.blood` and `workspace.blood`.) Those names are written out on 185 lines in 50 files, 34 of them in the compiler. Each would be a conflict waiting for the next merge from Anomaly, and a renamed project would stop building with Blood.
 
-**Caches** are shared, so switching commands rebuilds nothing. Saved tests, builds, lint results and the prebuilt `std` already record the exact compiler that made them, so Anomaly's Blood and Vial shouldn't mix theirs up. I haven't traced every key. Before the first phase merges, we check a program that only released Blood accepts, first with that release and then with ours on the same cache. Ours has to refuse it.
+**Caches** are shared, so switching commands rebuilds nothing. Saved tests, builds, lint results and the prebuilt `std` already record the exact compiler that made them, so Anomaly's Blood and Vial shouldn't mix theirs up. I haven't traced every key. Once the ownership fixes are on `main`, we check a program that only released Blood accepts, first with that release and then with ours on the same cache. Ours has to refuse it.
 
-**Code** has one spelling. `blood.` names the compiler's own modules, and ordinary programs rarely use it. Reserving `vial` would break a Blood project that has a package called `vial`, which is allowed today. Vial's compiler code lives in `blood.vial`, under `compiler/vial/`.
+**Code** has one spelling. `blood.` names the compiler's own modules, and ordinary programs rarely use it. Reserving `vial` would break a Blood project that has a package called `vial`, which is allowed today. Vial's compiler code is under `compiler/vial/`. This part of it is in the namespaces it extends, `blood.drive` and `blood.drive_core`.
 
 ## In the code
 
-`compiler/vial/names.blood` holds all of it: the mode, Vial's flags, the pin rule and the version text. It has two entry points.
+The mode, Vial's flags and the version text are in `compiler/vial/names.blood`. The pin rule is beside it in `pins.blood`.
 
-**`command_line()`** reads the raw command line and returns the mode and the arguments with the extra `vial` removed. Five places read the raw arguments today, two of them in `main`. One that missed the cleanup would take `vial` for the verb. In `blood vial lsp`, for example, the cache warning would no longer see `lsp` and would stop keeping quiet. All five call the helper. (`rewrite.blood` also reads the raw bytes, but only to check that they're valid text, so an extra word does no harm.)
+**`command_line()`** reads the raw command line and returns the mode and the arguments with the extra `vial` removed. Four files read the arguments, and a test fails if any file in the driver goes around it. One that did would take `vial` for the verb: in `blood vial lsp`, the cache warning would no longer see `lsp` and would stop keeping quiet. (`rewrite.blood` also reads the raw bytes, but only to check that they're valid text, so an extra word does no harm.)
 
-**`parse()`** wraps Blood's `parse_args`, which has one call outside tests. It takes out Vial's flags, lets Blood's parser handle the rest, then adds what the flags asked for to the request. In `blood` mode it takes nothing out, so Blood's parser refuses the flag itself.
+**`vial_parse_args()`** wraps Blood's `parse_args`. It takes out Vial's flags, lets Blood's parser handle the rest, then adds what the flags asked for to the request. In `blood` mode it takes nothing out, so Blood's parser refuses the flag itself.
 
 - It stops at `--` and leaves a script's own arguments alone, so `blood vial run app -- --proof` passes `--proof` to the app.
 - A Vial flag's value is always written with `=`, as in `--proof=90`. Taking one out never means guessing about the next word.
 
-Vial's flags stay out of the verb table in `cli_parse.blood`. Anomaly changed that file 33 times in the month to December 28.
+A new flag is one row in `VIAL_FLAGS` and one case in `apply_vial_flag`, which adds it to the request. A row with no case is refused, never ignored. The table is empty until `--proof` moves in. Vial's flags stay out of the verb table in `cli_parse.blood`, because Anomaly changed that file 33 times in the month to December 28.
 
 | Anomaly's file | Edit |
 |---|---|
-| `compiler/drive/cli.blood` | `main` calls `command_line()` once, applies the pin rule and refuses `update`. The one `parse_args` call becomes `parse()`. `--version` gets its text from `names.blood` |
-| `compiler/drive/cache/prune.blood` | Use `command_line()` |
-| `compiler/drive/terminal.blood` | Same |
-| `compiler/drive/scalpel_cli.blood` | Same |
-| `compiler/drive_core/toolchain/dispatch.blood` | Let `names.blood` read a project's pin and compare versions |
-| `compiler/diag/render/human.blood`, `human_views.blood` | Take the program's name as a value. The help and version titles have `blood` written in |
-| `compiler/drive/cli_parse.blood` | The same, for the four lines of plain help text that name the program |
+| `compiler/drive/cli.blood` | `main` asks for the mode, the refusals and the pin. The driver's one `parse_args` call goes through Vial's |
+| `compiler/drive/cache/prune.blood`, `compiler/drive/terminal.blood`, `compiler/drive/scalpel_cli.blood` | Take the arguments from `names.blood` |
+| `compiler/drive/cli_parse.blood` | Help text takes the program's name as a value, and an unknown flag can name the Vial command that has it |
+| `compiler/diag/render/human.blood`, `human_views.blood` | Help and version screens take the program's name as a value |
 
-Everything below the command line gets ordinary options, such as "report proofs, fail under 90%", and never the mode. A test fails if any file besides `names.blood` and `cli.blood` mentions it, so an `if vial` can't creep in further down.
+Everything below the command line gets ordinary options, such as "report proofs, fail under 90%", and never the mode. A test fails if any file besides `cli.blood` and those in `compiler/vial/` mentions it, so an `if vial` can't creep in further down.
 
 ### What each mode costs
 
@@ -192,7 +191,7 @@ The full suite runs once, in `blood` mode. Code below the command line can't see
 
 1. **Parser tests.** For every verb, the same arguments give the same request in all three modes. Each Vial flag works in two and is refused in `blood`.
 2. **Tests of the rules above.** How the mode is chosen, every row of the pin table, `BLOOD_TOOLCHAIN_ACTIVE` in both directions, and `update`.
-3. **A quick run of each spelling,** through a real `vial` link: `--version`, then `check` and `run` on a one-file project.
+3. **A quick run of each spelling,** through a real `vial` link: `vial-ci names` runs `--version`, a type-check, `update`, and projects that pin a newer Blood and our own.
 4. **A comparison with Anomaly's release** on a few small programs whose behavior won't change: one that prints, one that reads its arguments, one that fails with an exit code. We compare what they print and how they exit, and never the compiler's own messages, since `main` is already far past the release.
 
 The last two fit in the `commits` job, which already downloads both compilers. My target is under a minute for the pair. I haven't measured it.
@@ -201,12 +200,9 @@ Anomaly's tests are the main guard on `blood` mode. A pull request that changes 
 
 ## Order of work
 
-1. `command_line()`, the three modes, and the version and help text.
-2. The pin rule, `BLOOD_TOOLCHAIN_ACTIVE` and the `update` refusal.
-3. `parse()`, with `--proof` moved into it. It needs #30 first.
-4. The quick run and the comparison in CI.
-
-The first two ship together. A `vial` command without the pin rule could hand over to Anomaly's compiler.
+1. The three modes, Vial's flag parser, the pin rule, the refusals, the help and version text, and the quick run in CI. These ship together: a `vial` command without the pin rule could hand over to Anomaly's compiler.
+2. `--proof`, moved into Vial's flags. It needs #30 first.
+3. The comparison with Anomaly's release in CI.
 
 ## Later phase: settings and source files
 
