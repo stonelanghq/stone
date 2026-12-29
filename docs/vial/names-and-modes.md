@@ -127,15 +127,19 @@ Anomaly's repository and ours hold the same packages under `pkg/`. A fix we make
 
 Packages have to match their compiler. Vial has Anomaly's commits from after their last release, and refuses code in the 0.0.25 copy of `http` that Blood 0.0.25 accepts.
 
-Vial has no releases yet, so a commit names our packages. `tools/stage-bootstrap-ws.sh` writes it into the compiler: the last one that changed `pkg/`, so two compilers with the same packages agree. A compiler built without that script doesn't know it. `vial pkg add` then refuses, but projects that already have a lock still build. A build whose `pkg/` changes aren't on GitHub can't fetch them.
+Vial has no releases yet, so a commit names our packages. `tools/stage-bootstrap-ws.sh` writes it into the compiler: the last one that changed `pkg/`, so two compilers with the same packages agree. A compiler built without that script doesn't know it. `vial pkg add` then refuses, but projects that already have a lock still build.
 
 From the first release on it's the tag `vial-v` and Vial's version. It needs the prefix because our repository also has Anomaly's tags, up to `v0.0.25`. The release has to push that tag on the commit whose `VIAL_VERSION` it is, or `vial pkg add` fails.
 
-**A project keeps the source it has.** `package.lock` records it, and `check`, `build`, `test`, `pkg add`, `pkg remove` and `pkg lock` go by that. So `vial build` and `blood build` still make the same program. `pkg update` without a name moves every package to the source of the command you typed.
+**The commit has to be on our `main`.** GitHub serves the commits of forks and pull requests under our URL too, so a lock could name `vial-lang/vial` and bring anybody's code. Vial looks for the commit in our branch before it fetches it, and refuses it otherwise, whether or not it knows its own. So you can't add packages with a compiler whose `pkg/` changes haven't landed.
 
-**A newer Vial with other packages refuses the old lock** and says to run `vial pkg update`. Anomaly's own Blood refuses any lock with our packages in it, and `blood pkg update` moves the project back.
+**A project keeps the source it has,** and with ours also the commit. `package.lock` records both, and `check`, `build`, `test`, `pkg add`, `pkg remove` and `pkg lock` go by that. So `vial build` and `blood build` still make the same program, and people with different Vials can share a lock. If the lock's packages are older than your Vial's, commands say so in one line and carry on.
 
-`BLOOD_PKG_OFFICIAL_REPO` names a mirror for both. It needs the tags or commits of whichever source you use.
+`pkg update` without a name moves every package to the ones of the command you typed, and says when they now come from another repository. A lock with packages from both repositories is refused, because they're made for different versions of each other.
+
+Anomaly's own Blood refuses a lock with our packages in it. `blood pkg update` moves the project back.
+
+`BLOOD_PKG_OFFICIAL_REPO` names a mirror for both. It needs Anomaly's tags, or our `main` and tags.
 
 ## What you see
 

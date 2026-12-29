@@ -1,18 +1,21 @@
 namespace blood.drive
 
-test "vial takes packages from us, by tag once it has a version, and blood from Anomaly's tag" {
+test "vial takes our packages, by tag once it has a version, and blood takes Anomaly's by tag" {
     assert PackageSource.Vial.url() == "https://github.com/vial-lang/vial.git"
+    assert PackageSource.Anomaly.url() == "https://github.com/anomalyco/blood.git"
     assert vial_tag("0.1.0") == "refs/tags/vial-v0.1.0"
     assert vial_tag("dev") == ""
-    assert PackageSource.Vial.git_ref() == vial_tag(VIAL_VERSION)
-    assert PackageSource.Anomaly.url() == "https://github.com/anomalyco/blood.git"
-    assert PackageSource.Anomaly.git_ref() == "refs/tags/v${blood.BLOOD_VERSION}"
-    assert PackageSource.Anomaly.pin() == PackagePin { source: .Anomaly, commit: "" }
+    assert PackagePin {}.git_ref() == "refs/tags/v${blood.BLOOD_VERSION}"
+    assert PackagePin { source: .Vial, commit: COMMIT_A }.git_ref() == ""
+    assert PackagePin { source: .Vial, tag: "refs/tags/vial-v0.1.0" }.git_ref() == "refs/tags/vial-v0.1.0"
 }
 
 test "the command line hands its packages to the request" {
-    for (mode, source) in [(VialMode.Blood, PackageSource.Anomaly), (VialMode.BloodVial, PackageSource.Vial), (VialMode.Vial, PackageSource.Vial)] {
-        assert vial_parse_args(mode, ["pkg", "add", "http"], DRIVE_DEFAULT_DB, .Compact)?.packages == source.pin()
+    // Vial has no version yet, so its own are named by the commit it was built beside.
+    let ours = PackagePin { source: .Vial, tag: "", commit: VIAL_PACKAGES_COMMIT }
+    let theirs = PackagePin { source: .Anomaly, tag: "", commit: "" }
+    for (mode, pin) in [(VialMode.Blood, theirs), (VialMode.BloodVial, ours.clone()), (VialMode.Vial, ours)] {
+        assert vial_parse_args(mode, ["pkg", "add", "http"], DRIVE_DEFAULT_DB, .Compact)?.packages == pin
     }
 }
 
@@ -57,7 +60,7 @@ priv fn with_tagged_packages(body: (str, str, str) -> () fails E) needs { std.os
     pf_write("$root/app/package.blood", "Package {\n    name: \"app\"\n}\n")
     pf_write("$root/app/main.blood", "namespace app\npub fn main() -> u8 { 0 }\n")
     let _ = pkg_process("/usr/bin/env", ["git", "init", "-b", "main", "--", repo.clone()])?
-    let theirs = tag_tool(repo, "Anomaly", [PackageSource.Anomaly.git_ref()])?
+    let theirs = tag_tool(repo, "Anomaly", [PackagePin {}.git_ref()])?
     let ours = tag_tool(repo, "Vial", [])?
     blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$root/cache")
     blood.drive_core.host_setenv("BLOOD_PKG_OFFICIAL_REPO", "file://$repo")
@@ -89,8 +92,35 @@ priv fn locked_rows(app: str) -> Vec<(str, str, str, str)> needs { std.os.Libc }
     [(d.name.clone(), d.url.clone(), d.ref.clone(), d.rev.clone()) for d in lock.deps]
 }
 
+/// The row of a package that the command `blood`, or `vial`, locks to `commit`.
 priv fn row(name: str, source: PackageSource, commit: str) -> (str, str, str, str) {
-    (name.clone(), source.url(), source.git_ref(), commit.clone())
+    match source {
+        .Anomaly => (name.clone(), "https://github.com/anomalyco/blood.git", "refs/tags/v${blood.BLOOD_VERSION}", commit.clone())
+        .Vial => (name.clone(), "https://github.com/vial-lang/vial.git", "", commit.clone())
+    }
+}
+
+/// A commit in the repository beside `app` that no branch has, as GitHub keeps those of a fork's pull request.
+/// Its files are the ones on our branch, so only its history gives it away.
+priv fn commit_from_fork(app: str) -> str needs { std.os.Libc } fails { PkgFault } {
+    let made = pkg_process("/usr/bin/env", [
+        "git", "-C", "$app/../repo", "-c", "user.name=fork", "-c", "user.email=fork@example.test",
+        "commit-tree", "-p", "HEAD", "-m", "from a fork", "HEAD^{tree}",
+    ])?.trim()
+    let _ = pkg_process("/usr/bin/env", ["git", "-C", "$app/../repo", "update-ref", "refs/pull/9/head", made.clone()])?
+    made
+}
+
+/// Replaces `from` with `to` in the lock of `app`.
+priv fn edit_lock(app: str, from: str, to: str) needs { std.os.Libc, std.test.Asserts } fails { PkgFault } {
+    let text = pkg_manifest_text("$app/package.lock")?
+    assert text.contains(from)
+    pf_write("$app/package.lock", text.replace(from, to))
+}
+
+/// Why the lock of `app` is refused before anything is fetched, or `""`.
+priv fn lock_error(app: str) -> str needs { std.os.Libc } {
+    try { let _ = locked_rows(app)?; "" } catch { PkgFault { why } => why }
 }
 
 test "pkg add takes a package from the repository of the command, at Anomaly's tag or our commit" {
@@ -139,25 +169,29 @@ test "pkg lock without a lock, and pkg update, go to the command's source" {
     }
 }
 
-test "a Vial with other packages moves all of a project's to its own, never one alone" {
+test "a project keeps the commit of ours it's locked to, so another Vial can use its lock, until pkg update" {
     provide { std.os.Libc } {
-        // `theirs` is just another commit of the same repository here.
-        for req in [PkgRequest.Lock, PkgRequest.Update { req: PkgUpdateRequest {} }, add_request("other")] {
-            with_tagged_packages { app, theirs, ours =>
-                run_pkg(app, add_request("tool"), vial_at(theirs))?
-                run_pkg(app, req, vial_at(ours))?
-                let rows = locked_rows(app)?
-                assert rows.contains(row("tool", .Vial, ours))
-                for r in rows { assert r == row(r.0, .Vial, ours) }
-            }?
-        }
+        with_tagged_packages { app, older, ours =>
+            run_pkg(app, add_request("tool"), vial_at(older))?
+            run_pkg(app, .Lock, vial_at(ours))?
+            run_pkg(app, .Fetch, vial_at(ours))?
+            run_pkg(app, add_request("other"), vial_at(ours))?
+            let rows = locked_rows(app)?
+            assert rows.len() == 2
+            for r in rows { assert r == row(r.0, .Vial, older) }
+            run_pkg(app, .Update { req: PkgUpdateRequest {} }, vial_at(ours))?
+            for r in locked_rows(app)? { assert r == row(r.0, .Vial, ours) }
+        }?
     }
 }
 
 test "a Vial that doesn't know its commit refuses new packages and keeps the locked ones" {
     provide { std.os.Libc } {
         with_tagged_packages { app, _, ours =>
-            assert pkg_error(app, add_request("tool"), vial_at("")).contains("this Vial doesn't know which commit its packages are at")
+            let refused = pkg_error(app, add_request("tool"), vial_at(""))
+            assert refused.contains("this Vial doesn't know which commit its packages are at; build it as docs/vial/install.md says")
+            // Blood's own packages don't build with this compiler.
+            assert !refused.contains("blood pkg")
             run_pkg(app, add_request("tool"), vial_at(ours))?
             run_pkg(app, .Lock, vial_at(""))?
             assert locked_rows(app)? == [row("tool", .Vial, ours)]
@@ -165,34 +199,127 @@ test "a Vial that doesn't know its commit refuses new packages and keeps the loc
     }
 }
 
-priv const COMMIT_A: str = "1111111111111111111111111111111111111111"
-priv const COMMIT_B: str = "2222222222222222222222222222222222222222"
-
-/// What a compiler with the packages `pin` says about a row locked to `ref` and `commit`, or `""`.
-priv fn row_problem(pin: PackagePin, ref: str, commit: str) -> str {
-    pin.problem(blood.drive_core.LockedDep { name: "tool", url: pin.source.url(), ref: ref.clone(), rev: commit.clone(), hash: "" }) ?? ""
+test "a commit that only a fork has is never taken for ours, whoever names it and whatever the cache holds" {
+    provide { std.os.Libc } {
+        with_tagged_packages { app, _, ours =>
+            let forked = commit_from_fork(app)?
+            assert pkg_error(app, add_request("tool"), vial_at(forked)).contains("isn't on Vial's main branch, so it could be from anybody's fork")
+            run_pkg(app, add_request("tool"), vial_at(ours))?
+            // The same files are in the cache by now, under the same hash.
+            edit_lock(app, ours, forked)?
+            assert lock_error(app) == ""
+            for commit in [ours.clone(), ""] {
+                assert pkg_error(app, .Fetch, vial_at(commit)).contains("'tool' is at commit ${forked[0..12]}, which isn't on Vial's main branch")
+                assert pkg_error(app, .Lock, vial_at(commit)).contains("isn't on Vial's main branch")
+            }
+            let root = pkg_read("$app/package.blood")?
+            let lock = pkg_read_lock("$app/package.lock", root)?
+            let cache = blood.drive_core.env_text("BLOOD_PKG_CACHE")
+            assert pkg_verify_receipt_status(cache, root, lock.deps[0])? is .Missing { .. }
+            run_pkg(app, .Update { req: PkgUpdateRequest {} }, vial_at(ours))?
+            assert locked_rows(app)? == [row("tool", .Vial, ours)]
+        }?
+    }
 }
 
-test "a locked package has to be the one that belongs with this compiler" {
+test "a cached package of ours doesn't build until something has shown that our branch has its commit" {
+    provide { std.os.Libc } {
+        with_tagged_packages { app, _, ours =>
+            run_pkg(app, add_request("tool"), vial_at(ours))?
+            let root = pkg_read("$app/package.blood")?
+            let dep = pkg_read_lock("$app/package.lock", root)?.deps[0].clone()
+            let cache = blood.drive_core.env_text("BLOOD_PKG_CACHE")
+            assert pkg_verify_receipt_status(cache, root, dep)? is .Ready { .. }
+            let (receipt, _) = pkg_official_tag_receipt(cache, dep.url, "refs/heads/main", ours)
+            provide { std.sys.SystemFs } { std.sys.Fs.remove(receipt)? }
+            assert pkg_verify_receipt_status(cache, root, dep)? is .Missing { why } && why.contains("nothing shows yet that tool is from Vial's main branch")
+            run_pkg(app, .Fetch, vial_at(ours))?
+            assert pkg_verify_receipt_status(cache, root, dep)? is .Ready { .. }
+        }?
+    }
+}
+
+test "a commit that reached our branch after the last look is found" {
+    provide { std.os.Libc } {
+        with_tagged_packages { app, _, ours =>
+            run_pkg(app, add_request("tool"), vial_at(ours))?
+            let newer = tag_tool("$app/../repo", "newer", [])?
+            run_pkg(app, .Update { req: PkgUpdateRequest {} }, vial_at(newer))?
+            assert locked_rows(app)? == [row("tool", .Vial, newer)]
+        }?
+    }
+}
+
+test "a project with older packages of ours gets a hint, and nobody else does" {
+    provide { std.os.Libc } {
+        with_tagged_packages { app, older, ours =>
+            assert old_packages_hint(app, ours) is .None
+            run_pkg(app, add_request("tool"), vial_at(older))?
+            assert old_packages_hint(app, ours) == .Some("package.lock has the packages of an older Vial; `vial pkg update` takes this one's")
+            assert old_packages_hint(app, older) is .None
+            assert old_packages_hint(app, "") is .None
+            // Made after the copy in the cache.
+            let newer = tag_tool("$app/../repo", "newer", [])?
+            assert old_packages_hint(app, newer) is .Some
+            // Somebody else's Vial is the newer one: updating would take the project back.
+            run_pkg(app, .Update { req: PkgUpdateRequest {} }, vial_at(ours))?
+            assert old_packages_hint(app, older) is .None
+        }?
+        with_tagged_packages { app, _, ours =>
+            run_pkg(app, add_request("tool"), PackagePin {})?
+            assert old_packages_hint(app, ours) is .None
+        }?
+    }
+}
+
+priv const COMMIT_A: str = "1111111111111111111111111111111111111111"
+
+test "a locked package of ours names one of our releases or just a commit, and Anomaly's names this Blood's" {
     let tag = "refs/tags/v${blood.BLOOD_VERSION}"
-    let stale = "the packages of another Vial (expected $COMMIT_A; run vial pkg update)"
-    assert row_problem(vial_at(COMMIT_A), "", COMMIT_A) == ""
-    assert row_problem(vial_at(COMMIT_A), "", COMMIT_B) == stale
-    assert row_problem(vial_at(COMMIT_A), tag, COMMIT_A) == stale
-    assert row_problem(vial_at(""), "", COMMIT_B) == ""
-    assert row_problem(vial_at(""), tag, COMMIT_B) == "the packages of another Vial (expected a commit; run vial pkg update)"
-    assert row_problem(PackagePin {}, tag, COMMIT_B) == ""
-    assert row_problem(PackagePin {}, "", COMMIT_B) == "the ref pin (expected $tag for toolchain ${blood.BLOOD_VERSION}; run blood pkg update)"
+    let cases: [(PackageSource, str, str); 6] = [
+        (.Vial, "", ""),
+        (.Vial, "refs/tags/vial-v0.1.0", ""),
+        (.Vial, "refs/tags/v0.0.25", "the ref pin (refs/tags/v0.0.25 is no Vial release; run vial pkg update)"),
+        (.Vial, "refs/heads/main", "the ref pin (refs/heads/main is no Vial release; run vial pkg update)"),
+        (.Anomaly, "refs/tags/v0.0.1", "the ref pin (expected $tag for toolchain ${blood.BLOOD_VERSION}; run blood pkg update)"),
+        (.Anomaly, "", "the ref pin (expected $tag for toolchain ${blood.BLOOD_VERSION}; run blood pkg update)"),
+    ]
+    for (source, ref, problem) in cases {
+        let dep = blood.drive_core.LockedDep { name: "tool", url: source.url(), ref: ref.clone(), rev: COMMIT_A, hash: "" }
+        assert (official_row_problem(dep) ?? "") == problem
+    }
 }
 
 test "a lock that names our repository with Anomaly's tag is refused" {
     provide { std.os.Libc } {
         with_tagged_packages { app, _, _ =>
             run_pkg(app, add_request("tool"), PackagePin {})?
+            edit_lock(app, PackageSource.Anomaly.url(), PackageSource.Vial.url())?
+            assert lock_error(app).contains("is no Vial release; run vial pkg update")
+        }?
+    }
+}
+
+test "a lock with packages from both is refused by name, and pkg update repairs it" {
+    provide { std.os.Libc } {
+        with_tagged_packages { app, theirs, ours =>
+            run_pkg(app, add_request("tool"), PackagePin {})?
+            run_pkg(app, add_request("other"), PackagePin {})?
             let path = "$app/package.lock"
-            pf_write(path, pkg_manifest_text(path)?.replace(PackageSource.Anomaly.url(), PackageSource.Vial.url()))
-            let refused = try { let _ = locked_rows(app)?; "" } catch { PkgFault { why } => why }
-            assert refused.contains("the packages of another Vial")
+            let root = pkg_read("$app/package.blood")?
+            let lock = pkg_read_lock(path, root)?
+            for i in 0..lock.deps.len() {
+                if lock.deps[i].name != "tool" { continue }
+                lock.deps[i].url = PackageSource.Vial.url()
+                lock.deps[i].ref = ""
+            }
+            pf_write(path, blood.drive_core.render_package_lock(lock))
+            let why = "it mixes Anomaly's packages (other) with Vial's (tool); run `vial pkg update` or `blood pkg update` to take all of them from one"
+            assert lock_error(app) == "$path: $why"
+            assert pkg_error(app, .Lock, vial_at(ours)).contains(why)
+            run_pkg(app, .Update { req: PkgUpdateRequest {} }, vial_at(ours))?
+            for r in locked_rows(app)? { assert r == row(r.0, .Vial, ours) }
+            assert theirs != ours
         }?
     }
 }
