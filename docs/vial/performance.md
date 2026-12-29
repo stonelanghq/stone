@@ -54,7 +54,7 @@ The run stops with exit code `3` if the 1-minute load average is above 0.5. `--m
 - **Peak memory** is the ratio of the most memory each run used at once.
 - **Vial is** `ahead` or `behind` only when the medians of the cycles differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
 
-"Binaries" has the size of every program and how long each compiler took to build it from nothing. The small workloads are one program, so they share a size.
+"Binaries" has the size of every program and how long each compiler took to build it from nothing, the fastest of three builds. The small workloads are one program, so they share a size.
 
 Each round runs every program, starting with the next one each time. Two kinds of rows are left out, listed above the table with the reason, and make the run exit with `1`:
 

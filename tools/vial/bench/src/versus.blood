@@ -13,6 +13,10 @@ priv const RUST_BUILDS: [Language; 2] = [.Rust, .CheckedRust]
 /// of five with four.
 priv const MIN_ROUNDS: u64 = 10
 
+/// The fastest of this many builds counts: other work can only slow one down, and the first of all
+/// also waits for the disk.
+priv const BUILD_ROUNDS: u64 = 3
+
 /// How much twice the repeats must multiply a row's instructions by. Setup only runs once, so even
 /// an honest row stays under 2; one whose loop the compiler hoisted stays at 1.
 priv const MIN_DOUBLED_WORK: f64 = 1.7
@@ -115,11 +119,12 @@ priv fn binary_path(bench: Workbench, toolchain: Toolchain, entry: str) -> str {
     std.path.join(bench.binaries, "${toolchain.name}-${entry}")
 }
 
+priv fn store_path(toolchain: Toolchain, sources: str) -> str { std.path.join(sources, "${toolchain.name}-store") }
+
 /// Builds the program in `sources` to `binary` with `toolchain`'s compiler and std.
 priv fn build_program(toolchain: Toolchain, sources: str, entry: str, binary: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
     let compiler = std.path.join(toolchain.folder, "blood")
-    let store = std.path.join(sources, "${toolchain.name}-store")
-    let command = command_of([compiler, "--db", store, "build", entry.clone(), "-o", binary.clone()])
+    let command = command_of([compiler, "--db", store_path(toolchain, sources), "build", entry.clone(), "-o", binary.clone()])
     command.cwd = sources.clone()
     command.env = .Some(env_with("BLOOD_STD_STORE", std.path.join(toolchain.folder, "std-store")))
     let _ = run_checked(command)?
@@ -133,25 +138,42 @@ priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
     }
 }
 
-/// Builds each program the workloads run once per compiler, each time from an empty store, and
-/// answers what each build cost.
+/// Builds each program the workloads run with both compilers, in turn, and answers what that cost.
 priv fn build_programs(repo: str, bench: Workbench, builds: Builds, workloads: Vec<Workload>) -> Vec<BuildCost> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
     let costs: Vec<BuildCost> = []
     for workload in workloads {
-        if costs.any({ cost => cost.program == workload.entry }) { continue }
-        let sources = std.path.join(bench.sources, workload.entry)
+        let entry = workload.entry
+        if costs.any({ cost => cost.program == entry }) { continue }
+        let sources = std.path.join(bench.sources, entry)
         stage_program(repo, sources, workload.packages)?
-        costs.push(build_cost(builds.blood, .Blood, bench, sources, workload.entry)?)
-        costs.push(build_cost(builds.vial, .Vial, bench, sources, workload.entry)?)
+        let blood = unbuilt(entry, .Blood)
+        let vial = unbuilt(entry, .Vial)
+        for _ in 0..BUILD_ROUNDS {
+            time_build(mut blood, builds.blood, bench, sources)?
+            time_build(mut vial, builds.vial, bench, sources)?
+        }
+        costs.push(blood)
+        costs.push(vial)
     }
     costs
 }
 
-priv fn build_cost(toolchain: Toolchain, language: Language, bench: Workbench, sources: str, entry: str) -> BuildCost needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
-    let binary = binary_path(bench, toolchain, entry)
+priv fn unbuilt(program: str, language: Language) -> BuildCost {
+    BuildCost { program: program.clone(), language, bytes: 0, seconds: std.f64.INFINITY }
+}
+
+/// Builds `cost`'s program from an empty store, and keeps the time if it's the fastest so far.
+priv fn time_build(mut cost: BuildCost, toolchain: Toolchain, bench: Workbench, sources: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let binary = binary_path(bench, toolchain, cost.program)
+    let _ = run_checked(command_of(["rm", "-rf", store_path(toolchain, sources)]))?
     let started = std.sys.Clock.now()
-    build_program(toolchain, sources, entry, binary)?
-    BuildCost { program: entry.clone(), language, seconds: seconds_since(started), bytes: file_size(binary)? }
+    build_program(toolchain, sources, cost.program, binary)?
+    record_build(mut cost, started, binary)?
+}
+
+priv fn record_build(mut cost: BuildCost, started: u64, binary: str) needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    cost.seconds = std.num.min(cost.seconds, seconds_since(started))
+    cost.bytes = file_size(binary)?
 }
 
 priv fn reads_inputs(workload: Workload) -> bool { workload.args.any({ argument => argument.contains("{inputs}") }) }
@@ -182,14 +204,20 @@ priv fn stage_rust(repo: str, bench: Workbench) -> str needs { std.sys.Process }
 }
 
 /// Builds the Rust programs with a plain `cargo build --release`, plus overflow checks for
-/// `.CheckedRust`.
+/// `.CheckedRust`, and answers what that cost.
 priv fn build_rust(cargo: str, sources: str, bench: Workbench, language: Language) -> BuildCost needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
-    let command = command_of([cargo.clone(), "build", "--release", "--locked", "--target-dir", rust_target(bench, language)])
+    let target = rust_target(bench, language)
+    let command = command_of([cargo.clone(), "build", "--release", "--locked", "--target-dir", target.clone()])
     command.cwd = sources.clone()
     if language == .CheckedRust { command.env = .Some(env_with("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS", "true")) }
-    let started = std.sys.Clock.now()
-    let _ = run_checked(command)?
-    BuildCost { program: INPUTS_ENTRY, language, seconds: seconds_since(started), bytes: file_size(rust_binary(bench, language))? }
+    let cost = unbuilt(INPUTS_ENTRY, language)
+    for _ in 0..BUILD_ROUNDS {
+        let _ = run_checked(command_of(["rm", "-rf", target.clone()]))?
+        let started = std.sys.Clock.now()
+        let _ = run_checked(command)?
+        record_build(mut cost, started, rust_binary(bench, language))?
+    }
+    cost
 }
 
 /// The builds of `workload` to compare, Vial's first; not every workload is also in Rust.
