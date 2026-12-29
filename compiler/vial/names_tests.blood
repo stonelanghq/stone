@@ -77,6 +77,106 @@ test "command_line reads both the program's name and its arguments" {
     }
 }
 
+/// Stands in for a Vial flag: records its value as the store branch, which any test can read back.
+priv fn record_goal(mut inv: CliInvocation, flag: str, value: Option<str>) -> bool {
+    if flag != "--goal" || value == .Some("0") { return false }
+    let goal = value.clone() ?? "none"
+    inv.branch = "goal $goal"
+    true
+}
+
+priv const SAMPLE_FLAGS: [VialFlag; 1] = [VialFlag { verb: "check", flag: "--goal", want: "a goal above 0" }]
+
+priv fn parse_sample(mode: VialMode, args: Vec<str>) -> CliInvocation fails { CliError } {
+    parse_with_flags(mode, args, DRIVE_DEFAULT_DB, .Compact, SAMPLE_FLAGS, record_goal)?
+}
+
+/// What parsing `args` in `mode` prints when it's refused.
+priv fn sample_refusal(mode: VialMode, args: Vec<str>) -> str {
+    try { let _ = parse_sample(mode, args)?; "accepted" } catch { e => cli_error_message(e) }
+}
+
+test "a Vial flag works in vial and blood vial, and Blood refuses it" {
+    for mode in [VialMode.BloodVial, VialMode.Vial] {
+        let lines: Vec<Vec<str>> = [["check", "--goal=90", "a.blood"], ["check", "a.blood", "--goal=90"], ["--json", "check", "a.blood", "--goal=90"]]
+        for args in lines {
+            let inv = parse_sample(mode, args)?
+            assert inv.branch == "goal 90"
+            assert inv.cmd is .Check { names } && names == ["a.blood"]
+            assert inv.argv == args
+        }
+        assert parse_sample(mode, ["check", "--goal"])?.branch == "goal none"
+        assert parse_sample(mode, ["check"])?.branch == DRIVE_DEFAULT_BRANCH
+    }
+    assert sample_refusal(.Blood, ["check", "--goal=90"]).starts_with("unknown flag '--goal=90'")
+}
+
+test "a Vial flag is refused twice, with a bad value, and on a verb that doesn't have it" {
+    assert sample_refusal(.Vial, ["check", "--goal=1", "--goal=2"]) == "check: only one --goal flag (cannot repeat)"
+    assert sample_refusal(.Vial, ["check", "--goal=0"]) == "check wants a goal above 0, not '0'"
+    assert sample_refusal(.Vial, ["lint", "--goal=90"]).starts_with("unknown flag '--goal=90'")
+}
+
+test "a Vial flag that belongs to someone else stays where it is" {
+    let kept: Vec<Vec<str>> = [
+        // The program being run gets everything after `--`, and a script gets all its arguments.
+        ["check", "--", "--goal=90"],
+        ["tool.blood", "check", "--goal=90"],
+        // Here it's the value of Blood's own flag.
+        ["--db", "check", "--goal=90"],
+    ]
+    for args in kept {
+        let (words, taken) = take_vial_flags(args, SAMPLE_FLAGS)
+        assert words == args && taken.is_empty()
+    }
+    let (words, taken) = take_vial_flags(["--db", "store", "check", "--goal=90", "--", "--goal=1"], SAMPLE_FLAGS)
+    assert words == ["--db", "store", "check", "--", "--goal=1"] && taken.len() == 1
+}
+
+test "Blood's error for a Vial flag says how to use it" {
+    let hint = vial_flag_hint("--goal=90", SAMPLE_FLAGS)
+    assert hint == "\n`--goal` is a Vial feature: run `vial check --goal` or `blood vial check --goal`"
+    assert vial_flag_hint("--gaol", SAMPLE_FLAGS) == ""
+    assert cli_error_message(.UnknownFlag { flag: "--gaol" }) == "unknown flag '--gaol'"
+}
+
+test "a flag in the table that nothing applies is refused, never ignored" {
+    for f in VIAL_FLAGS {
+        let inv = parse_args(["check"], DRIVE_DEFAULT_DB, .Compact)?
+        assert apply_vial_flag(mut inv, f.flag, .None)
+    }
+    assert try {
+        let _ = parse_with_flags(.Vial, ["check", "--goal=90"], DRIVE_DEFAULT_DB, .Compact, SAMPLE_FLAGS, apply_vial_flag)?
+        false
+    } catch { e => e is CliError.BadOperand { arg: "90", .. } }
+}
+
+/// Everything the three modes must agree on: the request, and the options around it.
+priv fn parsed_text(mode: VialMode, args: Vec<str>) -> str {
+    try {
+        let inv = vial_parse_args(mode, args, DRIVE_DEFAULT_DB, .Compact)?
+        "${inv.verb} ${std.text.join(inv.argv, " ")} ${inv.db} ${inv.branch} ${inv.frozen} ${inv.offline} ${inv.format is .Json}"
+    } catch { e => "refused: ${cli_error_message(e)}" }
+}
+
+test "every verb parses the same in all three modes" {
+    for spec in VERB_SPECS {
+        let args = base_argv_for_verb(spec.verb)
+        let blood = parsed_text(.Blood, args)
+        assert !blood.starts_with("refused")
+        // The same words reach the same parser, so the request is the same too.
+        assert take_vial_flags(args, VIAL_FLAGS).0 == args
+        assert parsed_text(.BloodVial, args) == blood
+        assert parsed_text(.Vial, args) == blood
+    }
+    let lines: Vec<Vec<str>> = [["chekc"], ["check", "--nope"], ["--db"], []]
+    for args in lines {
+        let blood = parsed_text(.Blood, args)
+        assert blood.starts_with("refused")
+        assert parsed_text(.BloodVial, args) == blood && parsed_text(.Vial, args) == blood
+    }
+}
+
 /// `line` without what's inside its string literals, which hold code for people to write.
 priv fn outside_strings(line: str) -> str {
     let parts = line.split("\"")
@@ -111,5 +211,14 @@ test "only names.blood reads the command line" {
         found.sort()
         // `rewrite` only checks that the raw bytes are text, so the extra word does no harm there.
         assert found == ["compiler/drive/cli/rewrite.blood", "compiler/vial/names.blood"]
+    }
+}
+
+test "only the command line knows the mode" {
+    provide { std.sys.SystemFs } {
+        let found: Vec<str> = []
+        for dir in ["compiler", "std"] { find_sources(dir, ["VialMode", "command_line()", "takes_flags"], mut found)? }
+        found.sort()
+        assert found == ["compiler/drive/cli.blood", "compiler/vial/names.blood"]
     }
 }
