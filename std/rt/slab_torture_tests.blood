@@ -2,7 +2,7 @@
 ///
 /// Exercises raw OS threads (`pthread_create` with `ThreadAttrSys`), full-slab `CUR`/`FULL`/`AVAIL`
 /// transitions, concurrent owner+remote frees, abandon-before/during-remote-free, and burst waves
-/// crossing `slab_keep_limit`'s 256-slab floor and proportional ramp (1,028 slabs -> 257 kept).
+/// past a thread's `SLAB_KEEP` floor into the process-wide `SLAB_KEEP_SHARED` pool and over it.
 /// Exact `ROOT_SLAB_LIVE` and `std.perf.rss_bytes` checks run in forked children via
 /// `std.test.child_report` so sibling JIT test workers cannot perturb counts.
 namespace std.rt;
@@ -10,8 +10,7 @@ namespace std.rt;
 priv const ST_STACK_BYTES: u64 = 1048576u64
 priv const ST_C0_PER_SLAB: u64 = (SLAB_BYTES - SLAB_HEADER) / slab_block_bytes(0u64)
 priv const ST_C1_PER_SLAB: u64 = (SLAB_BYTES - SLAB_HEADER) / slab_block_bytes(1u64)
-priv const ST_SPIKE_SLABS: u64 = 1028u64
-priv const ST_SPIKE_LIMIT: u64 = 257u64
+priv const ST_SPIKE_SLABS: u64 = SLAB_KEEP + SLAB_KEEP_SHARED + 4u64
 priv const ST_CONC_SLABS: u64 = 260u64
 priv const ST_RSS_SLACK: u64 = 16777216u64
 
@@ -77,6 +76,9 @@ priv fn st_child_begin(secs: u32) -> (u64, u64) {
     provide { std.r#test.TrapChild } { let _ = std.r#test.TrapChild.alarm(secs) }
     let san: u64 = rt_sanitize_flags()
     buf_flush()
+    // The fork left only this thread, whose kept slabs buf_flush just gave back: no slab still
+    // holds a shared slot, whatever the parent's other threads kept.
+    rt_atomic_store_u64(root_at(ROOT_SLAB_SHARED), 0u64, 0u64)
     (san, st_slab_live())
 }
 
@@ -322,7 +324,7 @@ priv fn st_worker_race_prod(n: u64, slots: u64, bar: u64, n0: u64, n1: u64, nm: 
 }
 
 @overflow(trap)
-priv fn st_worker_spike(id: u64, n: u64, slabs: u64, want_limit: u64, wave: u64, bar: u64) {
+priv fn st_worker_spike(id: u64, n: u64, slabs: u64, want_kept: u64, wave: u64, bar: u64) {
     assert (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) == 0u64
     let count: u64 = slabs * ST_C1_PER_SLAB
     let ptrs: u64 = rt_alloc_host(count << 3u64)
@@ -337,9 +339,7 @@ priv fn st_worker_spike(id: u64, n: u64, slabs: u64, want_limit: u64, wave: u64,
     }
     if bar != 0u64 { st_barrier_wait(bar, n.to_u32()) }
     let table: u64 = tls_get(TLS_BUF_EXT)
-    assert table >= 8u64 && rt_load_u64(table, SLAB_OWNED_AT) == slabs && rt_load_u64(table, SLAB_KEPT_N_AT) == 0u64
-    let peak_limit: u64 = slab_keep_limit(table)
-    assert peak_limit == want_limit
+    assert table >= 8u64 && rt_load_u64(table, SLAB_KEPT_N_AT) == 0u64
     for j: u64 in 0..count {
         let p: u64 = rt_load_u64(ptrs, j << 3u64)
         let tag: u64 = st_seed(wave + 50u64, id, j)
@@ -347,10 +347,7 @@ priv fn st_worker_spike(id: u64, n: u64, slabs: u64, want_limit: u64, wave: u64,
         buf_free_bytes(p, 56u64)
     }
     let kept: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
-    assert kept <= peak_limit
-    if want_limit > SLAB_KEEP {
-        assert kept == want_limit && rt_load_u64(table, SLAB_OWNED_AT) < 300u64
-    }
+    if want_kept != 0u64 { assert kept == want_kept } else { assert kept > SLAB_KEEP && kept < slabs }
     rt_free_host(ptrs)
 }
 
@@ -523,7 +520,7 @@ priv fn st_body_abandon() {
 }
 
 @overflow(trap)
-priv fn st_run_spike_waves(threads: u64, slabs: u64, want_limit: u64, waves: u64, chunks_per_wave: u64) {
+priv fn st_run_spike_waves(threads: u64, slabs: u64, waves: u64, chunks_per_wave: u64) {
     let (san, base): (u64, u64) = st_child_begin(120u32)
     if (san & CACHE_NOCACHE_ON) != 0u64 {
         let args: u64 = st_host_zero(threads * ST_A_BYTES)
@@ -534,13 +531,17 @@ priv fn st_run_spike_waves(threads: u64, slabs: u64, want_limit: u64, waves: u64
         return ()
     }
     let check_rss: bool = (san & CACHE_SCRUB_ON) == 0u64 && rt_page_bytes() > 0u64 && rt_page_bytes() <= SLAB_BYTES
+    // Past its floor and the whole pool a worker keeps exactly that many; below it, a few slabs
+    // stay pinned (the one it carves from, and those its cache of freed blocks holds), so it only
+    // has to keep more than its floor.
+    let want_kept: u64 = if slabs > SLAB_KEEP + SLAB_KEEP_SHARED + 3u64 { SLAB_KEEP + SLAB_KEEP_SHARED } else { 0u64 }
     let rss_first: u64 = 0u64
     let have_rss: bool = false
     let prev: u64 = base
     for w: u64 in 0..waves {
         let bar: u64 = if threads > 1u64 { st_host_zero(8u64) } else { 0u64 }
         let args: u64 = st_host_zero(threads * ST_A_BYTES)
-        for i: u64 in 0..threads { st_set_arg(args, i, ST_K_SPIKE, i, threads, slabs, want_limit, 0u64, bar, 0u64, w, 0u64) }
+        for i: u64 in 0..threads { st_set_arg(args, i, ST_K_SPIKE, i, threads, slabs, want_kept, 0u64, bar, 0u64, w, 0u64) }
         st_spawn_join(args, threads)
         rt_free_host(args)
         if bar != 0u64 { rt_free_host(bar) }
@@ -574,13 +575,13 @@ test "slab torture: owner abandons before and during remote frees" {
     let _ = rt_sanitize_flags()
     provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_body_abandon() })?; st_assert_child("abandon", s, m) }
 }
-test "slab torture: single-thread spike waves exceed slab_keep_limit and reclaim on flush" {
+test "slab torture: single-thread spike waves fill the shared slab pool, hand back the rest, and reclaim on exit" {
     if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
     let _ = rt_sanitize_flags()
-    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_run_spike_waves(1u64, ST_SPIKE_SLABS, ST_SPIKE_LIMIT, 4u64, 17u64) })?; st_assert_child("spike_single", s, m) }
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_run_spike_waves(1u64, ST_SPIKE_SLABS, 4u64, 70u64) })?; st_assert_child("spike_single", s, m) }
 }
-test "slab torture: concurrent 4-thread spike waves hold 256-slab floor and reclaim" {
+test "slab torture: concurrent 4-thread spike waves keep their floors plus shared slots and reclaim" {
     if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return () }
     let _ = rt_sanitize_flags()
-    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_run_spike_waves(4u64, ST_CONC_SLABS, SLAB_KEEP, 3u64, 20u64) })?; st_assert_child("spike_concurrent", s, m) }
+    provide { std.os.Libc, std.r#test.TrapChild } { let (s, m) = std.r#test.child_report(|| { st_run_spike_waves(4u64, ST_CONC_SLABS, 3u64, 20u64) })?; st_assert_child("spike_concurrent", s, m) }
 }
