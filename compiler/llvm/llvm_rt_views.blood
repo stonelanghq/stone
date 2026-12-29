@@ -416,6 +416,99 @@ priv fn emit_str_push_chk_head(mut out: str, fe: FnEmitter, n: u64, p: str, src_
     emit_ir2(mut out, fe, "  %sp_z_~n = icmp eq i64 ~1, 0\n  br i1 %sp_z_~n, label %sp_done_~n, label %sp_chk_~n\nsp_chk_~:  %sp_dg_~n = getelementptr inbounds ~s, ptr ~0, i64 0, i32 0\n  %sp_d_~n = load ptr, ptr %sp_dg_~n, align ~p\n", n, p, src_len)
 }
 
+/// Whether the instruction before this one cut `src` out of other text, so its length is a
+/// difference LLVM may fold to a constant.
+priv fn slice_just_cut(c: FnCtx, fe: FnEmitter, src: u32) -> bool {
+    let .Some((block, index)) = inst_block_pos(c, fe) else { return false }
+    let insts = c.f.blocks[block].insts
+    index > 0 && index <= insts.len() && insts[index - 1].op is .StrSlice { dst, .. } && dst == src
+}
+
+/// Appends `s` to the `str` at `p` here if LLVM can prove it's one byte long, and otherwise leaves
+/// it to the general push in `sp_many`. `push_byte` cuts such slices, and a program may call it for
+/// every byte it writes, so this has to stay small enough to inline: LLVM counts 5 for most
+/// instructions and stops at 325. Where it can't prove the length, it drops all of this.
+priv fn emit_str_push_one(mut out: str, mut fe: FnEmitter, n: u64, p: str, s: StrOperands, ascii: str, stack_handle: bool) {
+    fe.traps.sites.push(decl_row("@llvm.is.constant.i64", "declare i1 @llvm.is.constant.i64(i64) nounwind readnone"))
+    emit_ir4(mut out, fe, """
+  %sp1_known_~n = call i1 @llvm.is.constant.i64(i64 ~2)
+  %sp1_eq_~n = icmp eq i64 ~2, 1
+  %sp1_one_~n = and i1 %sp1_known_~n, %sp1_eq_~n
+  br i1 %sp1_one_~n, label %sp1_~n, label %sp_many_~n
+sp1_~:  %sp1_b_~n = load i8, ptr ~1, align 1
+  %sp1_bw_~n = zext i8 %sp1_b_~n to i64
+  %sp1_dg_~n = getelementptr inbounds ~s, ptr ~0, i64 0, i32 0
+  %sp1_d_~n = load ptr, ptr %sp1_dg_~n, align 8
+  %sp1_ng_~n = getelementptr inbounds ~s, ptr ~0, i64 0, i32 1
+  %sp1_n_~n = load i64, ptr %sp1_ng_~n, align 8
+  %sp1_cg_~n = getelementptr inbounds ~s, ptr ~0, i64 0, i32 2
+  %sp1_c_~n = load i64, ptr %sp1_cg_~n, align 8
+  %sp1_pos_~n = icmp sgt i64 %sp1_c_~n, 0
+  %sp1_room_~n = icmp ult i64 %sp1_n_~n, %sp1_c_~n
+  %sp1_heap_ok_~n = and i1 %sp1_pos_~n, %sp1_room_~n
+  br i1 %sp1_heap_ok_~n, label %sp1_heap_~n, label %sp1_no_room_~n~E
+sp1_heap_~:
+""", n, p, s.ptr, s.len, "")
+    if stack_handle { emit_ir1(mut out, fe, "  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %sp1_d_~n, ptr ~0) ]\n", n, p) }
+    emit_ir0(mut out, fe, """
+  %sp1_end_~n = getelementptr inbounds i8, ptr %sp1_d_~n, i64 %sp1_n_~n
+  store i8 %sp1_b_~n, ptr %sp1_end_~n, align 1
+  %sp1_longer_~n = add nuw nsw i64 %sp1_n_~n, 1
+  store i64 %sp1_longer_~n, ptr %sp1_ng_~n, align 8
+  br label %sp_done_~n
+sp1_no_room_~:
+""", n)
+    emit_sso_push_one(mut out, fe, n)
+    let site = rt_site(mut out, mut fe)
+    emit_ir3(mut out, fe, """
+  %sp1_dw_~n = ptrtoint ptr %sp1_d_~n to i64
+  %sp1_new_~n = call fastcc ~s ~0(i64 %sp1_dw_~n, i64 %sp1_n_~n, i64 %sp1_c_~n, i64 %sp1_bw_~n, i64 ~1) noinline
+  store ~s %sp1_new_~n, ptr ~2, align 8
+  br label %sp_done_~n
+sp_many_~:
+""", n, ascii, site, p)
+}
+
+/// Appends the byte `%sp1_bw` to an inline `str` that has room, and leaves the rest in `sp1_call`.
+/// The byte is merged into the one word it lands in. Storing it through a computed address takes
+/// fewer instructions, but keeps the whole `str` in memory and slows the pushes onto a heap block.
+priv fn emit_sso_push_one(mut out: str, fe: FnEmitter, n: u64) {
+    // Taking the empty string's tag off the capacity word leaves the length in the top byte, and
+    // makes every word that isn't an inline `str` too big.
+    let empty_tag = (SSO_TAG_BASE << SSO_TAG_SHIFT).to_i64()
+    emit_ir0(mut out, fe, """
+  %sp1_len_~n = sub i64 %sp1_c_~n, ${empty_tag}
+  %sp1_fits_~n = icmp ult i64 %sp1_len_~n, ${SSO_MAX_LEN << SSO_TAG_SHIFT}
+  br i1 %sp1_fits_~n, label %sp1_put_~n, label %sp1_call_~n
+sp1_put_~:  %sp1_i_~n = lshr i64 %sp1_len_~n, ${SSO_TAG_SHIFT}
+  %sp1_bits_~n = shl nuw nsw i64 %sp1_i_~n, 3
+  %sp1_at_~n = and i64 %sp1_bits_~n, 63
+  %sp1_byte_~n = shl i64 %sp1_bw_~n, %sp1_at_~n
+  %sp1_hole_~n = shl i64 255, %sp1_at_~n
+  %sp1_keep_~n = xor i64 %sp1_hole_~n, -1
+  %sp1_cap_~n = add i64 %sp1_c_~n, ${1u64 << SSO_TAG_SHIFT}
+  %sp1_word_~n = lshr i64 %sp1_i_~n, 3
+  switch i64 %sp1_word_~n, label %sp1_w2_~n [ i64 0, label %sp1_w0_~n i64 1, label %sp1_w1_~n ]
+sp1_w0_~:  %sp1_o0_~n = ptrtoint ptr %sp1_d_~n to i64
+  %sp1_k0_~n = and i64 %sp1_o0_~n, %sp1_keep_~n
+  %sp1_v0_~n = or i64 %sp1_k0_~n, %sp1_byte_~n
+  %sp1_p0_~n = inttoptr i64 %sp1_v0_~n to ptr
+  store ptr %sp1_p0_~n, ptr %sp1_dg_~n, align 8
+  store i64 %sp1_cap_~n, ptr %sp1_cg_~n, align 8
+  br label %sp_done_~n
+sp1_w1_~:  %sp1_k1_~n = and i64 %sp1_n_~n, %sp1_keep_~n
+  %sp1_v1_~n = or i64 %sp1_k1_~n, %sp1_byte_~n
+  store i64 %sp1_v1_~n, ptr %sp1_ng_~n, align 8
+  store i64 %sp1_cap_~n, ptr %sp1_cg_~n, align 8
+  br label %sp_done_~n
+sp1_w2_~:  %sp1_k2_~n = and i64 %sp1_cap_~n, %sp1_keep_~n
+  %sp1_v2_~n = or i64 %sp1_k2_~n, %sp1_byte_~n
+  store i64 %sp1_v2_~n, ptr %sp1_cg_~n, align 8
+  br label %sp_done_~n
+sp1_call_~:
+""", n)
+}
+
 /// Emit the dynamic `StrPush` room/null/overflow guard, inline `llvm.memmove`, and `!prof`-weighted `noinline` fallback.
 priv fn emit_str_push_tail(mut out: str, mut fe: FnEmitter, n: u64, p: str, push: str, s: StrOperands, stack_handle: bool) {
     emit_ir1(mut out, fe, "  %sp_pos_~n = icmp sgt i64 %sp_c_~n, 0\n  %sp_nn_~n = icmp ne ptr %sp_d_~n, null\n  %sp_le_~n = icmp ule i64 %sp_n_~n, %sp_c_~n\n  %sp_rem_~n = sub i64 %sp_c_~n, %sp_n_~n\n  %sp_fit_~n = icmp ule i64 ~0, %sp_rem_~n\n  %sp_ok0_~n = and i1 %sp_pos_~n, %sp_nn_~n\n  %sp_ok1_~n = and i1 %sp_le_~n, %sp_fit_~n\n  %sp_go_~n = and i1 %sp_ok0_~n, %sp_ok1_~n\n  br i1 %sp_go_~n, label %sp_fast_~n, label %sp_slow_~n~E\nsp_fast_~:", n, s.len)
@@ -604,6 +697,11 @@ pub fn push_rt_view(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
                     } else {
                         let s = text_parts(mut out, mut fe, c, m, src)
                         let n = fresh_tmp(mut fe)
+                        // The words of a 32-bit `str` and a big-endian one hold their bytes elsewhere.
+                        if fe.ptr_width is .B64 && target_stores_le(c.target) && slice_just_cut(c, fe, src) {
+                            let ascii = rt_symbol_in(m, memo, "std.rt.str_push_ascii")?
+                            emit_str_push_one(mut out, mut fe, n, p, s, ascii, stack_handle)
+                        }
                         emit_str_push_chk_head(mut out, fe, n, p, s.len)
                         emit_str_push_len_cap(mut out, fe, n, p)
                         emit_str_push_tail(mut out, mut fe, n, p, push, s, stack_handle)
