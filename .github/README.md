@@ -7,6 +7,8 @@
 
 **Code nobody has to read.**
 
+[Install Vial](/docs/vial/install.md)
+
 </div>
 
 AI agents write code faster than anyone can review it. Vial's answer: every function will carry a proof that it can't crash, can't touch freed memory and can't reach past its permissions, and a checker small enough to read in an afternoon will verify all of it, in milliseconds, on every build.
