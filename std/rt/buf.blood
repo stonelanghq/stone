@@ -475,6 +475,9 @@ priv fn block_new(k: u64, align: u64, flags: u64) -> u64 {
         if align <= alloc_size(k) && (flags & (CACHE_NOCACHE_ON | CACHE_SCRUB_ON)) == 0u64 {
             let table: u64 = tls_get(TLS_BUF_EXT);
             if table >= 8u64 {
+                if align <= 16u64 && rt_load_u64(table, small_stash_at(k) + 8u64) != 0u64 && cache_head(0u64, k) < 8u64 {
+                    return small_stash_adopt(table, k)
+                }
                 let cur: u64 = rt_load_u64(table, slab_cell(k, SLAB_CUR));
                 if cur != 0u64 {
                     let got: u64 = slab_pop(cur, k, false);
@@ -757,6 +760,101 @@ priv fn cache_drain_and_push_small(k: u64, addr: u64, head: u64, table: u64, che
     }
     cache_drain_batch_small(k, table, mut popped, pop_n)
 }
+/// Blocks in a stashed 32- or 64-byte chain: a full class-`0` or class-`1` list.
+priv const SMALL_CHAIN_BLOCKS: u64 = 256u64;
+
+/// The plain single-owner free of class-`k` block `addr` (`k < SLAB_CLASSES`) onto a full list
+/// headed by `head`: the full list goes onto the chain stash whole ([[small_stash_push]]) and `addr`
+/// starts a new one. Otherwise, the list drains into its slabs ([[cache_drain_and_push_small]]):
+/// for a thread with no `%BufCacheExt` (host blocks only), a block it may not cache, or a stash that
+/// won't take the chain. A stashed chain keeps the order its blocks were freed in, so
+/// the allocations that adopt it get them back newest first, as from the list itself.
+@cold
+@overflow(trap)
+priv fn small_overflow(k: u64, addr: u64, head: u64) {
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table >= 8u64 && !rt_guard_holds(addr) && slab_cacheable_small(k, addr, table) && small_stash_push(table, k, head) {
+        rt_store_u64(addr, 0u64, cache_encode_link(addr, 0u64))
+        rt_store_u64(addr, 8u64, 1u64)
+        cache_set_head(0u64, k, addr)
+    } else {
+        cache_drain_and_push_small(k, addr, head, table, false)
+    }
+}
+
+/// Moves the full class-`k` list headed by `head` onto `table`'s class-`k` chain stash in O(1),
+/// answering whether it did. Only a thread already holding its [[SLAB_KEEP]] slabs' worth of free
+/// memory stashes, and only what the shared pool covers ([[slab_keep_admit]]): below that, draining
+/// lets slabs empty and serve any class, which keeps small processes as compact as before; past
+/// it, the thread is freeing something big, and draining it block by block costs more than all the
+/// allocations it serves. The stack doubles at each power of two from 64 entries, so its capacity
+/// needs no word of its own.
+@cold
+@overflow(trap)
+priv fn small_stash_push(table: u64, k: u64, head: u64) -> bool {
+    let bytes: u64 = SMALL_CHAIN_BLOCKS * alloc_size(k)
+    let held: u64 = slab_held(table)
+    if held < SLAB_KEEP * SLAB_BYTES || !slab_keep_admit(held, bytes, false, root_at(ROOT_SLAB_SHARED)) { return false }
+    let at: u64 = small_stash_at(k)
+    let ring: u64 = rt_load_u64(table, at)
+    let len: u64 = rt_load_u64(table, at + 8u64)
+    let stack: u64 = if ring == 0u64 || (len >= 64u64 && (len & (len - 1u64)) == 0u64) {
+        let grown: u64 = rt_alloc_host((if ring == 0u64 { 64u64 } else { len << 1u64 }) << 3u64)
+        if grown == 0u64 {
+            slab_held_shrunk(held + bytes, held, root_at(ROOT_SLAB_SHARED))
+            return false
+        }
+        if ring != 0u64 {
+            rt_memcpy(grown, 0u64, ring, 0u64, len << 3u64)
+            rt_free_host(ring)
+        }
+        rt_store_u64(table, at, grown)
+        grown
+    } else { ring }
+    rt_store_u64(stack, len << 3u64, head)
+    rt_store_u64(table, at + 8u64, len + 1u64)
+    rt_store_u64(table, SMALL_STASH_BYTES_AT, rt_load_u64(table, SMALL_STASH_BYTES_AT) + bytes)
+    true
+}
+
+/// Hands out the head block of `table`'s most recently stashed class-`k` chain and makes the rest
+/// of that chain the thread's class-`k` list, which the caller found empty.
+@cold
+@overflow(trap)
+priv fn small_stash_adopt(table: u64, k: u64) -> u64 {
+    let at: u64 = small_stash_at(k)
+    let len: u64 = rt_load_u64(table, at + 8u64) - 1u64
+    let chain: u64 = rt_load_u64(rt_load_u64(table, at), len << 3u64)
+    rt_store_u64(table, at + 8u64, len)
+    let bytes: u64 = SMALL_CHAIN_BLOCKS * alloc_size(k)
+    let held: u64 = slab_held(table)
+    rt_store_u64(table, SMALL_STASH_BYTES_AT, rt_load_u64(table, SMALL_STASH_BYTES_AT) - bytes)
+    slab_held_shrunk(held, held - bytes, root_at(ROOT_SLAB_SHARED))
+    cache_set_head(0u64, k, cache_next(chain))
+    chain
+}
+
+/// Gives every block of `table`'s stashed 32- and 64-byte chains back to its slab or the host and
+/// frees both stacks, zeroing their words and [[SMALL_STASH_BYTES_AT]] first.
+@overflow(trap)
+priv fn small_stash_flush(table: u64, scrub: bool) {
+    if std.os.target_os() == 3u8 || table < 8u64 { return () }
+    let held: u64 = slab_held(table)
+    rt_store_u64(table, SMALL_STASH_BYTES_AT, 0u64)
+    slab_held_shrunk(held, slab_held(table), root_at(ROOT_SLAB_SHARED))
+    for k: u64 in 0..SLAB_CLASSES {
+        let at: u64 = small_stash_at(k)
+        let ring: u64 = rt_load_u64(table, at)
+        let len: u64 = rt_load_u64(table, at + 8u64)
+        rt_store_u64(table, at, 0u64)
+        rt_store_u64(table, at + 8u64, 0u64)
+        if ring != 0u64 {
+            for i: u64 in 0..len { cache_release_chain(k, rt_load_u64(ring, i << 3u64), scrub) }
+            rt_free_host(ring)
+        }
+    }
+}
+
 /// Tail-callable `TRAP_DOUBLE_FREE` sink so hot free paths emit a `jmp` instead of a non-tail
 /// `call __blood_rt_trap` (which prevents LLVM from shrink-wrapping `push %rbp` when multiple
 /// branches share the trap block).
@@ -1850,7 +1948,7 @@ pub fn buf_free_bytes(addr: u64, bytes: u64) {
             let head: u64 = tls_get(TLS_BUF_HEAD_0);
             if addr == head { return buf_trap_double_free() }
             let depth: u64 = if head >= 8u64 { rt_load_u64(head, 8u64) } else { 0u64 };
-            if depth >= 256u64 { cache_drain_and_push_small(0u64, addr, head, tls_get(TLS_BUF_EXT), false) } else {
+            if depth >= 256u64 { small_overflow(0u64, addr, head) } else {
                 rt_store_u64(addr, 0u64, cache_encode_link(addr, if head >= 8u64 { head } else { 0u64 }));
                 rt_store_u64(addr, 8u64, depth + 1u64);
                 tls_set(TLS_BUF_HEAD_0, addr)
@@ -1859,7 +1957,7 @@ pub fn buf_free_bytes(addr: u64, bytes: u64) {
             let head: u64 = tls_get(TLS_BUF_HEAD_1);
             if addr == head { return buf_trap_double_free() }
             let depth: u64 = if head >= 8u64 { rt_load_u64(head, 8u64) } else { 0u64 };
-            if depth >= 256u64 { cache_drain_and_push_small(1u64, addr, head, tls_get(TLS_BUF_EXT), false) } else {
+            if depth >= 256u64 { small_overflow(1u64, addr, head) } else {
                 rt_store_u64(addr, 0u64, cache_encode_link(addr, if head >= 8u64 { head } else { 0u64 }));
                 rt_store_u64(addr, 8u64, depth + 1u64);
                 tls_set(TLS_BUF_HEAD_1, addr)
@@ -2670,6 +2768,13 @@ priv fn buf_flush_class(k: u64, table: u64, scrub: bool) {
     let start: u64 = cache_head(table, k);
     if start < 8u64 { return () }
     cache_set_head(table, k, 0)
+    cache_release_chain(k, start, scrub)
+}
+
+/// Gives every block of the class-`k` chain starting at `start` back to its slab or the host,
+/// checking each one first under `scrub`.
+@overflow(trap)
+priv fn cache_release_chain(k: u64, start: u64, scrub: bool) {
     loop (cur: u64 = start) {
         if cur < 8u64 { break }
         else {
