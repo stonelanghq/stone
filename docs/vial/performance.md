@@ -30,6 +30,7 @@ To say that Vial is faster than Blood, compare it with the exact Anomaly commit 
 
 [`builds.tsv`](../../tools/vial/bench-vs-blood/builds.tsv) has the exact command for every program.
 
+- **LLVM:** clang, Rust, Blood and Vial all use 23.1.8. Zig brings its own, 22.1.8. The run stops without `BLOOD_LIBLLVM`, because Blood and Vial would silently take the newest LLVM on the system. That was 20.1 on our machine, and it cost Vial some rows. The results name the version.
 - **Processor:** Vial and Blood build for x86-64-v3 by default. The others would build for any x86-64 and do without AVX2, so they get the same level.
 - **Rounding:** at that level, C and C++ fuse a multiplication and an addition into one instruction, which rounds differently. They build with `-ffp-contract=off`, or they'd print other answers.
 - **Overflow:** Vial stops when a number overflows. The others don't check in a release build, so Vial does more work on some rows, and the verdict counts that against Vial. "Cycles with checks" compares with the same program built with overflow checks, to show how much of a gap they explain.
@@ -44,11 +45,12 @@ From the repository root, with a `blood` on `PATH` to build with:
 ```sh
 (cd tools/vial/bench && blood build vial_bench.main -o ../../../target/vial-bench)
 
-# Blood and Vial, from the commit you're on
-target/vial-bench --build-toolchains target/toolchains
-
 # The other compilers and the published programs, about 5 GB, pinned by version and hash
 PATH="$(tools/vial/bench/install-rivals.sh ~/rivals):$PATH"
+
+# Blood and Vial, from the commit you're on, with the same LLVM as clang and Rust
+export BLOOD_LIBLLVM=~/rivals/libLLVM.so
+target/vial-bench --build-toolchains target/toolchains
 
 target/vial-bench --versus target/toolchains/blood --vial target/toolchains/vial \
   --rivals c,cpp,rust,zig,go --rivals-dir ~/rivals \

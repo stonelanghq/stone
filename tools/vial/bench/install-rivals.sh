@@ -29,6 +29,12 @@ tar -xf "$dir/go.tar.gz" -C "$dir/go" --strip-components=1
 tar --use-compress-program='unzstd --long=30' -xf "$dir/llvm.tar.zst" -C "$dir/llvm" --strip-components=1 --wildcards \
     '*/bin/clang' '*/bin/clang++' '*/bin/clang-23' '*/lib/clang/*'
 rm "$dir/zig.tar.xz" "$dir/go.tar.gz" "$dir/llvm.tar.zst"
+# The same LLVM as a library, for Blood and Vial. LLVM's own archive doesn't have it.
+fetch libllvm23.deb db429d708795d37738dfce574217e2d63714bc57c99380fc8ef30a86dc0f6d8b \
+    "https://apt.llvm.org/noble/pool/main/l/llvm-toolchain-23/libllvm23_23.1.8~++20261215074230+8bd1f7f0e771-1~exp1~20261215074251.108_amd64.deb"
+dpkg-deb -x "$dir/libllvm23.deb" "$dir/libllvm23"
+rm "$dir/libllvm23.deb"
+ln -sf libllvm23/usr/lib/x86_64-linux-gnu/libLLVM.so.23.1 "$dir/libLLVM.so"
 rustup toolchain install 1.101.0 --profile minimal --no-self-update >&2
 
 # clone FOLDER COMMIT URL

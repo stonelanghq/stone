@@ -9,6 +9,8 @@ priv struct Source {
     priv commit: str,
     /// The newest commit it shares with Anomaly's Blood: `commit` itself, for Blood.
     priv anomaly_commit: str,
+    /// The LLVM that compiled its std. A folder from before this was recorded has none.
+    priv llvm: Option<str>,
 }
 
 /// A compiler folder laid out as a release is: `blood` beside its `std-store`.
@@ -20,16 +22,26 @@ priv struct Toolchain {
     priv source: Option<Source>,
 }
 
-priv fn open_toolchain(name: str, path: str) -> Toolchain needs { std.sys.Fs, std.sys.Process } fails { Error } {
+/// The version of the LLVM that compiles Blood's and Vial's programs. The library has to be named:
+/// otherwise both take the newest one the system has, which may be years behind the one in clang and Rust.
+priv fn llvm_version() -> str needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let library = std.sys.Env.var("BLOOD_LIBLLVM") ?? ""
+    if library.is_empty() { fail Error { code: 2, message: "set BLOOD_LIBLLVM to the LLVM library Blood and Vial should compile with: they'd silently take the newest one on this system" } }
+    let label = "LLVM version "
+    let found = run_checked(command_of(["grep", "-a", "-o", "-E", "-m", "1", "${label}[0-9]+[.][0-9]+[.][0-9]+", library]))?.stdout
+    (found.lines().get_cloned(0) ?? "").replace(label, "")
+}
+
+/// Opens the compiler in `path`, which `llvm` compiles for, and refuses a std that another LLVM compiled.
+priv fn open_toolchain(name: str, path: str, llvm: str) -> Toolchain needs { std.sys.Fs, std.sys.Process } fails { Error } {
     let folder = resolved(path)
     let version = run_checked(command_of([std.path.join(folder, "blood"), "--version"]))?.stdout
-    let source = std.path.join(folder, "source.json")
-    Toolchain {
-        name: name.clone(),
-        version: version.trim().clone(),
-        source: if file_id(source) is .Some(_) { .Some(read_json<Source>(source)?) } else { .None },
-        folder,
+    let file = std.path.join(folder, "source.json")
+    let source: Option<Source> = if file_id(file) is .Some(_) { .Some(read_json<Source>(file)?) } else { .None }
+    if source is .Some(Source { llvm: .Some(built), .. }) && built != llvm {
+        fail Error { code: 2, message: "${folder} was built with LLVM ${built}, but BLOOD_LIBLLVM is ${llvm}" }
     }
+    Toolchain { name: name.clone(), version: "${version.trim()}, LLVM ${llvm}", source, folder }
 }
 
 /// Runs git in `repo` and answers the line it prints.
@@ -42,13 +54,14 @@ priv fn git(repo: str, args: [str]) -> str needs { std.sys.Process } fails { Err
 /// Builds `folder/blood` from the newest commit `revision` shares with Anomaly's Blood, and
 /// `folder/vial` from `revision` itself. Only committed files count, so the commits say exactly what
 /// was compared.
-priv fn build_toolchains(repo: str, folder: str, revision: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+priv fn build_toolchains(repo: str, folder: str, revision: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let llvm = llvm_version()?
     let vial = git(repo, ["rev-parse", "--verify", "${revision}^{commit}"])?
     let _ = git(repo, ["fetch", "--quiet", ANOMALY, "dev"])?
     let anomaly = git(repo, ["merge-base", vial.clone(), "FETCH_HEAD"])?
     make_folder(folder)?
-    build_toolchain(repo, std.path.join(resolved(folder), "blood"), Source { commit: anomaly.clone(), anomaly_commit: anomaly.clone() })?
-    build_toolchain(repo, std.path.join(resolved(folder), "vial"), Source { commit: vial, anomaly_commit: anomaly })?
+    build_toolchain(repo, std.path.join(resolved(folder), "blood"), Source { commit: anomaly.clone(), anomaly_commit: anomaly.clone(), llvm: .Some(llvm.clone()) })?
+    build_toolchain(repo, std.path.join(resolved(folder), "vial"), Source { commit: vial, anomaly_commit: anomaly, llvm: .Some(llvm) })?
 }
 
 /// Builds the compiler and std of `source` into `folder` with the `blood` on `PATH`, unless they're
@@ -57,7 +70,7 @@ priv fn build_toolchain(repo: str, folder: str, source: Source) needs { std.sys.
     let record = std.path.join(folder, "source.json")
     if file_id(record) is .Some(_) {
         if read_json<Source>(record)? == source { return }
-        fail Error { code: 2, message: "${folder} was built from another commit: remove it, or use another folder" }
+        fail Error { code: 2, message: "${folder} was built from another commit or with another LLVM: remove it, or use another folder" }
     }
     std.sys.Stdio.eprintln("building ${folder} from ${source.commit}")
     let work = "$folder.work"
