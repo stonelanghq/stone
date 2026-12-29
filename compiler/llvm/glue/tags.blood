@@ -35,7 +35,15 @@ pub fn populate_nominal_layouts(m: BirModule, mut memo: EmitMemo) {
     }
 }
 
-pub fn push_result_enum_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, def: u32, mut seen: Vec<u32>) fails { BodyGap } {
+/// The most bytes a tuple type takes in a glue key. A longer one goes in as its hash, or `(T, T)` would
+/// double the key at every level.
+priv const MAX_TUPLE_KEY: u64 = 128
+
+/// Where [[push_glue_key]] is: `path` from the root, and what it wrote for the long tuples it has been
+/// through. What a tuple with a back-edge in it writes depends on `path`, so that isn't kept.
+pub struct GlueKeyWalk { path: Vec<u32> = [], long_tuples: Map<u32, str> = Map.new(), back_edges: u64 = 0 }
+
+pub fn push_result_enum_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, def: u32, mut walk: GlueKeyWalk) fails { BodyGap } {
     let at = memo_enum_row(memo.abi, def) ?? fail BodyGap { reason: "missing result enum def $def" }
     out.push("ER(")
     let e = m.enums[at.to_u64()]
@@ -44,7 +52,7 @@ pub fn push_result_enum_glue_key(mut out: str, m: BirModule, memo: EmitMemo, lay
         let fs = e.variants[v].fields
         for fi in 0..fs.len() {
             if fi > 0 { out.push(",") }
-            push_glue_key(mut out, m, memo, layouts, fs[fi].ty, mut seen)?
+            push_glue_key(mut out, m, memo, layouts, fs[fi].ty, mut walk)?
         }
         out.push("#F")
         let rs = e.variants[v].field_ranges
@@ -62,9 +70,10 @@ pub fn push_result_enum_glue_key(mut out: str, m: BirModule, memo: EmitMemo, lay
     out.push(")")
 }
 
-pub fn push_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, ty: u32, mut seen: Vec<u32>) fails { BodyGap } {
+pub fn push_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, ty: u32, mut walk: GlueKeyWalk) fails { BodyGap } {
     if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "glue key type $ty out of range" } }
-    if index_in_u32s(seen, ty) is Option.Some {
+    if index_in_u32s(walk.path, ty) is Option.Some {
+        walk.back_edges += 1
         out.push("R:")
         match m.types[ty.to_u64()] {
             BirTypeNode.Struct { def } => { out.push("S:"); out.push(glue_nominal_hex(m, layouts, def, FN_HEX_DIGITS)) }
@@ -78,30 +87,37 @@ pub fn push_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u3
         }
         return
     }
-    let prev_seen = seen.len()
-    seen.push(ty)
-    defer { seen.truncate(prev_seen) }
+    let depth = walk.path.len()
+    walk.path.push(ty)
+    defer { walk.path.truncate(depth) }
     match m.types[ty.to_u64()] {
         BirTypeNode.Unit => out.push("U")
         BirTypeNode.Bool => out.push("B")
         BirTypeNode.Scalar { scalar } => { out.push("K:"); out.push(scalar_spelling(scalar)) }
         BirTypeNode.Str => out.push("Str")
         BirTypeNode.Struct { def } => { out.push("S:"); out.push(glue_nominal_hex(m, layouts, def, 64)) }
-        BirTypeNode.Enum { def } => if is_result_enum_in(memo, def) { push_result_enum_glue_key(mut out, m, memo, layouts, def, mut seen)? } else { out.push("E:"); out.push(glue_nominal_hex(m, layouts, def, 64)) }
-        BirTypeNode.Buf { elem } => { out.push("Buf("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
-        BirTypeNode.Slice { elem } => { out.push("Sl("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
-        BirTypeNode.View { elem } => { out.push("Vw("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
-        BirTypeNode.Mut { elem } => { out.push("Mt("); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
+        BirTypeNode.Enum { def } => if is_result_enum_in(memo, def) { push_result_enum_glue_key(mut out, m, memo, layouts, def, mut walk)? } else { out.push("E:"); out.push(glue_nominal_hex(m, layouts, def, 64)) }
+        BirTypeNode.Buf { elem } => { out.push("Buf("); push_glue_key(mut out, m, memo, layouts, elem, mut walk)?; out.push(")") }
+        BirTypeNode.Slice { elem } => { out.push("Sl("); push_glue_key(mut out, m, memo, layouts, elem, mut walk)?; out.push(")") }
+        BirTypeNode.View { elem } => { out.push("Vw("); push_glue_key(mut out, m, memo, layouts, elem, mut walk)?; out.push(")") }
+        BirTypeNode.Mut { elem } => { out.push("Mt("); push_glue_key(mut out, m, memo, layouts, elem, mut walk)?; out.push(")") }
         BirTypeNode.RuntimeCell { kind, elem } => {
             let k: str = match kind { RuntimeCellKind.Shared => "Sh", RuntimeCellKind.Channel => "Ch", RuntimeCellKind.Sink => "Sk", RuntimeCellKind.SlabArena => "Sa" }
-            out.push("Cell("); out.push(k); out.push(","); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")")
+            out.push("Cell("); out.push(k); out.push(","); push_glue_key(mut out, m, memo, layouts, elem, mut walk)?; out.push(")")
         }
-        BirTypeNode.Array { elem, len } => { out.push("Arr("); out.push_u64(len.to_u64()); out.push(","); push_glue_key(mut out, m, memo, layouts, elem, mut seen)?; out.push(")") }
+        BirTypeNode.Array { elem, len } => { out.push("Arr("); out.push_u64(len.to_u64()); out.push(","); push_glue_key(mut out, m, memo, layouts, elem, mut walk)?; out.push(")") }
         BirTypeNode.Simd { lane, width } => { out.push("Simd("); out.push(scalar_spelling(lane)); out.push(","); out.push_u64(width.to_u64()); out.push(")") }
         BirTypeNode.Tuple { items } => {
-            out.push("Tup(")
-            for i in 0..items.len() { if i > 0 { out.push(",") }; push_glue_key(mut out, m, memo, layouts, items[i], mut seen)? }
-            out.push(")")
+            if walk.long_tuples.get_view(ty) is .Some(short) { out.push(short); return }
+            let back_edges = walk.back_edges
+            let key = "Tup("
+            for i in 0..items.len() { if i > 0 { key.push(",") }; push_glue_key(mut key, m, memo, layouts, items[i], mut walk)? }
+            key.push(")")
+            if key.len() > MAX_TUPLE_KEY {
+                key = "Tup#${hash_glue_tag(key)}"
+                if walk.back_edges == back_edges { walk.long_tuples.insert(ty, key.clone()) }
+            }
+            out.push(key)
         }
         BirTypeNode.Fn { params, ret } | BirTypeNode.Closure { params, ret } => {
             let head: str = match m.types[ty.to_u64()] {
@@ -110,8 +126,8 @@ pub fn push_glue_key(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map<u3
                 _ => "Fn("
             }
             out.push(head)
-            for i in 0..params.len() { if i > 0 { out.push(",") }; out.push(unit_conv_key(params[i].convention)); out.push(":"); push_glue_key(mut out, m, memo, layouts, params[i].ty, mut seen)? }
-            out.push("->"); push_glue_key(mut out, m, memo, layouts, ret, mut seen)?; out.push(")")
+            for i in 0..params.len() { if i > 0 { out.push(",") }; out.push(unit_conv_key(params[i].convention)); out.push(":"); push_glue_key(mut out, m, memo, layouts, params[i].ty, mut walk)? }
+            out.push("->"); push_glue_key(mut out, m, memo, layouts, ret, mut walk)?; out.push(")")
         }
     }
 }
@@ -267,7 +283,8 @@ priv fn push_glue_label(mut out: str, m: BirModule, memo: EmitMemo, layouts: Map
     seen.truncate(seen.len() - 1)
 }
 
-/// Legacy unlabeled 256-bit glue tag, kept unchanged for `result_enum_struct_tag` (`%E_R_t_` typedefs).
+/// Unlabeled 256-bit glue tag: `result_enum_struct_tag` (`%E_R_t_` typedefs), and a long tuple in a
+/// glue key ([[push_glue_key]]).
 pub fn hash_glue_tag(key: str) -> str { "t_${derive_hex64("b2.type-glue.v1", key)}" }
 
 /// Canonical 128-bit glue tag `t_<Label>_<32hex>` (or `t_<32hex>` when `label` is empty after
@@ -279,8 +296,8 @@ pub fn labeled_glue_tag(key: str, label: str) -> str {
 }
 
 priv fn type_glue_tag_with(m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, ty: u32) -> str fails { BodyGap } {
-    let key: str = ""; let seen: Vec<u32> = Vec.new()
-    push_glue_key(mut key, m, memo, layouts, ty, mut seen)?
+    let key: str = ""; let walk = GlueKeyWalk {}
+    push_glue_key(mut key, m, memo, layouts, ty, mut walk)?
     let label: str = ""; let lseen: Vec<u32> = Vec.new()
     push_glue_label(mut label, m, memo, layouts, ty, 0u64, mut lseen)
     labeled_glue_tag(key, label)
@@ -324,10 +341,10 @@ pub fn type_glue_tag_in(m: BirModule, memo: EmitMemo, ty: u32) -> str fails { Bo
 
 /// Hash `def`'s legacy v1 result-enum tag once its first `BirTypeNode.Enum` index (if any) is known.
 priv fn result_enum_struct_tag_at(m: BirModule, memo: EmitMemo, layouts: Map<u32, LayoutHash>, def: u32, found: Option<u32>) -> str fails { BodyGap } {
-    let key: str = ""; let seen: Vec<u32> = Vec.new()
+    let key: str = ""; let walk = GlueKeyWalk {}
     match found {
-        Option.Some(ty) => push_glue_key(mut key, m, memo, layouts, ty, mut seen)?,
-        Option.None => push_result_enum_glue_key(mut key, m, memo, layouts, def, mut seen)?
+        Option.Some(ty) => push_glue_key(mut key, m, memo, layouts, ty, mut walk)?,
+        Option.None => push_result_enum_glue_key(mut key, m, memo, layouts, def, mut walk)?
     }
     "R_${hash_glue_tag(key)}"
 }
