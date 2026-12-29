@@ -1,7 +1,7 @@
 # Blood for Neovim
 
 Filetype detection (`.blood` -> `blood`), indentation and comment settings for Neovim 0.10+, and setup
-instructions for Tree-sitter highlighting and folds and for the `blood lsp` language server (both need
+instructions for Tree-sitter highlighting and folds and for the `vial lsp` language server (both need
 Neovim 0.11+).
 
 ## 1. Install: filetype detection and indentation
@@ -107,13 +107,14 @@ vim.api.nvim_create_autocmd("FileType", {
 })
 ```
 
-## 3. Language server (`blood lsp`)
+## 3. Language server (`vial lsp`)
 
-`blood lsp` runs over stdio. With Neovim 0.11+ and `blood` on `PATH`, add this to `init.lua`:
+`vial lsp` runs over stdio. With Neovim 0.11+ and `vial` on `PATH`, add this to `init.lua`
+(`{ "blood", "vial", "lsp" }` works too):
 
 ```lua
 vim.lsp.config("blood", {
-  cmd = { "blood", "lsp" },
+  cmd = { "vial", "lsp" },
   filetypes = { "blood" },
   root_dir = function(bufnr, on_dir)
     local name = vim.api.nvim_buf_get_name(bufnr)
@@ -131,6 +132,6 @@ vim.lsp.enable("blood")
 Checking `workspace.blood` before `package.blood` attaches workspace members at the workspace root.
 
 The server publishes diagnostics and advertises document sync (open, close, save, full-text change),
-hover, go-to-definition, document symbols, workspace symbols, and folding ranges. It is read-only
-today: completion, formatting (`vim.lsp.buf.format()`), rename, and references are not supported
-yet.
+hover, go-to-definition, document symbols, workspace symbols, folding ranges, and formatting
+(`vim.lsp.buf.format()`, the same layout as `vial fmt`). Plain `blood lsp` doesn't format.
+Completion, rename, and references are not supported yet.
