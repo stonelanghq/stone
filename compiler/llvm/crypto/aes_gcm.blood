@@ -30,7 +30,9 @@
 ///
 /// Attribute groups and deduplication:
 /// - x86-64 AES-NI appends `+aes` to inherited `TargetCpuAttrs` in `attributes #4` (via `target_feature_attr_row`)
-///   and a cached `@__blood_has_aesni` probe (CPUID leaf 1 ECX bit 25).
+///   and a cached `@__blood_has_aesni` probe (CPUID leaf 1 ECX bit 25). Where the target
+///   attributes allow AVX-512 and `VAES`, AES-CTR of 256+ bytes runs 512-bit `vaesenc` in
+///   [[AES_CTR_WIDE_ATTR_GROUP]] behind the cached `@__blood_has_vaes512` probe.
 /// - x86-64 GHASH reuses `attributes #3` with `+pclmul` appended to inherited `TargetCpuAttrs`
 ///   and `@__blood_has_pclmul` from `probes.blood` / `crc32.blood`. Where the target attributes
 ///   allow AVX-512 and `VPCLMULQDQ`, precomputed-table GHASH of 16+ blocks runs 512-bit
@@ -540,6 +542,107 @@ priv fn push_ghash_x86_wide(attrs: TargetCpuAttrs, mut traps: TrapSiteTable) {
     traps.allocs.push(text_def_row("@__blood_ghash_pows_x86_wide", ghash_pows_x86_wide_ir(), true))
 }
 
+/// Byte order that swaps the last four bytes of each 16-byte lane of a 64-byte vector, turning a
+/// host-order `u32` counter in word 3 into the big-endian one SP 800-38D `inc32` steps.
+priv fn aes_ctr_bswap_ctr64_mask() -> str {
+    let parts: Vec<str> = []
+    for lane in 0u64..4 {
+        for b in 0u64..16 {
+            let at = if b < 12 { lane * 16 + b } else { lane * 16 + 27 - b }
+            parts.push("i32 $at")
+        }
+    }
+    "<64 x i32> <${std.text.join(parts, ", ")}>"
+}
+
+/// One 16-block (256 B/iter) 512-bit `vaesenc` loop for `rounds` (10 or 14) with every round key
+/// broadcast to four lanes once before the loop. Four independent 512-bit vectors keep the AES
+/// units busy where 128-bit AES-NI caps at one block per lane. Exits to `done` with `%off_z$rounds`.
+priv fn push_aes_ctr_z_loop(mut out: str, rounds: u64) {
+    let tag = "z$rounds"
+    let swap = aes_ctr_bswap_ctr64_mask()
+    out.push("${tag}_prep:\n")
+    for r in 0u64..(rounds + 1) {
+        out.push("  %${tag}_kp_$r = getelementptr inbounds <2 x i64>, ptr %rk, i64 $r\n  %${tag}_k1_$r = load <2 x i64>, ptr %${tag}_kp_$r, align 1\n")
+        out.push("  %${tag}_k_$r = shufflevector <2 x i64> %${tag}_k1_$r, <2 x i64> poison, <8 x i32> <i32 0, i32 1, i32 0, i32 1, i32 0, i32 1, i32 0, i32 1>\n")
+    }
+    out.push("  br label %${tag}_loop\n${tag}_loop:\n")
+    out.push("  %${tag}_off = phi i64 [ 0, %${tag}_prep ], [ %off_$tag, %${tag}_loop ]\n  %${tag}_cv = phi <16 x i32> [ %cv0, %${tag}_prep ], [ %${tag}_cvn, %${tag}_loop ]\n")
+    for i in 0u64..4 {
+        let step = 4 * i
+        out.push("  %${tag}_c_$i = add <16 x i32> %${tag}_cv, <i32 0, i32 0, i32 0, i32 $step, i32 0, i32 0, i32 0, i32 $step, i32 0, i32 0, i32 0, i32 $step, i32 0, i32 0, i32 0, i32 $step>\n")
+        out.push("  %${tag}_cb_$i = bitcast <16 x i32> %${tag}_c_$i to <64 x i8>\n  %${tag}_be_$i = shufflevector <64 x i8> %${tag}_cb_$i, <64 x i8> poison, $swap\n")
+        out.push("  %${tag}_bv_$i = bitcast <64 x i8> %${tag}_be_$i to <8 x i64>\n  %${tag}_s_${i}_1 = xor <8 x i64> %${tag}_bv_$i, %${tag}_k_0\n")
+    }
+    for r in 1u64..rounds {
+        let rn = r + 1
+        for i in 0u64..4 {
+            out.push("  %${tag}_s_${i}_$rn = call <8 x i64> @llvm.x86.aesni.aesenc.512(<8 x i64> %${tag}_s_${i}_$r, <8 x i64> %${tag}_k_$r)\n")
+        }
+    }
+    // Load every source vector before storing any output so exact in-place `dst == src` is safe.
+    out.push("  %${tag}_sp0 = getelementptr inbounds i8, ptr %src, i64 %${tag}_off\n  %${tag}_dp0 = getelementptr inbounds i8, ptr %dst, i64 %${tag}_off\n")
+    for i in 0u64..4 {
+        out.push("  %${tag}_sp_$i = getelementptr inbounds <8 x i64>, ptr %${tag}_sp0, i64 $i\n  %${tag}_p_$i = load <8 x i64>, ptr %${tag}_sp_$i, align 1\n")
+    }
+    for i in 0u64..4 {
+        out.push("  %${tag}_f_$i = call <8 x i64> @llvm.x86.aesni.aesenclast.512(<8 x i64> %${tag}_s_${i}_$rounds, <8 x i64> %${tag}_k_$rounds)\n")
+        out.push("  %${tag}_o_$i = xor <8 x i64> %${tag}_f_$i, %${tag}_p_$i\n  %${tag}_dp_$i = getelementptr inbounds <8 x i64>, ptr %${tag}_dp0, i64 $i\n  store <8 x i64> %${tag}_o_$i, ptr %${tag}_dp_$i, align 1\n")
+    }
+    out.push("  %${tag}_cvn = add <16 x i32> %${tag}_cv, <i32 0, i32 0, i32 0, i32 16, i32 0, i32 0, i32 0, i32 16, i32 0, i32 0, i32 0, i32 16, i32 0, i32 0, i32 0, i32 16>\n")
+    out.push("  %off_$tag = add i64 %${tag}_off, 256\n  %${tag}_more = icmp ult i64 %off_$tag, %n256\n  br i1 %${tag}_more, label %${tag}_loop, label %done\n")
+}
+
+/// 512-bit AES-CTR: XORs the keystream for the first `%len & -256` bytes of `%src` into `%dst`, 16
+/// blocks per iteration, and returns that count; the caller does the rest. Counters keep their
+/// host-order `u32` in word 3 of each lane and step with wrapping `add`, as `inc32` does. Takes
+/// `%len >= 256`; returns 0 for AES-192, which TLS never uses. Branches only on public lengths.
+priv fn aes_ctr_x86z_ir() -> str {
+    let out: str = ""
+    out.push("define internal fastcc i64 @__blood_aes_ctr_x86z(ptr %dst, ptr noalias readonly %rk, i64 %rounds, ptr noalias readonly %iv_ctr, ptr readonly %src, i64 %len) noinline nofree nosync #${AES_CTR_WIDE_ATTR_GROUP} {\n")
+    out.push("entry:\n  %n256 = and i64 %len, -256\n  %base = load <4 x i32>, ptr %iv_ctr, align 1\n  %c_be = extractelement <4 x i32> %base, i32 3\n")
+    out.push("  %c0 = call i32 @llvm.bswap.i32(i32 %c_be)\n  %b0 = insertelement <4 x i32> %base, i32 %c0, i32 3\n")
+    out.push("  %bz = shufflevector <4 x i32> %b0, <4 x i32> poison, <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 0, i32 1, i32 2, i32 3, i32 0, i32 1, i32 2, i32 3, i32 0, i32 1, i32 2, i32 3>\n")
+    out.push("  %cv0 = add <16 x i32> %bz, <i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 1, i32 0, i32 0, i32 0, i32 2, i32 0, i32 0, i32 0, i32 3>\n")
+    out.push("  %is10 = icmp eq i64 %rounds, 10\n  br i1 %is10, label %z10_prep, label %chk14\n")
+    out.push("chk14:\n  %is14 = icmp eq i64 %rounds, 14\n  br i1 %is14, label %z14_prep, label %done\n")
+    push_aes_ctr_z_loop(mut out, 10)
+    push_aes_ctr_z_loop(mut out, 14)
+    out.push("done:\n  %did = phi i64 [ 0, %chk14 ], [ %n256, %z10_loop ], [ %n256, %z14_loop ]\n  ret i64 %did\n}\n")
+    out
+}
+
+/// Runs AES-CTR of 256 bytes or more through [[aes_ctr_x86z_ir]] when the CPU and OS support
+/// 512-bit `vaesenc`, then the remaining bytes (or all of them otherwise) through
+/// `@__blood_aes_ctr_x86` from a counter block advanced past what was done.
+priv fn aes_ctr_x86_wide_ir() -> str {
+    let out = "define internal fastcc void @__blood_aes_ctr_x86_wide(ptr %dst, ptr %rk, i64 %rounds, ptr %iv, ptr %src, i64 %len) nofree nosync #0 {\nentry:\n"
+    out.push("  %iv_next = alloca <4 x i32>, align 16\n  %big = icmp uge i64 %len, 256\n  br i1 %big, label %probe, label %narrow\n")
+    out.push("probe:\n  %has_wide = call fastcc i1 @__blood_has_vaes512()\n  br i1 %has_wide, label %wide, label %narrow\n")
+    out.push("wide:\n  %done = call fastcc i64 @__blood_aes_ctr_x86z(ptr %dst, ptr %rk, i64 %rounds, ptr %iv, ptr %src, i64 %len)\n")
+    out.push("  %rest = sub i64 %len, %done\n  %more = icmp ne i64 %rest, 0\n  br i1 %more, label %tail, label %fin\n")
+    out.push("tail:\n  %iv_blk = load <4 x i32>, ptr %iv, align 1\n  %ctr_be = extractelement <4 x i32> %iv_blk, i32 3\n  %ctr0 = call i32 @llvm.bswap.i32(i32 %ctr_be)\n")
+    out.push("  %blocks64 = lshr i64 %done, 4\n  %blocks = trunc i64 %blocks64 to i32\n  %ctr1 = add i32 %ctr0, %blocks\n  %ctr1_be = call i32 @llvm.bswap.i32(i32 %ctr1)\n")
+    out.push("  %next = insertelement <4 x i32> %iv_blk, i32 %ctr1_be, i32 3\n  store <4 x i32> %next, ptr %iv_next, align 16\n")
+    out.push("  %dp = getelementptr inbounds i8, ptr %dst, i64 %done\n  %sp = getelementptr inbounds i8, ptr %src, i64 %done\n")
+    out.push("  call fastcc void @__blood_aes_ctr_x86(ptr %dp, ptr %rk, i64 %rounds, ptr %iv_next, ptr %sp, i64 %rest)\n  br label %fin\n")
+    out.push("fin:\n  ret void\n")
+    out.push("narrow:\n  call fastcc void @__blood_aes_ctr_x86(ptr %dst, ptr %rk, i64 %rounds, ptr %iv, ptr %src, i64 %len)\n  ret void\n}\n")
+    out
+}
+
+/// Registers the 512-bit AES-CTR path: its `llvm.x86.aesni.aesenc{,last}.512` decls, attribute
+/// group [[AES_CTR_WIDE_ATTR_GROUP]] (inherited `TargetCpuAttrs` plus
+/// `+aes,+avx512f,+avx512bw,+evex512,+vaes`), its cached CPUID probe, and both helpers.
+priv fn push_aes_ctr_x86_wide(attrs: TargetCpuAttrs, mut traps: TrapSiteTable) {
+    traps.sites.push(c_decl("llvm.x86.aesni.aesenc.512", "declare <8 x i64> @llvm.x86.aesni.aesenc.512(<8 x i64>, <8 x i64>) nounwind readnone"))
+    traps.sites.push(c_decl("llvm.x86.aesni.aesenclast.512", "declare <8 x i64> @llvm.x86.aesni.aesenclast.512(<8 x i64>, <8 x i64>) nounwind readnone"))
+    traps.sites.push(target_feature_attr_row("#${AES_CTR_WIDE_ATTR_GROUP}", "+aes,+avx512f,+avx512bw,+evex512,+vaes", attrs))
+    push_x86_has_vaes512(mut traps)
+    traps.allocs.push(text_def_row("@__blood_aes_ctr_x86z", aes_ctr_x86z_ir(), true))
+    traps.allocs.push(text_def_row("@__blood_aes_ctr_x86_wide", aes_ctr_x86_wide_ir(), true))
+}
+
 priv fn aes_ctr_dispatch_ir(probe_sym: str, hw_sym: str) -> str {
     let entry_br = "  %hw = call fastcc i1 ${probe_sym}()\n  br i1 %hw, label %run, label %no\n"
     crypto_dispatch_ir(CryptoDispatch { fn_sym: "@__blood_try_aes_ctr", params: "ptr %dst, ptr %rk, i64 %rounds, ptr %iv, ptr %src, i64 %len", entry_br, count_var: "%len", hw_sym })
@@ -630,7 +733,11 @@ pub fn emit_crypto_aes_ctr_xor(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bir
         fe.traps.allocs.push(text_def_row("@__blood_has_aesni", x86_has_aesni_ir(), true))
         fe.traps.allocs.push(text_def_row("@__blood_aes_ctr_mk_x86", aes_make_ctr_ir("@__blood_aes_ctr_mk_x86", "#4"), true))
         fe.traps.allocs.push(text_def_row("@__blood_aes_ctr_x86", aes_ctr_x86_ir(), true))
-        fe.traps.allocs.push(text_def_row("@__blood_try_aes_ctr", aes_ctr_dispatch_ir("@__blood_has_aesni", "@__blood_aes_ctr_x86"), true))
+        // The 512-bit path is emitted only where the target attributes leave AVX-512 and VAES to the probe.
+        let wide = x86_target_feature_effective(c.target, c.target_attrs, c.simd_isa, TARGET_FEATURE_AVX512_V4 | TARGET_FEATURE_VAES) != 0u16
+        if wide { push_aes_ctr_x86_wide(c.target_attrs, mut fe.traps) }
+        let ctr_hw = if wide { "@__blood_aes_ctr_x86_wide" } else { "@__blood_aes_ctr_x86" }
+        fe.traps.allocs.push(text_def_row("@__blood_try_aes_ctr", aes_ctr_dispatch_ir("@__blood_has_aesni", ctr_hw), true))
         "@__blood_try_aes_ctr"
     } else if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
         push_aes_arm_helpers(c.target_attrs, mut fe.traps)
