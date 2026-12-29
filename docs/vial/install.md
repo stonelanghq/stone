@@ -2,7 +2,7 @@
 
 Build Vial from source on Ubuntu or macOS and run your first program.
 
-There's no release to download yet. Tagged releases are coming. Until then, building takes about 2 to 6 minutes. The compiler build needs about 12 GB of memory on Linux and 15 to 18 GB on macOS, so use 16 GB on Linux and at least 24 GB on a Mac. With less it will swap and take much longer.
+There's no release to download yet. Tagged releases are coming. Until then, building takes about 2 to 6 minutes. The compiler build needs about 12 GB of memory on Linux and 15 to 18 GB on macOS, so use 16 GB on Linux and at least 24 GB on a Mac. With less, see [Low memory](#low-memory).
 
 ## Ubuntu 24.04, x86-64
 
@@ -27,7 +27,7 @@ platform=macos-arm64
 
 ## Build Vial
 
-Vial is written in Blood, so you build it with Blood 0.0.25. `seed.sh` downloads that compiler from [Anomaly's release](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and checks it against the SHA-256 in [`seed.json`](../../.github/release/seed.json). It prints `SHA-256 OK` when they match.
+Vial is written in Blood, so you build it with Blood 0.0.26. `seed.sh` downloads that compiler from [Anomaly's release](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and checks it against the SHA-256 in [`seed.json`](../../.github/release/seed.json). It prints `SHA-256 OK` when they match.
 
 ```sh
 git clone --depth 1 https://github.com/vial-lang/vial.git
@@ -45,7 +45,7 @@ work="$(mktemp -d)"
 sh tools/stage-bootstrap-ws.sh "$work/source"
 (cd "$work/source" && "$BLOOD_SEED_DIR/blood" build blood.drive.main -o "$install_dir/blood")
 "$install_dir/blood" build --std-store "$install_dir/std-store"
-ln -s blood "$install_dir/vial"
+ln -sf blood "$install_dir/vial"
 ```
 
 The compiler loads the standard library from `std-store` beside it, so if you move `blood`, move `std-store` with it.
@@ -77,6 +77,26 @@ vial run
 hello from hello
 ```
 
+## Update
+
+Do this in the `vial` checkout you installed from. If you've opened a new terminal since, set `platform` first: `linux-x86_64` or `macos-arm64`.
+
+```sh
+git pull
+export BLOOD_SEED_DIR="$(mktemp -d)"
+bash .github/release/seed.sh "$platform"
+```
+
+Then run the second block in [Build Vial](#build-vial) again. It replaces the compiler and rebuilds the standard library in place. It takes as long as the first time.
+
+Until the `--std-store` line has finished, the new compiler refuses to work with the old library:
+
+```text
+error: std-store ~/.local/vial/std-store cannot be read by this compiler (...); to rebuild it, run `blood build --std-store ~/.local/vial/std-store` in the source checkout this compiler was built from
+```
+
+If you see that after an update, run the command it gives you, in the checkout.
+
 ## Time and memory
 
 Each step from a clean machine. Peak memory is the most the step held at once.
@@ -95,3 +115,7 @@ Each step from a clean machine. Peak memory is the most the step held at once.
 Ubuntu ran in a fresh `ubuntu:24.04` container on 8 AMD EPYC cores with 16 GB, at commit `b474921`. Times are wall clock. The build uses 2.6 GB of disk: 1.5 GB of Blood's build cache in `~/.cache/blood`, 391 MB for the seed, 316 MB for the checkout, 255 MB for the install in `~/.local/vial` and 134 MB of temporary files. On Ubuntu the packages add 620 MB.
 
 macOS ran on an Apple M6 with 12 cores and 32 GB, macOS 27.0, at commit `c848d7787`, with a fresh home folder. Other work was running, so expect 1 to 2 minutes for the compiler on an idle machine. One run peaked at 17.9 GB. It used 2.5 GB of disk, 1.5 GB of it Blood's build cache. `xcode-select --install` opens a dialog, so it wasn't timed.
+
+### Low memory
+
+On Linux with 8 GB of memory, the compiler build finishes only if there's swap. With 14 GB of swap it took 15 minutes. With none, Linux killed it after 2 min 34 s, with exit code 137 and no message from Blood. Cloud machines often come without swap, so check with `swapon --show` before you start.
