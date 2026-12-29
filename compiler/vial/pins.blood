@@ -1,0 +1,112 @@
+/// What Vial does when a project, or `BLOOD_TOOLCHAIN`, names a Blood version. Blood hands the command
+/// to that release. Vial never does, because the release would be Anomaly's compiler.
+/// See `docs/vial/names-and-modes.md`.
+namespace blood.drive_core
+
+/// The Blood that Vial is built on.
+priv struct BloodBase {
+    priv version: str
+    /// Whether it's exactly the release called `version`, with none of Anomaly's later commits.
+    priv is_release: bool
+}
+
+/// `main` calls itself by Anomaly's last release but has their later commits too. `vial-ci names`
+/// asks Git and fails when `is_release` is wrong.
+priv const VIAL_BASE: BloodBase = BloodBase { version: blood.BLOOD_VERSION, is_release: false }
+
+@derive(std.Eq, std.Show)
+priv enum VialPinPlan {
+    Run { notice: Option<str> }
+    Refuse { message: str }
+}
+
+/// A Blood version somebody asked for, and who did: a manifest's path or `BLOOD_TOOLCHAIN`.
+priv struct WantedBlood {
+    priv version: str
+    priv asker: str
+}
+
+/// The version `BLOOD_TOOLCHAIN` or the project around `start_dir` asks for. `BLOOD_TOOLCHAIN=local`
+/// asks for the program that was started, so it answers `.None`.
+priv fn wanted_blood(mut disk: Disk, start_dir: str, env_toolchain: str) -> Result<Option<WantedBlood>, str> needs { std.os.Libc } {
+    if env_toolchain == "local" { return .Ok(.None) }
+    if env_toolchain != "" {
+        if !pkg_toolchain_version_ok(env_toolchain) {
+            return .Err("invalid $TOOLCHAIN_ENV '$env_toolchain': expected X.Y.Z (no leading 'v') or 'local'")
+        }
+        return .Ok(.Some(WantedBlood { version: env_toolchain.clone(), asker: TOOLCHAIN_ENV }))
+    }
+    let .Some((version, path)) = tc_read_manifest_pin(mut disk, start_dir)? else { return .Ok(.None) }
+    .Ok(.Some(WantedBlood { version, asker: toolchain_display_path(path) }))
+}
+
+/// The line that says Vial is running instead of what was asked for, or `.None` for an exact match.
+priv fn pin_notice(wanted: WantedBlood, base: BloodBase) -> Option<str> {
+    if wanted.version == base.version && base.is_release { return .None }
+    let changes = if base.is_release { "" } else { " plus unreleased changes" }
+    .Some("${wanted.asker} pins Blood ${wanted.version}; running Vial, built on Blood ${base.version}$changes")
+}
+
+/// How much a command cares about the Blood a project pins.
+@derive(Copy, std.Eq, std.Show)
+pub enum PinRequest {
+    /// Manages compilers itself: `toolchain` and `update`.
+    Ignored
+    /// Help, `--version` and `lsp`: a person or an editor gets an answer whatever the pin.
+    Answer
+    /// Everything that reads the project.
+    Work
+}
+
+/// What `vial` and `blood vial` do about the version that's asked for.
+priv fn vial_plan_pin(
+    mut disk: Disk, start_dir: str, request: PinRequest, env_toolchain: str, base: BloodBase,
+) -> VialPinPlan needs { std.os.Libc } {
+    if request is .Ignored { return .Run { notice: .None } }
+    let wanted = match wanted_blood(mut disk, start_dir, env_toolchain) {
+        .Ok(.Some(wanted)) => wanted
+        .Ok(.None) => return .Run { notice: .None }
+        .Err(message) => return .Refuse { message }
+    }
+    if request is .Work && (toolchain_version_is_older(base.version, wanted.version) ?? true) {
+        return .Refuse { message: "${wanted.asker} needs Blood ${wanted.version}, and this Vial is built on ${base.version}" }
+    }
+    .Run { notice: pin_notice(wanted, base) }
+}
+
+priv fn vial_apply_pin(start_dir: str, request: PinRequest) -> Option<u8> needs { std.os.Libc } {
+    let disk = system_disk()
+    match vial_plan_pin(mut disk, start_dir, request, env_text(TOOLCHAIN_ENV), VIAL_BASE) {
+        .Refuse { message } => return toolchain_fail(message)
+        .Run { notice } => {
+            if notice is .Some(line) { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("blood: $line") } }
+        }
+    }
+    // Any `blood` this command starts stays on whatever compiler it finds, too.
+    host_set_knob("TOOLCHAIN_ACTIVE", "1")
+    .None
+}
+
+/// Checks the pin for `vial` and `blood vial`, and returns an exit code to refuse the command with.
+/// It ignores a `BLOOD_TOOLCHAIN_ACTIVE` it inherits: that one says a `blood` has checked, not Vial.
+pub fn vial_check_pin(request: PinRequest) -> Option<u8> needs { std.os.Libc } { vial_apply_pin(".", request) }
+
+/// Whether plain `blood` stays in this program for a pin on the release it's called after but isn't.
+priv fn blood_pin_notice(
+    mut disk: Disk, start_dir: str, args: Vec<str>, env_toolchain: str, env_active: str, base: BloodBase,
+) -> Option<str> needs { std.os.Libc } {
+    if env_active == "1" || toolchain_is_self_verb(args) { return .None }
+    let .Ok(.Some(wanted)) = wanted_blood(mut disk, start_dir, env_toolchain) else { return .None }
+    if wanted.version != base.version { return .None }
+    pin_notice(wanted, base)
+}
+
+/// Blood's own dispatch, for plain `blood`, plus the notice when the pin only looks like a match.
+pub fn vial_blood_dispatch(args: Vec<str>, install: ToolchainInstallMode) -> Option<u8> needs { std.os.Libc } {
+    if toolchain_maybe_dispatch(args, install) is .Some(code) { return .Some(code) }
+    let disk = system_disk()
+    if blood_pin_notice(mut disk, ".", args, env_text(TOOLCHAIN_ENV), env_text(TOOLCHAIN_ACTIVE_ENV), VIAL_BASE) is .Some(line) {
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("blood: $line") }
+    }
+    .None
+}
