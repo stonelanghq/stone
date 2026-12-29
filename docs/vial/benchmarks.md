@@ -2,6 +2,8 @@
 
 Every speed claim in Vial needs a benchmark run anyone can repeat, and no pull request may slow a gated suite past its limit. `tools/vial/bench/` checks that. It runs Vial's gated suites through Blood's own `blood-dev bench-run`, compares them with a saved baseline, and writes the result as Markdown for the pull request.
 
+To compare Vial with Blood instead, see [Vial against Blood](performance.md).
+
 ## Gated suites
 
 The gate has six suites. They're meant for macOS and Linux, but so far have only been run on macOS (arm64). One covers the compiler and five cover the runtime:
