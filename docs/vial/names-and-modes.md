@@ -73,7 +73,7 @@ The command you type is the only thing that sets it.
 
 **Some tools resolve links.** `vial` is a link to a program called `blood` (a copy on Windows). A tool that follows the link and starts the real file gets `blood` mode. It should run `blood vial` instead. So should a wrapper that renames the program to something like `.vial-wrapped`, because that name doesn't begin with `vial`.
 
-**Editors stay in `blood` mode until you change them.** Our Neovim guide starts `blood lsp`. Change that, and the command in any other editor's settings, to `blood vial lsp` or `vial lsp`. Our Zed extension only does highlighting, so there's nothing to change in it.
+**Editors stay in `blood` mode until you change them.** Our Neovim guide starts `vial lsp`, which also formats. Change the command in any other editor's settings to `blood vial lsp` or `vial lsp`. Our Zed extension only does highlighting, so there's nothing to change in it.
 
 ### No project setting
 
