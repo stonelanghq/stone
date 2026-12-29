@@ -515,6 +515,71 @@ test "arm64 keeps 32-lane masks of joined compares in vector registers" {
     }
 }
 
+/// Keeps a 32-lane mask in a local, then answers its first lane, last lane, count and whether any lane
+/// is set: `tz | lz << 8 | count << 16 | any << 24`.
+priv fn mask_scan32_wire(target: str) -> BirWire {
+    let m = empty_module()
+    // 0: bool, 1: [bool; 32], 2: u32.
+    m.types = [.Bool, .Array { elem: 0, len: 32 }, ty_scalar(.U32)]
+    m.refs = [tcallee(0x9791)]
+    let params: Vec<BirParam> = [BirParam { name: "m", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "m", ty: 1, kind: .ParamBorrow }, BirSlot { id: 1, name: "k", ty: 2, kind: .Local }]
+    let k = BirPlace { root: 1, projections: [] }
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_inst(.LaneOp { dst: .Some(1), ty: 1, kind: .Movemask, args: [0], place: .None, bounds: .Proved }),
+        ir_probe_inst(.StorePlace { place: k.clone(), src: 1 }),
+        ir_probe_copy_load(2, k),
+        ir_probe_copy_load(3, k),
+        ir_probe_copy_load(4, k),
+        ir_probe_copy_load(5, k),
+        ir_probe_const(6, .Scalar { scalar: .U32, bits: 0 }),
+        ir_probe_const(7, .Scalar { scalar: .U32, bits: 8 }),
+        ir_probe_const(8, .Scalar { scalar: .U32, bits: 16 }),
+        ir_probe_const(9, .Scalar { scalar: .U32, bits: 24 }),
+        ir_probe_inst(.Unary { dst: 10, ty: 2, op: .TrailingZeros, src: 2 }),
+        ir_probe_inst(.Unary { dst: 11, ty: 2, op: .LeadingZeros, src: 3 }),
+        ir_probe_inst(.Unary { dst: 12, ty: 2, op: .PopCount, src: 4 }),
+        ir_probe_inst(.Binary { dst: 13, operand_ty: 2, op: .Ne, lhs: 5, rhs: 6 }),
+        ir_probe_inst(.Cast { dst: 14, src_ty: 0, dst_ty: 2, kind: .IntExtendUnsigned, src: 13 }),
+        ir_probe_inst(.Binary { dst: 15, operand_ty: 2, op: .ShlInRange, lhs: 11, rhs: 7 }),
+        ir_probe_inst(.Binary { dst: 16, operand_ty: 2, op: .ShlInRange, lhs: 12, rhs: 8 }),
+        ir_probe_inst(.Binary { dst: 17, operand_ty: 2, op: .ShlInRange, lhs: 14, rhs: 9 }),
+        ir_probe_inst(.Binary { dst: 18, operand_ty: 2, op: .BitOr, lhs: 10, rhs: 15 }),
+        ir_probe_inst(.Binary { dst: 19, operand_ty: 2, op: .BitOr, lhs: 16, rhs: 17 }),
+        ir_probe_inst(.Binary { dst: 20, operand_ty: 2, op: .BitOr, lhs: 18, rhs: 19 }),
+    ]
+    let f = ir_probe_fn(0, params, slots, 2, [1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2, 2, 2], insts, 20)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
+}
+
+/// Every mask with one or two lanes set, the empty and full ones, and a million others.
+priv const MASK_SCAN32_HARNESS_C: str = "#include <stdint.h>\nextern uint32_t scan32(const uint8_t *lanes);\nstatic int bad(uint32_t m) {\n  uint8_t lanes[32];\n  for (int i = 0; i < 32; i++) lanes[i] = (m >> i) & 1u;\n  uint32_t tz = m ? (uint32_t)__builtin_ctz(m) : 32u, lz = m ? (uint32_t)__builtin_clz(m) : 32u;\n  return scan32(lanes) != (tz | lz << 8 | (uint32_t)__builtin_popcount(m) << 16 | (uint32_t)(m != 0) << 24);\n}\nint main(void) {\n  if (bad(0) || bad(0xffffffffu)) return 1;\n  for (int i = 0; i < 32; i++) for (int j = 0; j < 32; j++) if (bad(1u << i | 1u << j)) return 2;\n  uint32_t m = 2463534242u;\n  for (int i = 0; i < 1000000; i++) { m ^= m << 13; m ^= m >> 17; m ^= m << 5; if (bad(m)) return 3; }\n  return 0;\n}\n"
+
+test "arm64 finds, counts and tests the lanes of a 32-lane mask without building the exact mask" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let u = ir_probe_unit(mask_scan32_wire("arm64-apple-darwin"), [])?
+        u.simd_isa = .Neon
+        let ir = std.text.replace(emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0")
+        for (triple, cpu) in [("aarch64-unknown-linux-gnu", "-march=armv8-a"), ("arm64-apple-darwin", "-mcpu=apple-m1")] {
+            let asm = simd_compile_asm(cc, "mask_scan32", triple, ["-O3", cpu.clone()], ir)?
+            assert asm.contains("shrn") && !asm.contains("addp") && !asm.contains("umov")
+        }
+        if !(std.os.host_cpu() is .Aarch64) { return }
+        ir.push("\ndefine i32 @scan32(ptr %p) nounwind {\n  %r = call fastcc i32 ${fn_symbol(tsym(0x9791))}(ptr readonly align 1 %p)\n  ret i32 %r\n}\n")
+        let dir = std.os.temp_dir("/tmp", "blood-mm-scan32")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/scan.ll", ir)?
+        shard_test_write("$dir/main.c", MASK_SCAN32_HARNESS_C)?
+        run_clang_checked(cc, ["-O3", "-Wno-override-module", "$dir/scan.ll", "$dir/main.c", "-o", "$dir/run"], "mask_scan32")?
+        let run = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
+        assert run.status is .Code { code: 0 }
+    }
+}
+
 /// Stores which lanes of `a` and `b` are equal.
 priv fn lanes_equal_wire(width: u32, target: str, id: u64) -> BirWire {
     let m = empty_module()
