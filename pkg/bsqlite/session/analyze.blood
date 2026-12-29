@@ -1,0 +1,234 @@
+namespace bsqlite
+
+priv const STAT1_SQL: str = "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
+
+/// One `sqlite_stat1` row: `idx` is `.None` for a table without indexes.
+priv struct StatRow { priv tbl: str, priv idx: Option<str>, priv stat: str }
+
+/// What one ANALYZE statement covers: every table, one table, or one index.
+@derive(Copy)
+priv struct AnalyzeJob { priv table: u64, priv only: Option<TreeId> }
+
+/// `ANALYZE`, `ANALYZE main`, `ANALYZE table` and `ANALYZE index` as SQLite 3.55
+/// writes them: delete the old `sqlite_stat1` rows in scope, then add one row
+/// per index of every non-empty table (or one row with the row count for a
+/// table without an index). The planner reads these, so the numbers follow
+/// SQLite's `stat_get` exactly.
+priv fn analyze_control(mut s: Session, req: ReindexTarget) needs { std.sys.Fs } fails { Error } {
+    require_writer(mut s)?
+    let auto_lock = acquire_auto_write_lock(mut s)?
+    defer {
+        if auto_lock && (s.pager.phase is .Poisoned || !in_transaction(s.pager)) {
+            release_session_locks(mut s)
+        }
+    }
+    fresh_catalog(mut s)?
+    let (jobs, whole) = match s.catalog {
+        .Some(cat) => match analyze_jobs(cat, req)? {
+            .Some(plan) => plan,
+            .None => return,
+        },
+        .None => fail Error.Corrupt,
+    }
+    let boundary = begin_statement(mut s)?
+    let floor = s.pager.work.spool_top
+    let changed = try {
+        let rows: Vec<StatRow> = []
+        {
+            let .Some(cat) = s.catalog else { fail Error.Corrupt }
+            for job in jobs { analyze_table(mut s.pager, cat, job, mut rows)? }
+        }
+        ss_format_schema(mut s.pager)?
+        let created = match s.catalog {
+            .Some(cat) => if cat.schema.table_index("sqlite_stat1") is .None {
+                let id = TreeId { raw: cat.trees.len().to_u32() }
+                let root = ss_new_root(mut s.pager, id, PAGE_LEAF_TABLE)?
+                let _ = ss_schema_row(
+                    mut s.pager, cat, "table", "sqlite_stat1", "sqlite_stat1", root, STAT1_SQL,
+                    mut s.work, mut s.tree,
+                )?
+                true
+            } else { false },
+            .None => fail Error.Corrupt,
+        }
+        if created {
+            ss_bump_cookie(mut s.pager)?
+            s.catalog = .Some(ss_writer_catalog_with_key(mut s.pager, s.hash_key)?)
+        }
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        let .Some(si) = cat.schema.table_index("sqlite_stat1") else { fail Error.Corrupt }
+        let spec = cat.trees[cat.tables[si].primary.raw]
+        if whole {
+            let _ = clear_tree_cells(mut s.pager, spec)?
+        } else {
+            for job in jobs {
+                let t = cat.schema.tables[job.table]
+                match job.only {
+                    .Some(tree) => stat_delete(mut s.pager, cat, s.rules, .Index, stat_index_name(cat, t, tree)?, mut s.tree)?,
+                    .None => stat_delete(mut s.pager, cat, s.rules, .Table, t.name, mut s.tree)?,
+                }
+            }
+        }
+        let c = open_cursor(s.pager, spec, .Current, .Desc)
+        let rowid: i64 = match first(mut s.pager, spec, mut c)? {
+            .Some(pos) => place_rowid(mut s.pager, spec, c, pos)?,
+            .None => 0,
+        }
+        for row in rows {
+            if rowid == std.i64.MAX { fail Error.ResourceLimit }
+            rowid += 1
+            let idx: OwnedVal = match row.idx { .Some(n) => ss_text(n), .None => .Null }
+            let vals: Vec<OwnedVal> = [ss_text(row.tbl), idx, ss_text(row.stat)]
+            put_record(vals.view_of(), rowid, [], mut s.work.val_buf.bytes)?
+            change_cell(mut s.pager, spec, .Add(.Rowid(rowid), s.work.val_buf.bytes.view_of()), mut s.tree)?
+        }
+        s.facts.current = .Unavailable
+    }
+    reset_work_to(mut s.pager.work, mut s.work, floor)
+    if changed is .Err(e) { let _ = failed_change(mut s, boundary)?; fail e }
+    accept_statement(mut s, boundary)?
+}
+
+/// The tables (and, for an index target, the one tree) an ANALYZE covers, and
+/// whether it covers the whole database. Like SQLite, `sqlite_` tables get no
+/// rows (though `sqlite_stat1` is still created), `temp` does nothing here, and
+/// an unknown name fails.
+priv fn analyze_jobs(cat: Catalog, req: ReindexTarget) -> Option<(Vec<AnalyzeJob>, bool)> fails { Error } {
+    let jobs: Vec<AnalyzeJob> = []
+    let name: str = match req {
+        .All => "",
+        .Named(n) => n,
+        .Qualified(n) => n,
+    }
+    let whole = name.len() == 0 || (req is .Named && name_eq(name, "main") &&
+        cat.schema.table_index(name) is .None && ss_index_of(cat, name) is .None)
+    if req is .Named && name_eq(name, "temp") { return .None }
+    if is_schema_table(name) { return .Some((jobs, false)) }
+    if whole {
+        for i in 0..cat.tables.len() {
+            if !admit_prefix(cat.schema.tables[i].name, "sqlite_") { jobs.push(AnalyzeJob { table: i, only: .None }) }
+        }
+        return .Some((jobs, true))
+    }
+    if cat.schema.table_index(name) is .Some(i) {
+        if !admit_prefix(name, "sqlite_") { jobs.push(AnalyzeJob { table: i, only: .None }) }
+        return .Some((jobs, false))
+    }
+    for i in 0..cat.tables.len() {
+        for tree in cat.tables[i].secondaries {
+            let .Secondary(iid) = cat.trees[tree.raw].kind else { fail Error.Corrupt }
+            if name_eq(cat.schema.indexes[iid.raw].name, name) {
+                jobs.push(AnalyzeJob { table: i, only: .Some(tree) })
+                return .Some((jobs, false))
+            }
+        }
+    }
+    fail Error.NotFound
+}
+
+/// The `idx` value SQLite stores: the index name, or the table name for the
+/// primary key of a WITHOUT ROWID table.
+priv fn stat_index_name(cat: Catalog, t: Table, tree: TreeId) -> str fails { Error } {
+    match cat.trees[tree.raw].kind {
+        .Secondary(iid) => cat.schema.indexes[iid.raw].name.clone(),
+        .Clustered(_) => t.name.clone(),
+        _ => fail Error.Corrupt,
+    }
+}
+
+/// How many leading terms of `tree` are the index's declared key columns.
+priv fn stat_key_count(cat: Catalog, tree: TreeId) -> u64 fails { Error } {
+    let spec = cat.trees[tree.raw]
+    if spec.unique is .Terms(n) { return n.to_u64() }
+    let .Secondary(iid) = spec.kind else { fail Error.Corrupt }
+    let ix = cat.schema.indexes[iid.raw]
+    let b: [u8] = ix.sql
+    let .Some(open) = find_open_paren(b, 0) else { fail Error.Corrupt }
+    let .Items { close: _, items } = split_paren_items(b, open, 2_000) else { fail Error.Corrupt }
+    if items.len() == 0 || items.len() > spec.order.len() { fail Error.Corrupt }
+    items.len()
+}
+
+priv fn analyze_table(mut p: Pager, cat: Catalog, job: AnalyzeJob, mut rows: Vec<StatRow>) needs { std.sys.Fs } fails { Error } {
+    let t = cat.schema.tables[job.table]
+    let rules = cat.tables[job.table]
+    let primary = cat.trees[rules.primary.raw]
+    if stat_empty(mut p, primary)? { return }
+    let trees: Vec<TreeId> = []
+    match job.only {
+        .Some(tree) => trees.push(tree),
+        .None => {
+            if primary.kind is .Clustered { trees.push(rules.primary) }
+            for tree in rules.secondaries { trees.push(tree) }
+        }
+    }
+    if trees.len() == 0 {
+        rows.push(StatRow { tbl: t.name.clone(), idx: .None, stat: "${stat_count(mut p, primary)?}" })
+        return
+    }
+    for tree in trees {
+        let stat = stat_line(mut p, cat.trees[tree.raw], stat_key_count(cat, tree)?)?
+        rows.push(StatRow { tbl: t.name.clone(), idx: .Some(stat_index_name(cat, t, tree)?), stat })
+    }
+}
+
+priv fn stat_empty(mut p: Pager, spec: TreeSpec) -> bool needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    first(mut p, spec, mut c)? is .None
+}
+
+priv fn stat_count(mut p: Pager, spec: TreeSpec) -> u64 needs { std.sys.Fs } fails { Error } {
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let d = decode_new()
+    let n: u64 = 0
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(_) {
+        n += 1
+        at = advance(mut p, spec, mut c, mut d)?
+    }
+    n
+}
+
+/// `nRow` then, for each key prefix, the average number of entries sharing it,
+/// rounded up, with SQLite's rule that keeps a near-unique 2 at 1.
+priv fn stat_line(mut p: Pager, spec: TreeSpec, keys: u64) -> str needs { std.sys.Fs } fails { Error } {
+    if keys > spec.order.len() { fail Error.Corrupt }
+    let distinct: Vec<u64> = Vec.filled(keys, 0u64)
+    let c = open_cursor(p, spec, .Current, .Asc)
+    let nav = decode_new()
+    // Each entry is decoded once and compared field by field with the last one.
+    let cur = decode_new()
+    let prev = decode_new()
+    let n: u64 = 0
+    let at = first(mut p, spec, mut c)?
+    while at is .Some(pos) {
+        let data = payload_at(mut p, spec, c, pos)?
+        load_payload(mut p, c.at, data, mut cur.bytes)?
+        let row: [u8] = cur.bytes.view_of()
+        checked_record(row, row.len(), mut cur.left)?
+        // The first key field at which this entry differs from the last one.
+        let from: u64 = if n == 0 { 0 } else {
+            loop (k: u64 = 0) {
+                if k == keys { break keys }
+                let slot = spec.order[k].field.to_u64()
+                if slot >= cur.left.types.len() || slot >= prev.left.types.len() { fail Error.Corrupt }
+                let a = rec_val(prev.bytes.view_of(), prev.left, slot)?
+                let b = rec_val(row, cur.left, slot)?
+                if !(admit_value_cmp(a, prev.bytes.view_of(), b, row, spec.order[k].coll) is .Equal) { break k }
+                continue(k + 1)
+            }
+        }
+        for i in from..keys { distinct[i] += 1 }
+        std.mem.swap(mut cur, mut prev)
+        n += 1
+        at = advance(mut p, spec, mut c, mut nav)?
+    }
+    let out: str = "$n"
+    for i in 0..keys {
+        let groups = std.num.max(distinct[i], 1u64)
+        let avg = (n + groups - 1) / groups
+        if avg == 2 && n * 10 <= groups * 11 { avg = 1 }
+        out.push(" $avg")
+    }
+    out
+}
