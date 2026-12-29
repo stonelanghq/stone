@@ -58,6 +58,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 - `catch` guards must be pure read-only: no assignment, mutation, move, `defer`, `fail`, or `needs` calls (`invalid_pattern_guard`).
 - `main` returns `()` or its `u8` exit status. An uncaught failure exits 1 and prints its type, then
   its `Show` text if it has one: `blood failure: std.sys.IoError: notes.txt: No such file or directory`.
+  That `Show` runs after `main`'s defers: if it traps, the line has the type alone; if it never
+  returns, neither does the program.
 - A trailing `e => ..` catches remaining errors: one type prints with `"$e"` (`Show`); for several,
   `e` can only be re-raised (`fail e`), so match each: `std.sys.IoError { path, kind } => ..`.
 
