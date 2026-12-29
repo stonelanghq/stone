@@ -1,0 +1,166 @@
+/// Rebuilding a std store in the folder it's already in. The new library goes in under its own key
+/// beside the old one, and renaming the manifest over the old manifest switches to it.
+namespace blood.drive;
+
+/// Whether `names` is everything in a std store and nothing else: a manifest, a library, and perhaps
+/// the staging folder of a build that was killed. Windows can't rename over files that are open, so
+/// a store there has to be removed first.
+priv fn std_store_replaceable(names: [str]) -> bool {
+    if std.os.target() is .Windows | .Wasm { return false }
+    let manifest = false
+    let library = false
+    for name in names {
+        if name == K2_MANIFEST_NAME {
+            manifest = true
+        } else if name == "k2-std" {
+            library = true
+        } else if !std_staging_name(name) {
+            return false
+        }
+    }
+    manifest && library
+}
+
+/// Whether `name` is how a build names the folder it stages in: its process and a random number.
+priv fn std_staging_name(name: str) -> bool {
+    if !name.starts_with(K2_STAGING_PREFIX) { return false }
+    let rest = name[K2_STAGING_PREFIX.len()..name.len()].clone()
+    let numbers = rest.split("-")
+    numbers.len() == 2 && all_digits(numbers[0]) && all_digits(numbers[1])
+}
+
+priv fn all_digits(text: str) -> bool {
+    text != "" && for i in 0..text.len() { if !std.text.is_ascii_digit(text.byte(i)) { break false } } else { true }
+}
+
+/// Every folder in `dir`, and every other entry when `all`.
+priv fn k2_std_names_at(dir: std.os.DirFd, all: bool = false) -> Vec<str> needs { std.os.Libc } fails { std.os.Errno } {
+    // Read through a new descriptor: listing moves the cursor of the one it reads.
+    let scan = dir.open_dir_at_nofollow(".")?
+    defer std.os.DirFd.close_quiet(move scan)
+    [e.name.clone() for e in scan.list_dir()? if e.name != "." && e.name != ".." && (all || e.kind is std.sys.FileKind.Dir)]
+}
+
+/// Lock the folder open as `dir` against every other build into it, until the returned descriptor
+/// closes. `None` when its file system has no locks.
+priv fn k2_std_lock(dir: std.os.DirFd) -> Option<std.os.Fd> needs { std.os.Libc } fails { K2StdDestFault } {
+    let dot = std.bytes.of_str(".")
+    try {
+        let fd = dir.open_at_bytes(dot.view_of(), std.os.O_RDONLY | std.os.o_directory() | std.os.O_CLOEXEC, 0u32)?
+        errdefer std.os.close_quiet(move fd)
+        std.os.flock(fd, .ExclusiveNonBlocking)?
+        .Some(move fd)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { fail K2StdDestFault { why: "another build is writing it" } }
+            .None
+        }
+    }
+}
+
+/// Open the destination of a build and lock it: a std store to rebuild, which is `.Sealed`, or else a
+/// folder that's empty or new. What's in it is judged under the lock, so no other build can change it.
+priv fn k2_std_open_dest(clean_dir: str, mut existed: K2StdExisted) -> (std.os.DirFd, Option<std.os.Fd>) needs { std.os.Libc } fails { K2StdDestFault } {
+    if (try std.os.DirFd.open_dir_nofollow(clean_dir)) is .Ok(fd) {
+        errdefer std.os.DirFd.close_quiet(move fd)
+        let lock = k2_std_lock(fd)?
+        // Without a lock, another build could remove the library this one has just put in.
+        if lock is .Some && (try k2_std_names_at(fd, true)) is .Ok(names) && std_store_replaceable(names) {
+            existed = .Sealed
+            return (move fd, move lock)
+        }
+        k2_std_unlock(move lock)
+        std.os.DirFd.close_quiet(move fd)
+    }
+    let fd = k2_std_open_empty_dest(clean_dir, mut existed)?
+    errdefer std.os.DirFd.close_quiet(move fd)
+    let lock = k2_std_lock(fd)?
+    if !(k2_std_dir_state(fd) is .Empty) {
+        k2_std_unlock(move lock)
+        fail K2StdDestFault { why: "directory is not empty" }
+    }
+    (move fd, move lock)
+}
+
+priv fn k2_std_unlock(move lock: Option<std.os.Fd>) needs { std.os.Libc } {
+    match move lock {
+        .Some(fd) => std.os.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+/// How a store gets a new library, in this order. After any of them the store works, with the old
+/// library or the new one, so a build can be killed between two steps, or the power can go.
+@derive(Copy)
+priv enum K2StdSwitch { PutLibrary, SyncLibraries, SwitchManifest, SyncStore }
+
+priv const K2_STD_SWITCH: [K2StdSwitch; 4] = [.PutLibrary, .SyncLibraries, .SwitchManifest, .SyncStore]
+
+/// Take one step of moving the library `key_hex` and the manifest from `staging_leaf` into the store
+/// at `clean_dir`, which is open as `dest_fd`.
+priv fn k2_std_switch_step(step: K2StdSwitch, dest_fd: std.os.DirFd, clean_dir: str, staging_leaf: str, key_hex: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let staging_fd = dest_fd.open_dir_at_nofollow(staging_leaf)?
+    defer std.os.DirFd.close_quiet(move staging_fd)
+    let store_fd = dest_fd.open_dir_at_nofollow("k2-std")?
+    defer std.os.DirFd.close_quiet(move store_fd)
+    match step {
+        .PutLibrary => {
+            let key = std.bytes.of_str(key_hex)
+            if k2_std_names_at(store_fd)?.contains(key_hex) {
+                // The same compiler and sources made this one, so the manifest names both. They trade
+                // places in one step. The paths go through this build's own staging folder, so they
+                // can't reach a store that has taken this one's place.
+                std.os.exchange("$clean_dir/$staging_leaf/k2-std/$key_hex", "$clean_dir/k2-std/$key_hex")?
+                return
+            }
+            let staged_fd = staging_fd.open_dir_at_nofollow("k2-std")?
+            defer std.os.DirFd.close_quiet(move staged_fd)
+            std.os.DirFd.rename_at_bytes(staged_fd, key.view_of(), store_fd, key.view_of())?
+        }
+        .SyncLibraries => std.os.DirFd.sync(store_fd)?
+        .SwitchManifest => {
+            let manifest = std.bytes.of_str(K2_MANIFEST_NAME)
+            std.os.DirFd.rename_at_bytes(staging_fd, manifest.view_of(), dest_fd, manifest.view_of())?
+        }
+        .SyncStore => std.os.DirFd.sync(dest_fd)?
+    }
+}
+
+/// Switch the store at `clean_dir`, open as `dest_fd`, to the library staged in `staging_leaf`, or say
+/// why not. A failure leaves a store that works, so there's nothing to undo.
+priv fn k2_std_replace_fd(dest_fd: std.os.DirFd, clean_dir: str, staging_leaf: str, key_hex: str) -> Option<str> needs { std.os.Libc } {
+    try {
+        {
+            let staging_fd = dest_fd.open_dir_at_nofollow(staging_leaf)?
+            defer std.os.DirFd.close_quiet(move staging_fd)
+            if std_store_chmod_fd(staging_fd, .GroupOtherReadable) is .Some(why) { return .Some(why) }
+        }
+        for step in K2_STD_SWITCH { k2_std_switch_step(step, dest_fd, clean_dir, staging_leaf, key_hex)? }
+        .None
+    } catch {
+        std.os.Errno { code } => .Some("blood build --std-store: rebuild '$clean_dir': ${std.sys.io_of(code, clean_dir).kind.message()}\n")
+    }
+}
+
+/// Remove every library but `key_hex`, and what killed builds left. Nothing names them any more, so
+/// one that can't be removed costs only disk space. Gives back the paths of those.
+priv fn k2_std_drop_others(dest_fd: std.os.DirFd, clean_dir: str, key_hex: str) -> Vec<str> needs { std.os.Libc } {
+    let left: Vec<str> = []
+    if (try dest_fd.open_dir_at_nofollow("k2-std")) is .Ok(store_fd) {
+        defer std.os.DirFd.close_quiet(move store_fd)
+        for name in (try k2_std_names_at(store_fd)).ok() ?? [] {
+            if name == key_hex || !host_cache_k2_std_entry_ok(name) { continue }
+            if !k2_std_remove_at(store_fd, name) { left.push("$clean_dir/k2-std/$name") }
+        }
+    }
+    for name in (try k2_std_names_at(dest_fd)).ok() ?? [] {
+        if std_staging_name(name) && !k2_std_remove_at(dest_fd, name) { left.push("$clean_dir/$name") }
+    }
+    left
+}
+
+priv fn k2_std_remove_at(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } {
+    let _ = hc_make_dir_writable_at(dir, name)
+    let leaf = std.bytes.of_str(name)
+    (try std.os.DirFd.remove_tree_at_bytes(dir, leaf.view_of())).is_ok()
+}

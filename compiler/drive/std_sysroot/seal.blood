@@ -109,13 +109,16 @@ priv fn std_inline_test_refusal(dir: str, files: view Vec<StdFile>) -> Option<st
 priv enum K2StdFinish { Commit, Rollback }
 
 @derive(Copy, Eq)
-priv enum K2StdExisted { Existing, Created }
+priv enum K2StdExisted { Existing, Created, Sealed }
 
 @derive(Copy, Eq)
 priv enum K2StdPublishStage { None, StoreOnly, StoreAndManifest }
 
 @derive(Copy, Eq)
 priv enum K2StdDirState { Empty, NotEmpty, Unreadable }
+
+/// How the folder a build stages in is named, inside the store it's for.
+priv const K2_STAGING_PREFIX: str = ".k2-sysroot.blood-tmp-"
 
 priv struct K2StdDestFault {
     why: str,
@@ -232,7 +235,7 @@ priv fn k2_std_make_staging_leaf(dest_fd: std.os.DirFd) -> str needs { std.os.Li
     let seed: u64 = std.rt.temp_nonce(pid, "k2-sysroot")
     for attempt in 0u64..64u64 {
         let n = std.u64.wrapping_add(seed, attempt)
-        let leaf = ".k2-sysroot.blood-tmp-${pid.to_i64()}-$n"
+        let leaf = "$K2_STAGING_PREFIX${pid.to_i64()}-$n"
         let bytes = std.bytes.of_str(leaf)
         let created: bool = try {
             std.os.DirFd.mkdir_at_bytes(dest_fd, bytes.view_of(), 448u32)?
@@ -650,10 +653,10 @@ priv fn k2_std_finish_dest(
 /// Build the shipped K2 library and seal it as a distribution. This path never opens a
 /// V1 store, creates a warm branch or seals a V1 segment: it stages the public std sources,
 /// hashes the exact row payloads, writes bounded frames and a genesis, and publishes the
-/// manifest last. Any refusal leaves the destination missing or empty as it was.
+/// manifest last. Any refusal leaves the destination missing, empty or holding the store it had.
 fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: CliEnv) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { NotFound, blood.drive_core.IoFailed, blood.drive_core.Corrupt, blood.Unsupported, std.sys.IoError, std.os.Errno } {
     if std_store_dest_refusal(mut disk, dir) is Option.Some(why) {
-        return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' ($why); DIR is the output store (`blood build --std-store <OUT-DIR>`, not `blood build --std-store <SRC-DIR>` with `--db <OUT-DIR>` — reads std/ from '.'). Pass a missing or empty directory\n", code: 2u8 }
+        return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' ($why); DIR is the output store (`blood build --std-store <OUT-DIR>`, not `blood build --std-store <SRC-DIR>` with `--db <OUT-DIR>` — reads std/ from '.'). Pass a missing or empty directory${if std.os.target() is .Windows { "" } else { ", or a std store to rebuild" }}\n", code: 2u8 }
     }
     let discovered_opt: Option<blood.drive_core.PkgProgram> = try blood.drive_core.pkg_discover_for(mut disk, src, blood.drive_core.LoadPurpose.Ordinary)
     let Option.Some(discovered) = discovered_opt else {
@@ -705,9 +708,10 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
     let bytes = query_std_cache_bytes(key, files) ?? return blood.diag.Rendered { text: "blood build --std-store: refusing to seal '$dir': the row pack exceeds its bounds\n", code: 1u8 }
     let clean_dir = std_store_trim_slashes(dir)
     let existed = K2StdExisted.Existing
-    let dest_fd = try { k2_std_open_empty_dest(clean_dir, mut existed)? } catch {
+    let (dest_fd, lock) = try { k2_std_open_dest(clean_dir, mut existed)? } catch {
         K2StdDestFault { why } => return blood.diag.Rendered { text: "blood build --std-store: refusing to write or seal '$dir' ($why)\n", code: 1u8 }
     }
+    defer k2_std_unlock(move lock)
     let orig_id = k2_std_fd_id(dest_fd)
     let staging_leaf = ""
     let published = K2StdPublishStage.None
@@ -793,9 +797,15 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
     if !k2_std_same_dir(clean_dir, orig_id) {
         return blood.diag.Rendered { text: "blood build --std-store: refusing to publish '$dir' (destination changed during staging)\n", code: 1u8 }
     }
-    let pub_res = k2_std_publish_fd(dest_fd, clean_dir, orig_id, staging_leaf)
-    published = pub_res.stage
-    if pub_res.err is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+    let left: Vec<str> = []
+    if existed is .Sealed {
+        if k2_std_replace_fd(dest_fd, clean_dir, staging_leaf, key_hex) is .Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+        left = k2_std_drop_others(dest_fd, clean_dir, key_hex)
+    } else {
+        let pub_res = k2_std_publish_fd(dest_fd, clean_dir, orig_id, staging_leaf)
+        published = pub_res.stage
+        if pub_res.err is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
+    }
     if staging_leaf != "" && k2_std_is_single_leaf(staging_leaf) {
         let sbytes = std.bytes.of_str(staging_leaf)
         let removed = try { std.os.DirFd.remove_tree_at_bytes(dest_fd, sbytes.view_of())?; true } catch { std.os.Errno { .. } => false }
@@ -806,9 +816,19 @@ fn build_query_std_in(mut disk: blood.drive_core.Disk, src: str, dir: str, env: 
     if seal_published_std_store_fd(dest_fd, "k2-std", K2_MANIFEST_NAME) is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
     if k2_std_sync_fd(dest_fd, clean_dir) is Option.Some(why) { return blood.diag.Rendered { text: why, code: 1u8 } }
     if !k2_std_same_dir(clean_dir, orig_id) {
-        return blood.diag.Rendered { text: "blood build --std-store: refusing to commit '$dir' (destination changed during publication)\n", code: 1u8 }
+        let why = if existed is .Sealed {
+            "the store that was at '$dir' is rebuilt, but another folder has its place now"
+        } else {
+            "refusing to commit '$dir' (destination changed during publication)"
+        }
+        return blood.diag.Rendered { text: "blood build --std-store: $why\n", code: 1u8 }
     }
     outcome = K2StdFinish.Commit
+    let text = "std-store: $path_count source files sealed in a K2 sysroot at $dir\n"
+    if !left.is_empty() {
+        for path in left { text.push("std-store: couldn't remove $path, which nothing uses any more\n") }
+        return blood.diag.Rendered { text, code: 0 }
+    }
     let doc: Option<blood.diag.HumanDoc> = if env.fmt is .Tty { .Some(.Clean { verb: "sealed", subject: "std-store", extra: "${view_count_word(path_count, "source file", "source files")} · $dir" }) } else { .None }
-    blood.diag.Rendered { text: "std-store: $path_count source files sealed in a K2 sysroot at $dir\n", code: 0, doc }
+    blood.diag.Rendered { text, code: 0, doc }
 }
