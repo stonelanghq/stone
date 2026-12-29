@@ -50,11 +50,27 @@ fn times_made<T>(reps: u64, mut make: impl FnMut() -> T, size: impl Fn(&T) -> us
     })
 }
 
-/// CRC-32, one bit at a time: it only runs once, on the last result.
+/// The CRC-32 of every byte.
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc >> 1) ^ (0xEDB88320 & (crc & 1).wrapping_neg());
+            bit += 1;
+        }
+        table[byte] = crc;
+        byte += 1;
+    }
+    table
+};
+
+/// The text's CRC-32, as Blood's `std.hash.crc32`. It runs once, on the last result, and a table keeps
+/// it a small part of the row.
 fn text_digest(text: &str) -> u64 {
-    let crc = text.bytes().fold(!0u32, |crc, byte| {
-        (0..8).fold(crc ^ u32::from(byte), |crc, _| (crc >> 1) ^ (0xEDB88320 & (crc & 1).wrapping_neg()))
-    });
+    let crc = text.bytes().fold(!0u32, |crc, byte| (crc >> 8) ^ CRC_TABLE[usize::from(crc as u8 ^ byte)]);
     u64::from(!crc)
 }
 
