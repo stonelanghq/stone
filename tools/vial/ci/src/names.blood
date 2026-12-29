@@ -1,0 +1,115 @@
+/// Starts a real compiler as `blood`, `blood vial` and `vial`, and checks what each one does. The
+/// compiler's own tests cover the rules. This covers what only a started program has: its name.
+namespace vial_ci;
+
+/// One command for the compiler, and what has to come back.
+priv struct NameCase {
+    /// The words after the folder: `blood` or the link `vial`, then the arguments.
+    priv words: Vec<str>,
+    priv place: Place = .Checkout,
+    priv exit: u32 = 0,
+    priv stdout_start: str = "",
+    priv stderr_part: str = "",
+    /// Something stderr must not hold, or `""`.
+    priv stderr_not: str = "",
+}
+
+@derive(Copy, std.Eq)
+priv enum Place {
+    Checkout,
+    /// A project that pins Blood 99.0.0.
+    NewerPin,
+    /// A project that pins the version the compiler calls itself.
+    OwnPin,
+}
+
+/// `is_release` is what Git says about the Blood underneath, so a stale constant in
+/// `compiler/vial/pins.blood` fails a case here.
+priv fn name_cases(is_release: bool) -> Vec<NameCase> {
+    let no_release = "Vial has no releases yet"
+    let stays = "and this Vial is built on"
+    let unreleased = "plus unreleased changes"
+    let (says, never) = if is_release { ("", unreleased) } else { (unreleased, "") }
+    [
+        NameCase { words: ["blood", "--version"], stdout_start: "blood 0." },
+        NameCase { words: ["blood", "vial", "--version"], stdout_start: "blood 0." },
+        NameCase { words: ["vial", "--version"], stdout_start: "vial " },
+        NameCase { words: ["blood", "check", "std/ord.blood"] },
+        NameCase { words: ["blood", "vial", "check", "std/ord.blood"] },
+        NameCase { words: ["vial", "check", "std/ord.blood"] },
+        NameCase { words: ["blood", "update"], exit: 2, stderr_part: no_release.clone() },
+        NameCase { words: ["blood", "vial", "update"], exit: 2, stderr_part: no_release.clone() },
+        NameCase { words: ["vial", "update"], exit: 2, stderr_part: no_release.clone() },
+        // Blood looks for the release a project pins. Vial never does.
+        NameCase { words: ["blood", "check"], place: .NewerPin, exit: 2, stderr_part: "toolchain 99.0.0 is not installed" },
+        NameCase { words: ["blood", "vial", "check"], place: .NewerPin, exit: 2, stderr_part: stays.clone() },
+        NameCase { words: ["vial", "check"], place: .NewerPin, exit: 2, stderr_part: stays.clone() },
+        NameCase { words: ["vial", "--version"], place: .NewerPin, stdout_start: "vial ", stderr_part: "pins Blood 99.0.0; running Vial" },
+        NameCase { words: ["vial", "--help"], place: .NewerPin, stdout_start: "usage: vial ", stderr_part: "pins Blood 99.0.0; running Vial" },
+        NameCase { words: ["vial", "run", "app", "--", "--help"], place: .NewerPin, exit: 2, stderr_part: stays.clone() },
+        NameCase { words: ["blood", "--version"], place: .OwnPin, stdout_start: "blood 0.", stderr_part: says.clone(), stderr_not: never.clone() },
+        NameCase { words: ["vial", "--version"], place: .OwnPin, stdout_start: "vial ", stderr_part: says.clone(), stderr_not: never.clone() },
+    ]
+}
+
+/// What's wrong with `out` as the answer to `c`, or `.None`.
+priv fn name_problem(c: NameCase, out: std.sys.Output) -> Option<str> {
+    let command = std.text.join(c.words, " ")
+    let status = if out.status is .Code(code) { "$code" } else { "a signal" }
+    if status != "${c.exit}" { return .Some("`$command` ended with $status, not ${c.exit}: ${out.stderr.trim()}") }
+    if !out.stdout.starts_with(c.stdout_start) { return .Some("`$command` printed `${out.stdout.trim()}`, not `${c.stdout_start}...`") }
+    if !out.stderr.contains(c.stderr_part) { return .Some("`$command` didn't say `${c.stderr_part}`: ${out.stderr.trim()}") }
+    if c.stderr_not != "" && out.stderr.contains(c.stderr_not) { return .Some("`$command` said `${c.stderr_not}`: ${out.stderr.trim()}") }
+    .None
+}
+
+/// Whether the Blood in the history of `HEAD` is exactly the release `version`: its tag is an ancestor,
+/// and nothing merged from `upstream`, Anomaly's branch, came after it. A version with no tag isn't out.
+priv fn is_blood_release(repo: str, version: str, upstream: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let tag = "refs/tags/v$version"
+    if git(repo, ["for-each-ref", tag.clone()])?.trim() == "" { return false }
+    let released = git(repo, ["rev-parse", "$tag^{commit}"])?.trim()
+    if git(repo, ["merge-base", "HEAD", released.clone()])?.trim() != released { return false }
+    let merged = git(repo, ["merge-base", "HEAD", upstream.clone()])?.trim()
+    git(repo, ["rev-list", "--count", merged, "^$released"])?.trim() == "0"
+}
+
+/// The `X.Y.Z` in `blood X.Y.Z (...)`.
+priv fn shown_version(text: str) -> str fails { Error } {
+    let words = std.text.split_whitespace(text)
+    if words.len() < 2 || words[0] != "blood" { fail Error { message: "`blood --version` printed `${text.trim()}`" } }
+    words[1].clone()
+}
+
+priv fn pin_project(dir: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "package.blood"), "Package { name: \"pinned\", toolchain: \"$version\" }\n")?
+}
+
+/// Runs every case with the compiler at `blood` from the checkout at `repo`, and returns the problems.
+/// `dir` is made for the links and the pinned projects.
+priv fn check_names(repo: str, blood: str, dir: str, upstream: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Error }
+{
+    std.sys.Fs.make_dir_all(dir)?
+    let real = std.sys.Fs.resolve(blood)?
+    let here = std.sys.Fs.resolve(dir)?
+    std.sys.Fs.symlink(real, std.path.join(here, "blood"))?
+    std.sys.Fs.symlink(real, std.path.join(here, "vial"))?
+    let ask = std.sys.command(std.path.join(here, "blood"))
+    std.sys.arg(mut ask, "--version")
+    let version = shown_version(std.sys.Process.run_status(ask)?.stdout)?
+    let newer = std.path.join(here, "newer")
+    let own = std.path.join(here, "own")
+    pin_project(newer, "99.0.0")?
+    pin_project(own, version)?
+    let problems: Vec<str> = []
+    for c in name_cases(is_blood_release(repo, version, upstream)?) {
+        let cmd = std.sys.command(std.path.join(here, c.words[0]))
+        std.sys.in_dir(mut cmd, match c.place { .Checkout => repo, .NewerPin => newer, .OwnPin => own })
+        for i in 1..c.words.len() { std.sys.arg(mut cmd, c.words[i]) }
+        if name_problem(c, std.sys.Process.run_status(cmd)?) is .Some(problem) { problems.push(problem) }
+    }
+    problems
+}
