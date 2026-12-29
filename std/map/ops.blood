@@ -40,12 +40,12 @@ priv fn map_commit_home<K, V>(mut m: Map<K, V>, slot: u64, mixed: u64, move k: K
     let sh: u64 = (slot & 7) << 3
     m.table.ctrl.set(wi, m.table.ctrl.get(wi) ^ ((0x80u64 | swar_h2(mixed)) << sh))
     m.table.idx.set(slot, n.to_u32())
-    m.table.hash_lo.push(mixed.to_u32()); m.keys.push(move k); m.values.push(move v)
+    m.table.idx.push(mixed.to_u32()); m.keys.push(move k); m.values.push(move v)
     n
 }
 
 /// Single-group inline 16-lane check for [[std.Map.ensure]] and [[std.Map.ensure_default]]: returns
-/// `Hit` on a first-lane `h2` + `hash_lo` + `Eq` match (even when `growth_left <= 0`), `Empty` when
+/// `Hit` on a first-lane `h2` + cached hash + `Eq` match (even when `growth_left <= 0`), `Empty` when
 /// no lane in the 16-slot home group matches `k`, `TOMB_BIT` is clear (`growth_left > 0`), and a
 /// free `0x80` lane exists anywhere in the 16-slot home group, or `Slow` otherwise.
 @inline
@@ -60,8 +60,10 @@ priv fn map_ensure_home<K: std.Eq + std.Hash>(t: MapIndex, keys: buf<K>, k: K, m
             let s: u64 = (g2 << 3) + ms.trailing_zeros().to_u64()
             if s >= t.idx.len() { return MapHome.Slow }
             let e0: u64 = t.idx.get(s).to_u64()
-            if e0 >= keys.len() || e0 >= t.hash_lo.len() { return MapHome.Slow }
-            if t.hash_lo.get(e0) == mixed.to_u32() && std.Eq.eq(keys.get(e0), k) { return MapHome.Hit { index: e0 } }
+            if e0 >= keys.len() { return MapHome.Slow }
+            // A key this small is as cheap to compare as its hash.
+            let maybe: bool = std.mem.size_of<K>() <= 8 || entry_hash(t, e0) == mixed.to_u32()
+            if maybe && std.Eq.eq(keys.get(e0), k) { return MapHome.Hit { index: e0 } }
             if (ms & (ms - 1u32)) != 0u32 { return MapHome.Slow }
         }
         if t.growth_left.to_i64() > 0 {
@@ -174,7 +176,7 @@ pub fn std.Map.with_value_mut<K, V>(mut m: Map<K, V>, i: u64, f: |mut V| -> ()) 
 /// Sets the value at `k`, replacing an existing entry where it stands and appending a new one last,
 /// and returns its entry index: one probe where `index_of_opt` then `insert` probes twice.
 /// Places proven misses across all 16 lanes of the home SIMD group without reloading `m.table.ctrl` for
-/// the emptiness check, and defers `h2` + `hash_lo` hits (passing the candidate entry index as a
+/// the emptiness check, and defers `h2` + cached hash hits (passing the candidate entry index as a
 /// hint) and multi-match collisions to [[std.Map.put_slow]] so inline `put` and [[std.Map.insert]]
 /// stay free of `Eq`/`values.set` spills.
 @inline
@@ -191,7 +193,7 @@ pub fn std.Map.put<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v:
                 return Map.put_slow<K, V>(mut m, move k, move v, mixed, NO_ENTRY)
             }
             let e0: u64 = m.table.idx.get((g2 << 3) | (ms.trailing_zeros() & 15u32).to_u64()).to_u64()
-            if m.table.hash_lo.get(e0) == mixed.to_u32() {
+            if entry_hash(m.table, e0) == mixed.to_u32() {
                 return Map.put_slow<K, V>(mut m, move k, move v, mixed, e0)
             }
         }
@@ -205,7 +207,7 @@ pub fn std.Map.put<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v:
 
 /// Out-of-line continuation for [[std.Map.put]] and [[std.Map.insert]]: handles empty tables,
 /// `h2` matches (overwrites and tag collisions), full home groups, and growth reindexes.
-/// When `hint` is a candidate index from a single-lane `h2` + `hash_lo` match (rather than
+/// When `hint` is a candidate index from a single-lane `h2` + cached hash match (rather than
 /// [[NO_ENTRY]]), checks `Eq` at `hint` directly before probing again.
 priv fn std.Map.put_slow<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, move k: K, move v: V, mixed: u64, hint: u64) -> u64 {
     let e: u64 = if hint < m.keys.len() && std.Eq.eq(m.keys.get(hint), k) {

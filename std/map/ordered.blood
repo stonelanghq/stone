@@ -5,7 +5,7 @@
 /// Every row is dense and every accessor a direct projection, so `get_view` borrows a cell in
 /// place without projecting `view V` out of a `match` payload.
 ///
-/// - `map` is an embedded `std.Map<K, V>` holding the dense `keys`, `values`, and `hash_lo` rows
+/// - `map` is an embedded `std.Map<K, V>` holding the dense `keys` and `values` rows
 ///   plus the 16-way SIMD SwissTable (`ctrl`, `idx`, and `growth_left` with [[TOMB_BIT]] in bit
 ///   63); removals swap-remove the last cell into the hole with no placeholder or clone, while
 ///   `OrderedMap` keeps its own 75% max load, 2x growth, monotonic erase, and shrink policy;
@@ -266,15 +266,14 @@ priv fn om_insert_vacant<K, V>(
         let extra: u64 = om_max_load(target) + 1 - live
         m.map.keys.reserve(extra)
         m.map.values.reserve(extra)
-        m.map.table.hash_lo.reserve(extra)
         if m.order.len() > 0 { m.seat.reserve(extra) }
     }
     m.map.keys.push(move k)
     m.map.values.push(move v)
-    m.map.table.hash_lo.push(mixed_lo)
+    m.map.table.idx.push(mixed_lo)
     if m.order.len() > 0 { om_push_order(mut m.seat, mut m.order, mut m.rank, live.to_u32()) }
     if rebuild {
-        reindex_index(mut m.map.table, target, om_max_load(target))
+        reindex_index(mut m.map.table, room, target, om_max_load(target))
     } else {
         let h2: u64 = swar_h2(mixed_lo.to_u64())
         m.map.table.ctrl.set(slot >> 3, (group & ~(0xffu64 << sh)) | (h2 << sh))
@@ -324,7 +323,7 @@ priv fn om_after_remove<K, V>(mut m: std.OrderedMap<K, V>) {
     if used >= 2 * OM_MIN_CAP && used > live && (used - live) * 2 >= used {
         let need: u64 = om_cap_for(live)
         if cap > need {
-            reindex_index(mut m.map.table, need, om_max_load(need))
+            reindex_index(mut m.map.table, live, need, om_max_load(need))
         }
     }
 }
@@ -344,10 +343,8 @@ pub fn std.OrderedMap.with_capacity<K, V>(n: u64) -> std.OrderedMap<K, V> {
     let m: std.OrderedMap<K, V> = std.OrderedMap.new<K, V>()
     if n > 0 {
         let cap: u64 = om_cap_for(n)
-        m.map.table.ctrl = std.buf.filled<u64>(cap >> 3, SWAR_HI)
-        m.map.table.idx = std.buf.filled<u32>(cap, 0u32)
-        m.map.table.growth_left = om_max_load(cap)
-        m.map.keys.reserve(n); m.map.values.reserve(n + 1); m.map.table.hash_lo.reserve(n)
+        reindex_index(mut m.map.table, 0, cap, om_max_load(cap))
+        m.map.keys.reserve(n); m.map.values.reserve(n + 1)
     }
     m
 }
@@ -424,7 +421,7 @@ pub fn std.OrderedMap.insert<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V
                     m.map.table.growth_left = gl - 1
                     m.map.table.ctrl.set(wi, m.map.table.ctrl.get(wi) ^ ((0x80u64 | h2) << ((s & 7) << 3)))
                     m.map.table.idx.set(s, n.to_u32())
-                    m.map.table.hash_lo.push(mixed.to_u32())
+                    m.map.table.idx.push(mixed.to_u32())
                     m.map.keys.push(move k)
                     m.map.values.push(move v)
                     if m.order.len() > 0 { om_push_order(mut m.seat, mut m.order, mut m.rank, n.to_u32()) }
@@ -494,14 +491,12 @@ pub fn std.OrderedMap.remove<K: std.Eq + std.Hash, V>(mut m: std.OrderedMap<K, V
     let last: u64 = n - 1
     let moving: bool = entry != last
     om_erase_slot(mut m.map.table.ctrl, mut m.map.table.growth_left, slot, has_empty)
+    let last_lo: u32 = m.map.table.idx.pop()
     if moving {
-        let last_lo: u32 = m.map.table.hash_lo.get(last)
-        reseat(mut m.map.table, last_lo, last.to_u32(), entry.to_u32())
+        move_entry(mut m.map.table, last_lo, last, entry)
         m.map.keys.swap(entry, last)
         m.map.values.swap(entry, last)
-        m.map.table.hash_lo.set(entry, last_lo)
     }
-    let _ = m.map.table.hash_lo.pop()
     let _ = m.map.keys.pop()
     let out: V = m.map.values.pop()
     om_unlink_order(mut m.seat, mut m.order, mut m.rank, n, entry, last)

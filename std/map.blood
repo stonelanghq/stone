@@ -1,10 +1,10 @@
 /// A map of keys and values in two parallel dense buffers, indexed by an aligned 16-way
 /// SIMD SwissTable (`simd<u8, 16>` + `simd_movemask` / `vpmovmskb`): 1-byte
 /// `h2` control tags packed 8-per-`u64` (`ctrl`, two `u64` words per aligned 16-slot group),
-/// 4-byte dense indices (`idx`) and each entry's cached hash (`hash_lo`) at 75% (87.5% >= 256K slots) max load.
+/// 4-byte dense indices and each entry's cached hash (`idx`) at 75% (87.5% >= 256K slots) max load.
 ///
 /// `keys` and `values` are sealed to `std`: a reader borrows them as `keys_view`/`values_view`, and
-/// every write goes through a method (`insert`, `put`, `push_at`) that keeps `idx` and `hash_lo` true.
+/// every write goes through a method (`insert`, `put`, `push_at`) that keeps `idx` true.
 ///
 /// Writes live in `map/writes.blood`; table maintenance, `Eq`/`Show` and `std.Set` in `map/table.blood`.
 namespace std;
@@ -13,13 +13,15 @@ namespace std;
 /// key-only helpers so they share one body without spilling four fields across the stack.
 priv struct MapIndex {
     ctrl: buf<u64>,
-    idx: buf<u32>,
-    /// The low 32 bits of each entry's `swar_mix`ed hash, in entry order beside `idx`, so
-    /// `reindex` buckets from here instead of calling `Hash.hash` on every key again. A map never
-    /// hands out a mutable key view, so an entry's hash cannot go stale; a future `keys_mut` has to
-    /// refresh this row. `MapSlot.slot` and `idx` are `u32`, capping tables at 2^32 slots
+    /// One word per slot, the entry it holds, then one word per entry: the low 32 bits of its
+    /// `swar_mix`ed hash ([[entry_hash]]). They share a buffer so that an empty map carries two
+    /// headers, not three.
+    ///
+    /// `reindex` buckets from the hashes instead of calling `Hash.hash` on every key again. A map
+    /// never hands out a mutable key view, so an entry's hash cannot go stale; a future `keys_mut`
+    /// has to refresh them. `MapSlot.slot` and the entries are `u32`, capping tables at 2^32 slots
     /// (`MAP_MAX_LOAD` entries, 2^29 ctrl words), well within these 32 bits.
-    hash_lo: buf<u32>,
+    idx: buf<u32>,
     growth_left: u64,
 }
 
@@ -39,7 +41,7 @@ pub struct std.Map<K, V> {
 
 /// Result of one SwissTable probe: either a live `(slot, index)` or a vacant `(slot, tag)` ready
 /// for [[map_place_vacant]]. `tag` is the probe's mixed 32-bit hash, which `map_place_vacant`
-/// splits into the `h2` control byte and the entry's cached `hash_lo` word; `group` is the 8-byte
+/// splits into the `h2` control byte and the entry's cached hash; `group` is the 8-byte
 /// ctrl half-word the probe already loaded for `slot >> 3`, so `map_place_vacant` sets the byte
 /// without reloading it.
 @derive(Copy)
@@ -83,8 +85,25 @@ priv fn swar_mix(h: u64) -> u64 {
     h.wrapping_mul(SWAR_MIX_MULT).rotate_right(32)
 }
 
-/// The 7 bits a slot's control byte holds: bits 25..31 of the mixed hash. The cached `hash_lo`
-/// word carries the same bits, so a probe and a `reindex` choose the same ones from one word.
+/// The slot half of `idx` for `slots` slots, with room for every hash the table can hold plus the
+/// one that finds it full and makes it grow.
+@overflow(wrap)
+priv fn empty_idx(slots: u64) -> buf<u32> {
+    let idx: buf<u32> = std.buf.filled<u32>(slots + map_max_load(slots) + 1, 0u32)
+    idx.truncate(slots)
+    idx
+}
+
+/// The low 32 bits of entry `entry`'s mixed hash.
+@inline(always)
+@overflow(wrap)
+priv fn entry_hash(t: MapIndex, entry: u64) -> u32 {
+    t.idx.get((t.ctrl.len() << 3) + entry)
+}
+
+
+/// The 7 bits a slot's control byte holds: bits 25..31 of the mixed hash. The cached hash
+/// carries the same bits, so a probe and a `reindex` choose the same ones from one word.
 @inline(always)
 priv fn swar_h2(mixed: u64) -> u64 {
     (mixed >> 25) & 0x7F
@@ -146,17 +165,15 @@ priv fn map_init_first_row<T>(mut row: buf<T>, move x: T) {
     row.push(move x)
 }
 
-/// Allocates the initial 16-slot `ctrl`, `idx`, and `hash_lo` rows for a map's first entry.
+/// Allocates the initial 16-slot `ctrl` and `idx` rows for a map's first entry.
 @cold
 @overflow(wrap)
 priv fn map_init_first_index(mut t: MapIndex, mixed: u64) {
-    grow(mut t.hash_lo, 0, FIRST_RESERVE)
-    t.hash_lo.truncate(0)
-    t.hash_lo.push(mixed.to_u32())
     let ctrl: buf<u64> = std.buf.filled<u64>(2, SWAR_HI)
     ctrl.set(0, FIRST_CTRL_EMPTY | swar_h2(mixed))
     t.ctrl = ctrl
-    t.idx = std.buf.filled<u32>(16, 0u32)
+    t.idx = empty_idx(16)
+    t.idx.push(mixed.to_u32())
     t.growth_left = 11
 }
 
@@ -200,7 +217,7 @@ priv fn map_reset_control(mut ctrl: buf<u64>) -> u64 {
 
 /// Wipes control words in place (zero allocations) when a map becomes empty after consuming at
 /// least `slots / 4` slots into tombstones (<= 0.5 word stores amortized per insert). Callers
-/// must already have popped `keys` and `hash_lo`; leaves `values` untouched so callers can pop the
+/// must already have popped `keys`; leaves `values` untouched so callers can pop the
 /// removed final value afterward.
 @inline
 @overflow(wrap)
@@ -221,14 +238,13 @@ pub fn std.Map.new<K, V>() -> std.Map<K, V> {
         table: MapIndex {
             ctrl: std.buf.new<u64>(),
             idx: std.buf.new<u32>(),
-            hash_lo: std.buf.new<u32>(),
             growth_left: 0,
         },
     }
 }
 
 /// A map with room for `n` entries up front (when `n > 0`, at most one allocation per backing
-/// buffer: `ctrl`, `idx`, `keys`, `values`, and `hash_lo`): the table is sized for `n` at 75% max
+/// buffer: `ctrl`, `idx`, `keys`, and `values`): the table is sized for `n` at 75% max
 /// load (87.5% from 262,144 slots up) and the entry rows are reserved, so `n` inserts rebuild no
 /// table and grow no row.
 /// It needs no `K: std.Eq + std.Hash` because it looks nothing up:
@@ -245,7 +261,7 @@ pub fn std.Map.capacity<K, V>(m: std.Map<K, V>) -> u64 {
 }
 
 /// Makes room for `additional` more entries with at most one allocation per backing buffer: the
-/// table is rebuilt once at the capacity those entries need, `keys` and `hash_lo` reserve
+/// table is rebuilt once at the capacity those entries need, `keys` reserves
 /// `additional` slots, and `values` reserves `additional + 1` slots (leaving one scratch slot for
 /// `replace` without over-allocating to the full slot count), so the inserts that follow neither
 /// rebuild the table nor grow a row.
@@ -262,7 +278,7 @@ pub fn std.Map.reserve<K, V>(mut m: std.Map<K, V>, additional: u64) {
     m.values.reserve(extra)
 }
 
-/// Ensures the slot index can hold `n + additional` entries, reserves `hash_lo`, and returns the
+/// Ensures the slot index can hold `n + additional` entries and returns the
 /// `values` reservation (`additional + 1`, saturating). Traps in [[capacity_for]] before allocating.
 @inline(always)
 @overflow(wrap)
@@ -276,9 +292,9 @@ priv fn map_reserve_index(mut t: MapIndex, n: u64, additional: u64) -> u64 {
     let need_reindex: bool = cur_cap < need_cap || (gl & GROWTH_MASK) < additional
     // cur_cap >= need_cap >= 16 implies nw >= 2; nw - 2 is the deepest probe step2 possible.
     if need_reindex || map_need_reindex_on_tomb(nw, gl, n, (gl & TOMB_BIT) != 0, nw - 2) {
-        reindex_index(mut t, target_cap, map_max_load(target_cap))
+        reindex_index(mut t, n, target_cap, map_max_load(target_cap))
     }
-    t.hash_lo.reserve(additional)
+    t.idx.reserve(additional)
     if additional == std.u64.MAX { additional } else { additional + 1 }
 }
 
@@ -306,7 +322,7 @@ pub fn std.Map.clear<K, V>(mut m: std.Map<K, V>) {
     if m.keys.len() == 0 && (m.table.growth_left & TOMB_BIT) == 0 { return }
     m.keys.truncate(0)
     m.values.truncate(0)
-    m.table.hash_lo.truncate(0)
+    m.table.idx.truncate(m.table.ctrl.len() << 3)
     m.table.growth_left = map_reset_control(mut m.table.ctrl)
 }
 
@@ -358,7 +374,7 @@ priv fn map_probe_with<K, M: MapKeyMatch<K>>(t: MapIndex, keys: buf<K>, k: K, mi
         while ms != 0u32 {
             let s: u64 = base + ms.trailing_zeros().to_u64()
             let e: u64 = t.idx.get(s).to_u64()
-            if (!MapKeyMatch.check_hash_lo(matcher) || t.hash_lo.get(e) == mixed_lo) && MapKeyMatch.eq_key(matcher, keys.get(e), k) {
+            if (!MapKeyMatch.check_hash_lo(matcher) || entry_hash(t, e) == mixed_lo) && MapKeyMatch.eq_key(matcher, keys.get(e), k) {
                 return MapSlot.Occupied { slot: s.to_u32(), index: e.to_u32() }
             }
             ms = ms & (ms - 1u32)
@@ -389,11 +405,11 @@ priv fn map_probe_slot<K: std.Eq + std.Hash>(t: MapIndex, keys: buf<K>, k: K) ->
 @overflow(wrap)
 priv fn map_probe_hashed<K: std.Eq + std.Hash>(t: MapIndex, keys: buf<K>, k: K, mixed: u64) -> MapSlot { map_probe_with<K, EqKeyMatch<K>>(t, keys, k, mixed, EqKeyMatch<K> {}) }
 
-/// Appends `tag` to `hash_lo` for entry `n` and writes `(slot, n)` into `ctrl` and `idx`, or
+/// Caches `tag` as entry `n`'s hash and writes `(slot, n)` into `ctrl` and `idx`, or
 /// returns `true` when the caller must rebuild the index via [[reindex]].
 @overflow(wrap)
 priv fn map_place_vacant_index(mut t: MapIndex, slot: u32, tag: u32, group: u64, rehash: bool, n: u64) -> bool {
-    t.hash_lo.push(tag)
+    t.idx.push(tag)
     let gl: u64 = t.growth_left
     if rehash || (gl & GROWTH_MASK) == 0 {
         return true
@@ -409,7 +425,7 @@ priv fn map_place_vacant_index(mut t: MapIndex, slot: u32, tag: u32, group: u64,
 
 /// Places a new `(k, v)` pair into the empty slot [[map_probe_slot]] returned, rebuilding the
 /// table when `growth_left` is exhausted. `tag` is the probe's mixed 32-bit hash: its `h2` bits go
-/// in the control byte and the whole word is kept in `hash_lo`. `group` is the 8-byte ctrl
+/// in the control byte and the whole word is cached. `group` is the 8-byte ctrl
 /// half-word the probe already read for `slot >> 3`, so the byte is set without reloading it.
 @inline(never)
 @overflow(wrap)

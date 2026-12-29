@@ -3,7 +3,7 @@
 namespace std;
 
 /// The table slot whose entry index is `entry`, probed from `mixed` (that entry's cached
-/// `hash_lo` word, so no key is hashed): removal and `retain` find a slot from the word they
+/// hash, so no key is hashed): removal and `retain` find a slot from the word they
 /// already hold. Triangular probing visits every group within `groups` steps, so a table that
 /// does not hold the entry is corrupt and traps instead of probing forever.
 @inline
@@ -11,9 +11,7 @@ namespace std;
 priv fn locate_slot(t: MapIndex, mixed: u32, entry: u32) -> u64 {
     let nw: u64 = t.ctrl.len()
     if nw < 2 { return located(NO_ENTRY) }
-    let ilen: u64 = t.idx.len()
-    assert ilen >= (nw << 3)
-    let smask: u64 = ilen - 1
+    let smask: u64 = (nw << 3) - 1
     let nmask: u64 = nw - 2
     let m32: u64 = mixed.to_u64()
     let h2: u8 = swar_h2(m32).to_u8()
@@ -36,12 +34,17 @@ priv fn locate_slot(t: MapIndex, mixed: u32, entry: u32) -> u64 {
 @inline
 priv fn located(s: u64) -> u64 requires s != NO_ENTRY { s }
 
-/// Points the table slot holding entry `old` (whose cached hash is `mixed`) at `to` instead, so
-/// swap-remove keeps the moved tail entry findable.
+/// Gives entry `from`, whose hash is `mixed`, the place `to`: its slot points there and its hash is
+/// there. One borrow for both, since LLVM loads `idx`'s header again after a store through it.
 @inline
-priv fn reseat(mut t: MapIndex, mixed: u32, old: u32, to: u32) {
-    let s: u64 = locate_slot(t, mixed, old)
-    t.idx.set(s, to)
+@overflow(wrap)
+priv fn move_entry(mut t: MapIndex, mixed: u32, from: u64, to: u64) {
+    let slot: u64 = locate_slot(t, mixed, from.to_u32())
+    let hashes: u64 = t.ctrl.len() << 3
+    let len: u64 = t.idx.len()
+    let ix: [u32] = std.buf.slice_mut<u32>(mut t.idx, 0, len)
+    ix[slot] = to.to_u32()
+    ix[hashes + to] = mixed
 }
 
 /// Pre-probed emptiness state of a removed slot's aligned 16-slot SIMD group so [[std.Map.remove]]
@@ -90,16 +93,17 @@ priv fn erase_slot(mut t: MapIndex, s: u64) {
 priv fn shift_at<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, slot: u64, i: u64) -> V {
     erase_slot(mut m.table, slot)
     let n: u64 = m.keys.len()
+    let hashes: u64 = m.table.ctrl.len() << 3
     for j in (i + 1)..n {
         m.keys.swap(j - 1, j)
         m.values.swap(j - 1, j)
-        m.table.hash_lo.swap(j - 1, j)
+        m.table.idx.swap(hashes + j - 1, hashes + j)
     }
     let _ = m.keys.pop()
-    let _ = m.table.hash_lo.pop()
+    let _ = m.table.idx.pop()
     let moved: u64 = n - 1 - i
     if moved == 1 {
-        reseat(mut m.table, m.table.hash_lo.get(i), (i + 1).to_u32(), i.to_u32())
+        move_entry(mut m.table, entry_hash(m.table, i), i + 1, i)
     } else if moved > 1 {
         let groups: u64 = m.table.ctrl.len() >> 1
         let cut: u32 = i.to_u32()
@@ -121,19 +125,20 @@ priv fn shift_at<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, slot: u64, i: u64) -
 
 /// Rebuilds the SwissTable index at [[map_max_load]] for its capacity (16 slots at least, or
 /// empty when `m` is empty), clearing every tombstone and bucketing each entry from its cached
-/// `hash_lo` word, so no key is hashed again. A tombstone rebuild that stays at or below the
+/// hash, so no key is hashed again. A tombstone rebuild that stays at or below the
 /// current capacity grows to the next [[capacity_for]] step when fewer than `cap / 8` slots of
 /// headroom would remain, so churn near max load does not rebuild on every few inserts. It
-/// reserves `keys`, `values` and `hash_lo` to `max_load + 1`, so no `place_vacant` push grows a
+/// reserves `keys` and `values` to `max_load + 1`, so no `place_vacant` push grows a
 /// row before the next rebuild and `replace` keeps a scratch slot, [[reindex_index]].
 @cold
 @overflow(wrap)
 priv fn reindex<K: std.Eq + std.Hash, V>(mut m: Map<K, V>) {
-    let (cap, extra) = reindex_plan(mut m.table, m.keys.len())
+    let n: u64 = m.keys.len()
+    let (cap, extra) = reindex_plan(mut m.table, n)
     if cap == 0 { return }
     m.keys.reserve(extra)
     m.values.reserve(extra)
-    reindex_finish(mut m.table, cap, extra)
+    reindex_index(mut m.table, n, cap, map_max_load(cap))
 }
 
 /// Computes `(cap, extra)` for [[reindex]], resetting the index rows and returning `(0, 0)` when
@@ -144,7 +149,6 @@ priv fn reindex_plan(mut t: MapIndex, n: u64) -> (u64, u64) {
     if n == 0 {
         t.ctrl = std.buf.new<u64>()
         t.idx = std.buf.new<u32>()
-        t.hash_lo = std.buf.new<u32>()
         t.growth_left = 0
         return (0, 0)
     }
@@ -156,14 +160,6 @@ priv fn reindex_plan(mut t: MapIndex, n: u64) -> (u64, u64) {
         cap = capacity_for(max_load)
     }
     (cap, map_max_load(cap) + 1 - n)
-}
-
-/// Reserves `hash_lo` for `extra` entries and rebuilds `ctrl` and `idx` at `cap` slots.
-@cold
-@overflow(wrap)
-priv fn reindex_finish(mut t: MapIndex, cap: u64, extra: u64) {
-    t.hash_lo.reserve(extra)
-    reindex_index(mut t, cap, map_max_load(cap))
 }
 
 /// The slot capacity that holds `n` entries under [[map_max_load]] (75% below [[MAP_LARGE_SLOTS]],
@@ -181,17 +177,16 @@ priv fn capacity_for(n: u64) -> u64 requires n < MAP_MAX_LOAD {
     c
 }
 
-/// Rebuilds the `cap`-slot `ctrl` and `idx` rows in place from the `n = hash_lo.len()` cached
-/// hashes and sets `growth_left = max_load - n` (requiring `n <= max_load < slots`); same-sized
+/// Rebuilds the `cap`-slot `ctrl` and `idx` rows in place from the cached hashes of its `n`
+/// entries and sets `growth_left = max_load - n` (requiring `n <= max_load < slots`); same-sized
 /// rows are reused without allocating (`idx` entries under empty or tombstone control bytes are
 /// never read, so they keep stale indices until overwritten); `reindex_index` never grows the
-/// entry rows, so callers reserve `keys`, `values`, and `hash_lo` separately (`reindex` before,
+/// entry rows, so callers reserve `keys` and `values` separately (`reindex` before,
 /// `std.Map.reserve` after). It reads no key and no value, so every `Map<K, V>` and
 /// `std.OrderedMap<K, V>` shares this one body instead of a copy per instantiation.
 @cold
 @overflow(wrap)
-priv fn reindex_index(mut t: MapIndex, cap: u64, max_load: u64) {
-    let n: u64 = t.hash_lo.len()
+priv fn reindex_index(mut t: MapIndex, n: u64, cap: u64, max_load: u64) {
     let groups: u64 = cap >> 4
     if groups == 0 {
         t.ctrl = std.buf.new<u64>()
@@ -203,23 +198,27 @@ priv fn reindex_index(mut t: MapIndex, cap: u64, max_load: u64) {
     let slots: u64 = groups << 4
     assert n <= max_load && max_load < slots
     let reused: bool = t.ctrl.len() == nw
-    if !reused { t.ctrl = std.buf.filled<u64>(nw, SWAR_HI) }
-    if t.idx.len() != slots { t.idx = std.buf.filled<u32>(slots, 0u32) }
+    if !reused {
+        let old: buf<u32> = std.mem.replace<buf<u32>>(mut t.idx, empty_idx(slots))
+        std.buf.copy_from_slice<u32>(mut t.idx, slots, old.view_of(), t.ctrl.len() << 3, n)
+        t.ctrl = std.buf.filled<u64>(nw, SWAR_HI)
+    }
     let fnw: u64 = t.ctrl.len()
     let ilen: u64 = t.idx.len()
     // Reload scale-1 length roots so `prove` keeps `slice_mut` and `cw`/`ix` `Bounds.Proved`
     // (`groups >= 1` guarantees `nw >= 2` and `slots >= 16`). Trap instead of returning after
     // mutating `ctrl`/`idx` without updating `growth_left`, and wipe a reused `ctrl` only after.
-    assert fnw >= 2 && ilen > 0
+    assert fnw >= 2 && ilen >= slots
     let nmask: u64 = fnw - 2
     let wmask: u64 = fnw - 1
-    let smask: u64 = ilen - 1
-    let hs: [u32] = t.hash_lo.view_of()
     let cw: [u64] = std.buf.slice_mut<u64>(mut t.ctrl, 0, fnw)
     if reused {
         for item in mut cw { item = SWAR_HI }
     }
-    let ix: [u32] = std.buf.slice_mut<u32>(mut t.idx, 0, ilen)
+    let words: [u32] = std.buf.slice_mut<u32>(mut t.idx, 0, ilen)
+    let (ix, hs) = split_words(mut words, slots)
+    assert ix.len > 0 && n <= hs.len
+    let smask: u64 = ix.len - 1
     for i in 0..n {
         let mixed: u64 = hs[i].to_u64()
         let h2: u64 = swar_h2(mixed)
@@ -268,6 +267,9 @@ priv fn reindex_index(mut t: MapIndex, cap: u64, max_load: u64) {
 }
 
 
+/// `xs[..mid]` and `xs[mid..]`, which LLVM then knows don't overlap.
+priv fn split_words(mut xs: [u32], mid: u64) -> ([u32], [u32]) = @intrinsic("slice_split_at_mut");
+
 /// Runs `f` on every `(key, value)` entry of `m` in entry order, borrowing each without copying.
 @inline
 pub fn std.Map.for_each<K, V>(m: Map<K, V>, f: |K, V| -> () fails E) fails E {
@@ -294,7 +296,7 @@ pub fn std.Map.for_each_mut<K, V>(mut m: Map<K, V>, f: |K, mut V| -> () fails E)
 }
 
 /// The values in entry order as a mutable borrowed slice: no copy and no allocation. The keys
-/// stay sealed to `std`, so an entry's cached `hash_lo` word cannot go stale through this view.
+/// stay sealed to `std`, so an entry's cached hash cannot go stale through this view.
 pub fn std.Map.values_view_mut<K, V>(mut m: Map<K, V>) -> [V] {
     m.values.view_of_mut()
 }
@@ -324,12 +326,12 @@ pub fn std.Map.into_entries<K, V>(move m: Map<K, V>) -> Vec<(K, V)> {
     out
 }
 
-/// Compacts `m` in place according to `kept` (`1` = keep, `0` = drop) using cached `hash_lo`.
+/// Compacts `m` in place according to `kept` (`1` = keep, `0` = drop) using cached hashes.
 priv fn map_apply_kept<K, V>(mut m: Map<K, V>, kept: buf<u8>) {
     let n: u64 = m.keys.len()
     for i in 0..n {
         if kept.get(i) == 0 {
-            let s: u64 = locate_slot(m.table, m.table.hash_lo.get(i), i.to_u32())
+            let s: u64 = locate_slot(m.table, entry_hash(m.table, i), i.to_u32())
             erase_slot(mut m.table, s)
         }
     }
@@ -339,9 +341,7 @@ priv fn map_apply_kept<K, V>(mut m: Map<K, V>, kept: buf<u8>) {
             if i != w {
                 m.keys.swap(w, i)
                 m.values.swap(w, i)
-                m.table.hash_lo.swap(w, i)
-                let mixed: u32 = m.table.hash_lo.get(w)
-                reseat(mut m.table, mixed, i.to_u32(), w.to_u32())
+                move_entry(mut m.table, entry_hash(m.table, i), i, w)
             }
             w += 1
         }
@@ -349,7 +349,7 @@ priv fn map_apply_kept<K, V>(mut m: Map<K, V>, kept: buf<u8>) {
     for _drop in w..n {
         let _ = m.keys.pop()
         let _ = m.values.pop()
-        let _ = m.table.hash_lo.pop()
+        let _ = m.table.idx.pop()
     }
     map_maybe_clear_graveyard(mut m.table, m.keys.len())
 }
@@ -357,7 +357,7 @@ priv fn map_apply_kept<K, V>(mut m: Map<K, V>, kept: buf<u8>) {
 /// Keeps the entries `keep` accepts and drops the rest, in place. Every verdict is recorded
 /// before anything moves, so a `keep` that fails leaves `m` exactly as it was: no survivor can
 /// overwrite an entry the loop never visited, and no key is ever stored twice. A rejected entry's
-/// slot is erased from its cached `hash_lo` word and a survivor that moves is reseated the same
+/// slot is erased from its cached hash and a survivor that moves is reseated the same
 /// way, so the table is repaired in place with one small allocation and no rebuild.
 @inline
 pub fn std.Map.retain<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, keep: |K, V| -> bool fails E) fails E {
