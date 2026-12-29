@@ -3,7 +3,7 @@ namespace vial_ci;
 /// Where [[FakeGitHub]] writes down each command, one a line.
 priv const GH_LOG: str = ".git/gh-log"
 
-/// Answers `gh`, going by how a command starts, and logs it. `git` is the real one. A command that no
+/// Answers `gh`, going by how a command starts, and logs it. It leaves out what `--jq` would do. `git` is the real one. A command that no
 /// answer covers prints nothing.
 priv layer FakeGitHub(answers: Vec<(str, str)>): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
@@ -52,19 +52,19 @@ priv fn test_refs() -> SyncRefs { SyncRefs { main: "main", upstream: "dev" } }
 /// A pull request whose head was committed at 5000 and hasn't been checked or measured.
 priv fn test_pull(head: str) -> SyncPull {
     SyncPull {
-        number: 7, branch: "sync/open", head: head.clone(), queued: false, committed_at: 5000, checks: "",
+        number: 7, branch: "sync/open", head: head.clone(), queued: false, auto_merge: false, committed_at: 5000, checks: "",
         removed_at: 0, removed_commit: "", notes: [],
     }
 }
 
-priv fn pull_answer(pull: SyncPull) -> (str, str) { ("api graphql", std.json.encode<Vec<SyncPull>>([pull.clone()])) }
+priv fn pull_answer(pull: SyncPull) -> (str, str) { ("api graphql", pulls_json([pull_json(pull)])) }
 
 /// The open issues that hold back `commit`.
 priv fn hold_answer(commit: str) -> (str, str) {
     ("issue list --label sync-hold", std.json.encode<Vec<Issue>>([Issue { number: 3, title: "Slows down sorting: ${commit[..12]}" }]))
 }
 
-priv const NO_PULL: (str, str) = ("api graphql", "[]")
+priv const NO_PULL: (str, str) = ("api graphql", r#"{"data":{"repository":{"pullRequests":{"nodes":[]}}}}"#)
 priv const NO_ISSUES: (str, str) = ("issue list", "[]")
 
 /// One sync, a minute after the pull request's head was committed.
@@ -140,6 +140,49 @@ test "a pull request that can still land gets no new commits, and merges only on
                 let expected: Vec<str> = if change == "" { [] } else { [change.replace("HEAD", theirs[0])] }
                 assert gh_changes(repo)? == expected
                 assert !has_commit(repo, "sync/open", theirs[1])?
+            }?
+        }
+    }
+}
+
+test "a pull request that GitHub will already merge isn't handed over again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { auto_merge: true, notes: [speed_mark(theirs[0], .Level)], ..test_pull(theirs[0]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } { assert run_sync(repo)? == [] }
+            assert gh_changes(repo)? == []
+        }?
+    }
+}
+
+test "a pull request that would queue by itself without a level benchmark is stopped before anything is pushed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        for (checks, slower, pushes) in [("", false, false), ("SUCCESS", true, true), ("FAILURE", false, true)] {
+            with_repo { repo =>
+                let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+                open_branch(repo, theirs[0])?
+                let pull = SyncPull { auto_merge: true, checks: checks.clone(), ..test_pull(theirs[0]) }
+                if slower { pull.notes = [speed_mark(theirs[0], .Slower)] }
+                provide { FakeGitHub([pull_answer(pull), NO_ISSUES, ("run list", "[]")]) } { let _ = run_sync(repo)? }
+                assert gh_changes(repo)?[0] == "pr merge 7 --disable-auto"
+                assert has_commit(repo, "sync/open", theirs[1])? == pushes
+            }?
+        }
+    }
+}
+
+test "a level benchmark that somebody edited, or that isn't vialhq's, merges nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        for (kind, login, edited) in [("Bot", "vialhq", true), ("User", "vialhq", false), ("Bot", "github-actions", false)] {
+            with_repo { repo =>
+                let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+                open_branch(repo, theirs[0])?
+                let comment = comment_json(speed_mark(theirs[0], .Level), kind, login, edited)
+                let json = pulls_json([pull_json(test_pull(theirs[0]), [comment])])
+                provide { FakeGitHub([("api graphql", json), NO_ISSUES]) } { assert run_sync(repo)? == [] }
+                assert gh_changes(repo)? == []
             }?
         }
     }
@@ -225,7 +268,7 @@ test "two open syncs are an error that names both" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
         with_repo { repo =>
             let _ = commit(repo, [])?
-            let pulls = std.json.encode<Vec<SyncPull>>([test_pull("h"), SyncPull { number: 9, ..test_pull("h") }])
+            let pulls = pulls_json([pull_json(test_pull("h")), pull_json(SyncPull { number: 9, ..test_pull("h") })])
             provide { FakeGitHub([("api graphql", pulls), NO_ISSUES]) } {
                 assert sync_error(repo)? == "#7 and #9 are both open syncs: close all but one"
             }

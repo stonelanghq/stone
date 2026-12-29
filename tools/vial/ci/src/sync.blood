@@ -26,46 +26,6 @@ priv struct SyncRefs {
     priv upstream: str,
 }
 
-/// The open sync pull request, as [[SYNC_PULL_SHAPE]] prints it. Times are in seconds since 1970, and 0
-/// when there's none.
-@derive(std.Json)
-priv struct SyncPull {
-    priv number: u64,
-    priv branch: str,
-    priv head: str,
-    priv queued: bool,
-    priv committed_at: i64,
-    /// GitHub's verdict over every check of `head`, or `""` before the first one starts.
-    priv checks: str,
-    /// When the merge queue last let go of it, and the commit that the queue had tested.
-    priv removed_at: i64,
-    priv removed_commit: str,
-    /// What the vialhq app wrote on it. Anybody can comment, so nobody else's words count.
-    priv notes: Vec<str>,
-}
-
-priv const SYNC_PULL_QUERY: str = """
-    query($$owner: String!, $$name: String!) { repository(owner: $$owner, name: $$name) {
-      pullRequests(first: 10, states: OPEN, labels: ["sync"], baseRefName: "main") { nodes {
-        number headRefName headRefOid isInMergeQueue
-        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
-        timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt beforeCommit { oid } } } }
-        comments(last: 100) { nodes { body author { __typename login } } }
-      } }
-    } }
-    """
-
-priv const SYNC_PULL_SHAPE: str = """
-    [.data.repository.pullRequests.nodes[] | {
-      number, branch: .headRefName, head: .headRefOid, queued: .isInMergeQueue,
-      committed_at: (.commits.nodes[0].commit.committedDate | fromdate),
-      checks: (.commits.nodes[0].commit.statusCheckRollup.state // ""),
-      removed_at: ((.timelineItems.nodes[0].createdAt // "1970-01-01T00:00:00Z") | fromdate),
-      removed_commit: (.timelineItems.nodes[0].beforeCommit.oid // ""),
-      notes: [.comments.nodes[] | select(.author.__typename == "Bot" and .author.login == "vialhq") | .body]
-    }]
-    """
-
 /// What the hourly run finds the open pull request doing. New commits only join one that can't land as
 /// it is: a push starts every check over, and with one an hour nothing would ever land.
 @derive(Copy, std.Eq, std.Show)
@@ -86,7 +46,7 @@ priv fn pull_state(pull: SyncPull) -> PullState {
     if pull.queued { return .Queued }
     let running = pull.checks == "PENDING" || pull.checks == "EXPECTED"
     if !running && (pull.checks == "FAILURE" || pull.checks == "ERROR" || pull.removed_at > pull.committed_at) { return .Failed }
-    match speed_of(pull) {
+    match speed_of(pull.head, pull.notes) {
         .None => .Unmeasured
         .Some(.Level) => .Cleared
         .Some(.Slower) => .Slow
@@ -103,17 +63,6 @@ priv fn gh(repo: str, args: [str]) -> str needs { std.sys.Process } fails { std.
         _ => ?,
     }
     out.stdout
-}
-
-/// The open sync pull request. Two would race each other, so that's an error.
-priv fn open_pull(repo: str) -> Option<SyncPull> needs { std.sys.Process } fails { std.sys.IoError, Error } {
-    let text = gh(repo, ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-f", "query=$SYNC_PULL_QUERY", "--jq", SYNC_PULL_SHAPE])?
-    let pulls = std.json.decode<Vec<SyncPull>>(text) ?? fail Error { message: "GitHub described the pull request in an unexpected shape" }
-    if pulls.len() > 1 {
-        let numbers = ["#${pull.number}" for pull in pulls]
-        fail Error { message: "${std.text.join(numbers, " and ")} are both open syncs: close all but one" }
-    }
-    pulls.get_cloned(0)
 }
 
 /// An issue, as `gh issue list --json number,title` prints it.
@@ -304,10 +253,10 @@ priv fn propose(repo: str, refs: SyncRefs, pull: Option<SyncPull>, new_branch: s
     }
 }
 
-/// Lets GitHub put pull request `number` in the merge queue once its checks pass, as long as its last
-/// commit is still `head`.
-priv fn merge_when_green(repo: str, number: u64, head: str) needs { std.sys.Process } fails { std.sys.IoError, Error } {
-    let _ = gh(repo, ["pr", "merge", "$number", "--auto", "--merge", "--match-head-commit", head.clone()])?
+/// Lets GitHub put `pull` in the merge queue once its checks pass, unless it was already told to.
+priv fn merge_when_green(repo: str, pull: SyncPull) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if pull.auto_merge { return }
+    let _ = gh(repo, ["pr", "merge", "${pull.number}", "--auto", "--merge", "--match-head-commit", pull.head.clone()])?
 }
 
 /// Closes `pull` if it brings a commit in `held`, because a pull request can't give one back. The next
@@ -333,7 +282,7 @@ priv fn tend_pull(repo: str, pull: SyncPull, now: i64) -> Option<Vec<str>> needs
             .Some([])
         }
         .Cleared => {
-            merge_when_green(repo, pull.number, pull.head)?
+            merge_when_green(repo, pull)?
             .Some([])
         }
         .Unmeasured => {
@@ -352,8 +301,13 @@ priv fn sync(repo: str, refs: SyncRefs, new_branch: str, now: i64) -> Vec<str> n
     let pull = open_pull(repo)?
     if pull is .Some(open) {
         if close_if_held(repo, refs, open, held)? is .Some(problem) { return [problem] }
+        let state = pull_state(open)
+        // GitHub leaves this on when a commit is added, which would then queue without a benchmark.
+        if open.auto_merge && state != .Queued && state != .Cleared {
+            let _ = gh(repo, ["pr", "merge", "${open.number}", "--disable-auto"])?
+        }
         if tend_pull(repo, open, now)? is .Some(waiting) { return waiting }
-        if pull_state(open) is .Slow { problems.push("#${open.number} makes a benchmark slower") } else {
+        if state == .Slow { problems.push("#${open.number} makes a benchmark slower") } else {
             report_failure(repo, refs, open)?
             problems.push("#${open.number} failed its checks")
         }
