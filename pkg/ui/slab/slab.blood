@@ -341,21 +341,6 @@ pub fn Decl.style_of(d: ui.engine.Decl, i: u64) -> ui.Style {
     d.styles[d.style[i].to_u64()]
 }
 
-/// Appends node `i`'s `ui.Style` directly into `dst` (caller guarantees spare capacity for one item).
-@inline(always)
-priv fn push_style_reserved(d: ui.engine.Decl, i: u64, mut dst: Vec<ui.Style>) {
-    let slot = d.style[i].to_u64()
-    let at = dst.len()
-    std.buf.copy_from_slice(mut dst.items, at, d.styles, slot, 1u64)
-}
-
-/// Appends node `i`'s `ui.Style` directly into `dst`, reserving one slot first.
-@inline
-fn Decl.push_style_of(d: ui.engine.Decl, i: u64, mut dst: Vec<ui.Style>) {
-    dst.reserve(1u64)
-    push_style_reserved(d, i, mut dst)
-}
-
 /// Returns whether node `i` clips its children without materializing a full `ui.Style`.
 @inline(always)
 @budget(max_heap_allocs: 0)
@@ -677,11 +662,16 @@ pub struct Shown {
     /// (`from..to`).
     pub alpha: Vec<f32>
     state: Vec<u8>
-    /// Each row's sampled `Style`, the ghost's copy of the surface it fades.
-    style: Vec<ui.Style>
-    /// Effective exit transition per row (parallel to `style`), inheriting an ancestor's
-    /// `transition` when `fade_exit` applies and the row's own `style.transition` is `.Inherit`.
-    /// Kept separate from `style` so `prev.style[..].transition` stays the node's own opt-in.
+    /// Row `i`'s sampled `Style` is `styles[style_ix[i]]`. `styles` starts with this frame's
+    /// interned palette (`palette_len` entries, copied from `Decl.styles`), so rows that show their
+    /// declared style share one entry; a row whose style is animated, scaled or padded, and every
+    /// ghost (the copy of the surface it fades), gets its own entry after the palette.
+    styles: Vec<ui.Style>
+    style_ix: Vec<u32>
+    palette_len: u32 = 0u32
+    /// Effective exit transition per row (parallel to `style_ix`), inheriting an ancestor's
+    /// `transition` when `fade_exit` applies and the row's own style `transition` is `.Inherit`.
+    /// Kept apart from the row's style so that style's `transition` stays the node's own opt-in.
     priv exit_transition: Vec<ui.Transition> = []
     tags: Vec<ui.engine.Share>
     /// Deduplicated projection-time window-space active clip rectangles indexed by both
@@ -762,6 +752,50 @@ pub struct Shown {
     ghost_cap: u64
 }
 
+/// Starting room in `Shown.styles`: an own entry for each of the `2 * cap` live and ghost rows plus
+/// a palette of `cap + 1` styles. A frame can intern more styles than it has nodes (`View.style`
+/// without a node, right-to-left copies, memo replay), so `Shown.ensure_styles` tops it up from
+/// the actual palette before every `commit`.
+pub fn shown_styles_cap(cap: u64) -> u64 {
+    std.u64.saturating_add(std.u64.saturating_mul(cap, 3u64), 1u64)
+}
+
+/// Grows `styles` to hold `decl`'s whole palette plus an own entry for every row `s` can hold, so
+/// the allocation-free `commit` that follows never runs out of room.
+pub fn Shown.ensure_styles(mut s: ui.engine.Shown, decl: ui.engine.Decl) {
+    let rows = std.u64.saturating_mul(s.ghost_cap, 2u64)
+    ui.engine.grow_vec(mut s.styles, std.u64.saturating_add(decl.styles.len(), rows))
+}
+
+/// Starts `shown.styles` with `decl`'s interned palette, so a row can point at its declared style.
+@budget(max_heap_allocs: 0)
+pub fn Shown.copy_palette(mut shown: ui.engine.Shown, decl: ui.engine.Decl) {
+    let n = decl.styles.len()
+    shown.styles.clear()
+    std.buf.copy_from_slice(mut shown.styles.items, 0u64, decl.styles, 0u64, n)
+    shown.palette_len = n.to_u32()
+}
+
+/// Gives row `i` its own copy of its style, so a write changes that row alone, and returns the
+/// copy's slot in `styles`.
+@budget(max_heap_allocs: 0)
+pub fn Shown.own_style_row(mut s: ui.engine.Shown, i: u64) -> u64 {
+    let k = s.style_ix[i].to_u64()
+    if k >= s.palette_len.to_u64() { return k }
+    let at = s.styles.len()
+    std.buf.copy_within(mut s.styles.items, at, k, 1u64)
+    s.style_ix[i] = at.to_u32()
+    at
+}
+
+/// Appends `st` as a row's own style and returns its slot.
+@budget(max_heap_allocs: 0)
+pub fn Shown.push_own_style(mut s: ui.engine.Shown, st: ui.Style) -> u32 {
+    let at = s.styles.len()
+    s.styles.push(st)
+    at.to_u32()
+}
+
 pub fn Shown.new(cap: u64) -> ui.engine.Shown {
     let rows_cap: u64 = cap * 2u64
     let base = ui.engine.SidecarCaps.for_cap(cap)
@@ -776,7 +810,8 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         clip_radii: Vec.with_capacity<[f32; 4]>(rows_cap)
         alpha: Vec.with_capacity<f32>(rows_cap)
         state: Vec.with_capacity<u8>(rows_cap)
-        style: Vec.with_capacity<ui.Style>(rows_cap)
+        styles: Vec.with_capacity<ui.Style>(shown_styles_cap(cap))
+        style_ix: Vec.with_capacity<u32>(rows_cap)
         exit_transition: Vec.with_capacity<ui.Transition>(rows_cap)
         tags: Vec.with_capacity<ui.engine.Share>(base.tags)
         clips: Vec.with_capacity<ui.Rect>(base.clips)
@@ -896,7 +931,9 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.clip_radii.clear()
     s.alpha.clear()
     s.state.clear()
-    s.style.clear()
+    s.styles.clear()
+    s.style_ix.clear()
+    s.palette_len = 0u32
     s.exit_transition.clear()
     s.tags.clear()
     s.clips.clear()
@@ -960,7 +997,7 @@ pub fn Shown.live_row_len(s: ui.engine.Shown) -> u64 {
     if s.alpha.len() < n { n = s.alpha.len() }
     if s.clip.len() < n { n = s.clip.len() }
     if s.presented.len() < n { n = s.presented.len() }
-    if s.style.len() < n { n = s.style.len() }
+    if s.style_ix.len() < n { n = s.style_ix.len() }
     n
 }
 
@@ -1130,7 +1167,7 @@ priv struct ScaleXyOrigin {
 }
 
 /// Records `sxy`'s effect on live row `node` (whose `Style.scale` resolved to `style_scale`)
-/// without overwriting `shown.style[node].anchor_x/y`.
+/// without overwriting `shown.styles[shown.style_ix[node]].anchor_x/y`.
 priv fn record_scale_origin(
     mut s: ui.engine.Shown, node: u32, style_scale: f32, sxy: ui.engine.ScaleXy,
 ) {
@@ -1158,8 +1195,8 @@ priv fn record_scale_origin(
 /// duplicate-id overflow past `SCALE_XY_CAP`).
 priv fn unscale_anchor(s: ui.engine.Shown, cur: u64, parent: u32) -> Option<(f32, f32)> {
     if s.scale_origin_overflow { return .None }
-    let ax = s.style[cur].anchor_x
-    let ay = s.style[cur].anchor_y
+    let ax = s.styles[s.style_ix[cur]].anchor_x
+    let ay = s.styles[s.style_ix[cur]].anchor_y
     let n = s.scale_origin_len
     if n == 0u64 { return .Some((ax, ay)) }
     let cur_u32 = cur.to_u32()
