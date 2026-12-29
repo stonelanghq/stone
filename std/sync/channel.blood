@@ -2190,6 +2190,39 @@ priv fn chan_recv_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T f
     }
 }
 
+/// [[chan_try_recv]] for a receive that ends a `race` arm: takes an item only if the arm wins with
+/// it, and answers `.Closed` once another arm has won.
+priv fn chan_try_recv_turn<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, turn: RaceTurn) -> std.Result<T, TryRecvError> {
+    if !race_turn_start(turn) { return .Err(.Closed) }
+    let got = chan_try_recv<T>(a, rp)
+    race_turn_end(turn, got is .Ok(_))
+    got
+}
+
+/// [[chan_recv_ptr]] for a receive that ends a `race` arm.
+priv fn chan_recv_turn<T: ?Discard + std.Portable>(ptr: u64, turn: RaceTurn) -> T fails { ChannelClosed } {
+    let a = chan_addrs<T>(ptr)
+    let rp = chan_ring_ptr<T>(ptr)
+    let step = chan_try_recv_turn<T>(a, rp, turn)
+    loop {
+        match move step {
+            .Ok(item) => return item,
+            .Err(.Closed) => break,
+            .Err(.Empty) => (),
+        }
+        step = chan_with_park_slot<std.Result<T, TryRecvError>>(a, |seq: u32| {
+            std.sync.fence(.SeqCst)
+            match chan_try_recv_turn<T>(a, rp, turn) {
+                .Err(.Empty) => .Err(if std.rt.park_cancel(a.ne, seq, .None) { .Empty } else { .Closed }),
+                other => other,
+            }
+        })
+    }
+    // A send may have woken this receive, and no other, for an item it now leaves behind.
+    chan_signal_not_empty(a)
+    fail ChannelClosed {}
+}
+
 /// Delegates to [[std.rt.fibers_active]] for sibling files in `std.sync`.
 @inline
 priv fn chan_fibers_on() -> bool { std.rt.fibers_active() }
@@ -2520,7 +2553,13 @@ pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) { let _ = chan_
 /// Takes the next item, waiting for one. Fails `ChannelClosed` once `ch` is empty and closed, or empty
 /// while the calling task's scope is or gets cancelled ([[Channel.is_closed]] then still answers `false`).
 /// Inside a `defer` a native `recv` or `send` waits on, whatever the scope says.
-@inline pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { ChannelClosed } { chan_recv_ptr<T>(ch.ptr)? }
+///
+/// A `recv` that ends an arm of a `race`, `race_ok` or `with_timeout` takes an item only if that arm
+/// wins ([[RaceTurn]], which the compiler fills in). It ends the arm when only a `?`, `??` or building
+/// a value from the item comes after it.
+@inline pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>, turn: RaceTurn = RaceTurn.NONE) -> T fails { ChannelClosed } {
+    if turn.word == 0 { chan_recv_ptr<T>(ch.ptr)? } else { chan_recv_turn<T>(ch.ptr, turn)? }
+}
 /// Waits up to `timeout_ns` nanoseconds for the next item, returning `RecvTimeoutError.Closed`
 /// where [[Channel.recv]] fails or `RecvTimeoutError.Timeout` when the deadline passes. With
 /// `timeout_ns == 0`, returns `Timeout` without waiting for an item or a reservation to publish
@@ -2558,7 +2597,10 @@ priv fn receiver_clone_at<T: ?Discard + std.Portable>(chan_a: u64) -> Receiver<T
     receiver_make<T>(chan_handle_inc<T>(non_zero_ptr(chan_a), true))
 }
 @inline pub fn Receiver.try_recv<T: ?Discard + std.Portable>(r: Receiver<T>) -> std.Result<T, TryRecvError> { chan_try_recv_ptr<T>(r.ptr) }
-@inline pub fn Receiver.recv<T: ?Discard + std.Portable>(r: Receiver<T>) -> T fails { ChannelClosed } { chan_recv_ptr<T>(r.ptr)? }
+/// Takes the next item, waiting for one (see [[Channel.recv]]).
+@inline pub fn Receiver.recv<T: ?Discard + std.Portable>(r: Receiver<T>, turn: RaceTurn = RaceTurn.NONE) -> T fails { ChannelClosed } {
+    if turn.word == 0 { chan_recv_ptr<T>(r.ptr)? } else { chan_recv_turn<T>(r.ptr, turn)? }
+}
 /// Waits up to `timeout_ns` nanoseconds for the next item (see [[Channel.recv_timeout]]).
 pub fn Receiver.recv_timeout<T: ?Discard + std.Portable>(r: Receiver<T>, timeout_ns: u64) -> std.Result<T, RecvTimeoutError> { chan_recv_timeout<T>(chan_addrs<T>(r.ptr), chan_ring_ptr<T>(r.ptr), timeout_ns) }
 pub fn Receiver.len<T: ?Discard + std.Portable>(r: Receiver<T>) -> u64 { chan_len<T>(r.ptr) }

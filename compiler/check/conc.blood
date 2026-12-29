@@ -241,16 +241,70 @@ priv fn c_join_raw(env: Env, mut s: State, r: Request, tc: ConcTasks, raw_l: u32
 priv fn c_cancel_tok(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u32, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
     let tv = v_local_use(mut s, tok_l, [], tc.token_ty, o); let _ = c_call(env, mut s, r, tc, tc.op_cancel, [CArg { value: tv, access: blood.Binder.View }], tc.unit_ty, o)?
 }
-/// One strong claim of a race's winner word: `0` (nobody published yet) becomes `arm + 1`, and the
-/// answer says whether this arm was the first to publish. A loser never replaces the index, even
-/// when it observes the cancellation the winner asked for and fails.
-priv fn c_claim_winner(env: Env, mut s: State, tc: ConcTasks, winner_l: u32, arm: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+/// Whether the scope token `tok_l` belongs to hasn't been cancelled. Its first word is the address of
+/// the scope's cancel word; a token without one is never cancelled.
+priv fn c_uncancelled(env: Env, mut s: State, tc: ConcTasks, tok_l: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let word = VStep.Field { index: 0, ty: tc.u64_ty }
+    let addr = v_local_use(mut s, tok_l, [word], tc.u64_ty, o); let zero = c_lit(mut s, 0, tc.u64_ty, o)?
+    let wordless = c_bin(env, mut s, std.meta.BinOp.Eq, addr, zero, tc.bool_ty, o)?
+    let .Some(f) = v_if_start(env, mut s, wordless, tc.bool_ty, o)? else { return v_dead(mut s, tc.bool_ty, o) }
+    let yes = c_lit(mut s, 1, tc.bool_ty, o)?
+    v_if_else(env, mut s, f, yes)?
+    let at = v_local_use(mut s, tok_l, [word], tc.u64_ty, o); let order = c_lit(mut s, C_ORD_ACQUIRE, tc.u64_ty, o)?
+    let now = c_intrinsic(env, mut s, "atomic_load_at", [at, order], [tc.u64_ty], tc.u64_ty, o)?
+    let cancelled = c_lit(mut s, std.rt.SCOPE_CANCELLED, tc.u64_ty, o)?
+    let before = c_bin(env, mut s, std.meta.BinOp.Ne, now, cancelled, tc.bool_ty, o)?
+    v_if_end(env, mut s, f, before, o)?
+}
+/// Makes a race's winner word `arm + 1` if it holds `from`: what it held, and whether that was `from`.
+priv fn c_swap_winner(env: Env, mut s: State, tc: ConcTasks, winner_l: u32, from: u64, arm: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let addr = v_local_use(mut s, winner_l, [], tc.u64_ty, o)
-    let none = c_lit(mut s, 0, tc.u64_ty, o)?; let mine = c_lit(mut s, arm + 1u64, tc.u64_ty, o)?
+    let old = c_lit(mut s, from, tc.u64_ty, o)?; let mine = c_lit(mut s, arm + 1u64, tc.u64_ty, o)?
     let ok = c_lit(mut s, C_ORD_ACQ_REL, tc.u64_ty, o)?; let fail_order = c_lit(mut s, C_ORD_ACQUIRE, tc.u64_ty, o)?
     let pair = ty(mut s, blood.TyNode.Tuple { items: [tc.u64_ty, tc.bool_ty] }, site(o))?
-    let cas = c_intrinsic(env, mut s, "atomic_compare_exchange_at", [addr, none, mine, ok, fail_order], [tc.u64_ty], pair, o)?
-    agg_project(mut s, cas, VStep.Field { index: 1, ty: tc.bool_ty }, tc.bool_ty, o)
+    c_intrinsic(env, mut s, "atomic_compare_exchange_at", [addr, old, mine, ok, fail_order], [tc.u64_ty], pair, o)?
+}
+/// Claims a race's winner word: `0` (nobody published yet) becomes `arm + 1`, and the answer says
+/// whether this arm was the first to publish. A loser never replaces the index, even when it observes
+/// the cancellation the winner asked for and fails. The receive an arm ends in may have claimed the
+/// word already ([[conc_turn_arg]]). While another arm's receive holds it at `RACE_TAKING` this waits
+/// for its answer. Once the scope is cancelled it claims the word anyway, since a receive that trapped
+/// never answers; one that did take an item still wins.
+priv fn c_claim_winner(env: Env, mut s: State, tc: ConcTasks, winner_l: u32, arm: u64, tok_l: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let ef = loop_open(mut s, o, Mode.Synth, [], [])?
+    let frame = LoopFrame { state: [], emit: .Some(ef.clone()), body: s.cur }
+    let cas = c_swap_winner(env, mut s, tc, winner_l, 0, arm, o)?
+    let pair = v_ty(s, cas)
+    // Read from temps: storing the arm's result has to stay its last store to a local.
+    let .Some(cas_t) = v_value(env, mut s, cas)? else { return v_dead(mut s, tc.bool_ty, o) }
+    let cas = v_temp(mut s, cas_t, pair, o)
+    let seen_n = agg_project(mut s, cas, VStep.Field { index: 0, ty: tc.u64_ty }, tc.u64_ty, o)
+    let .Some(seen_t) = v_value(env, mut s, seen_n)? else { return v_dead(mut s, tc.bool_ty, o) }
+    let won = agg_project(mut s, cas, VStep.Field { index: 1, ty: tc.bool_ty }, tc.bool_ty, o)
+    if v_branch(env, mut s, won, o)? is .Some((first, taken)) {
+        s.b.enter(first)?
+        let yes = c_lit(mut s, 1, tc.bool_ty, o)?
+        loop_exit(env, mut s, mut frame, yes, o)?
+        s.b.enter(taken)?
+    }
+    let held = v_temp(mut s, seen_t, tc.u64_ty, o); let taking = c_lit(mut s, std.rt.RACE_TAKING, tc.u64_ty, o)?
+    let busy = c_bin(env, mut s, std.meta.BinOp.Eq, held, taking, tc.bool_ty, o)?
+    if v_branch(env, mut s, busy, o)? is .Some((wait, settled)) {
+        s.b.enter(wait)?
+        let live = c_uncancelled(env, mut s, tc, tok_l, o)?
+        if v_branch(env, mut s, live, o)? is .Some((again, stop)) {
+            s.b.enter(again)?
+            s.b.loop_recur(ef, [])?
+            s.b.enter(stop)?
+            let _ = c_swap_winner(env, mut s, tc, winner_l, std.rt.RACE_TAKING, arm, o)?
+            s.b.loop_recur(ef, [])?
+        }
+        s.b.enter(settled)?
+    }
+    let winner = v_temp(mut s, seen_t, tc.u64_ty, o); let me = c_lit(mut s, arm + 1u64, tc.u64_ty, o)?
+    let received = c_bin(env, mut s, std.meta.BinOp.Eq, winner, me, tc.bool_ty, o)?
+    loop_exit(env, mut s, mut frame, received, o)?
+    loop_close(env, mut s, ef, frame, tc.bool_ty, o)?
 }
 /// Requests the scope's cancellation only when this arm first claimed the race's winner word.
 priv fn c_cancel_if(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u32, claimed: u32, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
@@ -263,8 +317,9 @@ priv fn c_cancel_if(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u3
 }
 /// An arm checked as its own task in the current (task) body: no loop or caller frame reaches out
 /// of it, and its failures land on an open handler, returned with its value and what it raised.
-priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token: u32, ret: blood.TyId, open_scope: bool) -> (u32, Vec<blood.SlotPath>, HandlerFrame) fails { blood.Rejected, blood.Unsupported } {
+priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token: u32, ret: blood.TyId, open_scope: bool, turn: Option<ArmTurn>) -> (u32, Vec<blood.SlotPath>, HandlerFrame) fails { blood.Rejected, blood.Unsupported } {
     let outer = dot_flow(s)
+    let outer_turn = std.mem.replace(mut s.arm_turn, turn)
     let loops = std.mem.take(mut s.loops)
     flow_set(mut s, DotFlow { in_defer: false, in_conc_arm: true, ret, tries: outer.tries, in_errdefer: false })
     s.tries.push(TryFrame { raised: [] })
@@ -281,6 +336,7 @@ priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token
         inner.scope.push(Binding { name: "@conc:scope", local: bf, binder: blood.Binder.View })
     }
     let body = check_scoped_expr(env, mut s, inner, outer, move loops, true)?
+    s.arm_turn = outer_turn
     let n = c_leave(env, mut s, depth, body, inner.expr)?
     let _ = s.b.pop_handler()?
     let frame = s.tries.pop() ?? fail missing(site(inner.expr), blood.Construct.Malformed)
@@ -334,7 +390,7 @@ priv fn conc_fork(env: Env, mut s: State, r: Request, body: std.meta.Expr) -> u3
     let inherited = c_intrinsic(env, mut s, "cell_load_at", [source], [tc.token_ty], tc.token_ty, r.expr)?
     let token = new_view_local(mut s, tc.token_ty)
     c_set(env, mut s, token, inherited)?
-    let (body_n, raised, h) = c_isolated(env, mut s, child(r, body, Option.None), tc, token, tc.unit_ty, false)?; let body_ty = known_ty(mut s, body_n, site(body))?
+    let (body_n, raised, h) = c_isolated(env, mut s, child(r, body, Option.None), tc, token, tc.unit_ty, false, .None)?; let body_ty = known_ty(mut s, body_n, site(body))?
     if raised.len() > 1 { fail reject(at, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "fork body may raise at most one error type" }]) }
     let err_ty = if raised.len() == 1 { ty(mut s, blood.TyNode.Named { slot: raised[0].clone(), args: [] }, at)? } else { tc.no_err_ty }
     let res_ty = ty(mut s, blood.TyNode.Named { slot: tc.result_slot.clone(), args: [body_ty, err_ty] }, at)?
@@ -431,7 +487,7 @@ priv fn c_arm_value(env: Env, mut s: State, r: Request, tc: ConcTasks, slots: Co
     let arm_l = slots.arm_l ?? fail missing(at, blood.Construct.Malformed)
     let sm = c_some(env, mut s, slots.arm_ot, value, o)?; c_set(env, mut s, arm_l, sm)?
     if mode is MultiMode.Race || mode is MultiMode.RaceOk {
-        let claimed = c_claim_winner(env, mut s, tc, winner_l ?? fail missing(at, blood.Construct.Malformed), arm, o)?
+        let claimed = c_claim_winner(env, mut s, tc, winner_l ?? fail missing(at, blood.Construct.Malformed), arm, tok_l, o)?
         c_cancel_if(env, mut s, r, tc, tok_l, claimed, o)?
     }
 }
@@ -456,17 +512,7 @@ priv fn c_arm_value_ends(
 /// that skips a cancel it finds made would never wake the siblings had this arm set it.
 priv fn c_mark_error(env: Env, mut s: State, tc: ConcTasks, slots: ConcArmSlots, m: u64, ev: u32, tok_l: u32, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let ev_l = new_local(mut s, slots.err_ts[m], blood.Binder.Move); c_set(env, mut s, ev_l, ev)?
-    let word = VStep.Field { index: 0, ty: tc.u64_ty }
-    let addr = v_local_use(mut s, tok_l, [word], tc.u64_ty, o); let zero = c_lit(mut s, 0, tc.u64_ty, o)?
-    let wordless = c_bin(env, mut s, std.meta.BinOp.Eq, addr, zero, tc.bool_ty, o)?
-    let .Some(f) = v_if_start(env, mut s, wordless, tc.bool_ty, o)? else { return v_dead(mut s, slots.err_pts[m], o) }
-    let yes = c_lit(mut s, 1, tc.bool_ty, o)?
-    v_if_else(env, mut s, f, yes)?
-    let at = v_local_use(mut s, tok_l, [word], tc.u64_ty, o); let order = c_lit(mut s, C_ORD_ACQUIRE, tc.u64_ty, o)?
-    let now = c_intrinsic(env, mut s, "atomic_load_at", [at, order], [tc.u64_ty], tc.u64_ty, o)?
-    let cancelled = c_lit(mut s, std.rt.SCOPE_CANCELLED, tc.u64_ty, o)?
-    let before = c_bin(env, mut s, std.meta.BinOp.Ne, now, cancelled, tc.bool_ty, o)?
-    let mark = v_if_end(env, mut s, f, before, o)?
+    let mark = c_uncancelled(env, mut s, tc, tok_l, o)?
     let mv = c_move(mut s, ev_l, slots.err_ts[m], o)
     v_make_vals(env, mut s, blood.cfg.Shape.Tuple, [mark, mv], [], slots.err_pts[m], o)?
 }
@@ -489,7 +535,7 @@ priv fn c_arm_failure_ends(env: Env, mut s: State, r: Request, tc: ConcTasks, sl
         let esm = c_some(env, mut s, slots.err_ots[m], kept, o)?; c_set(env, mut s, slots.err_ls[m], esm)?
         match mode {
             MultiMode.Race => {
-                let claimed = c_claim_winner(env, mut s, tc, winner_l ?? fail missing(at, blood.Construct.Malformed), arm, o)?
+                let claimed = c_claim_winner(env, mut s, tc, winner_l ?? fail missing(at, blood.Construct.Malformed), arm, tok_l, o)?
                 c_cancel_if(env, mut s, r, tc, tok_l, claimed, o)?
             }
             MultiMode.All => {
@@ -598,7 +644,7 @@ priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>,
     for i: u64 in 0..arms.len() {
         let o = arms[i]
         let id = c_open_task(mut s, tc, o)?; s.bodies[id.to_u64()].conc_arm = true
-        let (n, errs, h) = c_isolated(env, mut s, child(r, arms[i], win_ty), tc, tok_l, tc.unit_ty, false)?; let t = known_ty(mut s, n, site(arms[i]))?
+        let (n, errs, h) = c_isolated(env, mut s, child(r, arms[i], win_ty), tc, tok_l, tc.unit_ty, false, c_arm_turn(env, arms[i], winner_l, i))?; let t = known_ty(mut s, n, site(arms[i]))?
         if is_race {
             if win_ty is .Some(w) { let _ = expect_node(env, mut s, n, w, site(o), blood.Code.TypeMismatch)? }
             else if !ty_is_never(s.b.g.types, t) { win_ty = .Some(t) }

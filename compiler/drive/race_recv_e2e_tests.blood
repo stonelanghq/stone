@@ -1,0 +1,210 @@
+/// Runs programs that receive in the arms of `race`, `race_ok` and `with_timeout`, and checks that
+/// every message sent arrives once. Built by this checkout's compiler, which decides what a losing
+/// arm does with its message.
+namespace blood.drive;
+
+priv const RACE_RECV_APP_SRC: str = """
+namespace race_recv_e2e;
+
+const EACH: u64 = 200
+/// What an arm answers instead of a message.
+const NONE: u64 = 2 * EACH
+
+enum Event { Left(u64), Right(u64) }
+
+/// Counts each message, and answers whether every one of `0..2 * EACH` came once.
+struct Seen { counts: Vec<u64> }
+fn Seen.new() -> Seen { Seen { counts: [0 for _ in 0..2 * EACH] } }
+/// Counts `n`, unless it's [[NONE]].
+fn Seen.add(mut s: Seen, n: u64) { if n != NONE { s.counts[n] += 1 } }
+fn Seen.each_once(s: Seen) -> bool { for c in s.counts { if c != 1 { break false } } else { true } }
+
+fn fill(a: std.sync.Channel<u64>, b: std.sync.Channel<u64>) {
+    for i in 0..EACH { let _ = a.send(i); let _ = b.send(EACH + i) }
+}
+
+fn left(a: std.sync.Channel<u64>, b: std.sync.Channel<u64>) -> bool { a.len() + b.len() != 0 }
+
+/// Both channels hold every message before the first race.
+fn both_ready(cap: u64) -> bool needs { std.tasks.Tasks } fails { std.sync.ChannelClosed } {
+    let (a, b) = (std.sync.Channel.new<u64>(cap), std.sync.Channel.new<u64>(cap))
+    defer { a.release(); b.release() }
+    fill(a, b)
+    let seen = Seen.new()
+    while left(a, b) { seen.add(race { a.recv()?, b.recv()? }) }
+    seen.each_once()
+}
+
+/// Each arm names its channel in the value it builds.
+fn tagged() -> bool needs { std.tasks.Tasks } fails { std.sync.ChannelClosed } {
+    let (a, b) = (std.sync.Channel.new<u64>(EACH), std.sync.Channel.new<u64>(EACH))
+    defer { a.release(); b.release() }
+    fill(a, b)
+    let seen = Seen.new()
+    while left(a, b) {
+        let event = race { Event.Left(a.recv()?), { let n = b.recv()?; Event.Right(n) } }
+        match event {
+            .Left(n) => { if n >= EACH { return false }; seen.add(n) }
+            .Right(n) => { if n < EACH { return false }; seen.add(n) }
+        }
+    }
+    seen.each_once()
+}
+
+/// The first arm builds its value around the receive, the second after it.
+fn built() -> bool needs { std.tasks.Tasks } fails { std.sync.ChannelClosed } {
+    let (a, b) = (std.sync.Channel.new<u64>(EACH), std.sync.Channel.new<u64>(EACH))
+    defer { a.release(); b.release() }
+    fill(a, b)
+    let seen = Seen.new()
+    while left(a, b) {
+        let (side, n) = race { (0u64, a.recv()?), { let n = b.recv()?; (1u64, n) } }
+        if side != n / EACH { return false }
+        seen.add(n)
+    }
+    seen.each_once()
+}
+
+fn first_ok() -> bool needs { std.tasks.Tasks } fails { std.sync.ChannelClosed } {
+    let (a, b) = (std.sync.Channel.new<u64>(EACH), std.sync.Channel.new<u64>(EACH))
+    defer { a.release(); b.release() }
+    fill(a, b)
+    let seen = Seen.new()
+    while left(a, b) { seen.add(race_ok { a.recv()?, b.recv()? }) }
+    seen.each_once()
+}
+
+/// The arm without a receive is always ready, so the receives lose most races.
+fn against_a_value() -> bool needs { std.tasks.Tasks } {
+    let (a, b) = (std.sync.Channel.new<u64>(EACH), std.sync.Channel.new<u64>(EACH))
+    defer { a.release(); b.release() }
+    fill(a, b)
+    let seen = Seen.new()
+    for _ in 0..EACH {
+        seen.add(race { NONE, a.recv() ?? NONE, b.recv() ?? NONE })
+    }
+    while a.try_recv() is .Ok(n) { seen.add(n) }
+    while b.try_recv() is .Ok(n) { seen.add(n) }
+    seen.each_once()
+}
+
+/// Senders run beside the races, and another task takes some of `a`'s messages and passes them on.
+fn busy(cap: u64) -> bool needs { std.tasks.Tasks } {
+    let (a, b) = (std.sync.Channel.new<u64>(cap), std.sync.Channel.new<u64>(cap))
+    defer { a.release(); b.release() }
+    let mine = a.with_receiver { r => r.share() }
+    let passed = std.sync.Channel.new<u64>(0)
+    defer { mine.release(); passed.release() }
+    let seen = Seen.new()
+    scope {
+        let to_a = fork { for i in 0..EACH { let _ = a.send(i) } }
+        let to_b = fork { for i in 0..EACH { let _ = b.send(EACH + i) } }
+        let other = fork { while (try a.recv()) is .Ok(n) { let _ = passed.send(n) } }
+        for _ in 0..2 * EACH { seen.add(race { b.recv() ?? NONE, mine.recv() ?? NONE, passed.recv() ?? NONE }) }
+        to_a.join_ok()
+        to_b.join_ok()
+        a.close()
+        other.join_ok()
+    }
+    seen.each_once()
+}
+
+/// Each deadline is about as long as a message takes to come.
+fn deadlines() -> bool needs { std.tasks.Tasks } {
+    let a = std.sync.Channel.new<u64>(1)
+    defer a.release()
+    let seen = Seen.new()
+    let got: u64 = 0
+    scope {
+        let sender = fork { for i in 0..2 * EACH { let _ = a.send(i) } }
+        while got < 2 * EACH {
+            let n: Option<u64> = try { .Some(with_timeout(std.time.nanos(20_000)) { a.recv()? }) } catch { std.tasks.Timeout {} | std.sync.ChannelClosed {} => .None }
+            if n is .Some(i) { seen.add(i); got += 1 }
+        }
+        sender.join_ok()
+    }
+    seen.each_once()
+}
+
+/// A receive with work after it doesn't end its arm, so the deadline still ends that work.
+fn work_after() -> bool needs { std.tasks.Tasks } {
+    let a = std.sync.Channel.new<u64>(1)
+    defer a.release()
+    let _ = a.send(1)
+    try {
+        with_timeout(std.time.millis(20)) { let n = a.recv()?; std.tasks.sleep(std.time.seconds(20))?; n }
+        false
+    } catch { std.tasks.Timeout {} => true, std.sync.ChannelClosed {} | std.tasks.Cancelled {} => false }
+}
+
+/// The scope around each race is cancelled while it runs, and the race still answers.
+fn cancelled() -> bool needs { std.tasks.Tasks } {
+    let a = std.sync.Channel.new<u64>(2 * EACH)
+    defer a.release()
+    for i in 0..2 * EACH { let _ = a.send(i) }
+    let seen = Seen.new()
+    for _ in 0..EACH {
+        scope {
+            let raced = fork { race_ok { a.recv()?, NONE } }
+            std.tasks.scope_token().cancel()
+            seen.add(raced.join_ok())
+        }
+    }
+    while a.try_recv() is .Ok(n) { seen.add(n) }
+    seen.each_once()
+}
+
+fn failed_case() -> u8 needs { std.tasks.Tasks } fails { std.sync.ChannelClosed } {
+    if !both_ready(EACH)? { return 1 }
+    if !both_ready(0)? { return 2 }
+    if !tagged()? { return 3 }
+    if !first_ok()? { return 4 }
+    if !against_a_value() { return 5 }
+    if !busy(4) { return 6 }
+    if !busy(0) { return 7 }
+    if !deadlines() { return 8 }
+    if !work_after() { return 9 }
+    if !built()? { return 10 }
+    if !cancelled() { return 11 }
+    0
+}
+
+test "a receive that loses a race leaves its message, on fibers" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        assert both_ready(EACH)?
+        assert both_ready(0)?
+        assert tagged()?
+        assert built()?
+        assert first_ok()?
+        assert against_a_value()
+    }
+}
+
+fn main() -> u8 {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { failed_case() ?? 12 }
+}
+"""
+
+@timeout(ms: 240000)
+test "drive e2e: every message arrives once when receives race" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        ro_write("$dir/package.blood", "Package {\n    name: \"race_recv_e2e\"\n    src: \"src\"\n}\n")?
+        ro_write("$dir/src/app.blood", RACE_RECV_APP_SRC)?
+        let db = "$dir/db"
+        tgt_test_with_std(db, dir, "src/app.blood", .Vm, 1, mut std_lib, std_id)?
+        let bin = "$dir/app"
+        let built = tgt_run_with_std(tgt_inv(db, Command.Build { entry: "race_recv_e2e.main", out: bin.clone() }), dir, mut std_lib, std_id)?
+        if built.code != 0 { std.os.eprint(built.text)? }
+        assert built.code == 0
+        let run = std.sys.command(bin)
+        std.sys.timeout(mut run, 60_000_000_000)
+        assert blood.drive_core.exit_code(std.sys.Process.run_status(run)?.status) == 0
+    }
+}
