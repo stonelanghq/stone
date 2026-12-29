@@ -31,6 +31,8 @@ frame folds its counts and transition/pick state into an observable `sink` check
 | `typical` | 121 | Settings/inspector screen with shared `StyleId` interning, layout-only `ui.Box` containers, tabs, sidebar, toggles, canvas meter, icon, and footer. |
 | `typical_memo` | 121 | Same screen with `begin_memo`/`end_memo` around unchanged rows; paired AB/BA against `typical` with exact `(nodes, quads, runs, digest)` parity. |
 | `long` | 2,505 | Scrollable 500-row list with alternating selection and scroll pans, reusing shared `StyleId`s and pre-allocated labels. |
+| `long_10k` | 10,000 | The `long` list with 1,999 rows (`--suite large`). |
+| `long_50k` | 50,000 | The `long` list with 9,999 rows (`--suite large`). |
 | `adversarial` | 292 | 16-level alternating `col`/`row` nesting, 3-track grid, rounded/shadowed clipped wrapping cards, virtual list window, embedded surface slot, and alternating dirty resize/clean idle frames. |
 | `noop_warm_frame` | 121 | Idle ticks on a warmed `typical` scene asserting `FrameKind.Idle` and 0 warm heap allocations/bytes. |
 | `steady_hover` | 121 | Alternating pointer hover moves + `Scene.pick` on a warmed `typical` scene asserting 0 rebuilds and 0 warm heap allocations/bytes. |
@@ -41,6 +43,10 @@ frame folds its counts and transition/pick state into an observable `sink` check
 
 Warm-frame loops are additionally enforced at runtime with `@budget(max_heap_allocs: 0)` and
 `ui.Tape.run` `allocs_from(1) == 0`.
+
+`long`, `long_10k` and `long_50k` also count retired instructions per frame (`insts_per_iter`,
+Linux PMU) and report `bytes_per_node`: the heap bytes allocated to open the scene and draw its
+first frame, divided by its nodes.
 
 The last four rows (`wheel_probe_long`, `on_input_move_long`, `drag_probe_long`, and
 `typing_probe_long`) belong to `--suite probe` (also included in `--suite all`). They wrap
