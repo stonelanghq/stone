@@ -28,18 +28,24 @@ pub struct ProofSource {
     pub format: blood.diag.RenderFormat
 }
 
+/// One compiled body, and what the numbers in it stand for.
+priv struct Gathered {
+    subject: blood.vial.Subject
+    /// The definition it's written in.
+    name: blood_core.DefName
+    /// For a closure, the unit it's written in.
+    parent: Option<blood.Hash> = .None
+    /// The function that each `def` names.
+    refs: Vec<Option<blood.Hash>> = []
+}
+
 /// The functions gathered from closed programs, each once.
 pub struct ProofInput {
-    priv program: Vec<blood.vial.Subject> = []
-    priv names: Vec<blood_core.DefName> = []
-    /// For a closure, the unit it's written in.
-    priv parents: Vec<Option<blood.Hash>> = []
-    /// Each subject's `def` table, by the unit it names.
-    priv refs: Vec<Vec<Option<blood.Hash>>> = []
+    priv bodies: Vec<Gathered> = []
+    /// Where in `bodies` each unit is.
     priv at: Map<blood.Hash, u64> = Map.new()
     /// The definitions the person named, without the ones in test files, which don't ship.
     priv named: Set<blood_core.DefName> = Set.new()
-    priv in_tests: Set<blood_core.DefName> = Set.new()
     /// Every body in those definitions: what it's called, and any way to recognize its code.
     priv wanted: Vec<(str, Vec<BodyId>)> = []
     /// The ways in `wanted`, to look one up.
@@ -78,7 +84,7 @@ pub fn ProofInput.expect(
         let .Some(id) = source.ids.lookup(name) else { input.wanted.push((label, [])); continue }
         let .Some(of) = read_definition(mut owner, id, source) else { input.wanted.push((label, [])); continue }
         if of.def.kind is .Test { input.tests += 1; continue }
-        if of.member.batch is .Test { let _ = input.in_tests.insert(name.clone()); continue }
+        if of.member.batch is .Test { continue }
         let _ = input.named.insert(name.clone())
         ids.push(id)
         if of.def.kind is .Fn { input.want(label, [BodyId { def: blood.query.close_identity(id) }]) }
@@ -179,10 +185,10 @@ priv fn method_unit(
     } catch { fault => fail .Read(fault) }
 }
 
-/// The functions to compile: `named` without the ones in test files, and what methods and outside code
-/// call. The runtime is trusted, so it stays out.
+/// The functions to compile: `named`, and what methods and outside code call. The runtime is trusted, so it
+/// stays out.
 pub fn ProofInput.roots(input: ProofInput, named: Vec<blood_core.DefName>, decls: [V2Decl], source: ProofSource) -> Vec<blood_core.DefName> {
-    let out = [name.clone() for name in named if !input.in_tests.contains(name)]
+    let out = named.clone()
     for d in decls {
         let .Some(id) = source.ids.lookup(d.name) else { continue }
         if input.callees.contains(id) && !blood.vial.is_runtime(blood.declared_join(d.name.ns, d.name.label)) { out.push(d.name.clone()) }
@@ -211,18 +217,18 @@ priv fn ProofInput.add_unit(
     for body in bodies_of(unit) {
         if input.labels.get_cloned(body) is .Some(known) { label = known }
         if input.wants.contains(body) { named = true }
-        if !input.found.contains(body) { input.found.insert(body.clone(), input.program.len()) }
+        if !input.found.contains(body) { input.found.insert(body.clone(), input.bodies.len()) }
     }
     let function = try { blood.link.decode_unit_body(unit)? } catch {
         std.Malformed { at } => return .Some(qv2_b2b_host_fault("corrupt unit body for `$label` at byte $at", format))
         blood.Unsupported => return .Some(qv2_b2b_host_fault("invalid unit body frame for `$label`", format))
     }
     let written = input.written.get_cloned(name) ?? blood.vial.Written {}
-    input.at.insert(unit.id, input.program.len())
-    input.program.push(blood.vial.Subject { name: label, function, written, named })
-    input.names.push(name.clone())
-    input.parents.push(parent_of(unit))
-    input.refs.push(unit.refs.clone())
+    input.at.insert(unit.id, input.bodies.len())
+    input.bodies.push(Gathered {
+        subject: blood.vial.Subject { name: label, function, written, named }
+        name: name.clone(), parent: parent_of(unit), refs: unit.refs.clone()
+    })
     .None
 }
 
@@ -245,7 +251,7 @@ pub fn ProofInput.read_source(mut input: ProofInput, mut cs: blood.query.QuerySe
 
 /// Adds a body for each definition's outside code. It's part of the function whose parameters it's for.
 priv fn ProofInput.add_outside(mut input: ProofInput) {
-    let first = input.program.len()
+    let first = input.bodies.len()
     let places: Map<blood_core.DefId, u64> = Map.new()
     for i in 0..input.outside.len() { places.insert(input.outside[i].id, first + i) }
     for code in input.outside {
@@ -257,32 +263,33 @@ priv fn ProofInput.add_outside(mut input: ProofInput) {
             }
             if runs is .Some(at) { callees.insert(k.to_u32(), at) }
         }
-        input.program.push(blood.vial.Subject {
+        let subject = blood.vial.Subject {
             name: blood.declared_join(code.name.ns, code.name.label), function: outside_body(code), callees,
             named: input.named.contains(code.name), part_of: input.found.lookup(BodyId { def: blood.query.close_identity(code.id) }),
-        })
-        input.names.push(code.name.clone())
+        }
+        input.bodies.push(Gathered { subject, name: code.name.clone() })
     }
 }
 
 /// Resolves every call to the function it reaches, and every closure to the function it's in, now that all
 /// of them are known.
 priv fn ProofInput.link(mut input: ProofInput) {
-    for i in 0..input.refs.len() {
-        for def in 0..input.refs[i].len() {
-            if input.refs[i][def] is .Some(id) && input.at.lookup(id) is .Some(callee) {
-                input.program[i].callees.insert(def.to_u32(), callee)
-            }
+    for body in mut input.bodies {
+        for def in 0..body.refs.len() {
+            if body.refs[def] is .Some(id) && input.at.lookup(id) is .Some(callee) { body.subject.callees.insert(def.to_u32(), callee) }
         }
-        if input.parents[i] is .Some(id) { input.program[i].part_of = input.at.lookup(id) }
+        if body.parent is .Some(id) { body.subject.part_of = input.at.lookup(id) }
     }
     input.add_outside()
 }
 
 pub fn ProofInput.report(move input: ProofInput, sites: ImportSites, goal: u64, format: blood.diag.RenderFormat) -> blood.diag.Rendered {
     input.link()
-    let report = blood.vial.proof_report(input.program, { i, promise =>
-        let name = input.names[i]
+    let names = [body.name.clone() for body in input.bodies]
+    let program: Vec<blood.vial.Subject> = []
+    for body in move input.bodies { program.push(move body.subject) }
+    let report = blood.vial.proof_report(program, { i, promise =>
+        let name = names[i]
         let (file, line, col, _) = prove_site_loc(prof_k2_site_path(sites, name), promise.origin, sites.context(name))
         (file, line, col)
     })
