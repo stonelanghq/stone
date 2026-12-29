@@ -137,6 +137,78 @@ pub fn vec_lit_elems(m: BirModule, mut abi: AbiMemo, frame: ValueFrame, ops: Vec
     .Data
 }
 
+/// The ops building elements that the data-copied literals in `plans` no longer read, as
+/// ascending flat indices. A value qualifies when one instruction reads it and an op with no
+/// ownership action builds it: the emitter skips only such ops, so a struct's skipped fields are
+/// never read by a struct that is built after all. Its reader may list it as dying, once in each
+/// list, as any instruction that consumes a value does. The push that reads a whole element
+/// marks it moved; a struct or tuple that is skipped too never runs the move it would have made,
+/// so the emitter marks its unbuilt operands moved where it skips it (`vec_lit_unbuilt`).
+/// Otherwise the kills after that op would drop a value never built: an `In { s }` inside
+/// `Out { i, k }` freed 1,024 cells nothing wrote. Today's lowering never gives an element a
+/// second reader, but BIR can, and skipping one would leave that reader an unbuilt value.
+pub fn plan_vec_lit_dead_defs(c: FnCtx, m: BirModule, frame: ValueFrame, ops: Vec<BirOp>, plans: Vec<VecLitPlan>, defs: VecLitDefs) -> Vec<u64> {
+    let dead: Vec<u64> = []
+    if !plans.any(|p| p.elems is VecLitElems.Data) || !defs.built { return dead }
+    let .Some(counts) = reg_use_counts(c, ops) else { return dead }
+    let plain = vec_lit_plain_ops(c, ops.len())
+    let r = VecLitReader { m, frame, ops, reg_types: c.f.reg_types, defs: defs.defs, ptr64: false }
+    for p in plans {
+        if !(p.elems is VecLitElems.Data) { continue }
+        for i in 0..p.count {
+            if ops[p.buf_new_inst + 2 + i] is BirOp.BufPush { elem, .. } { vec_lit_mark_dead(r, counts, plain, elem, 0, mut dead) }
+        }
+    }
+    dead.sort_by(|a: u64, b: u64| -> Ordering { a.cmp(b) })
+    dead
+}
+
+/// Whether register `r` is defined by an op in `dead_defs` (ascending), so it is never built.
+pub fn vec_lit_unbuilt(defs: VecLitDefs, dead_defs: Vec<u64>, r: u32) -> bool {
+    let ru = r.to_u64()
+    if ru >= defs.defs.len() || defs.defs[ru] >= VEC_LIT_MANY_DEFS { return false }
+    let d = defs.defs[ru]
+    let lo: u64 = 0
+    let hi = dead_defs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if dead_defs[mid] < d { lo = mid + 1 } else { hi = mid }
+    }
+    lo < dead_defs.len() && dead_defs[lo] == d
+}
+
+/// Whether each flat op has no ownership action.
+priv fn vec_lit_plain_ops(c: FnCtx, n: u64) -> buf<bool> {
+    let plain = std.buf.filled<bool>(n, false)
+    let flat: u64 = 0
+    for b in 0..c.f.blocks.len() {
+        for j in 0..c.f.blocks[b].insts.len() {
+            if flat < n { plain.set(flat, c.f.blocks[b].insts[j].ownership is Option.None) }
+            flat += 1
+        }
+    }
+    plain
+}
+
+priv fn vec_lit_mark_dead(r: VecLitReader, counts: RegUseCounts, plain: buf<bool>, reg: u32, depth: u64, mut dead: Vec<u64>) {
+    let ru = reg.to_u64()
+    if depth > VEC_LIT_MAX_DEPTH || ru >= r.defs.len() { return }
+    let d = r.defs[ru]
+    if d >= VEC_LIT_MANY_DEFS || counts.uses.get(ru) != 1 || counts.dead.get(ru) > 1 || counts.sud.get(ru) > 1 || !plain.get(d) { return }
+    match r.ops[d] {
+        BirOp.Const { .. } | BirOp.StrConst { .. } => dead.push(d)
+        BirOp.MakeStruct { fields, .. } => {
+            dead.push(d)
+            for f in fields { vec_lit_mark_dead(r, counts, plain, f, depth + 1, mut dead) }
+        }
+        BirOp.MakeTuple { elems, .. } => {
+            dead.push(d)
+            for f in elems { vec_lit_mark_dead(r, counts, plain, f, depth + 1, mut dead) }
+        }
+        _ => ()
+    }
+}
+
 /// The bits a constant element stores in memory, or `None` when `reg` holds no constant.
 pub fn vec_lit_const_bits(frame: ValueFrame, reg: u32) -> Option<u64> {
     let idx = reg.to_u64()

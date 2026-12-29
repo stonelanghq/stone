@@ -266,6 +266,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let vec_lits: Vec<VecLitPlan> = plan_vec_literals(
         c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes, mut vec_lit_defs,
     )
+    let vec_lit_dead_defs = plan_vec_lit_dead_defs(c, m, run.state.frame, ops, vec_lits, vec_lit_defs)
     let wide_muls: Vec<WideMulSite> = plan_wide_muls(
         f, m, c.ownership, ops, run.state.frame, homes.slots,
     )
@@ -334,6 +335,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         buf_pushes: homes.buf_pushes,
         cow_hoists,
         vec_lits,
+        vec_lit_dead_defs,
         vec_lit_defs,
         tri_preheaders: tri.preheaders,
         tri_insts: tri.insts,
@@ -394,6 +396,25 @@ priv fn push_noalias_scope_decl(mut out: str, fe: FnEmitter, list_id: u64) {
     out.push_u64(list_id)
     out.push(")")
     push_inst_end(mut out, fe)
+}
+
+/// The operands a skipped struct or tuple (`vec_lit_dead_defs`) would have moved in: each one
+/// that dies at op `next` and was never built either. The caller marks them moved, as the op
+/// would have, so the kills after it drop no value nobody wrote.
+priv fn vec_lit_skip_moves(run: FnEmit, b: u64, j: u64, next: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let dying = run.ctx.ownership.blocks[b].insts[j].dead_uses
+    let parts = match run.ops[next] {
+        BirOp.MakeStruct { fields, .. } => fields
+        BirOp.MakeTuple { elems, .. } => elems
+        _ => return out
+    }
+    for r in parts {
+        if has_index(dying, r) && !has_index(run.state.moved, r) && vec_lit_unbuilt(run.flow.vec_lit_defs, run.flow.vec_lit_dead_defs, r) {
+            out.push(r)
+        }
+    }
+    out
 }
 
 priv fn emit_vec_lit_step(
@@ -474,6 +495,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let block_end_marker: u64 = 0
     let buf_cursor: u64 = 0
     let veclit_cursor: u64 = 0u64
+    let dead_def_cursor: u64 = 0u64
     let active_veclit: Option<ActiveVecLit> = Option.None
     let tri_pre_cursor: u64 = 0u64
     let tri_inst_cursor: u64 = 0u64
@@ -698,8 +720,16 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 } else {
                     false
                 }
+                while dead_def_cursor < run.flow.vec_lit_dead_defs.len() && run.flow.vec_lit_dead_defs[dead_def_cursor] < next {
+                    dead_def_cursor += 1u64
+                }
+                let dead_def = dead_def_cursor < run.flow.vec_lit_dead_defs.len() && run.flow.vec_lit_dead_defs[dead_def_cursor] == next
+                if dead_def {
+                    let unbuilt = vec_lit_skip_moves(run, b, j, next)
+                    for r in unbuilt { run.state.moved.push(r) }
+                }
                 match run.ctx.f.blocks[b].insts[j].ownership {
-                    Option.None => if !(
+                    Option.None => if !dead_def && !(
                         run.ops[next] is BirOp.LoadPlace { dst, .. }
                             && def_elided(run.state, dst)
                     ) {
