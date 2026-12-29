@@ -9,7 +9,7 @@ Syntax grammars and editor extensions for Blood.
 | Neovim | Highlighting, folds, indentation, toggling `//` comments, language server | [Install the plugin and the parser](nvim/README.md) |
 | Sublime Text | Highlighting | [Copy one file](sublime/README.md#install) |
 
-`blood lsp` is the language server. It runs over stdin and stdout, shows errors while you type, and answers hover, go to definition, symbols and folding. Completion, rename and find references aren't there yet. So far only the Neovim page shows how to start it.
+`vial lsp` is the language server. It runs over stdin and stdout, shows errors while you type, and answers hover, go to definition, symbols, folding and formatting. `blood lsp` answers the same without formatting. Completion, rename and find references aren't there yet. So far only the Neovim page shows how to start it.
 
 The rest of this page is for working on the grammars.
 
@@ -21,7 +21,7 @@ The rest of this page is for working on the grammars.
 | `editors/textmate/` | TextMate grammar (`source.blood` in `blood.tmLanguage.json`), `language-configuration.json`, VS Code extension manifest (`package.json`), `README.md`, and `LICENSE`. |
 | `editors/sublime/` | Sublime Text XML plist grammar (`blood.tmLanguage`, generated from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood"]`) and `README.md`. |
 | `editors/zed/` | Zed extension (`extension.toml`) and language configuration (`languages/blood/`). The `*.scm` query files are plain byte-identical copies of `editors/tree-sitter/queries/`. |
-| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), settings (`ftplugin/blood.lua`), indentation (`indent/blood.lua`, `lua/blood/indent.lua`), queries (`queries/blood/`), and `nvim-treesitter` and `blood lsp` setup instructions (`README.md`). |
+| `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), settings (`ftplugin/blood.lua`), indentation (`indent/blood.lua`, `lua/blood/indent.lua`), queries (`queries/blood/`), and `nvim-treesitter` and `vial lsp` setup instructions (`README.md`). |
 
 ## Tree-sitter
 
@@ -82,7 +82,7 @@ To test locally in Zed:
 
 ## Neovim
 
-See [editors/nvim/README.md](./nvim/README.md) for filetype detection, indentation, `nvim-treesitter` registration, and `blood lsp` setup.
+See [editors/nvim/README.md](./nvim/README.md) for filetype detection, indentation, `nvim-treesitter` registration, and `vial lsp` setup.
 
 After a change to the indentation, run its test. CI doesn't have Neovim, so nothing else runs it:
 

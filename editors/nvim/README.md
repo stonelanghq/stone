@@ -109,7 +109,8 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ## 3. Language server (`vial lsp`)
 
-`vial lsp` runs over stdio. With Neovim 0.11+ and `vial` on `PATH`, add this to `init.lua`
+`vial lsp` runs over stdio. With Neovim 0.11+ and `vial` on `PATH` ([Install Vial](../../docs/vial/install.md#build-vial)
+creates it), add this to `init.lua`
 (`{ "blood", "vial", "lsp" }` works too):
 
 ```lua
