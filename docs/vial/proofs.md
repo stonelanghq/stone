@@ -207,6 +207,7 @@ A test fails if these pass 3,000 lines together. The core imports BIR's definiti
 - **A trap never returns.** After a checked `a + b`, the sum fits. That holds whether the check stays or was proven away.
 - **It's only true after the check.** On a branch that never ran it, `a + b` may not fit. So the range of a type is known for a plain value, never for a sum.
 - **A register holds something new each time round a loop.** What a claim said about the last one doesn't carry over.
+- **Where ways meet, a register holds what it did before.** That's only true if one instruction sets it. Blood never compiles anything else, but the core checks it instead of counting on that.
 - **Wrapping operations** promise nothing about overflow, but `MIN / -1` traps even under `@overflow(wrap)`.
 - **Atomics and shared cells** are unknown at every read, even twice in a row.
 - **A wrong proof is worse than a missing check.** Proven arithmetic becomes LLVM's `nuw` or `nsw`, so a wrong one is undefined behavior in the whole function around it.
