@@ -56,7 +56,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `non_exhaustive_match` | a `match` with no arm for a case | cover it, or add `_` |
 | `unreachable_match_arm` | an arm an earlier arm already covers | delete it, or reorder |
 | `invalid_const_expression` | a `const` initializer that is not a constant expression | use literals, consts and const-callable fns |
-| `argument_arity_mismatch` | a call with the wrong number of arguments | match the signature |
+| `argument_arity_mismatch` | a call with the wrong number of arguments | add the missing arguments, remove the extra ones, or put the closure last |
 | `convention_mismatch` | a parameter's read/`mut`/`move` convention and the argument's disagree | write `mut x`/`move x` at the call, or drop it |
 | `linear_copy` | copying a `linear` value | move it, and sink it exactly once |
 | `linear_not_consumed` | a `linear` value that is never consumed | pass it on, or close it |

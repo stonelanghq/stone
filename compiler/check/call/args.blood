@@ -634,6 +634,27 @@ priv fn call_arity_error(at: blood.Site, expected: u64, actual: u64, receiver: O
     ])
 }
 
+/// A call with the wrong number of arguments, refused where the caller can act on it: at the first
+/// extra argument, or at the call with the types of the missing ones. It takes `fewest` to `most`
+/// arguments, counting a receiver but not a hidden caller parameter. Parameters from the last
+/// argument up to `owed_to` are the ones still to write; pass 0 when a trailing closure makes that
+/// unclear.
+priv fn call_count_refusal(env: Env, mut s: State, t: Target, inf: Infer, at: blood.Site, params: Vec<blood.SigParam>, args: Vec<std.meta.CallArg>, receiver: Option<u32>, fewest: u64, most: u64, owed_to: u64) -> blood.Rejected fails { blood.Unsupported } {
+    let implicit = if receiver is .Some { 1u64 } else { 0u64 }
+    let counts: Vec<blood.DiagArg> = [.Num { n: fewest - implicit }, .Num { n: args.len() - implicit }]
+    if most != fewest { counts.push(.Num { n: most - implicit }) }
+    if args.len() > most { return reject(site(args[most].value), .ArgumentArityMismatch, counts) }
+    let owed = counts.clone()
+    for i in args.len()..owed_to {
+        let ty = infer_hint(env, mut s, t.sig, t.path, inf, params[i].ty, at)? ?? return reject(at, .ArgumentArityMismatch, counts)
+        owed.push(.Ty { ty: blood.detach_ty(s.b.g.types, ty) })
+    }
+    reject(at, .ArgumentArityMismatch, owed)
+}
+
+/// A call with as many arguments as it takes, refused only because its closure isn't the last one.
+priv const CLOSURE_GOES_LAST: str = "the closure has to be the last argument"
+
 /// Argument-checking path accepting explicit trailing parameter defaults from `owner_sig`.
 priv fn check_call_args_defaults(env: Env, mut s: State, r: Request, t: Target, params: Vec<blood.SigParam>, mut inf: Infer, args: Vec<std.meta.CallArg>, receiver: Option<u32>, owner_path: blood.SlotPath, owner_sig: blood.Sig, defaults: Vec<Option<u32>>) -> Vec<CArg> fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
@@ -678,7 +699,21 @@ priv fn check_call_args_defaults(env: Env, mut s: State, r: Request, t: Target, 
             valid_arity = false
         }
     }
-    if !valid_arity { fail call_arity_error(at, params.len(), args.len(), receiver) }
+    if !valid_arity {
+        // Only now is a hidden caller parameter worth looking up when `has_caller` skipped it.
+        let hidden = has_caller || caller_param(env, t, params, at)?
+        let most = if hidden { params.len() - 1 } else { params.len() }
+        // A trailing closure counts as one more argument after the parameters it may skip.
+        let range_low = if has_trailing_closure { required + 1 } else { call_required_params(defaults, most) }
+        // Every parameter has an argument, so the closure is there, just not last.
+        if has_trailing_closure && args.len() == most {
+            fail reject(at, .ArgumentArityMismatch, [.Word { text: CLOSURE_GOES_LAST }])
+        }
+        // A count inside the range left the closure out: it's the one argument still owed.
+        let fewest = if range_low <= args.len() && args.len() < most { most } else { range_low }
+        let owed_to = if has_trailing_closure { 0 } else { fewest }
+        fail call_count_refusal(env, mut s, t, inf, at, params, args, receiver, fewest, most, owed_to)?
+    }
     let fills_caller = has_caller && args.len() < params.len()
     let written_prefix = if omits_before_closure { args.len() - 1 } else { args.len() }
     let checked: Vec<CArg> = Vec.with_capacity(params.len())
