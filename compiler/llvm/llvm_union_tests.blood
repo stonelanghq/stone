@@ -413,11 +413,12 @@ priv fn verified_swap_unit(
     unit
 }
 
-test "SwapPlaces byte-copies non-union aggregates with lifetime-scoped temp and memmove" {
+test "SwapPlaces moves non-union aggregates of up to 64 bytes in byte-vector chunks, and larger ones through a temp" {
     // 0: (), 1: u8, 2: u32, 3: u64, 4: str, 5: Padded { u8, u32 } (8 B),
     // 6: Large { Empty, Text(str), Triple(u64, u64, u64) } (32 B, [3 x i64] carrier),
     // 7: Small { A, B, Num(u64) } (16 B WordPair), 8: Tag { A, B } (fieldless),
-    // 9: @repr(transparent) Handle { priv raw: u64 }, 10: @repr(C) Holder { h: Handle }.
+    // 9: @repr(transparent) Handle { priv raw: u64 }, 10: @repr(C) Holder { h: Handle },
+    // 11: [str; 3] (72 B).
     let m = empty_module()
     m.refs = [
         tcallee(0xD430), tlayout(0xD431), tlayout(0xD432), tlayout(0xD433),
@@ -435,6 +436,7 @@ test "SwapPlaces byte-copies non-union aggregates with lifetime-scoped temp and 
         .Enum(4),
         .Struct(5),
         .Struct(6),
+        .Array { elem: 4, len: 3 },
     ]
     m.structs = [
         BirStructDef { def: 1, fields: fields([("a", 1), ("b", 2)]), field_ranges: no_ranges(), repr: .C { nopad: false } },
@@ -473,42 +475,55 @@ test "SwapPlaces byte-copies non-union aggregates with lifetime-scoped temp and 
     let p0 = BirPlace { root: 0, projections: [] }
     let p1 = BirPlace { root: 1, projections: [] }
 
-    // 1. Pointer-bearing > 16 B tagged enum: avoids typed load/store over `[3 x i64]` carrier.
+    // 1. A pointer-bearing 32 B tagged enum moves as one byte vector each way, never as its
+    // `[3 x i64]` carrier type: both sides are loaded before either is stored.
     let probe_memo = emit_memo(m)
     let large_head = tagged_enum_head(m, mut probe_memo, 2) ?? fail BodyGap { reason: "expected tagged enum" }
     assert enum_head_typedef_row(large_head).text.contains("= type { i8, [3 x i64] }")
     let u_large = verified_swap_unit(m, x64, 6, 2, [(p0.clone(), p1.clone())])?
     let ir_large = emit_fn_unit(u_large)?
-    assert ir_large.contains("  %swtmp_0 = alloca [32 x i8], align 8\n")
-    let ls = ir_large.find("  call void @llvm.lifetime.start.p0(i64 32, ptr %swtmp_0)")?
-    let mc1 = ir_large.find("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %swtmp_0, ptr nonnull align 8 %arg_0, i64 32, i1 false)")?
-    let mv = ir_large.find("  call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_1, i64 32, i1 false)")?
-    let mc2 = ir_large.find("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %arg_1, ptr nonnull align 8 %swtmp_0, i64 32, i1 false)")?
-    let le = ir_large.find("  call void @llvm.lifetime.end.p0(i64 32, ptr %swtmp_0)")?
+    let la = ir_large.find("  %swa_0_0 = load <32 x i8>, ptr %arg_0, align 8")?
+    let lb = ir_large.find("  %swb_0_0 = load <32 x i8>, ptr %arg_1, align 8")?
+    let sa = ir_large.find("  store <32 x i8> %swb_0_0, ptr %arg_0, align 8")?
+    let sb = ir_large.find("  store <32 x i8> %swa_0_0, ptr %arg_1, align 8")?
+    assert la < lb
+    assert lb < sa
+    assert sa < sb
+    assert !ir_large.contains("%swtmp_")
+    assert !ir_large.contains("call void @llvm.memmove")
+    assert !ir_large.contains("load %E_")
+    assert !ir_large.contains("store %E_")
+    assert !ir_large.contains("freeze")
+
+    // 2. A 72 B value still goes through a lifetime-scoped temp, with `memmove` for the middle
+    // copy so a self-swap (pa == pb) stays defined. Unit emission deduplicates the lifetime
+    // declarations within a unit, and shard assembly across two distinct swap units.
+    let u_big = verified_swap_unit(m, x64, 11, 2, [(p0.clone(), p1.clone())])?
+    let ir_big = emit_fn_unit(u_big)?
+    assert ir_big.contains("  %swtmp_0 = alloca [72 x i8], align 8\n")
+    let ls = ir_big.find("  call void @llvm.lifetime.start.p0(i64 72, ptr %swtmp_0)")?
+    let mc1 = ir_big.find("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %swtmp_0, ptr nonnull align 8 %arg_0, i64 72, i1 false)")?
+    let mv = ir_big.find("  call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_1, i64 72, i1 false)")?
+    let mc2 = ir_big.find("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %arg_1, ptr nonnull align 8 %swtmp_0, i64 72, i1 false)")?
+    let le = ir_big.find("  call void @llvm.lifetime.end.p0(i64 72, ptr %swtmp_0)")?
     assert ls < mc1
     assert mc1 < mv
     assert mv < mc2
     assert mc2 < le
-    assert !ir_large.contains("%swa_")
-    assert !ir_large.contains("load %E_")
-    assert !ir_large.contains("store %E_")
-    assert !ir_large.contains("freeze")
-    assert std.text.count(ir_large, "declare void @llvm.lifetime.start.p0(") == 1
-    assert std.text.count(ir_large, "declare void @llvm.lifetime.end.p0(") == 1
-    assert std.text.count(ir_large, "declare void @llvm.memmove.p0.p0.i64(") == 1
+    assert !ir_big.contains("%swa_")
+    assert std.text.count(ir_big, "declare void @llvm.lifetime.start.p0(") == 1
+    assert std.text.count(ir_big, "declare void @llvm.lifetime.end.p0(") == 1
+    assert std.text.count(ir_big, "declare void @llvm.memmove.p0.p0.i64(") == 1
 
-    // 2. Self-swap (pa == pb) and repeated swap in one function: memmove keeps overlap defined,
-    // unit emission deduplicates lifetime declarations within a unit, and shard assembly
-    // deduplicates them across two distinct swap units.
-    let u_self = verified_swap_unit(m, x64, 6, 1, [(p0.clone(), p0.clone()), (p0.clone(), p0.clone())])?
+    let u_self = verified_swap_unit(m, x64, 11, 1, [(p0.clone(), p0.clone()), (p0.clone(), p0.clone())])?
     let ir_self = emit_fn_unit(u_self)?
-    assert std.text.count(ir_self, "call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_0, i64 32, i1 false)") == 2
+    assert std.text.count(ir_self, "call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_0, i64 72, i1 false)") == 2
     assert !ir_self.contains("call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_0")
     assert std.text.count(ir_self, "declare void @llvm.lifetime.start.p0(") == 1
     assert std.text.count(ir_self, "declare void @llvm.lifetime.end.p0(") == 1
     let m_second = m.clone()
     m_second.refs[0] = tcallee(0xD439)
-    let u_second = verified_swap_unit(m_second, x64, 6, 2, [(p0.clone(), p1.clone())])?
+    let u_second = verified_swap_unit(m_second, x64, 11, 2, [(p0.clone(), p1.clone())])?
     let assembly = ShardAssembly { rows: Map.new(), definitions: Set.new(), debug_units: Vec.new() }
     let shard_md = ShardMetadata.new()
     let shard_glue: Set<str> = Set.new()
@@ -521,22 +536,28 @@ test "SwapPlaces byte-copies non-union aggregates with lifetime-scoped temp and 
     assert std.text.count(ir_shard, "declare void @llvm.lifetime.start.p0(") == 1
     assert std.text.count(ir_shard, "declare void @llvm.lifetime.end.p0(") == 1
 
-    // 3. 16 B WordPair enum and 8 B padded struct also byte-copy with exact size and alignment.
+    // 3. A self-swap in chunks loads both sides before storing, so it rewrites the same bytes.
+    let u_self_small = verified_swap_unit(m, x64, 6, 1, [(p0.clone(), p0.clone())])?
+    let ir_self_small = emit_fn_unit(u_self_small)?
+    assert ir_self_small.find("  %swb_0_0 = load <32 x i8>, ptr %arg_0, align 8")? < ir_self_small.find("  store <32 x i8> %swb_0_0, ptr %arg_0, align 8")?
+
+    // 4. A 16 B WordPair enum and an 8 B padded struct move in one chunk each, at their own
+    // alignment. The padded struct's padding bytes travel in their own lanes, unfrozen.
     let u_small = verified_swap_unit(m, x64, 7, 2, [(p0.clone(), p1.clone())])?
     let ir_small = emit_fn_unit(u_small)?
-    assert ir_small.contains("  %swtmp_0 = alloca [16 x i8], align 8\n")
-    assert ir_small.contains("call void @llvm.memmove.p0.p0.i64(ptr nonnull align 8 %arg_0, ptr nonnull align 8 %arg_1, i64 16, i1 false)")
-    assert !ir_small.contains("%swa_")
+    assert ir_small.contains("  store <16 x i8> %swa_0_0, ptr %arg_1, align 8")
+    assert !ir_small.contains("%swtmp_")
 
     let u_pad = verified_swap_unit(m, x64, 5, 2, [(p0.clone(), p1.clone())])?
     let ir_pad = emit_fn_unit(u_pad)?
-    assert ir_pad.contains("  %swtmp_0 = alloca [8 x i8], align 4\n")
-    assert ir_pad.contains("call void @llvm.memmove.p0.p0.i64(ptr nonnull align 4 %arg_0, ptr nonnull align 4 %arg_1, i64 8, i1 false)")
+    assert ir_pad.contains("  %swa_0_0 = load <8 x i8>, ptr %arg_0, align 4")
+    assert ir_pad.contains("  store <8 x i8> %swb_0_0, ptr %arg_0, align 4")
+    assert !ir_pad.contains("%swtmp_")
     assert !ir_pad.contains("load %S_")
     assert !ir_pad.contains("store %S_")
     assert !ir_pad.contains("freeze")
 
-    // 4. Compact 32-bit C handle field (ca = Some(1)) copies 4 bytes at align 4 on wasm32.
+    // 5. Compact 32-bit C handle field (ca = Some(1)) copies 4 bytes at align 4 on wasm32.
     let h0 = BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: 9 }] }
     let h1 = BirPlace { root: 1, projections: [.Field { field_idx: 0, field_ty: 9 }] }
     let u_w32 = verified_swap_unit(m, "wasm32-unknown-unknown", 10, 2, [(h0, h1)])?
@@ -558,7 +579,7 @@ test "SwapPlaces byte-copies non-union aggregates with lifetime-scoped temp and 
     assert w32_memmove_ok
     assert !ir_w32.contains("%swa_")
 
-    // 5. Scalars and fieldless enums (!uses_reg_cell) stay direct load/store with no temp alloca.
+    // 6. Scalars and fieldless enums (!uses_reg_cell) stay direct load/store with no temp alloca.
     let u_u64 = verified_swap_unit(m, x64, 3, 2, [(p0.clone(), p1.clone())])?
     let ir_u64 = emit_fn_unit(u_u64)?
     assert ir_u64.contains("%swa_0 = load i64, ptr %arg_0, align 8")
@@ -575,6 +596,8 @@ test "SwapPlaces byte-copies non-union aggregates with lifetime-scoped temp and 
         let cc = ir_judge_cc()
         assert cc != ""
         ir_judge(cc, "swap_agg_large_enum", ir_large)?
+        ir_judge(cc, "swap_agg_big_array", ir_big)?
+        ir_judge(cc, "swap_agg_self_chunks", ir_self_small)?
         ir_judge(cc, "swap_agg_self_double", ir_self)?
         ir_judge(cc, "swap_agg_self_shard", ir_shard)?
         ir_judge(cc, "swap_agg_small_enum", ir_small)?
@@ -596,11 +619,22 @@ priv fn emit_swap_gap(unit: UnitInput) -> str fails { Malformed } {
     }
 }
 
-/// How a swap moves its two values.
-@derive(Copy)
-priv enum SwapWay { Words, Str, Bytes, Nothing }
+/// How a swap moves its two values: the byte-vector chunks it loads from each, in order, through a
+/// stack temporary, or not at all.
+priv enum SwapWay { Chunks(str), Stack, Nothing }
 
-test "a swap moves whole words and strings in registers, and copies every other aggregate as bytes" {
+/// The types of the chunks the first swap in `ir` loads from its first place, joined by spaces.
+priv fn swap_chunks(ir: str) -> str fails { NotFound } {
+    let found: Vec<str> = []
+    for line in std.text.lines(ir) {
+        if line.starts_with("  %swa_0_") && line.contains(" = load ") {
+            found.push(line[line.find(" = load ")? + 8..line.find(", ptr ")?].clone())
+        }
+    }
+    std.text.join(found, " ")
+}
+
+test "a swap moves up to 64 bytes in byte-vector chunks of 32 bytes down to one, and more through the stack" {
     let m = empty_module()
     m.refs = [tcallee(0xD450)]
     for k in 1..10u64 { m.refs.push(tlayout(0xD450 + k)) }
@@ -609,6 +643,7 @@ test "a swap moves whole words and strings in registers, and copies every other 
         .Tuple { items: [2, 2] }, .Array { elem: 2, len: 8 }, .Array { elem: 2, len: 9 },
         .Array { elem: 1, len: 64 }, .Array { elem: 1, len: 17 }, .Tuple { items: [1, 2] },
         .Struct(1), .Struct(2), .Enum(3), .Enum(4), .Struct(5), .Struct(6), .Struct(7), .Struct(8), .Struct(9),
+        .Array { elem: 1, len: 7 }, .Array { elem: 1, len: 6 },
     ]
     let repr: BirRepr = .C { nopad: false }
     m.structs = [
@@ -626,14 +661,17 @@ test "a swap moves whole words and strings in registers, and copies every other 
         BirEnumDef { def: 4, variants: [variant("None", [], no_ranges()), variant("Some", fields([("at", 6), ("name", 3)]), no_ranges())], group: [] },
     ]
     m.enum_order = [3, 4]
-    let cases: [(str, u32, bool, SwapWay); 18] = [
-        ("a pair of words", 6, false, .Words), ("64 bytes of words", 7, false, .Words), ("72 bytes", 8, false, .Bytes),
-        ("[u8; 64]", 9, false, .Words), ("[u8; 17]", 10, false, .Bytes), ("(u8, u64), with a gap", 11, false, .Bytes),
-        ("three words", 12, false, .Words), ("eight bools and bytes", 13, false, .Words),
-        ("a tagged enum", 14, false, .Bytes), ("an enum with no tag of its own", 15, false, .Bytes),
-        ("a struct holding an enum", 16, false, .Bytes), ("a struct holding a str", 17, false, .Bytes),
-        ("a C union", 18, false, .Bytes), ("tail padding from @align(16)", 19, false, .Bytes), ("no size", 20, false, .Nothing),
-        ("a str", 3, false, .Str), ("a 32-bit str", 3, true, .Str), ("32-bit words", 6, true, .Words),
+    let cases: [(str, u32, bool, SwapWay); 20] = [
+        ("a pair of words", 6, false, .Chunks("<16 x i8>")), ("64 bytes of words", 7, false, .Chunks("<32 x i8> <32 x i8>")),
+        ("72 bytes", 8, false, .Stack), ("[u8; 64]", 9, false, .Chunks("<32 x i8> <32 x i8>")),
+        ("[u8; 17]", 10, false, .Chunks("<16 x i8> i8")), ("(u8, u64), with a gap", 11, false, .Chunks("<16 x i8>")),
+        ("three words", 12, false, .Chunks("<16 x i8> <8 x i8>")), ("eight bools and bytes", 13, false, .Chunks("<8 x i8>")),
+        ("a tagged enum", 14, false, .Chunks("<16 x i8>")), ("an enum with no tag of its own", 15, false, .Chunks("<32 x i8> <16 x i8>")),
+        ("a struct holding an enum", 16, false, .Chunks("<16 x i8>")), ("a struct holding a str", 17, false, .Chunks("<32 x i8>")),
+        ("a C union", 18, false, .Chunks("<16 x i8> <8 x i8>")), ("tail padding from @align(16)", 19, false, .Chunks("<32 x i8>")),
+        ("no size", 20, false, .Nothing), ("a str", 3, false, .Chunks("<16 x i8> <8 x i8>")),
+        ("a 32-bit str", 3, true, .Chunks("<16 x i8> <8 x i8>")), ("32-bit words", 6, true, .Chunks("<16 x i8>")),
+        ("[u8; 7]", 21, false, .Chunks("<4 x i8> <2 x i8> i8")), ("[u8; 6]", 22, false, .Chunks("<4 x i8> <2 x i8>")),
     ]
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
@@ -642,9 +680,9 @@ test "a swap moves whole words and strings in registers, and copies every other 
             let target = if wasm { "wasm32-unknown-unknown" } else { "x86_64-unknown-linux-gnu" }
             let a = BirPlace { root: 0, projections: [] }
             let ir = emit_fn_unit(verified_swap_unit(m, target, ty, 2, [(a, BirPlace { root: 1, projections: [] })])?)?
-            let found = if ir.contains("%swtmp_") { "bytes" } else if ir.contains(" x i64], ptr %arg_0, align ") { "words" }
-                else if ir.contains("%swa_0 = load { ptr, ") { "str" } else { "nothing" }
-            let want = match way { .Words => "words", .Str => "str", .Bytes => "bytes", .Nothing => "nothing" }
+            let chunks = swap_chunks(ir)?
+            let found = if ir.contains("%swtmp_") { "stack" } else if chunks != "" { chunks } else { "nothing" }
+            let want = match way { .Chunks(c) => c.clone(), .Stack => "stack", .Nothing => "nothing" }
             assert "$what: $found" == "$what: $want"
             if !wasm { ir_judge(cc, "swap_way_$ty", ir)? }
         }
