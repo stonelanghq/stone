@@ -1,0 +1,64 @@
+/// Builds programs that use `std.catch_trap` with this checkout's compiler, which picks the runtime
+/// that can catch a trap and refuses a closure that could leave something half changed.
+/// `std/trap_tests.blood` covers what the call itself does.
+namespace blood.drive;
+
+priv const CATCH_TRAP_APP_SRC: str = """
+namespace catch_trap_e2e;
+
+fn item(items: Vec<u64>, at: u64) -> u64 { items[at] }
+
+/// Catches one trap. Then a background task traps outside any guard, beside one that needs a minute.
+pub fn main() {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio } {
+        if std.catch_trap((), { mut _: () => item([1], 5) }) is .Err(_) { std.sys.Stdio.eprintln("caught") }
+        scope {
+            let slow = fork { std.sys.Clock.sleep(std.time.seconds(60)) }
+            let bad = fork { item([1], 9) }
+            slow.join_ok()
+            let _ = bad.join_ok()
+        }
+    }
+}
+"""
+
+/// `main` around `body`, for closures the compiler refuses.
+priv fn catch_trap_refused_src(body: str) -> str {
+    "namespace catch_trap_e2e;\n\nfn call(f: () -> u64) -> u64 { $body }\n\npub fn main() { let _ = call({ => 1 }) }\n"
+}
+
+@timeout(ms: 600000)
+test "drive e2e: only a guarded call catches a trap, and its closure can't change anything outside" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        ro_write("$dir/package.blood", "Package {\n    name: \"catch_trap_e2e\"\n    src: \"src\"\n    caps: [.Clock, .Scheduler, .Stdio]\n}\n")?
+        ro_write("$dir/src/app.blood", CATCH_TRAP_APP_SRC)?
+        let bin = "$dir/app"
+        let build = Command.Build { entry: "catch_trap_e2e.main", out: bin.clone() }
+        let built = tgt_run_with_std(tgt_inv("$dir/db", build), dir, mut std_lib, std_id)?
+        if built.code != 0 { std.os.eprint(built.text)? }
+        assert built.code == 0
+        let run = std.sys.command(bin)
+        std.sys.timeout(mut run, 30_000_000_000)
+        let ended = std.sys.Process.run_status(run)?
+        assert blood.drive_core.exit_code(ended.status) == 101
+        assert ended.stderr.contains("index 5 out of bounds for len 1\ncaught\n")
+        assert std.text.count(ended.stderr, "index 9 out of bounds for len 1") == 1
+
+        for (body, why) in [
+            ("let n: u64 = 0; let _ = std.catch_trap((), { mut _: () => n += 1 }); n", "can't change a local outside it"),
+            ("match std.catch_trap((), { mut _: () => f() }) { .Ok(both) => both.1, .Err(_) => 0 }", "can't call a closure from outside it"),
+        ] {
+            ro_write("$dir/src/app.blood", catch_trap_refused_src(body))?
+            let refused = tgt_run_with_std(tgt_inv("$dir/db", build), dir, mut std_lib, std_id)?
+            assert refused.code != 0
+            assert refused.text.contains(why)
+        }
+    }
+}
