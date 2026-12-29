@@ -1,0 +1,161 @@
+namespace vial_ci;
+
+priv fn read_note(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        e => fail e,
+    }
+}
+
+/// The next word of the note at `path`, whose last word repeats forever.
+priv fn next_word(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let words = std.text.split_whitespace(read_note(path)?)
+    if words.len() > 1 { std.sys.write_text(path, std.text.join(words.slice(1, words.len()), " "))? }
+    words[0].clone()
+}
+
+/// A Mac whose load averages are the words of `folder/loads`, with a `vial-bench` that ends with the codes
+/// in `folder/codes` and logs its arguments to `folder/ran`. `git` is the real one.
+priv layer FakeMac(folder: str): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "/usr/sbin/sysctl" { return answer(0, "{ ${next_word(std.path.join(folder, "loads"))?} 9.00 9.00 }\n", "") }
+        if cmd.program != "vial-bench" { return std.sys.Process.run_status(cmd)? }
+        let log = std.path.join(folder, "ran")
+        std.sys.write_text(log, "${read_note(log)?}${std.text.join(cmd.args, " ")}\n")?
+        answer(std.num.parse_u8(next_word(std.path.join(folder, "codes"))?) ?? 99, "", "")
+    }
+    ..
+}
+
+/// A repository whose main moved from `before`, last compared, to `after`.
+priv fn commit_night(repo: str) -> Pair needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let before = commit(repo, [("a", "1")])?.clone()
+    let _ = git(repo, ["update-ref", LAST_COMPARED, before.clone()])?
+    let after = commit(repo, [("a", "2")])?.clone()
+    let _ = git(repo, ["update-ref", "refs/remotes/origin/main", after.clone()])?
+    Pair { before, after }
+}
+
+/// How a night ended, and what it left behind.
+priv struct Night {
+    priv code: u8,
+    /// The arguments of each `vial-bench` run, without the commits.
+    priv ran: Vec<str>,
+    /// Whether the next night starts from tonight's main.
+    priv recorded: bool,
+    priv minutes: u64,
+}
+
+/// A night in `repo` on a Mac with these `loads`, where `vial-bench` ends with `codes`: its build first.
+priv fn night_in(repo: str, loads: str, codes: str) -> Night
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Error }
+{
+    let pair = commit_night(repo)?
+    let folder = std.path.join(repo, ".git")
+    std.sys.write_text(std.path.join(folder, "loads"), loads)?
+    std.sys.write_text(std.path.join(folder, "codes"), codes)?
+    provide { std.sys.Clock.Test, FakeMac(folder) } {
+        let code = run_night(repo, NightlyBench { bench: "vial-bench", report: "night.md", patience: 90 })?
+        let commits = "--before ${pair.before} --after ${pair.after} "
+        let ran = [l.replace(commits, "") for l in read_note(std.path.join(folder, "ran"))?.lines()]
+        let last = git(repo, ["rev-parse", LAST_COMPARED])?.trim().clone()
+        Night { code, ran, recorded: last == pair.after, minutes: std.sys.Clock.now() / 60_000_000_000 }
+    }
+}
+
+priv const BUILD: str = "--rows sum --runs 3 --no-check-quiet"
+priv const FULL: str = "--runs 10 --max-load 0.5 --markdown-out night.md"
+
+test "both compilers are built before the wait, and the full run comes after it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let night = night_in(repo, "7.10 2.00 0.50", "0 0")?
+            assert night.code == NIGHT_PASSED
+            assert night.ran == [BUILD, FULL]
+            assert night.minutes == 2
+            assert night.recorded
+        }?
+    }
+}
+
+test "a slower row fails the night, but isn't reported again the next one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let night = night_in(repo, "0.10", "0 1")?
+            assert night.code == NIGHT_SLOWER
+            assert night.recorded
+        }?
+    }
+}
+
+test "a Mac that never gets quiet isn't measured, and the next night covers both days" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let night = night_in(repo, "0.51", "0")?
+            assert night.code == NIGHT_BUSY
+            assert night.ran == [BUILD]
+            assert night.minutes == 90
+            assert !night.recorded
+        }?
+    }
+}
+
+test "work that starts just before the run costs another wait" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let night = night_in(repo, "0.10", "0 3 0")?
+            assert night.code == NIGHT_PASSED
+            assert night.ran == [BUILD, FULL, FULL]
+            assert night.minutes == 1
+        }?
+    }
+}
+
+test "a compiler that doesn't build ends the night at once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let night = night_in(repo, "0.10", "2")?
+            assert night.code == NIGHT_BROKEN
+            assert night.ran == [BUILD]
+            assert !night.recorded
+        }?
+    }
+}
+
+test "the first night starts from main a day ago, and a quiet day has nothing to compare" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let pair = commit_night(repo)?
+            assert commits_to_compare(repo)? is .Some(p) && p.before == pair.before && p.after == pair.after
+            let _ = git(repo, ["update-ref", LAST_COMPARED, pair.after.clone()])?
+            assert commits_to_compare(repo)? is .None
+            let _ = git(repo, ["update-ref", "-d", LAST_COMPARED])?
+            assert commits_to_compare(repo)? is .None
+
+            let old = std.sys.command("git")
+            std.sys.in_dir(mut old, repo)
+            for a in ["commit-tree", "HEAD^{tree}", "-m", "last week"] { std.sys.arg(mut old, a) }
+            old.env = .Some(["GIT_COMMITTER_DATE=2026-01-02T00:00:00Z"])
+            let week_old = std.sys.Process.run_status(old)?.stdout.trim().clone()
+            let today = git(repo, ["commit-tree", "HEAD^{tree}", "-p", week_old.clone(), "-m", "today"])?.trim().clone()
+            let _ = git(repo, ["update-ref", "refs/remotes/origin/main", today.clone()])?
+            assert commits_to_compare(repo)? is .Some(p) && p.before == week_old && p.after == today
+        }?
+    }
+}
+
+test "only tonight's compiler is kept" {
+    provide { std.sys.MemFs } {
+        for name in ["aaaa", "bbbb"] { std.sys.Fs.make_dir_all("/repo/target/toolchains/$name")? }
+        drop_old_toolchains("/repo", "bbbb")?
+        assert [e.name.clone() for e in std.sys.Fs.list("/repo/target/toolchains")?] == ["bbbb"]
+    }
+}
+
+test "a load that isn't a number is an error, not a quiet machine" {
+    assert parse_load("{ 1.25 1.50 1.75 }\n")? == 1.25
+    assert (try parse_load("{ 1,25 1,50 }")).is_err()
+    assert (try parse_load("")).is_err()
+}

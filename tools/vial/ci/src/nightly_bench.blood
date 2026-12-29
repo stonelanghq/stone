@@ -1,0 +1,113 @@
+/// Compares last night's main with tonight's on a quiet Mac. `vial-bench` decides what counts as slower;
+/// this chooses the commits, builds both compilers first, and waits for the machine to settle.
+namespace vial_ci;
+
+/// Main as the last finished comparison left it. A night that never got quiet doesn't move it, so the next
+/// one covers both days.
+priv const LAST_COMPARED: str = "refs/vial/nightly-bench"
+
+/// What `vial-bench` itself calls quiet, as a 1-minute load average.
+priv const QUIET_LOAD: f64 = 0.5
+
+/// The exit codes, which are `vial-bench`'s own.
+priv const NIGHT_PASSED: u8 = 0
+priv const NIGHT_SLOWER: u8 = 1
+priv const NIGHT_BROKEN: u8 = 2
+priv const NIGHT_BUSY: u8 = 3
+
+priv struct NightlyBench {
+    /// The built `vial-bench`.
+    priv bench: str,
+    /// Where it writes its table.
+    priv report: str,
+    /// How many minutes to wait for quiet.
+    priv patience: u64,
+}
+
+priv struct Pair {
+    priv before: str,
+    priv after: str,
+}
+
+/// Main at the last comparison and now, or `.None` when nothing has landed since. Without a last
+/// comparison, main as it was a day ago.
+priv fn commits_to_compare(repo: str) -> Option<Pair> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let after = git(repo, ["rev-parse", "--verify", "refs/remotes/origin/main"])?.trim().clone()
+    let before = git(repo, ["for-each-ref", "--format=%(objectname)", LAST_COMPARED])?.trim().clone()
+    if before.is_empty() {
+        before = git(repo, ["rev-list", "--first-parent", "--max-count=1", "--before=1 day ago", after.clone()])?.trim().clone()
+    }
+    if before.is_empty() || before == after { .None } else { .Some(Pair { before, after }) }
+}
+
+/// The exit code of one `vial-bench` comparison of `pair`.
+priv fn compare(repo: str, bench: str, pair: Pair, options: [str]) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bench)
+    std.sys.in_dir(mut cmd, repo)
+    let args: Vec<str> = ["--before", pair.before.clone(), "--after", pair.after.clone()]
+    for a in options { args.push(a.clone()) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if std.sys.Process.run_status(cmd)?.status is .Code(code) { code } else { NIGHT_BROKEN }
+}
+
+/// The 1-minute load average in what `sysctl -n vm.loadavg` prints: `{ 1.25 1.50 1.75 }`.
+priv fn parse_load(text: str) -> f64 fails { Error } {
+    let words = std.text.split_whitespace(text)
+    if words.len() < 2 { fail Error { message: "sysctl gave no load average: ${text.trim()}" } }
+    std.num.parse_f64(words[1]) ?? fail Error { message: "sysctl gave no load average: ${text.trim()}" }
+}
+
+priv fn machine_load() -> f64 needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.command("/usr/sbin/sysctl")
+    for a in ["-n", "vm.loadavg"] { std.sys.arg(mut cmd, a) }
+    parse_load(std.sys.Process.run_status(cmd)?.stdout)?
+}
+
+/// Runs the full comparison once the load is low enough, looking every minute. `vial-bench` looks again
+/// itself, so work that starts in between only costs another wait.
+priv fn compare_when_quiet(repo: str, night: NightlyBench, pair: Pair) -> u8
+    needs { std.sys.Clock, std.sys.Process }
+    fails { std.sys.IoError, Error }
+{
+    let deadline = std.sys.Clock.now() + night.patience * 60_000_000_000
+    loop {
+        if machine_load()? <= QUIET_LOAD {
+            let code = compare(repo, night.bench, pair, ["--runs", "10", "--max-load", "$QUIET_LOAD", "--markdown-out", night.report.clone()])?
+            if code != NIGHT_BUSY { return code }
+        }
+        if std.sys.Clock.now() >= deadline { return NIGHT_BUSY }
+        std.sys.Clock.sleep(std.time.seconds(60))
+    }
+}
+
+/// Removes the compilers no later night needs. Each takes about 300 MB.
+priv fn drop_old_toolchains(repo: str, keep: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.join(repo, "target/toolchains")
+    if !std.sys.Fs.exists(folder)? { return }
+    for entry in std.sys.Fs.list(folder)? {
+        if entry.name != keep { std.sys.Fs.remove_tree(std.path.join(folder, entry.name))? }
+    }
+}
+
+/// One night's comparison, as the exit code to end with.
+priv fn run_night(repo: str, night: NightlyBench) -> u8
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Error }
+{
+    let .Some(pair) = commits_to_compare(repo)? else {
+        std.sys.Stdio.write_out("nothing landed on main since the last comparison\n")?
+        return NIGHT_PASSED
+    }
+    std.sys.Stdio.write_out("comparing ${pair.before} with ${pair.after}\n")?
+    // Builds both compilers, which vial-bench keeps. Building them later would end the quiet we waited for.
+    let built = compare(repo, night.bench, pair, ["--rows", "sum", "--runs", "3", "--no-check-quiet"])?
+    if built != NIGHT_PASSED && built != NIGHT_SLOWER { return NIGHT_BROKEN }
+    let code = compare_when_quiet(repo, night, pair)?
+    if code == NIGHT_PASSED || code == NIGHT_SLOWER {
+        let _ = git(repo, ["update-ref", LAST_COMPARED, pair.after.clone()])?
+        drop_old_toolchains(repo, pair.after)?
+    }
+    code
+}

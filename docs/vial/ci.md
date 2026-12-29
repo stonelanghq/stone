@@ -16,6 +16,7 @@
 | `vial-ci verdict KNOWN REPORT...` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
 | `vial-ci jobs WORKFLOW RESULTS [JOB...]` | Fails unless every job of the workflow succeeded, or was skipped and is one of `JOB`. It decides `vial-ci ok`, the one check a pull request has to pass. |
 | `vial-ci nightly-title WORKFLOW JOBS` | Prints the title of the issue for a nightly run that didn't succeed: that it's failing, or that it got no runner. |
+| `vial-ci nightly-bench --bench BIN --report FILE [--patience MINUTES]` | Builds main as last compared and main now, waits for a quiet machine, and compares their speed. Exits with 1 if main got slower, 2 if it couldn't compare, and 3 if the machine never got quiet. |
 
 Build and try it from the repository root:
 
@@ -53,6 +54,30 @@ night at 08:47 UTC. It doesn't run on pull requests, because GitHub rarely has s
 the jobs untested, so start it by hand for a change to macOS code.
 
 To run the full suite on a branch, start `vial-ci` by hand from the repository's Actions page.
+
+## The nightly benchmark
+
+GitHub's machines can't count cycles, so a Mac of ours compares main's speed with the night before.
+[`nightly-bench.sh`](../../tools/vial/ci/nightly-bench.sh) starts at 4:00, takes the `heavy` slot in dibs,
+builds both compilers, waits up to 90 minutes for a load of 0.5 or less, and runs `vial-bench` for 10
+rounds. It opens an issue, or comments on the open one, in two cases:
+
+- **"… is failing"**: a row got slower, or the comparison couldn't run.
+- **"… got no quiet window"**: nothing was measured. The next night covers both days.
+
+To install it on an Apple silicon Mac that has dibs, `gh`, and a program at `~/.config/vial/vialhq-token`
+that prints a GitHub token:
+
+```sh
+mkdir -p ~/vial-nightly/toolchain
+git clone https://github.com/vial-lang/vial.git ~/vial-nightly/vial
+cp ~/vial-nightly/vial/tools/vial/ci/nightly-bench.plist ~/Library/LaunchAgents/org.vial-lang.nightly-bench.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.vial-lang.nightly-bench.plist
+```
+
+It keeps everything in `~/vial-nightly`, and downloads the Blood it builds with. The output of the last run is
+in `last-run.log`. To remove it, run `launchctl bootout gui/$(id -u)/org.vial-lang.nightly-bench` and delete
+the plist and `~/vial-nightly`.
 
 ## Known gaps
 
