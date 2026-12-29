@@ -5,7 +5,7 @@ Every hour, [`vial-sync`](../../.github/workflows/vial-sync.yml) moves Anomaly's
 1. It copies `dev` from anomalyco/blood to `refs/mirror/dev` here. That isn't a branch, because pushing a branch starts the workflows in it.
 2. It merges the new commits into a branch from `main` and opens a pull request labelled `sync`. There's only ever one.
 3. A machine without our token [measures its speed](#the-speed-gate).
-4. When no benchmark got slower, the pull request joins the merge queue once `vial-ci ok` passes. The queue runs every test.
+4. When no benchmark got slower, the pull request joins the merge queue once `vial-ci ok` passes. The queue runs every test and [looks for the benchmark itself](#the-speed-gate).
 
 Syncs land as merge commits, so Anomaly's commits keep their IDs. Nothing is added to a pull request that can still land, because a push would start its checks and benchmarks over. The next sync starts as soon as it lands.
 
@@ -37,7 +37,9 @@ Only when none is open, start a branch called `sync/...` from `main` and open th
 
 Tests don't notice slow code. The first sync passed almost all of them with BLAKE3 at 2.1 times the instructions.
 
-Until a benchmark of its last commit is posted, a sync can't join the merge queue. This posts one, from any machine that's signed in as vialhq and has a checkout:
+A sync can't land until vialhq has posted a benchmark of its last commit that found every row level. The hourly run doesn't queue it before that. If somebody else does, the queue's `speed` job fails `vial-ci ok`, which `main` requires. That goes for any pull request with commits from Anomaly's `dev`, whatever its label. A comment that was edited doesn't count, so post a new one instead.
+
+This posts one, from any machine that's signed in as vialhq and has a checkout:
 
 ```sh
 git fetch origin
@@ -67,6 +69,8 @@ Then do one of these:
 
 - **Fix it on our side.** Push the fix to the sync's branch.
 - **Hold it back.** Open an issue labelled `sync-hold` whose title ends with the commit's ID, such as `Slows down sorting: 1a2b3c4d5e6f`. The next run closes a pull request that already has the commit, even one in the queue, and the run after that opens one that ends just before it. Close the issue to let it in.
+
+A hold only works through the hourly run. Until the next one, a sync that already has the commit can still land, so take it out of the queue yourself if it's in there.
 
 A hold has to name a commit on the first-parent line of Anomaly's `dev`. They squash every pull request, so that's all of them today.
 
