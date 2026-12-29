@@ -4,36 +4,60 @@ namespace vial_bench
 /// Differences smaller than this share are level, whichever way they point.
 priv const LEVEL_BAND: f64 = 0.03
 
-@derive(Copy, Eq)
-priv enum Language {
-    Blood,
-    Vial,
-    Rust,
-    /// The same Rust with overflow checks, the work Vial does too. It shows what the checks cost, and
-    /// decides no verdict: people ship Rust without them.
-    CheckedRust,
-}
+/// A checked build is the same program with the overflow checks Vial always has, and bounds checks
+/// where the compiler can add them. It shows what the checks cost, and decides no verdict: people ship
+/// these languages without them.
+@derive(Copy, Eq, std.Name)
+priv enum Language { Vial, Blood, C, CheckedC, Cpp, CheckedCpp, Rust, CheckedRust, Zig, CheckedZig, Go }
+
+priv const LANGUAGES: [Language; 11] = [.Vial, .Blood, .C, .CheckedC, .Cpp, .CheckedCpp, .Rust, .CheckedRust, .Zig, .CheckedZig, .Go]
 
 /// The languages Vial is ahead of or behind.
-priv const RIVALS: [Language; 2] = [.Blood, .Rust]
+priv const RIVALS: [Language; 6] = [.Blood, .C, .Cpp, .Rust, .Zig, .Go]
+
+/// Whether Vial is ahead of or behind `language`, unlike a checked build.
+priv fn is_rival(language: Language) -> bool { RIVALS.any({ rival => rival == language }) }
 
 priv fn language_name(language: Language) -> str {
-    match language { .Blood => "Blood", .Vial => "Vial", .Rust => "Rust", .CheckedRust => "Rust with overflow checks" }
+    match language {
+        .Vial => "Vial"
+        .Blood => "Blood"
+        .C => "C"
+        .CheckedC => "C with overflow checks"
+        .Cpp => "C++"
+        .CheckedCpp => "C++ with overflow and bounds checks"
+        .Rust => "Rust"
+        .CheckedRust => "Rust with overflow checks"
+        .Zig => "Zig"
+        .CheckedZig => "Zig with overflow and bounds checks"
+        .Go => "Go"
+    }
 }
 
-/// One run of a program. `memory` is its peak footprint in bytes: what it used itself, without the
-/// system libraries it shares.
+/// The checked build of `language`. Go has none: it always checks bounds, and never overflow.
+priv fn checked_build(language: Language) -> Option<Language> {
+    match language {
+        .C => .Some(.CheckedC)
+        .Cpp => .Some(.CheckedCpp)
+        .Rust => .Some(.CheckedRust)
+        .Zig => .Some(.CheckedZig)
+        _ => .None
+    }
+}
+
+/// One run of a program. `nanos` is `None` where the system only times to a hundredth of a second.
 @derive(Copy)
 priv struct Sample {
     priv cycles: u64,
     priv instructions: u64,
-    priv memory: u64,
+    priv nanos: Option<u64>,
 }
 
-/// One language's runs of a workload, one per round.
+/// One language's runs of a workload, one per round, and the most memory it used at once, in bytes.
 priv struct Runs {
     priv language: Language,
     priv samples: Vec<Sample>,
+    priv memory: u64,
 }
 
 /// A workload's runs in every language that has it: Vial's first, then each rival's. Sample `i` of
@@ -54,6 +78,7 @@ priv enum Standing {
 /// Vial used less.
 @derive(Copy)
 priv struct Matchup {
+    priv time: Option<f64>,
     priv cycles: f64,
     priv instructions: f64,
     priv memory: f64,
@@ -67,38 +92,85 @@ priv fn median(move values: Vec<u64>) -> f64 requires !values.is_empty() {
     (values[middle - 1].to_f64() + values[middle].to_f64()) / 2.0
 }
 
-priv fn median_cycles(samples: Vec<Sample>) -> f64 { median([sample.cycles for sample in samples]) }
+priv fn cycles_of(samples: Vec<Sample>) -> Vec<u64> { [sample.cycles for sample in samples] }
+
+/// How long each run took, or nothing when any wasn't timed.
+priv fn nanos_of(samples: Vec<Sample>) -> Option<Vec<u64>> {
+    let nanos: Vec<u64> = []
+    for sample in samples {
+        let .Some(took) = sample.nanos else { return .None }
+        nanos.push(took)
+    }
+    .Some(nanos)
+}
+
+priv fn median_cycles(samples: Vec<Sample>) -> f64 { median(cycles_of(samples)) }
 
 priv fn median_instructions(samples: Vec<Sample>) -> f64 { median([sample.instructions for sample in samples]) }
 
-priv fn median_memory(samples: Vec<Sample>) -> f64 { median([sample.memory for sample in samples]) }
+priv fn median_seconds(samples: Vec<Sample>) -> Option<f64> {
+    let .Some(nanos) = nanos_of(samples) else { return .None }
+    .Some(median(move nanos) / 1000000000.0)
+}
 
-priv fn matchup(vial: Vec<Sample>, rival: Vec<Sample>) -> Matchup {
-    Matchup {
-        cycles: median_cycles(vial) / median_cycles(rival),
-        instructions: median_instructions(vial) / median_instructions(rival),
-        memory: median_memory(vial) / median_memory(rival),
-        standing: standing_of(vial, rival),
+priv fn time_ratio(vial: Vec<Sample>, rival: Vec<Sample>) -> Option<f64> {
+    match (median_seconds(vial), median_seconds(rival)) {
+        (.Some(ours), .Some(theirs)) => .Some(ours / theirs)
+        _ => .None
     }
 }
 
-/// Which side leads. The medians must differ by more than [[LEVEL_BAND]] and nine rounds in ten
-/// must point the same way, so a few noisy rounds decide nothing.
-priv fn standing_of(vial: Vec<Sample>, rival: Vec<Sample>) -> Standing {
-    let ratio = median_cycles(vial) / median_cycles(rival)
+priv fn matchup(vial: Runs, rival: Runs) -> Matchup {
+    Matchup {
+        time: time_ratio(vial.samples, rival.samples),
+        cycles: median_cycles(vial.samples) / median_cycles(rival.samples),
+        instructions: median_instructions(vial.samples) / median_instructions(rival.samples),
+        memory: vial.memory.to_f64() / rival.memory.to_f64(),
+        standing: standing_of(vial.samples, rival.samples),
+    }
+}
+
+/// Which side leads on one measure. The medians must differ by more than [[LEVEL_BAND]] and nine
+/// rounds in ten must point the same way, so a few noisy rounds decide nothing.
+priv fn lead(vial: Vec<u64>, rival: Vec<u64>) -> Standing {
+    let ratio = median(vial.clone()) / median(rival.clone())
     let rounds = vial.len()
     let faster: u64 = 0
     let slower: u64 = 0
     for i in 0..rounds {
-        if vial[i].cycles < rival[i].cycles { faster += 1 }
-        if vial[i].cycles > rival[i].cycles { slower += 1 }
+        if vial[i] < rival[i] { faster += 1 }
+        if vial[i] > rival[i] { slower += 1 }
     }
     if ratio < 1.0 - LEVEL_BAND && faster * 10 >= rounds * 9 { return .Ahead }
     if ratio > 1.0 + LEVEL_BAND && slower * 10 >= rounds * 9 { return .Behind }
     .Level
 }
 
-priv fn all_level(score: Score) -> bool {
-    let vial = score.runs[0].samples
-    !score.runs[1..].any({ rival => rival.language != .CheckedRust && standing_of(vial, rival.samples) != .Level })
+/// Vial is ahead only when it takes less time and fewer cycles, and behind when it takes more of either.
+priv fn standing_of(vial: Vec<Sample>, rival: Vec<Sample>) -> Standing {
+    let by_cycles = lead(cycles_of(vial), cycles_of(rival))
+    let by_time = match (nanos_of(vial), nanos_of(rival)) {
+        (.Some(ours), .Some(theirs)) => lead(ours, theirs)
+        _ => by_cycles
+    }
+    if by_cycles == .Behind || by_time == .Behind { return .Behind }
+    if by_cycles == .Ahead && by_time == .Ahead { return .Ahead }
+    .Level
+}
+
+/// A lead under this share could be luck, so it has to show twice.
+priv const SURE_LEAD: f64 = 0.10
+
+/// Whether some lead in `score`, whoever has it, is too small to trust after one set of rounds.
+priv fn needs_another_look(score: Score) -> bool {
+    let vial = score.runs[0]
+    score.runs[1..].any({ rival => is_rival(rival.language) && is_small_lead(matchup(vial, rival)) })
+}
+
+priv fn is_small_lead(result: Matchup) -> bool {
+    if result.standing == .Level { return false }
+    for ratio in [result.cycles, result.time ?? result.cycles] {
+        if ratio > 1.0 - SURE_LEAD && ratio < 1.0 / (1.0 - SURE_LEAD) { return true }
+    }
+    false
 }

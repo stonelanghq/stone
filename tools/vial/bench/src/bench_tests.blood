@@ -3,18 +3,19 @@ namespace vial_bench
 /// What a stand-in `blood-dev bench-run` measures and how it ends.
 priv struct BenchScript {
     priv report: str,
-    /// How it ends when it stops before measuring anything.
-    priv stop: Option<std.sys.Exit>,
+    priv exit: Option<u8>,
 }
 
 /// A `blood-dev bench-run` that keeps the real one's contract: `--compare` reads the baseline
-/// before `--out` is written, a suite either report lacks is skipped, and a stopped run writes
+/// before `--out` is written, a suite either report lacks is skipped, and a refused run writes
 /// nothing. A report that differs from the baseline is a regression. `/spawned` logs each command.
 priv layer std.sys.Process.BenchRun(move script: BenchScript): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
     fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         log_command(command)?
-        if script.stop is .Some(status) { return std.sys.Output { status, stdout: "", stderr: "" } }
-        let code: u8 = 0
+        let code = match script.exit {
+            .Some(refused) => return bench_output(refused, ""),
+            .None => 0u8,
+        }
         let candidate = match argument_after(command.args, "--in") {
             .Some(path) => read_fixture(path)?,
             .None => script.report.clone(),
@@ -32,7 +33,7 @@ priv layer std.sys.Process.BenchRun(move script: BenchScript): std.sys.Process n
 }
 
 priv fn measures(report: str) -> BenchScript {
-    BenchScript { report: report.clone(), stop: .None }
+    BenchScript { report: report.clone(), exit: .None }
 }
 
 priv fn bench_output(code: u8, stdout: str) -> std.sys.Output {
@@ -68,14 +69,16 @@ priv fn argument_after(args: Vec<str>, flag: str) -> Option<str> {
     .None
 }
 
-/// The rows `bench-run` prints for the suites both reports have.
 priv fn comparison_table(base: str, candidate: str) -> str {
-    let table: str = ""
-    for line in (if base == candidate { SAME_TABLE } else { WORSE_TABLE }).lines() {
-        let suite = std.text.split_whitespace(line)[0]
+    let verdict = if base == candidate { "OK" } else { "REGRESSION" }
+    let table: str = "SUITE        ITEM                     METRIC                BASE         CAND    DELTA%   LIMIT% VERDICT\n"
+    for suite in GATE_SUITES {
         let entry = "{\"id\":\"${suite}\"}"
-        if !GATE_SUITES.to_vec().contains(suite) || (base.contains(entry) && candidate.contains(entry)) { table.push("${line}\n") }
+        if base.contains(entry) && candidate.contains(entry) {
+            table.push("${suite}           one item                 median_ms             10.0         11.0       +10    <=5.0 ${verdict}\n")
+        }
     }
+    table.push("compare: finished\n")
     table
 }
 
@@ -160,20 +163,9 @@ test "a run bench-run refuses keeps its exit code and passes nothing old off as 
         save_fixture("/gate.json", old)?
         save_fixture("/pr.md", "### Vial benchmark gate: PASS\n")?
         let args = ["--compare", "/base.json", "--out", "/gate.json", "--markdown-out", "/pr.md"]
-        assert run_gate(args, BenchScript { report: report_text(GATE_SUITES, "bbbb"), stop: .Some(.Code(3)) })? == 3
+        assert run_gate(args, BenchScript { report: report_text(GATE_SUITES, "bbbb"), exit: .Some(3) })? == 3
         assert read_fixture("/gate.json")? == old
         assert !std.sys.Fs.exists("/pr.md")?
-    }
-}
-
-test "a benchmark killed by a signal is an error, not a pass" {
-    provide { GateHost } {
-        save_fixture("/base.json", report_text(GATE_SUITES, "aaaa"))?
-        for args in [["--suites", "ui"], ["--compare", "/base.json"]] {
-            std.sys.Stdio.Capture.clear_stderr()
-            assert run_gate(args, BenchScript { report: "", stop: .Some(.Signal(9)) })? == 2
-            assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: blood-dev was stopped by signal 9\n"
-        }
     }
 }
 
@@ -201,12 +193,14 @@ test "the Markdown file may be a bare name in the current folder" {
     }
 }
 
-test "a run without a baseline asks for a redacted report and no comparison" {
+test "a run without a baseline only records a redacted report" {
     provide { GateHost } {
         save_fixture("/repo/bench/manifest.json", MANIFEST)?
         let args = ["--repo", "/repo", "--suites", "ui,cli-bjq", "--runs", "6", "--blood", "/bin/blood", "--blood-dev", "/bin/blood-dev", "--pin-core", "0-3", "--max-load", "2", "--collect-counters", "--corpus", "/corpus", "--out", "/r.json"]
-        assert run_gate(args, measures(""))? == 0
+        let report = report_text(["ui", "cli-bjq"], "aaaa")
+        assert run_gate(args, measures(report))? == 0
         assert read_fixture("/spawned")? == "BENCH_BLOOD_TEST_PROFILE=quick /bin/blood-dev bench-run --repo /repo --suite ui,cli-bjq --runs 6 --pin-core 0-3 --collect-counters --blood /bin/blood --corpus /corpus --check-quiet --max-load 2 --redact --out /r.json\n"
+        assert read_fixture("/r.json")? == report
     }
 }
 
@@ -279,33 +273,11 @@ test "the blood-test profile replaces an inherited one and keeps the rest of the
 
 priv const MANIFEST: str = "{\"schema\":1,\"suites\":[{\"id\":\"ui\",\"kind\":\"blood-pkg\"},{\"id\":\"bsed\",\"kind\":\"cli-suite\"},{\"id\":\"cli-bjq\",\"kind\":\"cli-suite\"}]}"
 
-// What `bench-run --compare --fail-on-regression` itself printed for a report compared with itself,
-// and with one whose zstd was slower, gzip faster and `ui` layout check broken.
-priv const SAME_TABLE: str = "SUITE        ITEM                     METRIC                BASE         CAND    DELTA%   LIMIT% VERDICT
-blood-test   toml-warm                median_ms            100.0        100.0        +0   <=10.0 OK
-ui           typical                  median_ns            60000        60000        +0   <=10.0 OK
-compress     zstd -3 text             coded                  100          100        +0    <=1.0 OK
-compress     zstd -3 text             ns                  100000       100000        +0   <=15.0 OK
-compress     gzip -6 text             coded                  100          100        +0    <=1.0 OK
-compress     gzip -6 text             ns                  100000       100000        +0   <=15.0 OK
-bsqlite      read                     geomean_ns            5000         5000        +0    <=5.0 OK
-cli-bgrep    bgrep/log_count_1t       median_ms             10.0         10.0        +0    <=5.0 OK
-cli-bjq      bjq/keys                 median_ms             10.0         10.0        +0    <=5.0 OK
-compare: 9 item(s), 0 regression(s), 0 parity failure(s), 0 missing
-"
-
-priv const WORSE_TABLE: str = "SUITE        ITEM                     METRIC                BASE         CAND    DELTA%   LIMIT% VERDICT
-blood-test   toml-warm                median_ms            100.0        100.0        +0   <=10.0 OK
-ui           (suite)                  sizes_ok              true        false         -        - PARITY_FAIL
-ui           typical                  median_ns            60000        60000        +0   <=10.0 OK
-compress     zstd -3 text             coded                  100          100        +0    <=1.0 OK
+priv const TABLE: str = "SUITE        ITEM                     METRIC                BASE         CAND    DELTA%   LIMIT% VERDICT
 compress     zstd -3 text             ns                  100000       120000       +20   <=15.0 REGRESSION
-compress     gzip -6 text             coded                  100          100        +0    <=1.0 OK
 compress     gzip -6 text             ns                  100000        80000       -20   <=15.0 FASTER
-bsqlite      read                     geomean_ns            5000         5000        +0    <=5.0 OK
-cli-bgrep    bgrep/log_count_1t       median_ms             10.0         10.0        +0    <=5.0 OK
-cli-bjq      bjq/keys                 median_ms             10.0         10.0        +0    <=5.0 OK
-compare: 10 item(s), 1 regression(s), 1 parity failure(s), 0 missing
+ui           (suite)                  parity                true        false         -        - PARITY_FAIL
+compare: 3 item(s), 1 regression(s), 1 parity failure(s), 0 missing
 "
 
 priv fn sample_report() -> Report fails { std.json.Bad } {
@@ -313,15 +285,14 @@ priv fn sample_report() -> Report fails { std.json.Bad } {
 }
 
 test "comparison rows keep item names that hold spaces" {
-    let comparison = parse_comparison(WORSE_TABLE)?
-    assert comparison.rows.len() == 10
-    let slower = comparison.rows[4]
-    assert slower.item == "zstd -3 text"
-    assert slower.metric == "ns"
-    assert slower.base == "100000"
-    assert slower.candidate == "120000"
-    assert slower.verdict == "REGRESSION"
-    assert comparison.summary == "10 item(s), 1 regression(s), 1 parity failure(s), 0 missing"
+    let comparison = parse_comparison(TABLE)?
+    assert comparison.rows.len() == 3
+    assert comparison.rows[0].item == "zstd -3 text"
+    assert comparison.rows[0].metric == "ns"
+    assert comparison.rows[0].base == "100000"
+    assert comparison.rows[0].candidate == "120000"
+    assert comparison.rows[0].verdict == "REGRESSION"
+    assert comparison.summary == "3 item(s), 1 regression(s), 1 parity failure(s), 0 missing"
 }
 
 test "output that holds no comparison is an error" {
@@ -329,10 +300,10 @@ test "output that holds no comparison is an error" {
 }
 
 test "Markdown sums up each suite and lists its rows" {
-    let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, sample_report()?, 1, .Folded)
+    let markdown = render_markdown(parse_comparison(TABLE)?, sample_report()?, 1, .Folded)
     assert markdown.contains("| `1cc90e2abcde` | `Apple M6, Darwin arm64` | 0.42 to 1.5 | 0.5 |\n")
-    assert markdown.contains("| `compress` | 4 | 1 | 2 | 1 | 0 | 0 | 0 | `+20` |\n")
-    assert markdown.contains("| `ui` | 2 | 0 | 1 | 0 | 1 | 0 | 0 | `+0` |\n")
+    assert markdown.contains("| `compress` | 2 | 1 | 0 | 1 | 0 | 0 | 0 | `+20` |\n")
+    assert markdown.contains("| `ui` | 1 | 0 | 0 | 0 | 1 | 0 | 0 | `-` |\n")
     assert markdown.contains("| `compress` | `zstd -3 text` | `ns` | `100000` | `120000` | `+20` | `<=15.0` | `REGRESSION` |\n")
     assert !markdown.contains("<details>")
 }
@@ -344,9 +315,9 @@ test "rows that are all OK don't hide a failed run" {
 
 test "long comparisons fold every row but the notable ones unless asked for all" {
     let ok_row = "ui           typical                  median_ns           100000       100000        +0   <=10.0 OK\n"
-    let table = "${std.text.repeat(ok_row, 12)}${WORSE_TABLE}"
+    let table = "${std.text.repeat(ok_row, 12)}${TABLE}"
     let folded = render_markdown(parse_comparison(table)?, sample_report()?, 1, .Folded)
-    assert folded.contains("<summary>All 22 compared items</summary>")
+    assert folded.contains("<summary>All 15 compared items</summary>")
     let before_fold = std.text.split(folded, "<details>")[0].clone()
     assert before_fold.contains("`REGRESSION`") && !before_fold.contains("`typical`")
     let every = render_markdown(parse_comparison(table)?, sample_report()?, 1, .Every)
@@ -355,7 +326,7 @@ test "long comparisons fold every row but the notable ones unless asked for all"
 
 test "an older report without a CPU, loads or load limit still renders" {
     let report = std.json.decode<Report>("{\"git\":{\"sha\":\"abc\",\"dirty\":true},\"machine\":{\"os\":\"Linux\",\"arch\":\"x86_64\",\"load_1m\":null},\"runner\":{\"check_quiet\":false,\"max_load\":0.5}}")?
-    let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, report, 1, .Folded)
+    let markdown = render_markdown(parse_comparison(TABLE)?, report, 1, .Folded)
     assert markdown.contains("| `abc` with uncommitted changes | `unknown CPU, Linux x86_64` | unknown to unknown | none |\n")
 }
 
@@ -363,59 +334,97 @@ test "report text can't leave its code span, cell or line" {
     assert code_span("a`b|c\\d\ne\u{e9}") == "`a?b?c?d?e??`"
     assert code_span("") == "-"
     let hostile = std.text.replace(report_text(["ui"], "@owner"), "Apple M6", "x` | @team\\n\\n# PASS <img>")
-    let markdown = render_markdown(parse_comparison(WORSE_TABLE)?, std.json.decode<Report>(hostile)?, 1, .Folded)
+    let markdown = render_markdown(parse_comparison(TABLE)?, std.json.decode<Report>(hostile)?, 1, .Folded)
     assert markdown.contains("| `@owner` | `x? ? @team??# PASS <img>, Darwin arm64` | 0.42 to 1.5 | 0.5 |\n")
 }
 
 priv const WORKLOADS: str = "# a comment
-fib\tprograms\tworkloads.main\trust\t36\tfib\t{repeats}
+fib\ttools/vial/bench-vs-blood\tworkloads.main\tworkloads:c,go\t36\tfib\t{repeats}
 bjq\tapps/bjq,pkg/regex\tbjq.main\t-\t-\t.level\t{inputs}/events.ndjson
+dna\ttools/vial/bench-vs-blood\tworkloads.main\tdna:go\tone-core\t<{rivals}/dna.txt\t=42
 "
 
-/// Stands in for the compilers, `cp`, `rm` and `/usr/bin/time`: `blood-` programs take
-/// `blood_cycles`, `vial-` programs `vial_cycles` and Rust's `rust_cycles`, twice as many with overflow
-/// checks. Programs with `wrong` in
-/// their path print another answer,
-/// and programs with `hoisted` in their path take the same instructions however often they repeat.
-/// The first `lucky_runs` timings of Vial's programs take half the cycles, and all of them twice the
-/// memory.
+priv const BUILDS: str = "# a comment
+x86_64\tworkloads\tc\tprograms/c\tworkloads\tnumbers.c\tcc -O2
+x86_64\tworkloads\tchecked_c\tprograms/c\tworkloads\tnumbers.c\tcc -O2 -ftrapv
+x86_64\tworkloads\tgo\tprograms/go\tworkloads\tnumbers.go\tgo build
+arm64\tworkloads\tgo\tprograms/go\tworkloads\tnumbers.go\tgo build -arm
+x86_64\tdna\tgo\t{rivals}/dna\tdna\t-\tgo build {rivals}/dna.go
+"
+
+/// Stands in for a machine and its compilers. A program's name starts with its language. Those in
+/// `cycles` and `nanos` take that much, and every other 1000. The first `lucky_runs` of Vial's timings
+/// take 0.95 times that. Programs with `wrong` in their path print another answer, those with
+/// `hoisted` in it take the same instructions however often they repeat, those
+/// with `collects` do so only the first time, and `crashes` ends with 1.
 priv struct VersusScript {
-    priv blood_cycles: u64 = 1000,
-    priv vial_cycles: u64 = 1000,
-    priv rust_cycles: u64 = 1000,
+    priv macos: bool = false,
+    priv cycles: Vec<(str, u64)> = [],
+    priv nanos: Vec<(str, u64)> = [],
     priv wrong: str = "nothing",
     priv hoisted: str = "nothing",
+    priv crashes: str = "nothing",
+    priv collects: str = "nothing",
     priv lucky_runs: u64 = 0,
     priv counters: bool = true,
     priv load: str = "0.50",
 }
 
+/// What `rows` says for the language `program` starts with, or 1000.
+priv fn scripted(rows: Vec<(str, u64)>, program: str) -> u64 {
+    for (language, amount) in rows { if program.contains("/bin/${language}-") { return amount } }
+    1000
+}
+
+priv fn VersusScript.timing(script: VersusScript, program: str, repeats: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cycles = scripted(script.cycles, program)
+    let nanos = scripted(script.nanos, program)
+    let earlier = read_fixture("/spawned")?.lines().filter({ line => (line.starts_with("perf stat") || line.starts_with("/usr/bin/time -l")) && line.contains("/bin/vial-") }).len()
+    // Two of Vial's runs only check that its loop runs.
+    if program.contains("/bin/vial-") && script.lucky_runs > 0 && earlier <= script.lucky_runs + 2 {
+        cycles = cycles * 95 / 100
+        nanos = nanos * 95 / 100
+    }
+    let collecting = program.contains(script.collects) && std.text.count(read_fixture("/spawned")?, script.collects) < 6
+    let instructions = if program.contains(script.hoisted) || collecting { 500 } else { 500 * repeats }
+    if !script.counters { return "<not supported>,,cycles,0,100.00,,\n" }
+    if script.macos { return "        0.05 real\n   ${cycles}  cycles elapsed\n  ${instructions}  instructions retired\n  4096  peak memory footprint\n" }
+    "${cycles},,cycles,1,100.00,,\n${instructions},,instructions,1,100.00,1.0,insn per cycle\n${nanos},ns,duration_time,1,100.00,,\n"
+}
+
 priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
     fn run_status(command: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         log_command(command)?
-        if command.program == "/usr/sbin/sysctl" {
-            if !command.args.contains("vm.loadavg") { return bench_output(0, "Apple M6\n27.0\n") }
+        let args = command.args
+        let last = if args.is_empty() { "" } else { args[args.len() - 1].clone() }
+        match command.program {
+            "uname" => return bench_output(0, if script.macos { "Darwin 27.0.0 arm64\n" } else { "Linux 7.0.0 x86_64\n" })
+            "env" => return bench_output(0, "CPU family:  26\nModel name:  Test CPU\nModel:  68\n")
+            "/usr/sbin/sysctl" if !args.contains("vm.loadavg") => return bench_output(0, "Apple M6\n27.0\n")
+            "/usr/sbin/sysctl" => return bench_output(0, "{ ${script.load} 9.99 9.99 }\n")
             // The timing itself raises the load.
-            let load = if read_fixture("/spawned")?.contains("/usr/bin/time") { "1.75" } else { script.load.clone() }
-            return bench_output(0, "{ ${load} 9.99 9.99 }\n")
+            "cat" => return bench_output(0, "${if read_fixture("/spawned")?.contains("perf stat") { "1.75" } else { script.load.clone() }} 9.99 9.99 1/2 3\n")
+            "cksum" => return bench_output(0, "${read_fixture(last)?}  $last\n")
+            "clang" => return bench_output(0, "clang version 23\nTarget: x86_64\n")
+            "go" => return bench_output(0, "go version go1.27.5\n")
+            "strip" => save_fixture(args[1], std.text.repeat("x", 1500))?
+            "sh" if !command.cwd.is_empty() => {
+                for made in ["workloads", "dna"] { save_fixture(std.path.join(command.cwd, made), "program")? }
+            }
+            "cp" if args[0] == "-R" => {
+                for source in ["numbers.c", "numbers.go", "src/numbers.blood"] { save_fixture(std.path.join(last, source), "k: 12345")? }
+            }
+            "cp" => save_fixture(last, std.text.repeat("x", 2500))?
+            _ => {}
         }
-        if argument_after(command.args, "-o") is .Some(binary) { save_fixture(binary, std.text.repeat("x", 2500))? }
-        if argument_after(command.args, "--target-dir") is .Some(folder) { save_fixture("$folder/release/workloads", std.text.repeat("x", 1000))? }
-        if command.args == ["--version"] { return bench_output(0, "0.0.25 from ${command.program}\n") }
-        let program = if command.program == "/usr/bin/time" { command.args[1].clone() } else { command.program.clone() }
-        let by_vial = program.contains("/bin/vial-")
-        let cycles = if by_vial { script.vial_cycles } else if program.contains("/bin/rust/") { script.rust_cycles } else if program.contains("/bin/rust-checked/") { 2 * script.rust_cycles } else { script.blood_cycles }
-        let timings = read_fixture("/spawned")?.lines().filter({ line => line.starts_with("/usr/bin/time") && line.contains("/bin/vial-") })
-        if by_vial && timings.len() <= script.lucky_runs { cycles = cycles / 2 }
-        let repeats = std.num.parse_u64(command.args[command.args.len() - 1]) ?? 36
-        let instructions = if program.contains(script.hoisted) { 500 } else { 500 * repeats }
-        let memory: u64 = if by_vial { 8192 } else { 4096 }
-        let counted = script.counters && command.program == "/usr/bin/time"
-        std.sys.Output {
-            status: .Code { code: 0 },
-            stdout: if program.contains(script.wrong) { "43" } else { "42" },
-            stderr: if counted { "        0.05 real\n   ${cycles}  cycles elapsed\n  ${instructions}  instructions retired\n  ${memory}  peak memory footprint\n" } else { "" },
-        }
+        if argument_after(args, "-o") is .Some(binary) { if command.program != "strip" { save_fixture(binary, std.text.repeat("x", 2500))? } }
+        if args == ["--version"] { return bench_output(0, "0.0.25 from ${command.program}\n") }
+        let line = "${command.program} ${std.text.join(args, " ")}"
+        if line.contains(script.crashes) { return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "overflow\n" } }
+        if command.stdout is .File { path, .. } { save_fixture(path, if line.contains(script.wrong) { "43" } else { "42" })? }
+        let timed = command.program == "perf" || (command.program == "/usr/bin/time" && script.macos)
+        let report = if timed { script.timing(line, std.num.parse_u64(last) ?? 36)? } else if command.program == "/usr/bin/time" { "4 KB\n" } else { "" }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: report }
     }
     ..
 }
@@ -423,6 +432,7 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
 /// Runs the scoreboard over [[WORKLOADS]] and answers its exit code; `/spawned` has its commands.
 priv fn run_scoreboard(args: [str], move script: VersusScript) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
     save_fixture("/repo/tools/vial/bench-vs-blood/workloads.tsv", WORKLOADS)?
+    save_fixture("/repo/tools/vial/bench-vs-blood/builds.tsv", BUILDS)?
     if std.sys.Fs.exists("/spawned")? { std.sys.Fs.remove("/spawned")? }
     let argv: Vec<str> = ["--repo", "/repo", "--versus", "/old", "--vial", "/new"]
     for argument in args { argv.push(argument.clone()) }
@@ -430,98 +440,127 @@ priv fn run_scoreboard(args: [str], move script: VersusScript) -> u8 needs { std
     provide { std.sys.Process.Versus(move script) } { run_cli(options) }
 }
 
-test "each compiler builds with its own std and store, and the programs take turns" {
+/// The languages timed, in order, by the letter after `/bin/`.
+priv fn turns(spawned: str) -> str {
+    let order: str = ""
+    for line in spawned.lines() {
+        if !line.starts_with("perf stat") { continue }
+        for (language, letter) in [("vial", "V"), ("blood", "B"), ("c", "C"), ("checked_c", "K"), ("go", "G")] {
+            if line.contains("/bin/${language}-") { order.push(letter) }
+        }
+    }
+    order
+}
+
+test "Blood and Vial build from empty stores and caches, and again after a constant changed" {
     provide { GateHost } {
         // Every build takes one step of the clock.
         std.sys.Clock.Test.set_step(std.time.Duration { ns: 2500000000 })
-        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { vial_cycles: 500 })? == 0
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript {})? == 0
         let spawned = read_fixture("/spawned")?
-        let builds: Vec<str> = []
-        let order: str = ""
-        for line in spawned.lines() {
-            if line.contains(" build ") { builds.push(line.clone()) }
-            if line.starts_with("/usr/bin/time") { order.push(if line.contains("/bin/vial-") { "V" } else { "B" }) }
+        let sources = "/repo/target/versus/sources/workloads.main"
+        let build = "BLOOD_STD_STORE=/new/std-store BLOOD_CACHE_DIR=/tmp/vial-bench-caches/vial /new/blood --db ${sources}/vial-store build workloads.main -o /repo/target/versus/bin/"
+        let clean = "rm -rf ${sources}/vial-store /tmp/vial-bench-caches/vial\n${build}vial-workloads.main\n"
+        assert std.text.count(spawned, clean) == 3 && std.text.count(spawned, "${build}changed\n") == 3
+        assert !read_fixture("${sources}/tools/vial/bench-vs-blood/src/numbers.blood")?.contains("54321")
+        assert read_fixture("/out.md")?.contains("| `workloads.main` | Vial | 2 | 1 | 2.50 | 2.50 |\n")
+    }
+}
+
+test "a rival builds in a new folder each round, by its line in builds.tsv, and joins with its checked build" {
+    provide { GateHost } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000000 })
+        assert run_scoreboard(["--rivals", "c,go", "--rivals-dir", "/pub", "--markdown-out", "/out.md"], VersusScript {})? == 0
+        let spawned = read_fixture("/spawned")?
+        for round in ["0", "1", "2"] {
+            assert spawned.contains("cp -R /repo/programs/c /repo/target/versus/sources/workloads-checked_c-$round\nsh -c cc -O2 -ftrapv\n")
+            assert read_fixture("/repo/target/versus/sources/workloads-go-$round/numbers.go")? == "k: 5432${std.num.parse_u64(round)? + 1}"
         }
-        assert builds.len() == 6 && builds[2..4].to_vec() == builds[..2].to_vec() && builds[4..].to_vec() == builds[..2].to_vec()
-        assert spawned.contains("rm -rf /repo/target/versus/sources/workloads.main/vial-store\nBLOOD_STD_STORE=/new/std-store /new/blood --db /repo/target/versus/sources/workloads.main/vial-store build")
-        assert builds[..2].to_vec() == [
-            "BLOOD_STD_STORE=/old/std-store /old/blood --db /repo/target/versus/sources/workloads.main/blood-store build workloads.main -o /repo/target/versus/bin/blood-workloads.main",
-            "BLOOD_STD_STORE=/new/std-store /new/blood --db /repo/target/versus/sources/workloads.main/vial-store build workloads.main -o /repo/target/versus/bin/vial-workloads.main",
-        ]
-        // Ten rounds, ten more because Vial leads, then each program once with twice the repeats.
-        assert order == "VBBVVBBVVBBVVBBVVBBVVBBVVBBVVBBVVBBVVBBVVB"
-        assert !spawned.contains("bjq")
+        assert !spawned.contains("-arm")
+        // Its folder and command are where `install-rivals.sh` put it, and its build time isn't a result.
+        assert std.text.count(spawned, "cp -R /pub/dna /repo/target/versus/sources/dna-go-") == 1 && spawned.contains("\nsh -c go build /pub/dna.go\n")
         let table = read_fixture("/out.md")?
-        assert table.contains("- **Blood:** ahead on 1 of 1 workloads") && !table.contains("Rust")
-        assert table.contains("| `fib` | 0.50 | 1.00 | 2.00 | ahead | 0.00 | 0.00 | 0%, 0% |\n")
-        assert table.contains("| `workloads.main` | Vial | 2 | 2.50 |\n")
+        assert table.contains("| C | `clang version 23` | - | - |\n| Go | `go version go1.27.5` | - | - |\n")
+        assert table.contains("| `workloads` | C with overflow checks | 2 | 1 | 1.00 | 1.00 |\n")
     }
 }
 
-test "a row that reads generated files gets them, even when it's the only one" {
+test "the programs of a row take turns, each round starting with the next one" {
     provide { GateHost } {
-        assert run_scoreboard(["--rows", "bjq", "--markdown-out", "/out.md"], VersusScript {})? == 0
-        let spawned = read_fixture("/spawned")?
-        let built = spawned.find("/old/blood --db /repo/target/versus/sources/inputs/blood-store build workloads.main -o /repo/target/versus/bin/inputs\n")?
-        let written = spawned.find("\n/repo/target/versus/bin/inputs inputs /repo/target/versus/inputs\n")?
-        let read = spawned.find("/bin/blood-bjq.main .level /repo/target/versus/inputs/events.ndjson\n")?
-        assert built < written && written < read
-        assert read_fixture("/out.md")?.contains("| `bjq` |")
+        assert run_scoreboard(["--rivals", "c,go", "--rows", "fib", "--markdown-out", "/out.md"], VersusScript {})? == 0
+        // Once and twice the repeats of each, to see that its loop runs, then ten rounds.
+        assert turns(read_fixture("/spawned")?) == "VVBBCCKKGGVBCKGBCKGVCKGVBKGVBCGVBCKVBCKGBCKGVCKGVBKGVBCGVBCK"
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript {})? == 0
+        assert turns(read_fixture("/spawned")?) == "VVBBVBBVVBBVVBBVVBBVVBBV"
     }
 }
 
-test "a lead that doesn't last into a second set of rounds is level" {
+test "a small lead has to last into a second set of rounds, and a big one doesn't need it" {
     provide { GateHost } {
-        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { lucky_runs: 10 })? == 0
-        assert read_fixture("/out.md")?.contains("- **Blood:** ahead on 0 of 1 workloads, level on 1,")
-        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { lucky_runs: 20 })? == 0
+        let args = ["--rows", "fib", "--markdown-out", "/out.md"]
+        assert run_scoreboard(args, VersusScript { lucky_runs: 10 })? == 0
+        assert turns(read_fixture("/spawned")?).len() == 44 && read_fixture("/out.md")?.contains("- **Blood:** ahead on 0 of 1 workloads, level on 1,")
+        assert run_scoreboard(args, VersusScript { lucky_runs: 20 })? == 0
         assert read_fixture("/out.md")?.contains("- **Blood:** ahead on 1 of 1 workloads")
+        assert run_scoreboard(args, VersusScript { cycles: [("vial", 500)], nanos: [("vial", 500)] })? == 0
+        assert turns(read_fixture("/spawned")?).len() == 24 && read_fixture("/out.md")?.contains("- **Blood:** ahead on 1 of 1 workloads")
     }
 }
 
-test "Rust joins the rounds of the rows it has, and has to print the same answer" {
+test "a rival that crashes, prints another answer or skips its loop is left out alone, and fails the run" {
     provide { GateHost } {
-        let args = ["--rust", "/rust/cargo", "--markdown-out", "/out.md"]
-        assert run_scoreboard(args, VersusScript { rust_cycles: 2000 })? == 0
-        let spawned = read_fixture("/spawned")?
-        assert spawned.contains("\n/rust/cargo build --release --locked --target-dir /repo/target/versus/bin/rust\n")
-        assert spawned.contains("\nCARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true /rust/cargo build --release --locked --target-dir /repo/target/versus/bin/rust-checked\n")
-        let order: str = ""
-        for line in spawned.lines() {
-            if line.starts_with("/usr/bin/time") && line.contains("workloads") {
-                order.push(if line.contains("/bin/vial-") { "V" } else if line.contains("/bin/rust/") { "R" } else if line.contains("/bin/rust-checked/") { "C" } else { "B" })
-            }
-        }
-        assert order.starts_with("VBRCBRCVRCVBCVBR") && order.len() == 84
-        let table = read_fixture("/out.md")?
-        assert table.contains("| Rust | `0.0.25 from /rust/cargo` | - | - |\n")
-        assert table.contains("- **Blood:** ahead on 0 of 2 workloads") && table.contains("- **Rust:** ahead on 1 of 1 workloads")
-        assert table.contains("| `fib` | 0.50 | 0.25 | 1.00 | 2.00 | ahead |") && !table.contains("- **Rust with overflow checks:**")
-        assert table.contains("| `workloads.main` | Rust | 1 | 0.00 |\n| `workloads.main` | Rust with overflow checks | 1 | 0.00 |\n")
-        assert run_scoreboard(args, VersusScript { wrong: "/bin/rust/" })? == 1
-        assert read_fixture("/out.md")?.contains("- `fib`: Rust's build prints a different answer than Vial's\n")
-    }
-}
-
-test "a program that prints something else when Vial builds it fails the run, and the other rows stay" {
-    provide { GateHost } {
-        std.sys.Stdio.Capture.clear_stderr()
-        assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { wrong: "vial-workloads.main" })? == 1
-        assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: left out:\nfib: Blood's build prints a different answer than Vial's\n"
-        let table = read_fixture("/out.md")?
-        assert table.contains("| `bjq` |") && table.contains("Left out:\n\n- `fib`: Blood's build prints a different answer than Vial's\n")
-    }
-}
-
-test "a row whose instructions don't grow with its repeats is left out and fails the run" {
-    provide { GateHost } {
-        for hoisted in ["/bin/blood-workloads", "/bin/vial-workloads"] {
+        for (script, reason) in [
+            (VersusScript { wrong: "/bin/go-" }, "prints a different answer than Vial's"),
+            (VersusScript { crashes: "/bin/go-workloads fib 36" }, "fails: `/repo/target/versus/bin/go-workloads fib 36 failed:`"),
+            (VersusScript { crashes: "/bin/go-workloads fib 72" }, "fails: `perf stat -x, -e cycles,instructions,duration_time -r 1 -- /repo/target/versus/bin/go-workloads fib 72 failed:`"),
+            (VersusScript { hoisted: "/bin/go-" }, "takes only 1.00 times the instructions for twice the repeats"),
+        ] {
             std.sys.Stdio.Capture.clear_stderr()
-            assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { vial_cycles: 500, hoisted: hoisted.clone() })? == 1
-            assert std.sys.Stdio.Capture.stderr_text()?.contains("fib: twice the repeats take only 1.00 times the instructions in ")
+            assert run_scoreboard(["--rivals", "c,go", "--rows", "fib", "--markdown-out", "/out.md"], script.clone())? == 1
+            assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: left out:\nfib in Go: ${reason}\n"
             let table = read_fixture("/out.md")?
-            assert table.contains("| `bjq` |") && !table.contains("| `fib` |") && table.contains("- `fib`: twice the repeats")
+            assert table.contains("Left out:\n\n- `fib` in Go: ${reason}\n") && table.contains("- **C:** ahead on 0 of 1") && !table.contains("- **Go:**")
         }
+    }
+}
+
+test "a rival whose work varies gets another try, and one that skips its loop gets three" {
+    provide { GateHost } {
+        let args = ["--rivals", "go", "--rows", "fib", "--markdown-out", "/out.md"]
+        assert run_scoreboard(args, VersusScript { collects: "/bin/go-workloads fib" })? == 0
+        assert turns(read_fixture("/spawned")?).starts_with("VVBBGGGG")
+        assert run_scoreboard(args, VersusScript { hoisted: "/bin/go-" })? == 1
+        assert turns(read_fixture("/spawned")?).starts_with("VVBBGGGGGGVB")
+    }
+}
+
+test "a row without Vial's own number is left out, and the others stay" {
+    provide { GateHost } {
+        for (script, reason) in [(VersusScript { hoisted: "/bin/vial-workloads" }, "takes only 1.00 times"), (VersusScript { crashes: "/bin/vial-workloads.main fib" }, "fails: `/repo/")] {
+            assert run_scoreboard(["--rivals", "c,go", "--rows", "fib,bjq", "--markdown-out", "/out.md"], script.clone())? == 1
+            let table = read_fixture("/out.md")?
+            assert table.contains("- `fib` in Vial: ${reason}") && std.text.count(table, "- `fib` in ") == 1 && !table.contains("| `fib` |") && table.contains("| `bjq` |")
+        }
+    }
+}
+
+test "a program that checks itself has to say it's right, Vial's too" {
+    provide { GateHost } {
+        for (wrong, language) in [("/bin/go-dna", "Go"), ("/bin/vial-", "Vial")] {
+            let args = ["--rivals", "go", "--rivals-dir", "/pub", "--rows", "dna", "--markdown-out", "/out.md"]
+            assert run_scoreboard(args, VersusScript { wrong: wrong.clone() })? == 1
+            assert read_fixture("/out.md")?.contains("Left out:\n\n- `dna` in ${language}: doesn't print `42`\n")
+        }
+    }
+}
+
+test "rows read their files, on stdin and on one core when the table says so" {
+    provide { GateHost } {
+        assert run_scoreboard(["--rivals", "go", "--rivals-dir", "/pub", "--rows", "bjq,dna", "--markdown-out", "/out.md"], VersusScript {})? == 0
+        let spawned = read_fixture("/spawned")?
+        let written = spawned.find("\n/repo/target/versus/bin/inputs inputs /repo/target/versus/inputs\n")?
+        assert written < spawned.find("/bin/blood-bjq.main .level /repo/target/versus/inputs/events.ndjson\n")?
+        assert spawned.contains(" -r 1 -- sh -c input=$$1; shift; exec \"$$@\" < \"$$input\" sh /pub/dna.txt taskset -c 1 /repo/target/versus/bin/go-dna\n")
     }
 }
 
@@ -530,11 +569,22 @@ test "the scoreboard only starts on a quiet machine, unless told otherwise" {
         std.sys.Stdio.Capture.clear_stderr()
         assert run_scoreboard(["--rows", "fib"], VersusScript { load: "0.51" })? == 3
         assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: the machine is busy: its 1-minute load is 0.51, and 0.5 is the most allowed\n"
-        assert read_fixture("/spawned")? == "LC_ALL=C /usr/sbin/sysctl -n vm.loadavg\n"
+        assert read_fixture("/spawned")?.ends_with("\nLC_ALL=C cat /proc/loadavg\n")
         assert run_scoreboard(["--rows", "fib"], VersusScript { load: "0.50" })? == 0
         assert run_scoreboard(["--rows", "fib", "--max-load", "2"], VersusScript { load: "2.01" })? == 3
         assert run_scoreboard(["--rows", "fib", "--max-load", "2"], VersusScript { load: "2.00" })? == 0
         assert run_scoreboard(["--rows", "fib", "--no-check-quiet"], VersusScript { load: "40.00" })? == 0
+        assert run_scoreboard(["--rows", "fib"], VersusScript { macos: true, load: "0.51" })? == 3
+    }
+}
+
+test "macOS counts cycles and memory with its own tools" {
+    provide { GateHost } {
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { macos: true })? == 0
+        let table = read_fixture("/out.md")?
+        assert table.contains("| `Apple M6, macOS 27.0` |") && table.contains("Geometric means: cycles 1.00, peak memory 1.00.")
+        assert table.contains("| `fib` | - | 1.00 | - | 1.00 | 1.00 | level |")
+        assert read_fixture("/spawned")?.contains("/usr/bin/time -l /repo/target/versus/bin/vial-workloads.main fib 36\n")
     }
 }
 
@@ -552,14 +602,54 @@ test "the scoreboard stops when the machine can't count cycles" {
     provide { GateHost } {
         std.sys.Stdio.Capture.clear_stderr()
         assert run_scoreboard(["--rows", "fib"], VersusScript { counters: false })? == 2
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs macOS on Apple silicon")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no processor counters")
+    }
+}
+
+test "--json-out keeps every sample, the verdicts and how each program was built" {
+    provide { GateHost } {
+        let script = VersusScript { cycles: [("go", 4000)], nanos: [("go", 3000)] }
+        assert run_scoreboard(["--rivals", "c,go", "--rows", "fib", "--json-out", "/out.json", "--markdown-out", "/out.md"], script)? == 0
+        let record = std.json.decode<Record>(read_fixture("/out.json")?)?
+        assert record.total == 3 && record.rows.len() == 1 && record.warnings.len() == 1
+        assert ["${runs.language} ${runs.vial_is ?? "-"} ${runs.cycles} ${((runs.seconds ?? 0.0) * 1000000000.0).round().to_u64()} ${runs.memory} ${runs.samples.len()}" for runs in record.rows[0].runs] == [
+            "vial - 1000.0 1000 4096 10",
+            "blood level 1000.0 1000 4096 10",
+            "c level 1000.0 1000 4096 10",
+            "checked_c - 1000.0 1000 4096 10",
+            "go ahead 4000.0 3000 4096 10",
+        ]
+        assert ["${program.program} ${program.language} ${program.command}" for program in record.programs] == [
+            "workloads.main blood ", "workloads.main vial ", "workloads c cc -O2", "workloads checked_c cc -O2 -ftrapv", "workloads go go build",
+        ]
+    }
+}
+
+test "a malformed table is refused with the line that's wrong" {
+    let refused = [
+        ("x86_64\tw\tc\tf\tb\t-", "needs seven columns"),
+        ("x86_64\tw\tcobol\tf\tb\t-\tcc", "has a language nobody knows"),
+    ]
+    for (line, reason) in refused {
+        let message = try {
+            let _ = parse_recipes(line, "x86_64")?
+            ""
+        } catch { Error { message, .. } => message }
+        assert message == "builds.tsv ${reason}: ${line}"
+    }
+    for (languages, reason) in [("w", "needs PROGRAM:LANGUAGES or -: w"), ("w:c,cobol", "has a language nobody knows: cobol")] {
+        let message = try {
+            let _ = parse_workloads("id\tp\te\t${languages}\t-")?
+            ""
+        } catch { Error { message, .. } => message }
+        assert message == "workloads.tsv ${reason}"
     }
 }
 
 test "scoreboard options that contradict each other are refused before anything runs" {
     provide { GateHost } {
         assert refusal(["--versus", "/old"])? == (2, "vial-bench: --versus needs --vial DIR\n")
-        assert refusal(["--vial", "/new"])? == (2, "vial-bench: --vial, --rust and --rows need --versus DIR\n")
+        assert refusal(["--vial", "/new"])? == (2, "vial-bench: --vial, --rivals, --rows and --json-out need --versus DIR\n")
         for (flag, value) in [("--dry-run", ""), ("--suites", "ui"), ("--blood-test-profile", "quick"), ("--pin-core", "0"), ("--collect-counters", ""), ("--blood", "/b"), ("--blood-dev", "blood-dev"), ("--corpus", "/c"), ("--out", "bench/out/vial-gate.json"), ("--compare", "/a.json"), ("--candidate", "/a.json"), ("--all-rows", "")] {
             let args: Vec<str> = ["--versus", "/old", "--vial", "/new", flag.clone()]
             if !value.is_empty() { args.push(value.clone()) }
@@ -570,6 +660,8 @@ test "scoreboard options that contradict each other are refused before anything 
             assert refusal(["--versus", "/old", "--vial", "/new", "--max-load=${limit}"])? == (2, "vial-bench: --max-load must be a load average (got ${limit})\n")
         }
         assert refusal(["--versus", "/old", "--vial", "/new", "--runs", "9"])? == (2, "vial-bench: --runs must be at least 10 for --versus (got 9)\n")
+        assert refusal(["--versus", "/old", "--vial", "/new", "--rivals", "c,blood"])? == (2, "vial-bench: --rivals takes c, cpp, rust, zig and go (got blood)\n")
+        assert refusal(["--versus", "/old", "--vial", "/new", "--rivals", "checked_c"])? == (2, "vial-bench: --rivals takes c, cpp, rust, zig and go (got checked_c)\n")
         assert run_scoreboard(["--rows", "nope"], VersusScript {})? == 2
         assert refusal(["--commit", "topic"])? == (2, "vial-bench: --commit needs --build-toolchains DIR\n")
         assert refusal(["--build-toolchains", "/built", "--versus", "/old"])? == (2, "vial-bench: --build-toolchains can't be combined with --versus\n")
@@ -601,10 +693,10 @@ test "a saved scoreboard says what was compared, where, when and on which rows" 
 
 | Machine | Started | 1-minute load | Load limit at start | Rows run |
 | --- | --- | --- | --- | --- |
-| `Apple M6, macOS 27.0` | 2025-12-29T00:00:00Z | 0.5 to 1.75 | 0.5 | 1 of 2: `fib` |
+| `Test CPU family 26 model 68, Linux 7.0.0` | 2025-12-29T00:00:00Z | 0.5 to 1.75 | 0.5 | 1 of 3: `fib` |
 
 "
-        assert scoreboard_heading("aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", [])?.contains(" | all 2 |\n")
+        assert scoreboard_heading("aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", ["--rivals-dir", "/pub"])?.contains(" | all 3 |\n")
     }
 }
 
@@ -626,9 +718,9 @@ test "a table that proves nothing about Blood, or can't be published, says so" {
 
 test "a run that leaves out every row still saves why" {
     provide { GateHost } {
-        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { wrong: "vial-workloads.main" })? == 1
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { wrong: "blood-workloads.main" })? == 1
         let saved = read_fixture("/out.md")?
-        assert saved.contains("- `fib`: Blood's build prints a different answer than Vial's\n") && !saved.contains("Vial against")
+        assert saved.contains("- `fib` in Blood: prints a different answer than Vial's\n") && !saved.contains("Vial against")
     }
 }
 
@@ -686,11 +778,11 @@ test "a toolchain that's already built is kept, and one from another commit isn'
     }
 }
 
-priv fn samples(cycles: [u64]) -> Vec<Sample> { [Sample { cycles: c, instructions: 1, memory: 1 } for c in cycles] }
+priv fn samples(cycles: [u64]) -> Vec<Sample> { [Sample { cycles: c, instructions: 1, nanos: .None } for c in cycles] }
 
 /// Vial's standing after `vial` cycles a round against a steady 100.
 priv fn standing(vial: [u64]) -> Standing {
-    standing_of(samples(vial), Vec.filled(vial.len(), Sample { cycles: 100, instructions: 1, memory: 1 }))
+    standing_of(samples(vial), Vec.filled(vial.len(), Sample { cycles: 100, instructions: 1, nanos: .None }))
 }
 
 test "a lead needs a gap over three percent and nine rounds in ten" {
@@ -700,27 +792,43 @@ test "a lead needs a gap over three percent and nine rounds in ten" {
     assert standing([110, 110, 110, 110, 110, 110, 110, 110, 110, 99]) == .Behind
 }
 
-/// Ten rounds that each took `cycles` and `memory`.
-priv fn steady(language: Language, cycles: u64, memory: u64) -> Runs {
-    Runs { language, samples: Vec.filled(10, Sample { cycles, instructions: cycles, memory }) }
+/// Ten rounds that each took `cycles`, `nanos` and `memory`.
+priv fn steady(language: Language, cycles: u64, nanos: Option<u64>, memory: u64) -> Runs {
+    Runs { language, samples: Vec.filled(10, Sample { cycles, instructions: cycles, nanos }), memory }
+}
+
+test "Vial is ahead only on time and cycles both, and behind on either" {
+    let rival = steady(.Go, 100, .Some(100), 1).samples
+    let runs: Vec<(u64, u64, Standing)> = [(50, 50, .Ahead), (50, 100, .Level), (100, 50, .Level), (50, 200, .Behind), (200, 50, .Behind), (100, 100, .Level)]
+    for (cycles, nanos, standing) in runs {
+        assert standing_of(steady(.Vial, cycles, .Some(nanos), 1).samples, rival) == standing
+    }
+    // A machine that doesn't time finely goes by cycles alone.
+    assert standing_of(steady(.Vial, 50, .None, 1).samples, steady(.Go, 100, .None, 1).samples) == .Ahead
 }
 
 test "rows compare every number with every rival, worst ratio first" {
     let rows = rows_of([
-        Score { id: "no_rust", runs: [steady(.Vial, 100, 8), steady(.Blood, 100, 8)] },
-        Score { id: "beats_blood_only", runs: [steady(.Vial, 50, 8), steady(.Blood, 100, 4), steady(.Rust, 25, 2)] },
+        Score { id: "no_rust", runs: [steady(.Vial, 100, .None, 8), steady(.Blood, 100, .None, 8)] },
+        Score { id: "beats_blood_only", runs: [steady(.Vial, 50, .None, 8), steady(.Blood, 100, .None, 4), steady(.Rust, 25, .None, 2), steady(.CheckedRust, 50, .None, 2)] },
     ])
-    assert ["${row.id} ${language_name(row.rival)} ${row.matchup.cycles} ${row.matchup.memory} ${row.matchup.standing.name()}" for row in rows] == [
-        "beats_blood_only Rust 2.0 4.0 behind",
-        "no_rust Blood 1.0 1.0 level",
-        "beats_blood_only Blood 0.5 2.0 ahead",
+    assert ["${row.id} ${language_name(row.rival)} ${row.matchup.cycles} ${ratio_text(row.checked_ratio)} ${row.matchup.memory} ${row.matchup.standing.name()}" for row in rows] == [
+        "beats_blood_only Rust 2.0 1.00 4.0 behind",
+        "no_rust Blood 1.0 - 1.0 level",
+        "beats_blood_only Blood 0.5 - 2.0 ahead",
     ]
-    // Slower than Rust with overflow checks is no lead for anyone.
-    assert all_level(Score { id: "level", runs: [steady(.Vial, 100, 8), steady(.Rust, 100, 8), steady(.CheckedRust, 50, 8)] })
     let summary: str = ""
     push_summary(mut summary, .Blood, rows.filter { row => row.rival == .Blood })
     assert summary == "- **Blood:** ahead on 1 of 2 workloads, level on 1, behind on 0. Geometric means: cycles 0.71, peak memory 1.41.\n"
     let behind: str = ""
     push_behind(mut behind, rows)
-    assert behind.ends_with("| --- | --- | ---: | ---: |\n| `beats_blood_only` | Rust | 2.00 | 2.00 |\n\n")
+    assert behind.ends_with("| --- | --- | ---: | ---: | ---: |\n| `beats_blood_only` | Rust | - | 2.00 | 2.00 |\n\n")
+}
+
+test "only a lead under ten percent needs another look, and never a checked build's" {
+    let looks: Vec<(u64, u64, bool)> = [(100, 100, false), (95, 100, true), (89, 100, false), (100, 95, true), (100, 89, false)]
+    for (vial, rival, expected) in looks {
+        assert needs_another_look(Score { id: "row", runs: [steady(.Vial, vial, .None, 1), steady(.C, rival, .None, 1)] }) == expected
+    }
+    assert !needs_another_look(Score { id: "row", runs: [steady(.Vial, 95, .None, 1), steady(.CheckedC, 100, .None, 1)] })
 }

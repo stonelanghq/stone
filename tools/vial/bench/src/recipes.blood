@@ -1,0 +1,115 @@
+/// How the scoreboard builds the other languages' programs: `builds.tsv`, one exact command each.
+namespace vial_bench
+
+/// A constant in the source file each recipe names. Builds after a small change change it.
+priv const CHANGED_CONSTANT: str = "12345"
+
+/// One language's build of a program.
+@derive(Eq)
+priv struct Recipe {
+    priv program: str,
+    priv language: Language,
+    /// Holds the sources, from the repository's root or `{rivals}`. The command runs in a copy of it.
+    priv folder: str,
+    /// What the command makes, in that copy.
+    priv binary: str,
+    /// The source file to change for [[BuildCost.changed_seconds]], or `None` to leave that out.
+    priv changed: Option<str>,
+    /// Given to `sh -c`.
+    priv command: str,
+}
+
+priv fn parse_language(id: str) -> Option<Language> {
+    for language in LANGUAGES { if language.name() == id { return .Some(language) } }
+    .None
+}
+
+/// Reads the lines of `builds.tsv` for `processor`: processor, program, language, folder, binary, the
+/// file to change, then the command, separated by tabs.
+priv fn parse_recipes(text: str, processor: str) -> Vec<Recipe> fails { Error } {
+    let recipes: Vec<Recipe> = []
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let columns = line.split("\t")
+        if columns.len() != 7 { fail Error { code: 2, message: "builds.tsv needs seven columns: ${line}" } }
+        let .Some(language) = parse_language(columns[2]) else { fail Error { code: 2, message: "builds.tsv has a language nobody knows: ${line}" } }
+        if columns[0] != processor { continue }
+        recipes.push(Recipe {
+            program: columns[1].clone(),
+            language,
+            folder: columns[3].clone(),
+            binary: columns[4].clone(),
+            changed: if columns[5] == "-" { .None } else { .Some(columns[5].clone()) },
+            command: columns[6].clone(),
+        })
+    }
+    recipes
+}
+
+/// The recipes for `program` in `languages`, each language's checked build beside it.
+priv fn recipes_for(recipes: Vec<Recipe>, program: str, languages: Vec<Language>) -> Vec<Recipe> {
+    let wanted: Vec<Recipe> = []
+    for language in languages {
+        for recipe in recipes {
+            let fits = recipe.language == language || checked_build(language) == .Some(recipe.language)
+            if recipe.program == program && fits { wanted.push(recipe.clone()) }
+        }
+    }
+    wanted
+}
+
+/// The command that says which compiler `language` uses.
+priv fn version_argv(language: Language) -> Option<Vec<str>> {
+    match language {
+        .C => .Some(["clang", "--version"])
+        .Cpp => .Some(["clang++", "--version"])
+        .Rust => .Some(["rustc", "--version"])
+        .Zig => .Some(["zig", "version"])
+        .Go => .Some(["go", "version"])
+        _ => .None
+    }
+}
+
+priv fn source_folder(repo: str, bench: Workbench, recipe: Recipe) -> str {
+    if recipe.folder.starts_with("{rivals}") { recipe.folder.replace("{rivals}", bench.rivals) } else { std.path.join(repo, recipe.folder) }
+}
+
+/// Runs a recipe's command in `folder`.
+priv fn run_recipe(recipe: Recipe, bench: Workbench, folder: str) needs { std.sys.Process } fails { Error } {
+    let _ = run_in(folder, ["sh", "-c", recipe.command.replace("{rivals}", bench.rivals)])?
+}
+
+/// Builds a recipe from nothing in a folder of its own, which no compiler has seen before, then again
+/// after changing one constant. Keeps the fastest of [[BUILD_ROUNDS]] of each, and the last program.
+priv fn build_recipe(repo: str, bench: Workbench, recipe: Recipe) -> BuildCost needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let cost = unbuilt(recipe.program, recipe.language)
+    cost.command = recipe.command.clone()
+    let times_count = recipe.changed is .Some(_) || recipe.program == "hello"
+    for round in 0..(if times_count { BUILD_ROUNDS } else { 1 }) {
+        let folder = std.path.join(bench.sources, "${recipe.program}-${recipe.language.name()}-$round")
+        let _ = run_checked(command_of(["cp", "-R", source_folder(repo, bench, recipe), folder.clone()]))?
+        let started = std.sys.Clock.now()
+        run_recipe(recipe, bench, folder)?
+        cost.seconds = std.num.min(cost.seconds, seconds_since(started))
+        let _ = run_checked(command_of(["cp", std.path.join(folder, recipe.binary), recipe_binary(bench, recipe)]))?
+        if recipe.changed is .Some(file) {
+            change_constant(std.path.join(folder, file), round)?
+            let restarted = std.sys.Clock.now()
+            run_recipe(recipe, bench, folder)?
+            cost.changed_seconds = .Some(std.num.min(cost.changed_seconds ?? std.f64.INFINITY, seconds_since(restarted)))
+        }
+    }
+    record_sizes(mut cost, bench, recipe_binary(bench, recipe))?
+    cost
+}
+
+priv fn recipe_binary(bench: Workbench, recipe: Recipe) -> str {
+    std.path.join(bench.binaries, "${recipe.language.name()}-${recipe.program}")
+}
+
+/// Gives [[CHANGED_CONSTANT]] in `path` a value no earlier round had.
+priv fn change_constant(path: str, round: u64) needs { std.sys.Fs } fails { Error } {
+    let source = read_text(path)?
+    if !source.contains(CHANGED_CONSTANT) { fail Error { code: 2, message: "${path} has no ${CHANGED_CONSTANT} to change" } }
+    write_file(path, source.replace(CHANGED_CONSTANT, "${54321 + round}"))?
+}

@@ -7,6 +7,8 @@ priv fn two_decimals(value: f64) -> str {
     text
 }
 
+priv fn exclusion_text(row: Exclusion) -> str { "${row.id} in ${language_name(row.language)}: ${row.reason}" }
+
 /// How far a side's slowest run is above its fastest, in percent.
 priv fn spread(samples: Vec<Sample>) -> str {
     let cycles = [sample.cycles for sample in samples]
@@ -14,9 +16,10 @@ priv fn spread(samples: Vec<Sample>) -> str {
     "${(cycles[cycles.len() - 1] - cycles[0]) * 100 / cycles[0]}%"
 }
 
-/// A workload left out of the table, and why its numbers would mean nothing.
+/// A program left out of a workload, and why its numbers would mean nothing.
 priv struct Exclusion {
     priv id: str,
+    priv language: Language,
     priv reason: str,
 }
 
@@ -33,19 +36,20 @@ priv struct Conditions {
     priv total: u64,
 }
 
-/// What one program cost with one compiler: its size, and the time to build it from nothing.
-priv struct BuildCost {
-    priv program: str,
+/// The compiler of another language, as it names itself.
+priv struct RivalCompiler {
     priv language: Language,
-    priv bytes: u64,
-    priv seconds: f64,
+    priv version: str,
 }
 
-/// The builds a scoreboard compares; `rust` is Cargo's version, or `None` without Rust.
+/// The builds a scoreboard compares.
 priv struct Builds {
     priv blood: Toolchain,
     priv vial: Toolchain,
-    priv rust: Option<str>,
+    priv compilers: Vec<RivalCompiler>,
+    /// The other languages asked for.
+    priv rivals: Vec<Language>,
+    priv recipes: Vec<Recipe>,
 }
 
 /// Everything a scoreboard shows.
@@ -65,37 +69,41 @@ priv struct Row {
     priv vial_mcycles: f64,
     priv rival_mcycles: f64,
     priv spreads: str,
-    /// Vial's cycles over those of Rust with overflow checks; only in Rust's rows.
+    /// Vial's cycles over those of the rival with overflow checks, when there is such a build.
     priv checked_ratio: Option<f64>,
 }
+
+/// How much more Vial costs in this row, by whichever of time and cycles is worse.
+priv fn worst_ratio(row: Row) -> f64 { std.num.max(row.matchup.time ?? row.matchup.cycles, row.matchup.cycles) }
 
 /// The rows of every rival, Vial's worst ratio first.
 priv fn rows_of(scores: Vec<Score>) -> Vec<Row> {
     let rows: Vec<Row> = []
     for score in scores {
-        for rival in score.runs[1..] { if rival.language != .CheckedRust { rows.push(row_of(score, rival)) } }
+        for rival in score.runs[1..] { if is_rival(rival.language) { rows.push(row_of(score, rival)) } }
     }
-    rows.sort_by { a, b => b.matchup.cycles.cmp(a.matchup.cycles) }
+    rows.sort_by { a, b => worst_ratio(b).cmp(worst_ratio(a)) }
     rows
 }
 
 priv fn row_of(score: Score, rival: Runs) -> Row {
-    let vial = score.runs[0].samples
+    let vial = score.runs[0]
     Row {
         id: score.id.clone(),
         rival: rival.language,
-        matchup: matchup(vial, rival.samples),
-        checked_ratio: if rival.language == .Rust { checked_ratio(score) } else { .None },
-        vial_mcycles: median_cycles(vial) / 1000000.0,
+        matchup: matchup(vial, rival),
+        checked_ratio: checked_ratio(score, rival.language),
+        vial_mcycles: median_cycles(vial.samples) / 1000000.0,
         rival_mcycles: median_cycles(rival.samples) / 1000000.0,
-        spreads: "${spread(vial)}, ${spread(rival.samples)}",
+        spreads: "${spread(vial.samples)}, ${spread(rival.samples)}",
     }
 }
 
-/// Vial's cycles over those of Rust with overflow checks.
-priv fn checked_ratio(score: Score) -> Option<f64> {
+/// Vial's cycles over those of `language` with overflow checks.
+priv fn checked_ratio(score: Score, language: Language) -> Option<f64> {
+    let .Some(checked) = checked_build(language) else { return .None }
     for runs in score.runs {
-        if runs.language == .CheckedRust { return .Some(median_cycles(score.runs[0].samples) / median_cycles(runs.samples)) }
+        if runs.language == checked { return .Some(median_cycles(score.runs[0].samples) / median_cycles(runs.samples)) }
     }
     .None
 }
@@ -136,7 +144,7 @@ priv fn push_conditions(mut out: str, conditions: Conditions) {
 priv fn push_left_out(mut out: str, excluded: Vec<Exclusion>) {
     if excluded.is_empty() { return }
     out.push("Left out:\n\n")
-    for row in excluded { out.push("- ${code_span(row.id)}: ${row.reason}\n") }
+    for row in excluded { out.push("- ${code_span(row.id)} in ${language_name(row.language)}: ${row.reason}\n") }
     out.push("\n")
 }
 
@@ -151,7 +159,11 @@ priv fn push_summary(mut out: str, rival: Language, rows: Vec<Row>) requires !ro
     let counts: [u64; 3] = [0, 0, 0]
     for row in rows { counts[match row.matchup.standing { .Ahead => 0, .Level => 1, .Behind => 2 }] += 1 }
     out.push("- **${language_name(rival)}:** ahead on ${counts[0]} of ${rows.len()} workloads, level on ${counts[1]}, behind on ${counts[2]}. ")
-    out.push("Geometric means: cycles ${two_decimals(geometric_mean([row.matchup.cycles for row in rows]))}, ")
+    let times: Vec<f64> = []
+    for row in rows { if row.matchup.time is .Some(ratio) { times.push(ratio) } }
+    out.push("Geometric means: ")
+    if times.len() == rows.len() { out.push("time ${two_decimals(geometric_mean(times))}, ") }
+    out.push("cycles ${two_decimals(geometric_mean([row.matchup.cycles for row in rows]))}, ")
     out.push("peak memory ${two_decimals(geometric_mean([row.matchup.memory for row in rows]))}.\n")
 }
 
@@ -163,24 +175,24 @@ priv fn push_behind(mut out: str, rows: Vec<Row>) {
         out.push("Nowhere on these rows.\n\n")
         return
     }
-    out.push("| Workload | Rival | Vial / rival | Instructions |\n| --- | --- | ---: | ---: |\n")
+    out.push("| Workload | Rival | Time | Cycles | Instructions |\n| --- | --- | ---: | ---: | ---: |\n")
     for row in behind {
-        out.push("| ${code_span(row.id)} | ${language_name(row.rival)} | ${two_decimals(row.matchup.cycles)} | ${two_decimals(row.matchup.instructions)} |\n")
+        out.push("| ${code_span(row.id)} | ${language_name(row.rival)} | ${ratio_text(row.matchup.time)} | ${two_decimals(row.matchup.cycles)} | ${two_decimals(row.matchup.instructions)} |\n")
     }
     out.push("\n")
 }
 
+/// A ratio that some systems or languages don't have.
+priv fn ratio_text(ratio: Option<f64>) -> str { match ratio { .Some(value) => two_decimals(value), .None => "-" } }
+
 priv fn push_rival_table(mut out: str, rival: Language, rows: Vec<Row>) {
     let name = language_name(rival)
-    let (checked_title, checked_rule) = if rival == .Rust { (" Cycles with checks |", " ---: |") } else { ("", "") }
     out.push("## Against ${name}\n\n")
-    if rival == .Rust { out.push("\"With checks\" is Vial's ratio to the same Rust built with overflow checks, which Vial always has.\n\n") }
-    out.push("| Workload | Vial / ${name} |${checked_title} Instructions | Peak memory | Vial is | Vial Mcycles | ${name} Mcycles | Spread: Vial, ${name} |\n")
-    out.push("| --- | ---: |${checked_rule} ---: | ---: | --- | ---: | ---: | ---: |\n")
+    out.push("| Workload | Time | Cycles | Cycles with checks | Instructions | Peak memory | Vial is | Vial Mcycles | ${name} Mcycles | Spread: Vial, ${name} |\n")
+    out.push("| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: |\n")
     for row in rows {
         let result = row.matchup
-        out.push("| ${code_span(row.id)} | ${two_decimals(result.cycles)} ")
-        if row.checked_ratio is .Some(ratio) { out.push("| ${two_decimals(ratio)} ") }
+        out.push("| ${code_span(row.id)} | ${ratio_text(result.time)} | ${two_decimals(result.cycles)} | ${ratio_text(row.checked_ratio)} ")
         out.push("| ${two_decimals(result.instructions)} | ${two_decimals(result.memory)} | ${result.standing.name()} ")
         out.push("| ${two_decimals(row.vial_mcycles)} | ${two_decimals(row.rival_mcycles)} | ${row.spreads} |\n")
     }
@@ -188,10 +200,11 @@ priv fn push_rival_table(mut out: str, rival: Language, rows: Vec<Row>) {
 }
 
 priv fn push_costs(mut out: str, costs: Vec<BuildCost>) {
-    out.push("## Binaries\n\nThe small workloads are one program. Build times are the fastest of ${BUILD_ROUNDS}, each from nothing.\n\n")
-    out.push("| Program | Compiler | Size, KB | Build, seconds |\n| --- | --- | ---: | ---: |\n")
+    out.push("## Binaries\n\nThe small workloads are one program. Build times are the fastest of ${BUILD_ROUNDS}, from nothing and after changing one constant.\n\n")
+    out.push("| Program | Compiler | Size, KB | Stripped, KB | Build, seconds | After a change |\n| --- | --- | ---: | ---: | ---: | ---: |\n")
     for cost in costs {
-        out.push("| ${code_span(cost.program)} | ${language_name(cost.language)} | ${cost.bytes / 1000} | ${two_decimals(cost.seconds)} |\n")
+        out.push("| ${code_span(cost.program)} | ${language_name(cost.language)} | ${cost.bytes / 1000} | ${cost.stripped_bytes / 1000} ")
+        out.push("| ${two_decimals(cost.seconds)} | ${ratio_text(cost.changed_seconds)} |\n")
     }
 }
 
@@ -203,7 +216,7 @@ priv fn render_scoreboard(results: Results) -> str {
     out.push("| Compiler | Version | Commit | Newest Anomaly commit in it |\n| --- | --- | --- | --- |\n")
     push_toolchain_row(mut out, "Blood", results.builds.blood)
     push_toolchain_row(mut out, "Vial", results.builds.vial)
-    if results.builds.rust is .Some(version) { out.push("| Rust | ${code_span(version)} | - | - |\n") }
+    for compiler in results.builds.compilers { out.push("| ${language_name(compiler.language)} | ${code_span(compiler.version)} | - | - |\n") }
     out.push("\n")
     push_conditions(mut out, conditions)
     push_left_out(mut out, results.excluded)
