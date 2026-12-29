@@ -91,6 +91,72 @@ priv fn single_literal_app(decls: str, ty: str, len: u64, spell: |u64| -> str) -
     "namespace app\n$decls\npub fn main() -> u8 {\n    let xs: Vec<$ty> = $literal\n    if xs.len() == $len { 0 } else { 1 }\n}\n"
 }
 
+/// Element spellings of the nested owning shapes: a struct or tuple whose field is itself a
+/// struct or tuple holding a static string. [[nested_owning_app]] checks them in this order.
+priv const NESTED_OWNING_DECLS: str = "struct In { s: str }\nstruct Out { i: In, k: u8 }\nstruct W { t: (str, u16) }\nstruct Deep { t: (str, u16), k: u8 }"
+
+priv fn nested_out(i: u64) -> str { "Out { i: In { s: \"o$i\" }, k: ${i % 256} }" }
+priv fn nested_w(i: u64) -> str { "W { t: (\"w$i\", ${i % 65536}) }" }
+priv fn nested_pair(i: u64) -> str { "(In { s: \"p$i\" }, ${i % 256})" }
+priv fn nested_deep(i: u64) -> str { "Deep { t: (\"d$i\", ${i % 65536}), k: ${i % 256} }" }
+
+/// One `len`-element literal of each nested owning shape. `main` exits with the 1-based number
+/// of the first literal that reads back wrong.
+priv fn nested_owning_app(len: u64) -> str {
+    let outs = "["
+    let ws = "["
+    let pairs = "["
+    let deeps = "["
+    for i in 0..len {
+        if i != 0 { outs.push(", "); ws.push(", "); pairs.push(", "); deeps.push(", ") }
+        outs.push(nested_out(i))
+        ws.push(nested_w(i))
+        pairs.push(nested_pair(i))
+        deeps.push(nested_deep(i))
+    }
+    """
+namespace app
+
+$NESTED_OWNING_DECLS
+
+priv fn check_outs() -> bool {
+    let xs: Vec<Out> = $outs]
+    if xs.len() != $len { return false }
+    for i in 0..$len { if xs[i].i.s != "o$$i" || xs[i].k.to_u64() != i % 256 { return false } }
+    true
+}
+
+priv fn check_ws() -> bool {
+    let xs: Vec<W> = $ws]
+    if xs.len() != $len { return false }
+    for i in 0..$len { if xs[i].t.0 != "w$$i" || xs[i].t.1.to_u64() != i % 65536 { return false } }
+    true
+}
+
+priv fn check_pairs() -> bool {
+    let xs: Vec<(In, u8)> = $pairs]
+    if xs.len() != $len { return false }
+    for i in 0..$len { if xs[i].0.s != "p$$i" || xs[i].1.to_u64() != i % 256 { return false } }
+    true
+}
+
+priv fn check_deeps() -> bool {
+    let xs: Vec<Deep> = $deeps]
+    if xs.len() != $len { return false }
+    for i in 0..$len { if xs[i].t.0 != "d$$i" || xs[i].t.1.to_u64() != i % 65536 || xs[i].k.to_u64() != i % 256 { return false } }
+    true
+}
+
+pub fn main() -> u8 {
+    if !check_outs() { return 1 }
+    if !check_ws() { return 2 }
+    if !check_pairs() { return 3 }
+    if !check_deeps() { return 4 }
+    0
+}
+"""
+}
+
 /// `app.build(x)` returning `len` structs whose first holds the parameter.
 priv fn computed_field_app(len: u64) -> str {
     let literal = "[Pad { a: x, b: 0 }"
@@ -185,6 +251,37 @@ test "constant Vec literals of structs, tuples and static strings read back exac
         let dir = build_scratch()?
         defer { std.os.remove_all(dir) ?? () }
         let source = aggregate_literals_app(compiler.VEC_LIT_DATA_MIN_LEN)
+        build_app(dir, source, "$dir/release.bin", false, false)?
+        build_app(dir, source, "$dir/dev.bin", false, true)?
+        let release = std.sys.Process.run_status(std.sys.argv_command(["$dir/release.bin"]))?
+        let dev = std.sys.Process.run_status(std.sys.argv_command(["$dir/dev.bin"]))?
+        assert blood.drive_core.exit_code(release.status) == 0
+        assert blood.drive_core.exit_code(dev.status) == 0
+    }
+}
+
+test "nested owning aggregates copied from data are never dropped unbuilt" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let len = compiler.VEC_LIT_DATA_MIN_LEN
+        build_app(dir, single_literal_app(NESTED_OWNING_DECLS, "Out", len, |i| nested_out(i)), "$dir/outs", true, false)?
+        build_app(dir, single_literal_app(NESTED_OWNING_DECLS, "W", len, |i| nested_w(i)), "$dir/ws", true, false)?
+        build_app(dir, single_literal_app(NESTED_OWNING_DECLS, "(In, u8)", len, |i| nested_pair(i)), "$dir/pairs", true, false)?
+        build_app(dir, single_literal_app(NESTED_OWNING_DECLS, "Deep", len, |i| nested_deep(i)), "$dir/deeps", true, false)?
+        // The one drop left is the Vec's own: no inner struct or tuple is dropped beside it.
+        assert ir_count("$dir/outs", "_app.main$$", "call void @__blood_drop_")? == .Some(1)
+        assert ir_count("$dir/ws", "_app.main$$", "call void @__blood_drop_")? == .Some(1)
+        assert ir_count("$dir/pairs", "_app.main$$", "call void @__blood_drop_")? == .Some(1)
+        assert ir_count("$dir/deeps", "_app.main$$", "call void @__blood_drop_")? == .Some(1)
+    }
+}
+
+test "nested owning aggregates copied from data read back exactly in release and dev builds" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let source = nested_owning_app(compiler.VEC_LIT_DATA_MIN_LEN)
         build_app(dir, source, "$dir/release.bin", false, false)?
         build_app(dir, source, "$dir/dev.bin", false, true)?
         let release = std.sys.Process.run_status(std.sys.argv_command(["$dir/release.bin"]))?
