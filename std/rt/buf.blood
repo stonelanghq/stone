@@ -2207,15 +2207,21 @@ priv fn box_free_16_sanitized(addr: u64) {
     box_give_16_mt(addr, flags)
 }
 
+/// Bytes of one stashed 16-byte chain: a full [[BOX_CACHE_DEPTH]] list.
+pub const BOX_STASH_CHAIN_BYTES: u64 = BOX_CACHE_DEPTH * 16u64;
+
 /// O(1) overflow stash arm for single-owner non-worker [[box_free_16]] when [[TLS_BOX_HEAD_16]]
 /// reaches [[BOX_CACHE_DEPTH]]: moves the pre-linked 4096-block chain into `BOX_STASH_PTR_AT`
-/// without walking its pointers, falling back to [[box_drain_and_push_16]] past [[BOX_STASH_CAP]].
+/// without walking its pointers when [[slab_keep_admit]] lets the thread hold its bytes, falling
+/// back to [[box_drain_and_push_16]] past that or past [[BOX_STASH_CAP]].
 @cold
 @overflow(trap)
 priv fn box_overflow_16(addr: u64, head: u64) {
     let table: u64 = cache_ext()
     let stash_len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
-    if stash_len < BOX_STASH_CAP && !rt_guard_holds(addr) && slab_cacheable_small(SLAB_CLASS_BOX16, addr, table) {
+    let held: u64 = slab_held(table)
+    if stash_len < BOX_STASH_CAP && !rt_guard_holds(addr) && slab_cacheable_small(SLAB_CLASS_BOX16, addr, table)
+        && slab_keep_admit(held, BOX_STASH_CHAIN_BYTES, false, root_at(ROOT_SLAB_SHARED)) {
         let buf: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
         let ring: u64 = if buf != 0u64 {
             buf
@@ -2232,6 +2238,7 @@ priv fn box_overflow_16(addr: u64, head: u64) {
             tls_set(TLS_BOX_DEPTH_16, 1u64)
             return ()
         }
+        slab_held_shrunk(held + BOX_STASH_CHAIN_BYTES, held, root_at(ROOT_SLAB_SHARED))
     }
     box_drain_and_push_16(addr, head, BOX_CACHE_DEPTH, table, BOX_CACHE_DRAIN, false)
 }
@@ -2247,10 +2254,12 @@ priv fn box_alloc_16_refill(site: u64) -> u64 {
     let stash_len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
     if stash_len > 0u64 {
         let ring: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
+        let held: u64 = slab_held(table)
         if ring != 0u64 {
             let next_len: u64 = stash_len - 1u64
             let chain: u64 = rt_load_u64(ring, next_len << 3u64)
             rt_store_u64(table, BOX_STASH_LEN_AT, next_len)
+            slab_held_shrunk(held, slab_held(table), root_at(ROOT_SLAB_SHARED))
             if chain >= 16u64 {
                 let next_head: u64 = rt_load_u64(chain, 0u64)
                 tls_set(TLS_BOX_HEAD_16, next_head)
@@ -2260,6 +2269,7 @@ priv fn box_alloc_16_refill(site: u64) -> u64 {
             }
         } else {
             rt_store_u64(table, BOX_STASH_LEN_AT, 0u64)
+            slab_held_shrunk(held, slab_held(table), root_at(ROOT_SLAB_SHARED))
         }
     }
     let cur: u64 = rt_load_u64(table, slab_cell(SLAB_CLASS_BOX16, SLAB_CUR))
@@ -2698,8 +2708,10 @@ priv fn box_flush_stash_16(table: u64, scrub: bool) {
     if std.os.target_os() == 3u8 || table < 8u64 { return () }
     let ring: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
     let len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
+    let held: u64 = slab_held(table)
     rt_store_u64(table, BOX_STASH_PTR_AT, 0u64)
     rt_store_u64(table, BOX_STASH_LEN_AT, 0u64)
+    slab_held_shrunk(held, slab_held(table), root_at(ROOT_SLAB_SHARED))
     if ring != 0u64 {
         let i: u64 = 0u64
         while i < len {
