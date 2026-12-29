@@ -1,0 +1,388 @@
+namespace vial_ci;
+
+/// Where [[FakeGitHub]] writes down each command, one a line.
+priv const GH_LOG: str = ".git/gh-log"
+
+/// Answers `gh`, going by how a command starts, and logs it. `git` is the real one. A command that no
+/// answer covers prints nothing.
+priv layer FakeGitHub(answers: Vec<(str, str)>): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "gh" { return std.sys.Process.run_status(cmd)? }
+        let words = std.text.join(cmd.args, " ")
+        let log = std.path.join(cmd.cwd, GH_LOG)
+        let before = if std.sys.Fs.exists(log)? { std.sys.Fs.read_text(log) ?? "" } else { "" }
+        std.sys.write_text(log, "$before${words.replace("\n", " ")}\n")?
+        let stdout = ""
+        for (start, answer) in answers { if words.starts_with(start) { stdout = answer.clone() } }
+        std.sys.Output { status: .Code(0), stdout, stderr: "" }
+    }
+    ..
+}
+
+/// How commands that only read start.
+priv const GH_READS: [str; 6] = ["api graphql", "issue list", "pr list", "release view", "run list", "run view"]
+
+/// The commands `gh` got that change something on GitHub.
+priv fn gh_changes(repo: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let log = std.path.join(repo, GH_LOG)
+    if !std.sys.Fs.exists(log)? { return [] }
+    std.sys.Fs.read_text(log)?.lines().filter { line => !GH_READS.any({ start => line.starts_with(start) }) }
+}
+
+/// A repository with `main` and Anomaly's `dev`, which part after a commit with `a` and `b`. `origin` is
+/// the repository itself, so a pushed branch is one it has. `dev` adds one commit for each of `theirs`.
+priv fn commit_fork(repo: str, ours: (str, str), theirs: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let base = commit(repo, [("a", "old\n"), ("b", "old\n")])?
+    let _ = git(repo, ["remote", "add", "origin", "."])?
+    let _ = git(repo, ["checkout", "--quiet", "-b", "dev"])?
+    let commits: Vec<str> = []
+    for file in theirs { commits.push(commit(repo, [file.clone()])?) }
+    let _ = git(repo, ["checkout", "--quiet", "-B", "main", base])?
+    let _ = commit(repo, [ours.clone()])?
+    commits
+}
+
+/// Leaves `sync/open` at `commit`, as an open pull request has it.
+priv fn open_branch(repo: str, commit: str) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let _ = git(repo, ["branch", "sync/open", commit.clone()])?
+}
+
+priv fn test_refs() -> SyncRefs { SyncRefs { main: "main", upstream: "dev" } }
+
+/// A pull request whose head was committed at 5000 and hasn't been checked or measured.
+priv fn test_pull(head: str) -> SyncPull {
+    SyncPull {
+        number: 7, branch: "sync/open", head: head.clone(), queued: false, committed_at: 5000, checks: "",
+        removed_at: 0, removed_commit: "", notes: [],
+    }
+}
+
+priv fn pull_answer(pull: SyncPull) -> (str, str) { ("api graphql", std.json.encode<Vec<SyncPull>>([pull.clone()])) }
+
+/// The open issues that hold back `commit`.
+priv fn hold_answer(commit: str) -> (str, str) {
+    ("issue list --label sync-hold", std.json.encode<Vec<Issue>>([Issue { number: 3, title: "Slows down sorting: ${commit[..12]}" }]))
+}
+
+priv const NO_PULL: (str, str) = ("api graphql", "[]")
+priv const NO_ISSUES: (str, str) = ("issue list", "[]")
+
+/// One sync, a minute after the pull request's head was committed.
+priv fn run_sync(repo: str) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    sync(repo, test_refs(), "sync/new", 5060)?
+}
+
+/// Why `run_sync` failed, or `""` if it didn't.
+priv fn sync_error(repo: str) -> str needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    try { let _ = run_sync(repo)?; "" } catch {
+        Error { message } => message,
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+    }
+}
+
+/// Whether the branch `name` has `commit` in its history.
+priv fn has_commit(repo: str, name: str, commit: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    git(repo, ["branch", "--format=%(refname:short)", "--contains", commit.clone()])?.lines().contains(name)
+}
+
+test "a pull request's state goes by the queue, then its checks, then its speed" {
+    let cases: [(bool, str, i64, Option<Speed>, PullState); 12] = [
+        (true, "SUCCESS", 0, .Some(.Level), .Queued),
+        (true, "SUCCESS", 6000, .Some(.Level), .Queued),
+        (false, "FAILURE", 0, .Some(.Level), .Failed),
+        (false, "ERROR", 0, .Some(.Level), .Failed),
+        (false, "SUCCESS", 6000, .Some(.Level), .Failed),
+        // The queue let go of an older head.
+        (false, "SUCCESS", 4000, .Some(.Level), .Cleared),
+        (false, "PENDING", 0, .Some(.Level), .Cleared),
+        // New checks are running since the queue let go.
+        (false, "PENDING", 6000, .Some(.Level), .Cleared),
+        (false, "EXPECTED", 6000, .Some(.Level), .Cleared),
+        (false, "SUCCESS", 0, .Some(.Slower), .Slow),
+        (false, "SUCCESS", 0, .None, .Unmeasured),
+        (false, "", 0, .None, .Unmeasured),
+    ]
+    for (queued, checks, removed_at, speed, state) in cases {
+        let pull = test_pull("h")
+        pull.queued = queued
+        pull.checks = checks.clone()
+        pull.removed_at = removed_at
+        if speed is .Some(verdict) { pull.notes = [speed_mark("h", verdict)] }
+        assert pull_state(pull) == state
+    }
+}
+
+test "the first sync opens a pull request with a merge commit of everything, and leaves the merging for later" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeGitHub([NO_PULL, NO_ISSUES]) } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+            assert run_sync(repo)? == []
+            let parents = git(repo, ["rev-list", "--parents", "-1", "sync/new"])?.trim().split(" ")
+            assert parents.slice(1, parents.len()) == [git(repo, ["rev-parse", "main"])?.trim(), theirs[1].clone()]
+            let changes = gh_changes(repo)?
+            assert changes.len() == 1
+            assert changes[0].starts_with("pr create --base main --head sync/new --label sync --title Sync with Anomaly's dev at ${theirs[1][..12]} --body 2 of Anomaly's commits:")
+        }?
+    }
+}
+
+test "a pull request that can still land gets no new commits, and merges only once its speed is level" {
+    let cases: [(bool, str, str); 3] = [(true, "", ""), (false, "", ""), (false, "level", "pr merge 7 --auto --merge --match-head-commit HEAD")]
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        for (queued, speed, change) in cases {
+            with_repo { repo =>
+                let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+                open_branch(repo, theirs[0])?
+                let pull = test_pull(theirs[0])
+                pull.queued = queued
+                if speed == "level" { pull.notes = [speed_mark(theirs[0], .Level)] }
+                provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } { assert run_sync(repo)? == [] }
+                let expected: Vec<str> = if change == "" { [] } else { [change.replace("HEAD", theirs[0])] }
+                assert gh_changes(repo)? == expected
+                assert !has_commit(repo, "sync/open", theirs[1])?
+            }?
+        }
+    }
+}
+
+test "a pull request that waits over three hours for the speed gate is a problem" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            open_branch(repo, theirs[0])?
+            provide { FakeGitHub([pull_answer(test_pull(theirs[0])), NO_ISSUES]) } {
+                assert sync(repo, test_refs(), "sync/new", 5000 + 10_800)? == []
+                assert sync(repo, test_refs(), "sync/new", 5000 + 10_801)? == ["nobody has measured the speed of #7"]
+            }
+        }?
+    }
+}
+
+test "a pull request that the queue dropped gets one comment on the queue's run, then the new commits and main's" {
+    let runs = r#"[{"databaseId":9,"url":"https://run/9"}]"#
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { checks: "SUCCESS", removed_at: 6000, removed_commit: "group", ..test_pull(theirs[0]) }
+            let answers: Vec<(str, str)> = [
+                pull_answer(pull), NO_ISSUES, ("run list --workflow vial-ci.yml --commit group ", runs), ("run view 9 ", "tests (std 0/1)\n"),
+            ]
+            provide { FakeGitHub(answers) } { assert run_sync(repo)? == ["#7 failed its checks"] }
+            let changes = gh_changes(repo)?
+            assert changes.len() == 2
+            assert changes[0].starts_with("pr comment 7 --body [This run](https://run/9) failed:  - `tests (std 0/1)`  At ${theirs[0]}, with 1 of Anomaly's commits:")
+            assert changes[1].starts_with("pr edit sync/open ")
+            assert has_commit(repo, "sync/open", theirs[1])?
+            assert has_commit(repo, "sync/open", git(repo, ["rev-parse", "main"])?.trim())?
+        }?
+    }
+}
+
+test "failed checks are looked up by the pull request's own head" {
+    let runs = r#"[{"databaseId":9,"url":"https://run/9"}]"#
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { checks: "FAILURE", removed_at: 4000, removed_commit: "group", ..test_pull(theirs[0]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES, ("run list --workflow vial-ci.yml --commit ${theirs[0]} ", runs)]) } {
+                let _ = run_sync(repo)?
+            }
+            assert gh_changes(repo)?[0].starts_with("pr comment 7 --body [This run](https://run/9) failed:")
+        }?
+    }
+}
+
+test "a failure that was already reported isn't reported again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { checks: "FAILURE", notes: ["At ${theirs[0]}, with"], ..test_pull(theirs[0]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } { assert run_sync(repo)? == ["#7 failed its checks"] }
+            assert gh_changes(repo)? == []
+        }?
+    }
+}
+
+test "a slower pull request never merges, but takes new commits that may fix it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { checks: "SUCCESS", notes: [speed_mark(theirs[0], .Slower)], ..test_pull(theirs[0]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } { assert run_sync(repo)? == ["#7 makes a benchmark slower"] }
+            let changes = gh_changes(repo)?
+            assert changes.len() == 1
+            assert changes[0].starts_with("pr edit sync/open ")
+            assert has_commit(repo, "sync/open", theirs[1])?
+        }?
+    }
+}
+
+test "two open syncs are an error that names both" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let _ = commit(repo, [])?
+            let pulls = std.json.encode<Vec<SyncPull>>([test_pull("h"), SyncPull { number: 9, ..test_pull("h") }])
+            provide { FakeGitHub([("api graphql", pulls), NO_ISSUES]) } {
+                assert sync_error(repo)? == "#7 and #9 are both open syncs: close all but one"
+            }
+        }?
+    }
+}
+
+test "a conflict stops the sync just before it and opens one issue that names the files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeGitHub([NO_PULL, NO_ISSUES]) } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("b", "ours\n"), [("a", "one\n"), ("a", "two\n"), ("b", "theirs\n"), ("a", "three\n")])?
+            let short = git(repo, ["rev-parse", "--short", theirs[2].clone()])?.trim()
+            assert run_sync(repo)? == ["`$short change` conflicts with ours"]
+            assert has_commit(repo, "sync/new", theirs[1])?
+            assert !has_commit(repo, "sync/new", theirs[2])?
+            assert gh_changes(repo)?[0].starts_with("issue create --title Sync stops at ${theirs[2][..12]} --label sync-stop --body `$short change` conflicts with ours:  - `b`")
+        }?
+    }
+}
+
+test "a conflict that a later commit takes back stops nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeGitHub([NO_PULL, NO_ISSUES]) } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("b", "ours\n"), [("b", "theirs\n"), ("b", "old\n")])?
+            assert run_sync(repo)? == []
+            assert has_commit(repo, "sync/new", theirs[1])?
+            assert git(repo, ["show", "sync/new:b"])? == "ours\n"
+        }?
+    }
+}
+
+test "a commit that touches a guarded path stops the sync, and nothing of it is pushed" {
+    let paths: [str; 4] = [".github/workflows/new.yml", ".github/release/seed.json", ".github/actions/x/action.yml", "tools/vial/ci/src/main.blood"]
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeGitHub([NO_PULL, NO_ISSUES]) } {
+        for path in paths {
+            with_repo { repo =>
+                let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), (path.clone(), "theirs\n"), ("a", "two\n")])?
+                let short = git(repo, ["rev-parse", "--short", theirs[1].clone()])?.trim()
+                assert run_sync(repo)? == ["`$short change` changes files that need reading first"]
+                assert has_commit(repo, "sync/new", theirs[0])?
+                assert !has_commit(repo, "sync/new", theirs[1])?
+                assert gh_changes(repo)?[0].ends_with("changes files that need reading first:  - `$path`  Everything before it still syncs. To get past it, follow \"Stops\" in `docs/vial/sync.md`. ")
+            }?
+        }
+    }
+}
+
+test "a guarded commit that somebody merged by hand stops nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeGitHub([NO_PULL, NO_ISSUES]) } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [(".github/release/seed.json", "new\n"), ("a", "two\n")])?
+            let _ = git(repo, ["merge", "--quiet", "--message=by hand", theirs[0].clone()])?
+            assert run_sync(repo)? == []
+            assert has_commit(repo, "sync/new", theirs[1])?
+        }?
+    }
+}
+
+test "the issue for a stop isn't opened twice, and closes once nothing stops the sync" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("b", "ours\n"), [("b", "theirs\n")])?
+            let issue = Issue { number: 5, title: "Sync stops at ${theirs[0][..12]}" }
+            provide { FakeGitHub([("issue list --label sync-stop", std.json.encode<Vec<Issue>>([issue]))]) } {
+                report_stop(repo, .Some(Stop { commit: theirs[0].clone(), why: "conflicts with ours", files: ["b"] }))?
+                assert gh_changes(repo)? == []
+                report_stop(repo, .None)?
+                assert gh_changes(repo)? == ["issue close 5"]
+            }
+        }?
+    }
+}
+
+test "a held commit stays out with everything after it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n"), ("a", "three\n")])?
+            provide { FakeGitHub([NO_PULL, NO_ISSUES, hold_answer(theirs[1])]) } { assert run_sync(repo)? == [] }
+            assert has_commit(repo, "sync/new", theirs[0])?
+            assert !has_commit(repo, "sync/new", theirs[1])?
+        }?
+    }
+}
+
+test "holding back a commit closes a pull request that already has it, even from the queue" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+            open_branch(repo, theirs[1])?
+            let short = git(repo, ["rev-parse", "--short", theirs[0].clone()])?.trim()
+            let pull = SyncPull { queued: true, checks: "SUCCESS", notes: [speed_mark(theirs[1], .Level)], ..test_pull(theirs[1]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES, hold_answer(theirs[0])]) } {
+                assert run_sync(repo)? == ["#7 already has `$short change`, which is held back"]
+            }
+            assert gh_changes(repo)? == ["pr close 7 --comment Closed: #7 already has `$short change`, which is held back. The next sync ends before it."]
+        }?
+    }
+}
+
+test "a hold on a later commit leaves the open pull request alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { queued: true, ..test_pull(theirs[0]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES, hold_answer(theirs[1])]) } { assert run_sync(repo)? == [] }
+            assert gh_changes(repo)? == []
+        }?
+    }
+}
+
+test "a hold on a commit that main already has changes nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+            let _ = git(repo, ["merge", "--quiet", "--message=landed", theirs[0].clone()])?
+            open_branch(repo, theirs[1])?
+            let pull = SyncPull { queued: true, ..test_pull(theirs[1]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES, hold_answer(theirs[0])]) } { assert run_sync(repo)? == [] }
+            assert gh_changes(repo)? == []
+        }?
+    }
+}
+
+test "a hold that names no commit of theirs is an error instead of holding nothing back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let _ = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            let _ = git(repo, ["checkout", "--quiet", "-b", "side", "dev"])?
+            let stray = commit(repo, [("c", "")])?
+            provide { FakeGitHub([NO_PULL, NO_ISSUES, hold_answer(stray)]) } {
+                assert sync_error(repo)? == "$stray is held back, but it isn't on the first-parent line of dev"
+            }
+            let vague = std.json.encode<Vec<Issue>>([Issue { number: 1, title: "Hold back their parser change" }])
+            provide { FakeGitHub([NO_PULL, NO_ISSUES, ("issue list --label sync-hold", vague)]) } {
+                assert sync_error(repo)?.starts_with("git rev-parse failed")
+            }
+        }?
+    }
+}
+
+test "main conflicting with the open pull request is an error that names the files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("b", "ours\n"), [("b", "theirs\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { checks: "FAILURE", ..test_pull(theirs[0]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES, ("run list", "[]")]) } { assert sync_error(repo)? == "main conflicts with #7 in b" }
+        }?
+    }
+}
+
+test "a long list of commits is cut at 200, and says how many are missing" {
+    assert render_commits(["b", "a"]) == "2 of Anomaly's commits:\n\n- `b`\n- `a`\n"
+    assert !render_commits(["x" for _ in 0..200]).contains("older")
+    let cut = render_commits(["x" for _ in 0..203])
+    assert cut.starts_with("203 of Anomaly's commits:")
+    assert cut.lines().len() == 203
+    assert cut.ends_with("- `x`\n- and 3 older\n")
+}
