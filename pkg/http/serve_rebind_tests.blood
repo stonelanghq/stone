@@ -1,44 +1,80 @@
 /// Tests that a server waits a moment for an address that is about to come free.
 namespace http
 
+/// The socket that holds an address, and which try to listen there closes it (`0`: none does).
+priv struct TakenPort { old: i32, freed_at: u64, tries: u64 }
+
+/// `Net`, but counts tries to listen, and closes the old socket before the one that finds the address free.
+priv layer TakenNet(move taken: std.sync.Shared<std.sync.Mutex<TakenPort>>): std.sys.Net needs { std.sys.Net } {
+    fn listen(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } {
+        let freed: Option<i32> = taken.with_mutex({ mut t: TakenPort =>
+            t.tries += 1
+            if t.tries == t.freed_at { .Some(t.old) } else { .None }
+        })
+        if freed is .Some(old) { std.sys.Net.close(std.os.from_raw(old))? }
+        std.sys.Net.listen(addr, options)?
+    }
+    ..
+}
+
 priv layer RebindApp: App {
     fn routes(mut b: RouterBuilder) fails { RouteConflict } { b.add(.Get, "/", 0)? }
     fn handle(mut _req: Request) -> Response { Response.text(200, "up\n") }
 }
 
-/// Serves on `port` until the first tick: nothing, or why it couldn't start.
-priv fn rebind_serve(port: u16) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { RouteConflict } {
-    provide { RebindApp } {
-        try {
-            serve_with(port, ServeOptions { tick_ms: .Some(1), drain_ms: 1 }, { _ => .Stop })?
-            .None
-        } catch {
-            std.sys.IoError { path, kind } => .Some("$path: $kind")
-            _ => ?
+/// The ways to start a server on one address.
+priv enum Start { Serve, Bind, Shards }
+
+/// Starts a server on a taken port: why it couldn't, if it couldn't, and how many tries that took.
+priv fn start_on_taken(how: Start, freed_at: u64, cancelled: bool) -> (Option<str>, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, RouteConflict } {
+    let old = listen(0)?
+    let port = std.sys.Net.local_port(old) ?? 0
+    let raw = std.os.into_raw(move old)
+    let taken = std.sync.Shared.new_mutex(TakenPort { old: raw, freed_at, tries: 0 })
+    defer taken.release_mutex()
+    let failed: Option<str> = scope {
+        if cancelled { std.tasks.scope_token().cancel() }
+        provide { TakenNet(taken.share()), RebindApp } {
+            try {
+                match how {
+                    .Serve => serve_with(port, ServeOptions { tick_ms: .Some(1), drain_ms: 1 }, { _ => .Stop })?
+                    .Bind => {
+                        let (server, handle) = BoundServer.bind(ServerConfig { port })?
+                        handle.release()
+                        server.close()
+                    }
+                    .Shards => listen_shards(LOOPBACK, port, 1)?.close()
+                }
+                .None
+            } catch {
+                std.sys.IoError { path, kind } => .Some(std.text.replace("$path: $kind", "$port", "PORT"))
+                _ => ?
+            }
         }
     }
+    if freed_at == 0 { std.sys.Net.close(std.os.from_raw(raw))? }
+    (failed, taken.with_mutex({ t => t.tries }))
 }
 
-test "serve starts once an address in use comes free" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let old = listen(0)?
-        let port = std.sys.Net.local_port(old) ?? 0
-        let started = scope {
-            let server = fork { rebind_serve(port)? }
-            // Long enough for the first tries to find the address taken.
-            std.sys.Clock.sleep(std.time.millis(150))
-            std.sys.Net.close(move old) ?? ()
-            server.join()?
+priv const STILL_TAKEN: str = "127.0.0.1:PORT: Address already in use"
+
+test "a server starts on the first try after its address comes free" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for how in [Start.Serve, .Bind, .Shards] {
+            assert start_on_taken(how, 3, false)? == (.None, 3)
         }
-        assert started == .None
     }
 }
 
 test "serve gives up on an address that stays in use" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        let old = listen(0)?
-        defer { std.sys.Net.close(move old) ?? () }
-        let port = std.sys.Net.local_port(old)?
-        assert rebind_serve(port)? == .Some("127.0.0.1:$port: Address already in use")
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert start_on_taken(.Serve, 0, false)? == (.Some(STILL_TAKEN), LISTEN_TRIES)
+    }
+}
+
+test "a cancelled scope stops waiting for the address" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert start_on_taken(.Serve, 0, true)? == (.Some(STILL_TAKEN), 2)
     }
 }
