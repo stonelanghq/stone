@@ -44,6 +44,8 @@ Build and try it from the repository root:
    | Only `docs/vial/` or Vial's other tools | None |
    | Anything else | All |
 
+   A [sync](sync.md) runs none here. It needs all of them, and the queue runs those anyway.
+
 2. Once `vial-ci ok` passes, the pull request can join the merge queue. The queue merges it with main and
    whatever is ahead of it, then runs all tests and the compiler's self-build on that commit. This is
    where a std change that breaks the compiler's tests shows up.
