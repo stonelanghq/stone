@@ -1708,6 +1708,68 @@ priv fn vec_lit_overlaps_dest_buf(buf_pushes: Vec<BufPushPlan>, lo: u64, hi_incl
     false
 }
 
+/// How often each register is defined, read and listed as dying across a function's
+/// instructions, each count saturating where callers only compare against small numbers, and
+/// which registers a block's entry or terminator pins.
+pub struct RegUseCounts {
+    pub defs: buf<u32>
+    pub uses: buf<u32>
+    pub dead: buf<u32>
+    pub sud: buf<u32>
+    pub pinned: buf<bool>
+}
+
+/// [[RegUseCounts]] for `c.f`, or `None` when its ownership rows don't line up with `ops`.
+pub fn reg_use_counts(c: FnCtx, ops: Vec<BirOp>) -> Option<RegUseCounts> {
+    let f = c.f
+    let nb = f.blocks.len()
+    let nr = f.reg_types.len()
+    let reg_defs = std.buf.filled<u32>(nr, 0u32)
+    let reg_uses = std.buf.filled<u32>(nr, 0u32)
+    let reg_dead = std.buf.filled<u32>(nr, 0u32)
+    let reg_sud = std.buf.filled<u32>(nr, 0u32)
+    let reg_pinned = std.buf.filled<bool>(nr, false)
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    let total_ops: u64 = 0u64
+    for b: u64 in 0u64..nb {
+        let ni = f.blocks[b].insts.len()
+        if c.ownership.blocks[b].insts.len() != ni { return .None }
+        for r in c.ownership.blocks[b].dead_on_entry {
+            if r.to_u64() < nr { reg_pinned.set(r.to_u64(), true) }
+        }
+        for j: u64 in 0u64..ni {
+            let flat = total_ops + j
+            if flat >= ops.len() { return .None }
+            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+            home_push_operands(ops[flat], mut sc_defs, mut sc_reads, mut sc_slots)
+            for d in sc_defs { nofull_bump_sat(mut reg_defs, nr, d, 2u32) }
+            if f.blocks[b].insts[j].ownership is Option.Some(own) {
+                let (od0, od1) = BirIds.local_defs(own)
+                nofull_bump_def(mut reg_defs, nr, od0)
+                nofull_bump_def(mut reg_defs, nr, od1)
+                BirIds.push_reads(own, mut sc_reads)
+            }
+            // Saturate at 3: a matched StorePlace and its Fill each read empty_reg once (total 2).
+            for r in sc_reads { nofull_bump_sat(mut reg_uses, nr, r, 3u32) }
+            let io = c.ownership.blocks[b].insts[j]
+            if io.unused_def is Option.Some(ur) && ur.to_u64() < nr {
+                reg_pinned.set(ur.to_u64(), true)
+            }
+            for dr in io.dead_uses { nofull_bump_sat(mut reg_dead, nr, dr, 2u32) }
+            for sr in io.single_use_dead { nofull_bump_sat(mut reg_sud, nr, sr, 2u32) }
+        }
+        if term_read(f.blocks[b].term) is Option.Some(tr) && tr.to_u64() < nr {
+            nofull_bump_sat(mut reg_uses, nr, tr, 3u32)
+            reg_pinned.set(tr.to_u64(), true)
+        }
+        total_ops += ni
+    }
+    if total_ops != ops.len() { return .None }
+    .Some(RegUseCounts { defs: reg_defs, uses: reg_uses, dead: reg_dead, sud: reg_sud, pinned: reg_pinned })
+}
+
 /// Plans single-allocation lowering for straight-line `BufNew -> StorePlace(slot) -> k * BufPush`
 /// sequences within one basic block (`k >= 1`), eliminating per-element grow diamonds and exposing
 /// constant `len == k` immediately to LLVM.
@@ -1739,49 +1801,8 @@ pub fn plan_vec_literals(
         }
     }
     if !has_buf_new || !has_buf_push { return empty_out }
-    let reg_defs = std.buf.filled<u32>(nr, 0u32)
-    let reg_uses = std.buf.filled<u32>(nr, 0u32)
-    let reg_dead = std.buf.filled<u32>(nr, 0u32)
-    let reg_sud = std.buf.filled<u32>(nr, 0u32)
-    let reg_pinned = std.buf.filled<bool>(nr, false)
-    let sc_defs: Vec<u32> = Vec.new()
-    let sc_reads: Vec<u32> = Vec.new()
-    let sc_slots: Vec<u32> = Vec.new()
-    let total_ops: u64 = 0u64
-    for b: u64 in 0u64..nb {
-        let ni = f.blocks[b].insts.len()
-        if c.ownership.blocks[b].insts.len() != ni { return empty_out }
-        for r in c.ownership.blocks[b].dead_on_entry {
-            if r.to_u64() < nr { reg_pinned.set(r.to_u64(), true) }
-        }
-        for j: u64 in 0u64..ni {
-            let flat = total_ops + j
-            if flat >= ops.len() { return empty_out }
-            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
-            home_push_operands(ops[flat], mut sc_defs, mut sc_reads, mut sc_slots)
-            for d in sc_defs { nofull_bump_sat(mut reg_defs, nr, d, 2u32) }
-            if f.blocks[b].insts[j].ownership is Option.Some(own) {
-                let (od0, od1) = BirIds.local_defs(own)
-                nofull_bump_def(mut reg_defs, nr, od0)
-                nofull_bump_def(mut reg_defs, nr, od1)
-                BirIds.push_reads(own, mut sc_reads)
-            }
-            // Saturate at 3: a matched StorePlace and its Fill each read empty_reg once (total 2).
-            for r in sc_reads { nofull_bump_sat(mut reg_uses, nr, r, 3u32) }
-            let io = c.ownership.blocks[b].insts[j]
-            if io.unused_def is Option.Some(ur) && ur.to_u64() < nr {
-                reg_pinned.set(ur.to_u64(), true)
-            }
-            for dr in io.dead_uses { nofull_bump_sat(mut reg_dead, nr, dr, 2u32) }
-            for sr in io.single_use_dead { nofull_bump_sat(mut reg_sud, nr, sr, 2u32) }
-        }
-        if term_read(f.blocks[b].term) is Option.Some(tr) && tr.to_u64() < nr {
-            nofull_bump_sat(mut reg_uses, nr, tr, 3u32)
-            reg_pinned.set(tr.to_u64(), true)
-        }
-        total_ops += ni
-    }
-    if total_ops != ops.len() { return empty_out }
+    let .Some(counts) = reg_use_counts(c, ops) else { return empty_out }
+    let RegUseCounts { defs: reg_defs, uses: reg_uses, dead: reg_dead, sud: reg_sud, pinned: reg_pinned } = move counts
     // Reserve a whole literal at once: a run cut short leaves a grow branch per remaining
     // element, and LLVM's time on that block grows much faster than the literal's length. When
     // the body reads the allocation counters, stop at 4: `buf_grow_val` serves any `len < 4`
