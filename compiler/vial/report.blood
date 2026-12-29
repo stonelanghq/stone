@@ -8,6 +8,10 @@ pub struct Subject {
     pub written: Written = Written {}
     /// The subject each called `def` names. A `def` with no entry is code nothing is known about.
     pub callees: Map<u32, u64> = Map.new()
+    /// The number behind each constant it names.
+    pub numbers: Map<u32, u64> = Map.new()
+    /// The room that each of its types takes.
+    pub rooms: Vec<Room> = []
     /// Whether the person asked about it, or it was only reached.
     pub named: bool = false
     /// For a closure or a parameter's default, the function it's written in. They count as one, since a
@@ -51,6 +55,8 @@ pub struct ProofReport {
     pub trusted: Vec<str> = []
     /// Reached functions that can call themselves with no limit on how deep, so the stack can run out.
     pub recursive: Vec<str> = []
+    /// Reached functions that keep so much on the stack, with the ones they call, that it can run out.
+    pub stack_heavy: Vec<str> = []
     /// Reached functions that take memory with no limit on how much, so it can run out.
     pub allocating: Vec<str> = []
     /// Named functions that nothing was compiled for, such as a generic nobody calls.
@@ -74,17 +80,18 @@ pub fn kind_name(kind: PromiseKind) -> str {
     }
 }
 
-/// Every subject's promises, in order. A call to unknown code owes one promise.
+/// Every subject's promises. A call to unknown code owes one promise, and so does a call to a function of the
+/// runtime that can stop the program. Those come last, since they aren't in the caller's BIR.
 pub fn program_promises(program: Vec<Subject>) -> Vec<Promises> {
     let rules = [promises_of(s.function, { _ => 0 }).entry_rules for s in program]
-    [
+    let stopping = stopping_in(program)
+    let out = [
         promises_of(s.function, { callee => match s.callees.lookup(callee) { .Some(at) => rules[at], .None => 1 } })
         for s in program
     ]
+    for i in 0..program.len() { for p in risky_calls(program[i], stopping, rules) { out[i].list.push(p) } }
+    out
 }
-
-/// `std/rt` is trusted, so its functions and what only they call stay out of the count.
-pub fn is_runtime(name: str) -> bool { name.starts_with("std.rt.") }
 
 /// Marks every subject a named one can call, however indirectly, without going through `std/rt`.
 priv fn reached_subjects(program: Vec<Subject>) -> Vec<bool> {
@@ -145,6 +152,9 @@ priv fn ProofReport.add(mut r: ProofReport, subject: Subject, promises: Vec<(Pro
     }
 }
 
+/// Adds `name`, unless another instance of the same generic function did.
+priv fn add_name(mut names: Vec<str>, name: str) { if !names.contains(name) { names.push(name.clone()) } }
+
 /// Counts every function `program`'s named ones reach. `locate` turns a promise of the subject at an
 /// index into its file, line and column.
 pub fn proof_report(program: Vec<Subject>, locate: (u64, Promise) -> (str, u64, u64)) -> ProofReport {
@@ -154,9 +164,9 @@ pub fn proof_report(program: Vec<Subject>, locate: (u64, Promise) -> (str, u64, 
     for parts in functions_with_parts(program, reached_subjects(program)) {
         let whole = program[parts[0]]
         if parts.any({ i => promises[i].raw_ops > 0 || uses_c(program[i].function) }) { report.trusted.push(whole.name.clone()) }
-        // Instances of one generic function share its name.
-        if parts.any({ i => unlimited.depth[i] }) && !report.recursive.contains(whole.name) { report.recursive.push(whole.name.clone()) }
-        if parts.any({ i => unlimited.memory[i] }) && !report.allocating.contains(whole.name) { report.allocating.push(whole.name.clone()) }
+        if parts.any({ i => unlimited.depth[i] }) { add_name(mut report.recursive, whole.name) }
+        if parts.any({ i => unlimited.stack[i] }) { add_name(mut report.stack_heavy, whole.name) }
+        if parts.any({ i => unlimited.memory[i] }) { add_name(mut report.allocating, whole.name) }
         let bodies = [Body { function: program[i].function, checks: promises[i].list } for i in parts]
         report.add(whole, [(p, locate(parts[b], p)) for (b, p) in whole.written.counted(bodies)])
     }
@@ -165,7 +175,7 @@ pub fn proof_report(program: Vec<Subject>, locate: (u64, Promise) -> (str, u64, 
 
 /// Whether everything reached was looked at, and nothing in it can run out of stack or memory.
 priv fn ProofReport.is_whole(r: ProofReport) -> bool {
-    r.trusted.is_empty() && r.not_counted.is_empty() && r.recursive.is_empty() && r.allocating.is_empty()
+    r.trusted.is_empty() && r.not_counted.is_empty() && r.recursive.is_empty() && r.stack_heavy.is_empty() && r.allocating.is_empty()
 }
 
 /// Tenths of a percent proven, rounded down, or `None` when there was nothing to count. Only a proof
@@ -207,6 +217,7 @@ priv fn ProofReport.text(r: ProofReport) -> str {
     }
     if r.trusted.len() > 0 { out.push("taken on trust, for raw memory or C: ${std.text.join(r.trusted, ", ")}\n") }
     if r.recursive.len() > 0 { out.push("no limit on recursion, so 100% isn't met: ${std.text.join(r.recursive, ", ")}\n") }
+    if r.stack_heavy.len() > 0 { out.push("can need more than ${MOST_STACK >> 20} MB of stack, so 100% isn't met: ${std.text.join(r.stack_heavy, ", ")}\n") }
     if r.allocating.len() > 0 { out.push("no limit on memory, so 100% isn't met: ${std.text.join(r.allocating, ", ")}\n") }
     if r.not_counted.len() > 0 {
         out.push("not counted, so no goal is met: ${std.text.join(r.not_counted, ", ")} (nothing here says which types or services they'd run with, so there's no code to check)\n")

@@ -35,8 +35,9 @@ priv struct Gathered {
     name: blood_core.DefName
     /// For a closure, the unit it's written in.
     parent: Option<blood.Hash> = .None
-    /// The function that each `def` names.
+    /// The function, constant or type that each `def` names.
     refs: Vec<Option<blood.Hash>> = []
+    types: Vec<compiler.BirTypeNode> = []
 }
 
 /// The functions gathered from closed programs, each once.
@@ -44,6 +45,9 @@ pub struct ProofInput {
     priv bodies: Vec<Gathered> = []
     /// Where in `bodies` each unit is.
     priv at: Map<blood.Hash, u64> = Map.new()
+    /// The number behind each constant that is one.
+    priv numbers: Map<blood.Hash, u64> = Map.new()
+    priv sizes: blood.vial.TypeSizes = blood.vial.TypeSizes.new()
     /// The definitions the person named, without the ones in test files, which don't ship.
     priv named: Set<blood_core.DefName> = Set.new()
     /// Every body in those definitions: what it's called, and any way to recognize its code.
@@ -146,8 +150,10 @@ priv fn ProofInput.add_methods(
         defer cs.close()
         if !cs.is_clean() { return .Some(prof_k2_prove_verdict(mut cs, source.sites, records, request, source.format)) }
         let instances: Vec<blood_core.Product> = []
+        let types: Vec<blood.link.CanonInstKey> = []
         for product in methods {
             let (unit, calls) = method_unit(mut cs, product, mut request.parameters)?
+            types.append_cloned(unit.nominals)
             let .Some(name) = written_by(mut cs, unit, product) else { continue }
             input.read_source(mut cs, name, source)
             if input.add_unit(name, unit, source.format) is .Some(refused) { return .Some(refused) }
@@ -157,6 +163,7 @@ priv fn ProofInput.add_methods(
                 if !input.at.contains(call.id) && asked.insert(call.key.instance()) { instances.push(call.key.instance()) }
             }
         }
+        for layout in layouts_behind(mut cs, types)? { input.add_type(layout) }
         methods = move instances
     }
     .None
@@ -181,7 +188,7 @@ priv fn method_unit(
         }
         let body = blood.query.decode_instance_body(raw.view_of())?
         let origin = blood.query.close_origin(body.origin)
-        (blood.link.LinkUnit { id: body.id, unit: body.unit, refs: body.refs, origin }, blood.query.decode_answer<Vec<blood.query.UnitCall>>(calls.view_of())?)
+        (blood.link.LinkUnit { id: body.id, unit: body.unit, refs: body.refs, nominals: body.nominals, origin }, blood.query.decode_answer<Vec<blood.query.UnitCall>>(calls.view_of())?)
     } catch { fault => fail .Read(fault) }
 }
 
@@ -201,11 +208,21 @@ pub fn ProofInput.add(
     mut input: ProofInput, program: blood.query.ClosedBundle,
     unit_names: Map<blood.link.UnitId, blood_core.DefName>, format: blood.diag.RenderFormat,
 ) -> Option<blood.diag.Rendered> {
+    for layout in program.nominals.values_view() { input.add_type(layout) }
+    for c in program.consts {
+        if c.baked.nodes[c.baked.root.to_u64()] is .Scalar { bits, .. } { input.numbers.insert(c.baked.def, bits) }
+    }
     for unit in program.units {
         let .Some(name) = unit_names.get_view(unit.id) else { continue }
         if input.add_unit(name, unit.unit, format) is .Some(refused) { return .Some(refused) }
     }
     .None
+}
+
+/// Adds a named type for the sizes, unless an earlier program had it.
+priv fn ProofInput.add_type(mut input: ProofInput, layout: blood.link.NominalLayout) {
+    let id = blood.link.nominal_layout_id(layout).hash
+    if !input.sizes.has(id) { input.sizes.add(id, named_type(layout)) }
 }
 
 priv fn ProofInput.add_unit(
@@ -219,15 +236,17 @@ priv fn ProofInput.add_unit(
         if input.wants.contains(body) { named = true }
         if !input.found.contains(body) { input.found.insert(body.clone(), input.bodies.len()) }
     }
-    let function = try { blood.link.decode_unit_body(unit)? } catch {
+    let (function, results) = try { (blood.link.decode_unit_body(unit)?, blood.link.unit_callback_results(unit.unit, unit.refs)?) } catch {
         std.Malformed { at } => return .Some(qv2_b2b_host_fault("corrupt unit body for `$label` at byte $at", format))
         blood.Unsupported => return .Some(qv2_b2b_host_fault("invalid unit body frame for `$label`", format))
     }
     let written = input.written.get_cloned(name) ?? blood.vial.Written {}
     input.at.insert(unit.id, input.bodies.len())
+    for layout in results { input.add_type(layout) }
+    if result_of(function, unit) is .Some((id, result)) { input.sizes.add(id, result) }
     input.bodies.push(Gathered {
         subject: blood.vial.Subject { name: label, function, written, named }
-        name: name.clone(), parent: parent_of(unit), refs: unit.refs.clone()
+        name: name.clone(), parent: parent_of(unit), refs: unit.refs.clone(), types: unit.unit.types.clone()
     })
     .None
 }
@@ -249,7 +268,8 @@ pub fn ProofInput.read_source(mut input: ProofInput, mut cs: blood.query.QuerySe
     input.written.insert(name.clone(), written_in(d.exprs, spans))
 }
 
-/// Adds a body for each definition's outside code. It's part of the function whose parameters it's for.
+/// Adds a body for each definition's outside code. It's part of the function whose parameters it's for. What it
+/// keeps on the stack isn't known, so it counts as nothing.
 priv fn ProofInput.add_outside(mut input: ProofInput) {
     let first = input.bodies.len()
     let places: Map<blood_core.DefId, u64> = Map.new()
@@ -264,20 +284,23 @@ priv fn ProofInput.add_outside(mut input: ProofInput) {
             if runs is .Some(at) { callees.insert(k.to_u32(), at) }
         }
         let subject = blood.vial.Subject {
-            name: blood.declared_join(code.name.ns, code.name.label), function: outside_body(code), callees,
+            name: blood.declared_join(code.name.ns, code.name.label), function: outside_body(code), callees, rooms: [blood.vial.Room { bytes: 0, align: 1 }],
             named: input.named.contains(code.name), part_of: input.found.lookup(BodyId { def: blood.query.close_identity(code.id) }),
         }
         input.bodies.push(Gathered { subject, name: code.name.clone() })
     }
 }
 
-/// Resolves every call to the function it reaches, and every closure to the function it's in, now that all
-/// of them are known.
+/// Resolves every `def` to the function or number it stands for, every type to its size, and every closure to the
+/// function it's in, now that all of them are known.
 priv fn ProofInput.link(mut input: ProofInput) {
     for body in mut input.bodies {
         for def in 0..body.refs.len() {
-            if body.refs[def] is .Some(id) && input.at.lookup(id) is .Some(callee) { body.subject.callees.insert(def.to_u32(), callee) }
+            let .Some(id) = body.refs[def] else { continue }
+            if input.at.lookup(id) is .Some(callee) { body.subject.callees.insert(def.to_u32(), callee) }
+            if input.numbers.lookup(id) is .Some(n) { body.subject.numbers.insert(def.to_u32(), n) }
         }
+        body.subject.rooms = input.sizes.rooms(body.types, body.refs)
         if body.parent is .Some(id) { body.subject.part_of = input.at.lookup(id) }
     }
     input.add_outside()

@@ -1,15 +1,22 @@
-/// Which small programs have no limit on depth or memory.
+/// Which small programs can run out of stack or memory.
 namespace blood.vial
+
+/// The types of these programs: a number of 8 bytes, one of 256 KB, and a list, which owns more than its 24 bytes.
+priv const LM_BIG: u32 = 1
+priv const LM_LIST: u32 = 2
+
+priv fn lm_rooms() -> Vec<Room> { [Room { bytes: 8, align: 8 }, Room { bytes: 256 << 10, align: 8 }, Room { bytes: 24, align: 8, owns: true }] }
 
 priv fn lm_function(ops: Vec<compiler.BirOp>, callees: Vec<(u32, u64)>) -> Subject {
     let table: Map<u32, u64> = Map.new()
     for (def, at) in callees { table.insert(def, at) }
-    Subject { name: "app.f", function: sites_body(ops, .Return { value: 0, origin: .None }), callees: move table }
+    Subject { name: "app.f", function: sites_body(ops, .Return { value: 0, origin: .None }), callees: move table, rooms: lm_rooms() }
 }
 
 priv fn lm_call(callee: u32) -> compiler.BirOp { .Call { dst: 1, callee, args: [] } }
 priv fn lm_number(bits: u64) -> compiler.BirOp { .Const { dst: 2, value: .Scalar { scalar: .U64, bits } } }
-priv fn lm_filled() -> compiler.BirOp { .BufFilled { dst: 1, count: 2, elem_ty: 0, elem: 3 } }
+priv fn lm_filled() -> compiler.BirOp { lm_filled_with(0) }
+priv fn lm_filled_with(ty: u32) -> compiler.BirOp { .BufFilled { dst: 1, count: 2, elem_ty: ty, elem: 3 } }
 
 test "a function that calls itself has no limit on depth, straight or through others" {
     assert unlimited_in([lm_function([lm_call(7)], [(7, 0)])]).depth == [true]
@@ -23,11 +30,60 @@ test "a function that's called back by the closure it makes has no limit on dept
     assert unlimited_in([maker, lm_function([lm_call(7)], [(7, 0)])]).depth == [true, true]
 }
 
-test "a list has a limit only if the source gives a small length" {
-    let filled: Vec<Vec<compiler.BirOp>> = [[lm_number(4096), lm_filled()], [lm_number(4097), lm_filled()], [lm_number(1 << 40), lm_number(16), lm_filled()]]
-    assert [unlimited_in([lm_function(ops, [])]).memory[0] for ops in filled] == [false, true, true]
+/// `priv fn f() { ... }`, with a slot that keeps `bytes` on the stack beside 176 bytes of numbers.
+priv fn lm_keeps(bytes: u64, ops: Vec<compiler.BirOp>, callees: Vec<(u32, u64)>) -> Subject {
+    let out = lm_function(ops, callees)
+    out.rooms.push(Room { bytes, align: 8 })
+    out.function.slots.push(compiler.BirSlot { id: 10, name: "big", ty: 3, kind: .Local })
+    out
+}
+
+test "a function that keeps more than 4 MB on the stack is too heavy, and so is what calls add up to" {
+    let most: u64 = (4 << 20) - 176
+    assert unlimited_in([lm_keeps(most, [], [])]).stack == [false]
+    assert unlimited_in([lm_keeps(most + 8, [], [])]).stack == [true]
+    // Three calls deep, with just under 2 MB in each. Two are fine, so the first function is the one to name.
+    let half = most / 2 - 88
+    let deep: Vec<Subject> = [lm_keeps(half, [lm_call(7)], [(7, 1)]), lm_keeps(half, [lm_call(7)], [(7, 2)]), lm_keeps(half, [], [])]
+    assert unlimited_in(deep).stack == [true, false, false]
+    // One after the other, only the bigger one counts.
+    let side = lm_function([lm_call(7), lm_call(8)], [(7, 1), (8, 2)])
+    assert unlimited_in([side, lm_keeps(3 << 20, [], []), lm_keeps(3 << 20, [], [])]).stack == [false, false, false]
+}
+
+test "a closure's stack counts below the function that runs it" {
+    // 0 makes 1 and passes it to 2. Neither 1 nor 2 calls the other, but 1 runs while 2 waits.
+    let maker = lm_function([.MakeFn { dst: 1, code: 7, captures: [] }, lm_call(8)], [(7, 1), (8, 2)])
+    assert unlimited_in([maker.clone(), lm_keeps(3 << 20, [], []), lm_keeps(3 << 20, [], [])]).stack == [true, false, false]
+    assert unlimited_in([maker, lm_keeps(1 << 20, [], []), lm_keeps(2 << 20, [], [])]).stack == [false, false, false]
+}
+
+test "whoever calls a function that's too heavy isn't named with it" {
+    assert unlimited_in([lm_function([lm_call(7)], [(7, 1)]), lm_keeps(5 << 20, [], [])]).stack == [false, true]
+}
+
+test "a list has a limit only if the source gives its length, and it's 1 MB at most" {
+    let filled: Vec<Vec<compiler.BirOp>> = [
+        [lm_number(131072), lm_filled()], [lm_number(131073), lm_filled()]
+        [lm_number(4), lm_filled_with(LM_BIG)], [lm_number(5), lm_filled_with(LM_BIG)]
+        [lm_number(1 << 40), lm_number(16), lm_filled()]
+    ]
+    assert [unlimited_in([lm_function(ops, [])]).memory[0] for ops in filled] == [false, true, false, true, true]
     // The length of a text, which can be anything.
     assert unlimited_in([lm_function([.StrLen { dst: 2, src: 1 }, lm_filled()], [])]).memory == [true]
+}
+
+test "a list of things that own memory has no limit, however short" {
+    assert unlimited_in([lm_function([lm_number(2), lm_filled_with(LM_LIST)], [])]).memory == [true]
+}
+
+test "a length behind a constant is as good as one in place" {
+    let named = lm_function([.LoadConstDef { dst: 2, def_hash: 9 }, lm_filled()], [])
+    assert unlimited_in([named.clone()]).memory == [true]
+    for (n, takes_any) in [(131072u64, false), (131073u64, true)] {
+        named.numbers.insert(9, n)
+        assert unlimited_in([named.clone()]).memory == [takes_any]
+    }
 }
 
 /// `fn fill(n) { filled(n) }`
@@ -57,6 +113,10 @@ test "a length keeps its limit in a slot that's set once" {
 test "whoever picks the length answers for the memory" {
     assert unlimited_in([lm_asks([lm_number(8)]), lm_fill()]).memory == [false, false]
     assert unlimited_in([lm_asks([lm_number(1 << 40)]), lm_fill()]).memory == [true, false]
+    // How big an item is stays known, though only the function that was given the length says so.
+    let big = lm_fill()
+    big.function.blocks[0].insts[1].op = lm_filled_with(LM_BIG)
+    assert unlimited_in([lm_asks([lm_number(8)]), big]).memory == [true, false]
     // A length passed on is up to the next caller, and to anyone when the person named the function.
     let passes_on = lm_asks([lm_fill().function.blocks[0].insts[0].op.clone()])
     passes_on.function.params = lm_fill().function.params
