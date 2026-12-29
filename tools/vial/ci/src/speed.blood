@@ -41,3 +41,59 @@ priv fn post_speed(repo: str, head: str, exit_code: u64, table: str) needs { std
     let _ = gh(repo, ["pr", "comment", "${pull.number}", "--body", "${speed_mark(head, speed)}\n$table"])?
     if speed == .Level { merge_when_green(repo, pull.number, head)? }
 }
+
+/// Whether `text` is a commit's full ID, and so safe to put in a shell line.
+priv fn is_commit_id(text: str) -> bool {
+    text.len() == 40 && !std.bytes.of_str(text).any { b => !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') }
+}
+
+/// The shell line that measures `head` against `main` on another machine. The benchmark tool comes from
+/// `main`. It prints `vial-bench`'s exit code, then its table.
+priv fn gate_line(main: str, head: str) -> str {
+    let steps: [str; 7] = [
+        "set -e",
+        "[ -d vial-gate ] || git clone --quiet https://github.com/vial-lang/vial.git vial-gate",
+        "cd vial-gate",
+        "git fetch --quiet origin $main $head",
+        "git checkout --quiet --detach $main",
+        "(cd tools/vial/bench && blood build vial_bench.main -o ../../../target/vial-bench) >&2",
+        "code=0; target/vial-bench --before $main --after $head --runs 3 --markdown-out target/speed.md >&2 || code=$$?; echo $$code; cat target/speed.md",
+    ]
+    std.text.join(steps.to_vec(), "; ")
+}
+
+/// Has `line` run by `machine`, a command such as `ssh bench` that takes a shell line as its last word,
+/// and returns what it printed. That command starts without the tokens `gh` uses, because what it runs is
+/// Anomaly's.
+priv fn run_on(machine: str, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let words = machine.split_whitespace()
+    if words.is_empty() { fail Error { message: "--on needs a command" } }
+    let cmd = std.sys.command("env")
+    for word in ["-u", "GH_TOKEN", "-u", "GITHUB_TOKEN"] { std.sys.arg(mut cmd, word) }
+    for word in words { std.sys.arg(mut cmd, word) }
+    std.sys.arg(mut cmd, line)
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { fail Error { message: "`$machine` couldn't measure the speed" } }
+    out.stdout
+}
+
+/// Measures the open sync against `main` on `machine`, unless its head has a verdict or can't land
+/// anyway, and posts the result. Returns what somebody has to look at.
+priv fn run_gate(repo: str, main: str, machine: str) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let .Some(pull) = open_pull(repo)? else {
+        std.sys.Stdio.write_out("no sync is open\n")?
+        return []
+    }
+    if pull_state(pull) != .Unmeasured {
+        std.sys.Stdio.write_out("#${pull.number} doesn't need measuring\n")?
+        return []
+    }
+    let base = git(repo, ["rev-parse", "--verify", "--end-of-options", "$main^{commit}"])?.trim()
+    if !is_commit_id(pull.head) || !is_commit_id(base) { fail Error { message: "expected full commit IDs, not ${pull.head} and $base" } }
+    let printed = run_on(machine, gate_line(base, pull.head))?
+    let parts = std.text.split_once(printed, "\n") ?? fail Error { message: "`$machine` printed no result" }
+    let code = std.num.parse_u64(parts.before.trim()) ?? fail Error { message: "`$machine` printed `${parts.before}`, not an exit code" }
+    post_speed(repo, pull.head, code, parts.after)?
+    if code == 0 { [] } else { ["#${pull.number} makes a benchmark slower"] }
+}

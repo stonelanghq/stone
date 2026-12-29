@@ -37,19 +37,23 @@ Only when none is open, start a branch called `sync/...` from `main` and open th
 
 Tests don't notice slow code. The first sync passed almost all of them with BLAKE3 at 2.1 times the instructions.
 
-Benchmarks run Anomaly's code, so they run where our token isn't. GitHub's runners won't do: they can't count instructions. On a machine that can, from a checkout of the sync's head:
+Until a benchmark of its last commit is posted, a sync can't join the merge queue. This posts one, from any machine that's signed in as vialhq and has a checkout:
 
 ```sh
-vial-bench --before origin/main --after HEAD --runs 3 --markdown-out speed.md; echo $?
+git fetch origin
+vial-ci gate origin/main --on "ssh bench"
 ```
 
-Copy `speed.md` to a machine that's signed in as vialhq, and post it with that exit code:
+`--on` names the machine that measures, as a command that takes a shell line as its last word. For a boat VM that's `boat ssh ID`; `boat exec` wraps what it prints in JSON. It compares the sync with `main` on 84 programs and fails a row that takes more than 3% more instructions. When every row is level, that exact commit may merge. A sync that waits over three hours turns the hourly run red.
 
-```sh
-vial-ci speed HEAD_COMMIT speed.md --exit-code CODE
-```
+If a row is slower, find the commit to blame and [hold it back](#failed-checks), or fix it on the sync's branch.
 
-`0` lets that exact commit merge. `1` keeps it out: find the commit to blame and [hold it back](#failed-checks), or fix it on the sync's branch. Any other code is no verdict. A sync that waits over three hours for one turns the run red.
+**The machine that measures runs Anomaly's code,** so our token and the app's key can't be on it, or have to belong to another user there. `gate` starts it without the token. GitHub's runners won't do: they can't count instructions. It needs:
+
+- `blood` and `clang-23` on `PATH`, about 12 GB of memory and 5 GB of disk. The checkout it makes, `vial-gate`, keeps one compiler for each commit it compared, so empty `vial-gate/target/toolchains` now and then.
+- Cycles it can count: see [Run it](performance.md#run-it).
+
+To post a benchmark you ran yourself, use `vial-ci speed HEAD_COMMIT speed.md --exit-code CODE`.
 
 ## Failed checks
 
