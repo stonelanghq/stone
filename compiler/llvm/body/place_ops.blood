@@ -222,28 +222,34 @@ priv fn swap_storage_layout(
     }
 }
 
-/// The largest value a swap holds in registers. Two of them take 8 of x86-64's 16 registers of 16
-/// bytes, which every x86-64 processor has.
+/// The largest value a swap moves through registers instead of a stack temporary. Two of them take 8
+/// of x86-64's 16 registers of 16 bytes, which every x86-64 processor has.
 priv const SWAP_IN_REGISTERS_MAX: u64 = 64
 
-/// The LLVM type to load and store both values as, if a swap can hold them in registers. The other
-/// way keeps one of them in memory, and LLVM leaves that round trip in even for 16 bytes.
-///
-/// A `str` is loaded as itself, because its first word may be a pointer. Anything else is loaded as
-/// 8-byte words, whatever its fields are: `[u8; 64]` as 64 separate bytes is 8 times slower when LLVM
-/// doesn't optimize. That rules out a type that
-///
-/// - isn't a whole number of words;
-/// - may hold a pointer, which has to stay one for LLVM to follow it (`type_carries_pointer`);
-/// - has padding or is an enum with a payload, whose bytes may not all be written
-///   (`ty_may_have_padding`), or a C union, for the same reason (`ty_contains_union`).
-priv fn swap_register_ty(m: BirModule, mut memo: EmitMemo, ty: u32, size: u64) -> Option<str> {
-    if size > SWAP_IN_REGISTERS_MAX { return .None }
-    if m.types[ty.to_u64()] is .Str { return .Some(mem_ty(m, mut memo, ty)) }
-    if size % 8 != 0 || ty_contains_union(m, memo.abi, ty, 0) || ty_may_have_padding(m, mut memo.abi, ty, 0) { return .None }
-    let seen: Vec<u32> = []
-    if type_carries_pointer(m, mut memo.abi, ty, mut seen) { return .None }
-    .Some("[${size / 8} x i64]")
+/// Swaps the `size` bytes at `pa` and `pb` a chunk at a time, loading the chunk from both before
+/// storing either, so a self-swap (`pa == pb`) leaves the bytes as they were and no stack
+/// temporary is needed. Chunks are byte vectors of 32 bytes down to 1: a padding byte that is
+/// `poison` stays in its own lane, so the fields beside it keep their values, and the pointers in
+/// a `str` or an enum payload are moved byte for byte as `memcpy` would move them.
+priv fn push_chunk_swap(mut out: str, fe: FnEmitter, n: u64, pa: str, pb: str, size: u64, align: u64) {
+    let off: u64 = 0
+    while off < size {
+        let rem = size - off
+        // Steps only fall, so `off` stays a multiple of `step` and `min(align, step)` holds for
+        // both chunk addresses.
+        let step: u64 = if rem >= 32 { 32 } else if rem >= 16 { 16 } else if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 }
+        let ty: str = if step == 1 { "i8" } else { "<$step x i8>" }
+        let al: u64 = if align < step { align } else { step }
+        let ca = byte_gep(mut out, fe, "%swpa_${n}_$off", pa, off)
+        let cb = byte_gep(mut out, fe, "%swpb_${n}_$off", pb, off)
+        let va = "%swa_${n}_$off"
+        let vb = "%swb_${n}_$off"
+        push_ir_load(mut out, fe, va, ty, ca, al)
+        push_ir_load(mut out, fe, vb, ty, cb, al)
+        push_ir_store(mut out, fe, ty, vb, ca, al)
+        push_ir_store(mut out, fe, ty, va, cb, al)
+        off = off + step
+    }
 }
 
 priv fn push_swap_places(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, a: BirPlace, b: BirPlace) fails { BodyGap } {
@@ -263,9 +269,11 @@ priv fn push_swap_places(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
     let n = fresh_tmp(mut fe)
     let fa = place_has_union_field(a) || place_targets_union_slice(fe, a)
     let fb = place_has_union_field(b) || place_targets_union_slice(fe, b)
-    let aggregate = uses_reg_cell(ctx.m, mut memo.abi, ty_a)
-    let in_registers = if ca is .None && aggregate { swap_register_ty(ctx.m, mut memo, ty_a, sa.size) } else { Option<str>.None }
-    if !fa && !fb && aggregate && in_registers is .None {
+    if !fa && !fb && uses_reg_cell(ctx.m, mut memo.abi, ty_a) {
+        if ca is .None && sa.size <= SWAP_IN_REGISTERS_MAX {
+            push_chunk_swap(mut out, fe, n, pa, pb, sa.size, sa.align)
+            return
+        }
         // Byte-copy aggregates through a lifetime-scoped entry-block temp so pointer provenance
         // (such as tagged-enum `[N x i64]` carriers) and padding stay intact, and use `memmove`
         // for `pb -> pa` so self-swaps (`pa == pb`) stay defined.
@@ -286,7 +294,6 @@ priv fn push_swap_places(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
         .None => mem_ty(ctx.m, mut memo, ty_a)
     }
     if !fa && !fb {
-        let lty = in_registers ?? lty
         emit_ir4(mut out, fe, "  %swa_~n = load ~0, ptr ~1, align ~3\n  %swb_~n = load ~0, ptr ~2, align ~3\n  store ~0 %swb_~n, ptr ~1, align ~3\n  store ~0 %swa_~n, ptr ~2, align ~3\n", n, lty, pa, pb, ir_id("", sa.align))
     } else if ctx.m.types[ty_a.to_u64()] is BirTypeNode.Bool {
         // Load raw `i8` (no `!range`/`!noundef`), freeze, and mask union-sourced bytes
