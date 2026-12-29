@@ -350,7 +350,51 @@ priv struct LiveSolveCtx {
     priv lw: u64
 }
 priv struct LiveHolderSolved { priv reserved_exit: Vec<u64>, priv hbuf: Vec<u64>, priv rbuf: Vec<u64> }
-priv struct LiveLoanScratch { priv hp: Vec<u64>, priv vp: Vec<u64>, priv rp: Vec<u64>, priv holders: LiveBits, priv pending: LiveBits, priv values: Vec<u64> }
+/// The backward holder, value and reserved-loan rows of one block, kept as the rows at block entry
+/// (`holders`, `values`, `pending`) plus, for each op, the bits that differ across it (`flips`
+/// from `flip_start[i]` to `flip_start[i + 1]`, a row's kind in the top two bits of each entry).
+/// Replaying op `i`'s flips turns the rows before it into the rows after it, so a block of n ops
+/// keeps n changes instead of n copies of each row.
+priv struct LiveLoanScratch {
+    priv holders: LiveBits
+    priv pending: LiveBits
+    priv values: Vec<u64>
+    priv flips: Vec<u64> = []
+    priv flip_start: Vec<u64> = []
+    priv prev_h: Vec<u64> = []
+    priv prev_v: Vec<u64> = []
+    priv prev_r: Vec<u64> = []
+}
+
+priv const LIVE_FLIP_HOLDER: u64 = 0u64
+priv const LIVE_FLIP_VALUE: u64 = 1u64
+priv const LIVE_FLIP_PENDING: u64 = 2u64
+
+/// Pushes `(kind << 62) | bit` for every bit that differs between `a` and `b`.
+@inline
+priv fn live_push_flips(a: Vec<u64>, b: Vec<u64>, kind: u64, mut out: Vec<u64>) {
+    for k in 0..a.len() {
+        let word = a[k] ^ b[k]
+        while word != 0u64 {
+            out.push((kind << 62) | (k * 64u64 + word.trailing_zeros()))
+            word = word & (word - 1u64)
+        }
+    }
+}
+
+/// Turns the rows before op `i` of the traced block into the rows after it.
+priv fn live_replay_flips(mut sc: LiveLoanScratch, i: u64) {
+    for k in sc.flip_start[i]..sc.flip_start[i + 1] {
+        let e = sc.flips[k]
+        let bit = e & ((1u64 << 62) - 1u64)
+        let mask = 1u64 << (bit & 63u64)
+        match e >> 62 {
+            0u64 => sc.holders.bits[bit >> 6] = sc.holders.bits[bit >> 6] ^ mask
+            1u64 => sc.values[bit >> 6] = sc.values[bit >> 6] ^ mask
+            _ => sc.pending.bits[bit >> 6] = sc.pending.bits[bit >> 6] ^ mask
+        }
+    }
+}
 priv struct LiveOwnerTables { priv before_owner: Vec<u64>, priv term_owner: Vec<u64>, priv mut_param_mask: Vec<u64>, priv obuf: Vec<u64> }
 priv struct LiveDropCtx {
     priv groups: view Vec<Option<OwnPathId>>
@@ -420,35 +464,51 @@ priv fn live_solve_holder_reserved(ctx: LiveSolveCtx, eligible: Vec<bool>, frame
     }
     LiveHolderSolved { reserved_exit, hbuf, rbuf }
 }
-/// Records backward holder, value, and reserved-loan snapshots at every op boundary of block `b`.
+/// Solves backward holder, value, and reserved-loan rows through block `b`, leaving the rows at
+/// block entry in `sc` and each op's flips for `live_replay_flips`.
 priv fn live_trace_block_loans(ctx: LiveSolveCtx, b: u64, eligible: Vec<bool>, frame_keep: LiveFrameKeep, frame_mask: Vec<u64>, holder_exit: Vec<u64>, reserved_exit: Vec<u64>, mut sc: LiveLoanScratch) {
     let vw = ctx.mode.live_val.word_stride.to_u64()
     let n = ctx.g.blocks.rows[b].ops.len()
-    let hneed = (n + 1) * ctx.hw
-    let vneed = (n + 1) * vw
-    let rneed = (n + 1) * ctx.lw
-    if sc.hp.len() < hneed { for _ in sc.hp.len()..hneed { sc.hp.push(0u64) } }
-    if sc.vp.len() < vneed { for _ in sc.vp.len()..vneed { sc.vp.push(0u64) } }
-    if sc.rp.len() < rneed { for _ in sc.rp.len()..rneed { sc.rp.push(0u64) } }
     for k in 0..ctx.hw { sc.holders.bits[k] = holder_exit[b * ctx.hw + k] }
     for k in 0..vw { sc.values[k] = ctx.mode.live_val.exit_words[b * vw + k] }
     for k in 0..ctx.lw { sc.pending.bits[k] = reserved_exit[b * ctx.lw + k] }
     live_term(ctx.g, ctx.domains, ctx.flow, ctx.g.blocks.rows[b].term, mut sc.holders, frame_keep, frame_mask)
     mode_term_gen(ctx.g, ctx.g.blocks.rows[b], mut sc.values)
-    live_save(mut sc.hp, n * ctx.hw, sc.holders.bits)
-    live_save(mut sc.vp, n * vw, sc.values)
-    live_save(mut sc.rp, n * ctx.lw, sc.pending.bits)
+    if sc.prev_h.len() < ctx.hw { sc.prev_h = Vec.filled(ctx.hw, 0u64) }
+    if sc.prev_v.len() < vw { sc.prev_v = Vec.filled(vw, 0u64) }
+    if sc.prev_r.len() < ctx.lw { sc.prev_r = Vec.filled(ctx.lw, 0u64) }
+    sc.flips.truncate(0)
+    // Walked backward, op i's flips are found before op i - 1's: record each op's end, then
+    // turn the ends into starts in op order.
+    let ends = Vec.filled(n, 0u64)
     let i = n
     while i > 0 {
         i = i - 1
         let id = ctx.g.blocks.rows[b].ops[i]
+        for k in 0..ctx.hw { sc.prev_h[k] = sc.holders.bits[k] }
+        for k in 0..vw { sc.prev_v[k] = sc.values[k] }
+        for k in 0..ctx.lw { sc.prev_r[k] = sc.pending.bits[k] }
         if ctx.hw > 0 { live_reverse_id(ctx.g, ctx.domains, ctx.flow.loans, id, mut sc.holders) }
         mode_reverse_op_id(ctx.g, ctx.domains, id, mut sc.values)
         live_reverse_reserved(ctx.g, ctx.domains, ctx.mode, ctx.flow, eligible, id, mut sc.pending)
-        live_save(mut sc.hp, i * ctx.hw, sc.holders.bits)
-        live_save(mut sc.vp, i * vw, sc.values)
-        live_save(mut sc.rp, i * ctx.lw, sc.pending.bits)
+        live_push_flips(sc.prev_h, sc.holders.bits, LIVE_FLIP_HOLDER, mut sc.flips)
+        live_push_flips(sc.prev_v, sc.values, LIVE_FLIP_VALUE, mut sc.flips)
+        live_push_flips(sc.prev_r, sc.pending.bits, LIVE_FLIP_PENDING, mut sc.flips)
+        ends[i] = sc.flips.len()
     }
+    // The flips were pushed from the last op to the first, so op i owns the entries from the next
+    // op's end (the start, for the last op) to its own end. Gather the runs in op order.
+    let total = sc.flips.len()
+    let ordered: Vec<u64> = Vec.with_capacity(total)
+    sc.flip_start.truncate(0)
+    for k in 0..n {
+        sc.flip_start.push(ordered.len())
+        let hi = ends[k]
+        let lo = if k + 1 < n { ends[k + 1] } else { 0u64 }
+        for e in lo..hi { ordered.push(sc.flips[e]) }
+    }
+    sc.flip_start.push(ordered.len())
+    sc.flips = move ordered
 }
 /// Populates active/reserved loan bitsets per op and terminator, and records all loan-end points.
 priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, eligible: Vec<bool>, frame_can_exit: Vec<bool>, frame_mask: Vec<u64>, move solved: LiveHolderSolved, mut cur: StateCursor, mut result: LiveResult) {
@@ -459,14 +519,14 @@ priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, 
     let entry_active = Vec.filled(bcount * ctx.lw, 0u64)
     let before = Vec.filled(ctx.lw, 0u64)
     let after = Vec.filled(ctx.lw, 0u64)
-    let sc = LiveLoanScratch { hp: [], vp: [], rp: [], holders: LiveBits { bits: move hbuf }, pending: LiveBits { bits: move rbuf }, values: Vec.filled(vw, 0u64) }
+    let sc = LiveLoanScratch { holders: LiveBits { bits: move hbuf }, pending: LiveBits { bits: move rbuf }, values: Vec.filled(vw, 0u64) }
     let entry_loans = live_index_entry_loans(ctx.flow.loans.metas, bcount)
     for bid in ctx.mode.rpo.order {
         let b = blood.Ordinal.index(bid)
         let n = ctx.g.blocks.rows[b].ops.len()
         live_trace_block_loans(ctx, b, eligible, live_frame_keep_at(frame_can_exit, b), frame_mask, result.holder_exit, reserved_exit, mut sc)
         flow_load_cursor(mut cur, ctx.flow.slabs, bid)
-        live_active_bucketed_into(ctx.flow, read_words, cur, sc.hp, 0, sc.vp, 0, sc.rp, 0, mut before)
+        live_active_bucketed_into(ctx.flow, read_words, cur, sc.holders.bits, 0, sc.values, 0, sc.pending.bits, 0, mut before)
         live_save(mut entry_active, b * ctx.lw, before)
         match entry_loans {
             EntryLoans.Empty => ()
@@ -491,9 +551,10 @@ priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, 
             let id = ctx.g.blocks.rows[b].ops[i]
             let oi = blood.Ordinal.index(id)
             live_save(mut result.before_op_active, oi * ctx.lw, before)
-            for k in 0..ctx.lw { result.before_op_reserved[oi * ctx.lw + k] = sc.rp[i * ctx.lw + k] }
+            for k in 0..ctx.lw { result.before_op_reserved[oi * ctx.lw + k] = sc.pending.bits[k] }
             flow_step(ctx.g, ctx.domains, ctx.mode, ctx.oracle, ctx.flow.loans, mut cur, id)
-            live_active_bucketed_into(ctx.flow, read_words, cur, sc.hp, (i + 1) * ctx.hw, sc.vp, (i + 1) * vw, sc.rp, (i + 1) * ctx.lw, mut after)
+            live_replay_flips(mut sc, i)
+            live_active_bucketed_into(ctx.flow, read_words, cur, sc.holders.bits, 0, sc.values, 0, sc.pending.bits, 0, mut after)
             live_save(mut result.after_op_active, oi * ctx.lw, after)
             let pt = blood.cfg.Point.AfterOp { op: id }
             live_end_diff(before, 0, after, 0, ctx.lw, nloans, pt, mut result)
