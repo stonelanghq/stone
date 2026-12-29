@@ -1,0 +1,167 @@
+namespace blood.drive
+
+/// The functions of [[aggregate_literals_app]], one per element kind.
+priv const AGGREGATE_CHECKS: [str; 4] = ["check_pads", "check_pairs", "check_strs", "check_named"]
+
+/// One `len`-element constant literal of each aggregate kind the data path writes. `main` exits
+/// with the 1-based number of the first literal that reads back wrong:
+/// 1. `Pad { a: u8, b: u64 }`, whose layout has 7 bytes of padding;
+/// 2. `(u32, f64)` pairs, the shape of a lookup table;
+/// 3. static strings;
+/// 4. `Named { id: u32, name: str }`, a static string inside a struct.
+priv fn aggregate_literals_app(len: u64) -> str {
+    let pads = "["
+    let pairs = "["
+    let strs = "["
+    let named = "["
+    for i in 0..len {
+        if i != 0 { pads.push(", "); pairs.push(", "); strs.push(", "); named.push(", ") }
+        pads.push("Pad { a: ${i % 256}, b: ${i * 1000003} }")
+        pairs.push("($i, $i.5)")
+        strs.push("\"k$i\"")
+        named.push("Named { id: $i, name: \"n$i\" }")
+    }
+    """
+namespace app
+
+struct Pad { a: u8, b: u64 }
+struct Named { id: u32, name: str }
+
+priv fn check_pads() -> bool {
+    let xs: Vec<Pad> = $pads]
+    if xs.len() != $len { return false }
+    for i in 0..$len { if xs[i].a.to_u64() != i % 256 || xs[i].b != i * 1000003 { return false } }
+    true
+}
+
+priv fn check_pairs() -> bool {
+    let xs: Vec<(u32, f64)> = $pairs]
+    if xs.len() != $len { return false }
+    for i in 0..$len {
+        let (k, v) = xs[i]
+        if k.to_u64() != i || v != i.to_f64() + 0.5 { return false }
+    }
+    true
+}
+
+priv fn check_strs() -> bool {
+    let xs: Vec<str> = $strs]
+    if xs.len() != $len { return false }
+    for i in 0..$len { if xs[i] != "k$$i" { return false } }
+    true
+}
+
+priv fn check_named() -> bool {
+    let xs: Vec<Named> = $named]
+    if xs.len() != $len { return false }
+    for i in 0..$len { if xs[i].id.to_u64() != i || xs[i].name != "n$$i" { return false } }
+    true
+}
+
+pub fn main() -> u8 {
+    if !check_pads() { return 1 }
+    if !check_pairs() { return 2 }
+    if !check_strs() { return 3 }
+    if !check_named() { return 4 }
+    0
+}
+"""
+}
+
+/// `app.main` building `len` structs that own a static string each, and nothing else that drops.
+priv fn named_literal_app(len: u64) -> str {
+    let literal = "["
+    for i in 0..len {
+        if i != 0 { literal.push(", ") }
+        literal.push("Named { id: $i, name: \"n$i\" }")
+    }
+    literal.push("]")
+    "namespace app\nstruct Named { id: u32, name: str }\npub fn main() -> u8 {\n    let xs: Vec<Named> = $literal\n    if xs.len() == $len { 0 } else { 1 }\n}\n"
+}
+
+/// `app.build(x)` returning `len` structs whose first holds the parameter.
+priv fn computed_field_app(len: u64) -> str {
+    let literal = "[Pad { a: x, b: 0 }"
+    for i in 1..len { literal.push(", Pad { a: 1, b: $i }") }
+    literal.push("]")
+    "namespace app\nstruct Pad { a: u8, b: u64 }\npub fn build(x: u8) -> Vec<Pad> { $literal }\npub fn main() -> u8 { if build(7).len() == $len { 0 } else { 1 } }\n"
+}
+
+test "a constant Vec literal of structs, tuples or static strings is copied from data" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, aggregate_literals_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        let checked: u64 = 0
+        for name in AGGREGATE_CHECKS {
+            assert ir_count("$dir/ir", "_app.$name$$", "@llvm.memcpy.p0.p0.i64(ptr align 8 %vlp_")? == .Some(1)
+            checked += 1
+        }
+        assert checked == 4
+    }
+}
+
+test "padding inside and after the fields of an element copied from data is written as zeros" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, aggregate_literals_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        let .Some((_, pads)) = function_ir("$dir/ir", "_app.check_pads$$")? else { assert false; return }
+        let .Some((_, pairs)) = function_ir("$dir/ir", "_app.check_pairs$$")? else { assert false; return }
+        assert pads.contains("x <{ i64, i8, [7 x i8] }>] [<{ i64, i8, [7 x i8] }> <{ i64 0, i8 0, [7 x i8] zeroinitializer }>")
+        assert pairs.contains("x <{ i32, [4 x i8], i64 }>] [<{ i32, [4 x i8], i64 }> <{ i32 0, [4 x i8] zeroinitializer, i64 4602678819172646912 }>")
+    }
+}
+
+test "a static string copied from data points at its literal's bytes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, aggregate_literals_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        let .Some((_, shard)) = function_ir("$dir/ir", "_app.check_strs$$")? else { assert false; return }
+        assert shard.contains("x <{ ptr, i64, i64 }>] [<{ ptr, i64, i64 }> <{ ptr @")
+    }
+}
+
+test "static strings keep their stores on a 32-bit target, where their handle has another layout" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app_for(dir, aggregate_literals_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false, "wasm32-unknown-unknown")?
+        assert ir_count("$dir/ir", "_app.check_pads$$", "@.vlit")? == .Some(1)
+        assert ir_count("$dir/ir", "_app.check_strs$$", "@.vlit")? == .Some(0)
+    }
+}
+
+test "owning elements copied from data move into the literal instead of being dropped beside it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, named_literal_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        // The one drop left is the Vec's own, at the end of `main`.
+        assert ir_count("$dir/ir", "_app.main$$", "call void @__blood_drop_")? == .Some(1)
+    }
+}
+
+test "a struct literal with a computed field keeps its stores" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, computed_field_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        assert ir_count("$dir/ir", "_app.build$$", "@.vlit")? == .Some(0)
+    }
+}
+
+test "constant Vec literals of structs, tuples and static strings read back exactly in release and dev builds" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let source = aggregate_literals_app(compiler.VEC_LIT_DATA_MIN_LEN)
+        build_app(dir, source, "$dir/release.bin", false, false)?
+        build_app(dir, source, "$dir/dev.bin", false, true)?
+        let release = std.sys.Process.run_status(std.sys.argv_command(["$dir/release.bin"]))?
+        let dev = std.sys.Process.run_status(std.sys.argv_command(["$dir/dev.bin"]))?
+        assert blood.drive_core.exit_code(release.status) == 0
+        assert blood.drive_core.exit_code(dev.status) == 0
+    }
+}
