@@ -53,6 +53,10 @@ test "clang lowers CryptoAesCtrXor and CryptoGhashBlocks across x86-64, aarch64,
         assert ir_x64.contains("attributes #3 = { nounwind \"target-features\"=\"+pclmul\" }")
         assert ir_x64.contains("attributes #4 = { nounwind \"target-features\"=\"+aes\" }")
         assert ir_x64.contains("u10_loop:") && ir_x64.contains("u14_loop:") && ir_x64.contains("loop_8:") && ir_x64.contains("loop_4:") && !ir_x64.contains("loop_16:")
+        // AES-CTR of 256+ bytes dispatches to 512-bit vaesenc behind its own probe.
+        assert ir_x64.contains("@__blood_aes_ctr_x86_wide") && ir_x64.contains("@llvm.x86.aesni.aesenc.512") && ir_x64.contains("@__blood_cpuid_vaes512")
+        assert ir_x64.contains("attributes #8 = ") && ir_x64.contains("\"target-features\"=\"+aes,+avx512f,+avx512bw,+evex512,+vaes\"")
+        assert ir_x64.contains("@__blood_probe_vaes512() cold noinline")
         let asm_x64 = simd_compile_asm(cc, "aesgcm_x64", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir_x64.clone())?
         assert asm_x64.contains("aesenc") && asm_x64.contains("aesenclast") && asm_x64.contains("pclmulqdq") && asm_x64.contains("cpuid")
         let _ = simd_compile_asm(cc, "aesgcm_x64_o0", "x86_64-unknown-linux-gnu", ["-O0", "-march=x86-64-v3"], ir_x64)?
@@ -130,13 +134,19 @@ test "clang preserves masked target_attrs on #3 and #4 across znver4, haswell, a
         let want4 = "attributes #4 = { nounwind \"target-cpu\"=\"znver4\" \"target-features\"=\"+avx2,+avx512f,-avx512f,-amx-tile,+aes\" }"
         assert ir_z.contains(want3) && ir_z.contains(want4)
         assert std.text.count(ir_z, "attributes #3 =") == 1
-        assert !ir_z.contains("pclmulqdq.512") && !ir_z.contains("attributes #7")
+        assert !ir_z.contains("pclmulqdq.512") && !ir_z.contains("attributes #7") && !ir_z.contains("aesenc.512") && !ir_z.contains("attributes #8")
         // -vpclmulqdq keeps 128-bit GHASH even where AVX-512 stays on.
         let uv = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
         uv.simd_isa = SimdIsa.X86Avx2
         uv.target_attrs = TargetCpuAttrs { cpu: "znver4", features: "-vpclmulqdq" }
         let ir_v = emit_fn_unit(uv)?
         assert ir_v.contains("@__blood_ghash_pows_x86") && !ir_v.contains("pclmulqdq.512") && !ir_v.contains("attributes #7")
+        // -vaes keeps 128-bit AES-NI even where AVX-512 stays on.
+        let ua = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        ua.simd_isa = SimdIsa.X86Avx2
+        ua.target_attrs = TargetCpuAttrs { cpu: "znver4", features: "-vaes" }
+        let ir_a = emit_fn_unit(ua)?
+        assert ir_a.contains("@__blood_aes_ctr_x86") && !ir_a.contains("aesenc.512") && !ir_a.contains("attributes #8")
         let asm_z = simd_compile_asm(cc, "aesgcm_znver4_masked", "x86_64-unknown-linux-gnu", ["-O3", "-march=znver4"], ir_z)?
         assert !asm_z.contains("vpternlog") && !asm_z.contains("vmovdqu64") && !asm_z.contains("xmm16") && !asm_z.contains("xmm17")
 
@@ -248,10 +258,13 @@ test "clang native AES-CTR (128/192/256, in-place, wrap) and tiered GHASH match 
         let u = ir_probe_unit(aes_gcm_probe_wire(triple), [])?
         u.simd_isa = if is_mac_arm { SimdIsa.NeonCrypto } else { SimdIsa.X86Avx2 }
         let ir = std.text.replace(emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0")
-        let ctr_sym = if is_mac_arm { "@__blood_aes_ctr_arm" } else { "@__blood_aes_ctr_x86" }
+        let ctr_sym = if is_mac_arm { "@__blood_aes_ctr_arm" } else { "@__blood_aes_ctr_x86_wide" }
         let gh_sym = if is_mac_arm { "@__blood_ghash_arm" } else { "@__blood_ghash_x86" }
         ir.push("\ndefine void @test_aes_ctr(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n) {\n  call fastcc void ${ctr_sym}(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n)\n  ret void\n}\n")
         ir.push("define void @test_ghash(ptr %t, ptr %h, ptr %b, i64 %nb) {\n  call fastcc void ${gh_sym}(ptr %t, ptr %h, ptr %b, i64 %nb)\n  ret void\n}\n")
+        if is_lin_x64 {
+            ir.push("define i64 @test_aes_ctr_x86z(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n) {\n  %k = call fastcc i64 @__blood_aes_ctr_x86z(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n)\n  ret i64 %k\n}\n")
+        }
         let c: str = ""
         c.push("#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n")
         c.push("uint64_t __blood_buf_empty = 0;\nvoid __blood_trap_bounds_check(void) { __builtin_trap(); }\n")
@@ -284,19 +297,24 @@ test "clang native AES-CTR (128/192/256, in-place, wrap) and tiered GHASH match 
         c.push("    v[0]>>=1; if(lsb) v[0]^=0xe1;\n  }\n  memcpy(y, z, 16);\n}\n")
         c.push("static void ghash_ref(uint8_t tag[16], const uint8_t h[16], const uint8_t *b, size_t nb){\n")
         c.push("  for(size_t i=0;i<nb;i++){for(int j=0;j<16;j++) tag[j]^=b[i*16+j]; gmul_ref(tag, h);}\n}\n")
-        c.push("int main(void){\n#if defined(__x86_64__)\n  if(!__builtin_cpu_supports(\"aes\")||!__builtin_cpu_supports(\"pclmul\")) return 0;\n#endif\n  init_sb();\n")
-        c.push("  uint8_t rk[240], iv[16], src[320], got[320], ref[320];\n")
-        c.push("  for(int i=0;i<240;i++) rk[i]=(uint8_t)(i*53+7);\n  for(int i=0;i<16;i++) iv[i]=(uint8_t)(0xa0+i);\n  for(int i=0;i<320;i++) src[i]=(uint8_t)(i*131+19);\n")
-        c.push("  const size_t lens[]={0,1,15,16,17,31,32,47,48,63,64,65,79,80,127,128,129,255,256,300};\n")
+        c.push("#if defined(__x86_64__)\nextern uint64_t test_aes_ctr_x86z(uint8_t*, const uint8_t*, uint64_t, const uint8_t*, const uint8_t*, uint64_t);\n#endif\n")
+        c.push("int main(void){\n#if defined(__x86_64__)\n  if(!__builtin_cpu_supports(\"aes\")||!__builtin_cpu_supports(\"pclmul\")) return 0;\n")
+        c.push("  int wide=__builtin_cpu_supports(\"avx512f\")&&__builtin_cpu_supports(\"avx512bw\")&&__builtin_cpu_supports(\"vaes\");\n  puts(wide?\"x86z: ran\":\"x86z: skipped, no 512-bit vaes\");\n#endif\n  init_sb();\n")
+        c.push("  uint8_t rk[240], iv[16], src[1100], got[1100], ref[1100];\n")
+        c.push("  for(int i=0;i<240;i++) rk[i]=(uint8_t)(i*53+7);\n  for(int i=0;i<16;i++) iv[i]=(uint8_t)(0xa0+i);\n  for(int i=0;i<1100;i++) src[i]=(uint8_t)(i*131+19);\n")
+        c.push("  const size_t lens[]={0,1,15,16,17,31,32,47,48,63,64,65,79,80,127,128,129,255,256,300,511,512,513,767,768,1040};\n")
         c.push("  const int rds[]={10,12,14};\n")
         c.push("  for(int ri=0;ri<3;ri++){\n    int nr=rds[ri];\n    for(size_t li=0;li<sizeof(lens)/sizeof(lens[0]);li++){\n      size_t n=lens[li]; memset(got,0x5a,sizeof(got)); memset(ref,0x5a,sizeof(ref));\n")
         c.push("      test_aes_ctr(got,rk,(uint64_t)nr,iv,src,n); ctr_ref(ref,rk,nr,iv,src,n);\n")
         c.push("      if(memcmp(got,ref,sizeof(got))!=0){fprintf(stderr,\"ctr oop nr=%d n=%zu\\n\",nr,n);return 1;}\n")
         c.push("      memcpy(got,src,n); test_aes_ctr(got,rk,(uint64_t)nr,iv,got,n);\n")
-        c.push("      if(memcmp(got,ref,sizeof(got))!=0){fprintf(stderr,\"ctr inp nr=%d n=%zu\\n\",nr,n);return 2;}\n    }\n")
+        c.push("      if(memcmp(got,ref,sizeof(got))!=0){fprintf(stderr,\"ctr inp nr=%d n=%zu\\n\",nr,n);return 2;}\n")
+        // The 512-bit kernel itself, on CPUs that have it: it covers n & -256 for AES-128/256 and nothing for AES-192.
+        c.push("#if defined(__x86_64__)\n      if(wide && n>=256){\n        memset(got,0x5a,sizeof(got));\n        uint64_t done=test_aes_ctr_x86z(got,rk,(uint64_t)nr,iv,src,n);\n")
+        c.push("        uint64_t want=(nr==12)?0:(n&~(size_t)255);\n        if(done!=want||memcmp(got,ref,done)!=0||got[done]!=0x5a){fprintf(stderr,\"x86z nr=%d n=%zu\\n\",nr,n);return 5;}\n      }\n#endif\n    }\n")
         c.push("    uint8_t wiv[16]; memcpy(wiv,iv,16); wiv[12]=0xff; wiv[13]=0xff; wiv[14]=0xff; wiv[15]=0xfe;\n")
-        c.push("    test_aes_ctr(got,rk,(uint64_t)nr,wiv,src,144); ctr_ref(ref,rk,nr,wiv,src,144);\n")
-        c.push("    if(memcmp(got,ref,144)!=0){fprintf(stderr,\"ctr wrap nr=%d\\n\",nr);return 3;}\n  }\n")
+        c.push("    test_aes_ctr(got,rk,(uint64_t)nr,wiv,src,600); ctr_ref(ref,rk,nr,wiv,src,600);\n")
+        c.push("    if(memcmp(got,ref,600)!=0){fprintf(stderr,\"ctr wrap nr=%d\\n\",nr);return 3;}\n  }\n")
         c.push("  uint8_t h[16], blk[257*16]; for(int i=0;i<16;i++) h[i]=(uint8_t)(i*29+3);\n  uint32_t sx=0x12345678u; for(size_t i=0;i<sizeof(blk);i++){sx=sx*1664525u+1013904223u; blk[i]=(uint8_t)(sx>>24);}\n")
         c.push("  const size_t nbs[]={0,1,2,3,4,5,7,8,9,12,15,16,17,31,63,64,65,68,69,71,72,75,79,80,128,257};\n")
         c.push("  for(int hi=0;hi<2;hi++){ if(hi) h[0]^=0x80;\n")
@@ -318,6 +336,9 @@ test "clang native AES-CTR (128/192/256, in-place, wrap) and tiered GHASH match 
         if !(run.status is std.sys.Exit.Code { code: 0 }) {
             std.os.print("aesgcm run failed:\n${run.stderr}\n")?
             fail std.sys.Nonzero { output: run }
+        }
+        if is_lin_x64 {
+            if run.stdout.contains("x86z: skipped") { std.os.print("${run.stdout.trim()}\n")? } else { assert run.stdout.contains("x86z: ran") }
         }
     }
 }
