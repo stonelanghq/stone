@@ -18,29 +18,61 @@ priv struct FmtReport {
     priv error: str = ""
 }
 
-/// What a run prints: changed paths for stdout (in `check` mode) and refusals for stderr.
+/// The paths that changed (or would, in `check` mode) and the refused ones, each sorted by path.
 priv struct FmtRun {
-    priv listed: str
-    priv errors: str
+    priv changed: Vec<str>
+    priv refused: Vec<FmtReport>
     priv code: u8
 }
 
-/// The directory a build writes into. It holds no source worth formatting.
+@derive(std.Json)
+priv struct FmtRefusalJson {
+    path: str
+    error: str
+}
+
+@derive(std.Json)
+priv struct FmtJson {
+    ok: bool
+    verb: str
+    code: u8
+    changed: Vec<str>
+    refused: Vec<FmtRefusalJson>
+}
+
+/// The directory a build writes into, next to a package's or workspace's manifest. It holds no
+/// source worth formatting.
 priv const FMT_BUILD_DIR: str = "target"
 
-/// `vial fmt`. Changed paths go straight to stdout; refusals come back as the rendered text, which
-/// the driver writes to stderr when the exit code is 2.
+/// `vial fmt`. In `check` mode the changed paths go to stdout; refusals come back as the rendered
+/// text, which the driver writes to stderr when the exit code is 2. JSON keeps both lists apart.
 priv fn exec_fmt(paths: [str], check: bool, format: blood.diag.RenderFormat) -> blood.diag.Rendered
     needs { std.sys.Fs, std.sys.Stdio }
 {
     let run = fmt_run(paths, check)
     if format is .Json {
-        return render_command_output("fmt", "${run.listed}${run.errors}", run.code, run.code != 2, format)
+        let refused = [FmtRefusalJson { path: r.path.clone(), error: r.error.clone() } for r in run.refused]
+        let out = FmtJson { ok: run.code != 2, verb: "fmt", code: run.code, changed: run.changed.clone(), refused }
+        return blood.diag.Rendered { text: "${std.json.encode(out)}\n", code: run.code }
     }
-    if run.listed != "" {
-        let _ = std.sys.Stdio.write_out_or_broken_pipe(run.listed) ?? false
+    if check && !run.changed.is_empty() {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(fmt_listed(run)) ?? false
     }
-    render_command_output("fmt", run.errors, run.code, run.code != 2, format)
+    render_command_output("fmt", fmt_errors(run), run.code, run.code != 2, format)
+}
+
+/// The changed paths, one per line.
+priv fn fmt_listed(run: FmtRun) -> str {
+    let out = ""
+    for p in run.changed { out.push("$p\n") }
+    out
+}
+
+/// The refusals, one `fmt: path: why` line each.
+priv fn fmt_errors(run: FmtRun) -> str {
+    let out = ""
+    for r in run.refused { out.push("fmt: ${r.path}: ${r.error}\n") }
+    out
 }
 
 /// Formats `paths` (the current directory when empty). The exit code is 0 when every file is
@@ -67,21 +99,23 @@ priv fn fmt_run(paths: [str], check: bool) -> FmtRun needs { std.sys.Fs } {
     }
     reports.append_move(move done)
     reports.sort_by(|a: FmtReport, b: FmtReport| -> std.Ordering { a.path.cmp(b.path) })
-    let run = FmtRun { listed: "", errors: "", code: 0 }
-    for r in reports {
+    let run = FmtRun { changed: [], refused: [], code: 0 }
+    for r in move reports {
         if r.error != "" {
-            run.errors.push("fmt: ${r.path}: ${r.error}\n")
+            run.refused.push(move r)
             run.code = 2
-        } else if check && r.changed {
-            run.listed.push("${r.path}\n")
-            if run.code == 0 { run.code = 1 }
+        } else if r.changed {
+            run.changed.push(r.path.clone())
+            if check && run.code == 0 { run.code = 1 }
         }
     }
     run
 }
 
-/// Adds the files under `root` to `files`. A symbolic link named on the command line is refused;
-/// one inside a directory is skipped, so the walk never leaves the tree it was given.
+/// Adds the files under `root` to `files`. A file named on the command line is formatted whatever
+/// its extension, since naming it says it is Blood; a walk takes only `.blood` files. A symbolic
+/// link named on the command line is refused; one inside a directory is skipped, so the walk never
+/// leaves the tree it was given.
 priv fn fmt_collect(root: str, mut files: Vec<FmtFile>, mut reports: Vec<FmtReport>) needs { std.sys.Fs } {
     let path = std.path.normalize(root)
     let st = try { std.sys.Fs.lstat(path)? } catch {
@@ -98,19 +132,29 @@ priv fn fmt_collect(root: str, mut files: Vec<FmtFile>, mut reports: Vec<FmtRepo
     }
 }
 
-/// Every Blood source file below `dir`, skipping hidden entries and the build directory.
+/// Every Blood source file below `dir`, skipping hidden entries and the build directory of a
+/// package or workspace. A name that isn't UTF-8 is refused, since no path to it can be printed.
 priv fn fmt_walk(dir: str, mut files: Vec<FmtFile>, mut reports: Vec<FmtReport>) needs { std.sys.Fs } {
-    let entries = try { std.sys.Fs.list(dir)? } catch {
+    let listing = try { std.sys.Fs.list_lossless(dir)? } catch {
         std.sys.IoError { kind, .. } => {
             reports.push(FmtReport { path: dir.clone(), error: kind.message() })
             return
         }
     }
-    for entry in entries {
+    for raw in listing.invalid {
+        if !raw.is_empty() && raw[0] == '.' { continue }
+        let shown = std.text.from_utf8_lossy(raw.view_of())
+        reports.push(FmtReport { path: std.path.join(dir, shown), error: "has a name that is not UTF-8" })
+    }
+    let manifest_dir = false
+    for entry in listing.entries {
+        if entry.name == "package.blood" || entry.name == "workspace.blood" { manifest_dir = true }
+    }
+    for entry in listing.entries {
         if entry.hidden || entry.name.starts_with(".") { continue }
         let path = if dir == "." { entry.name.clone() } else { std.path.join(dir, entry.name) }
         match entry.kind {
-            .Dir => if entry.name != FMT_BUILD_DIR { fmt_walk(path, mut files, mut reports) },
+            .Dir => if !(manifest_dir && entry.name == FMT_BUILD_DIR) { fmt_walk(path, mut files, mut reports) },
             .File => if blood.host.has_blood_source_ext(entry.name) {
                 let st = try { std.sys.Fs.lstat(path)? } catch {
                     std.sys.IoError { kind, .. } => {
@@ -125,13 +169,22 @@ priv fn fmt_walk(dir: str, mut files: Vec<FmtFile>, mut reports: Vec<FmtReport>)
     }
 }
 
-/// Keeps the first of each path named twice, as in `vial fmt a a` or `vial fmt dir dir/a.blood`.
+/// Keeps the first of each file named twice, as in `vial fmt a a`, `vial fmt dir dir/a.blood` or
+/// `vial fmt src $PWD/src`. Files are the same when their device and file number are; a layer
+/// without file numbers falls back to the path.
 priv fn fmt_dedup(mut files: Vec<FmtFile>) {
-    let seen: Set<str> = Set.new()
-    files.retain(|f: FmtFile| -> bool { seen.insert_str_view(f.path) })
+    let ids: Set<std.sys.FileId> = Set.new()
+    let paths: Set<str> = Set.new()
+    files.retain(|f: FmtFile| -> bool {
+        match f.seen.file_id() {
+            .Some(id) => ids.insert(id),
+            .None => paths.insert_str_view(f.path),
+        }
+    })
 }
 
-/// Reads, formats and, unless `check`, replaces one file. Runs on any worker thread.
+/// Reads, formats and, unless `check`, replaces one file. Runs on any worker thread. The new file
+/// keeps the old one's mode, owner and group, but not its extended attributes or ACLs.
 priv fn fmt_file(file: FmtFile, check: bool) -> FmtReport needs { std.sys.Fs } {
     let path = file.path.clone()
     let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, blood.print.FORMAT_MAX_BYTES)? } catch {
@@ -147,6 +200,12 @@ priv fn fmt_file(file: FmtFile, check: bool) -> FmtReport needs { std.sys.Fs } {
     }
     if out == src { return FmtReport { path } }
     if check { return FmtReport { path, changed: true } }
+    // A rename gives the path a new file, and every other name for the old one would keep the old
+    // text.
+    if file.seen.nlink > 1 {
+        return FmtReport { path, error: "has ${file.seen.nlink} hard links, and replacing it would split them" }
+    }
+    if file.seen.mode != 0 && (file.seen.mode & 0o222) == 0 { return FmtReport { path, error: "is read-only" } }
     // POSIX has no compare-and-rename. Comparing the entry with what the walk saw, just before the
     // replace, refuses any edit made since then except one landing in the last few microseconds.
     let now = try { std.sys.Fs.lstat(path)? } catch {
@@ -154,8 +213,21 @@ priv fn fmt_file(file: FmtFile, check: bool) -> FmtReport needs { std.sys.Fs } {
     }
     if now != file.seen { return FmtReport { path, error: "changed while it was being formatted" } }
     // The file's own data is flushed before the rename; its directory is flushed once per run.
-    if !k2_replace_regular_file(path, out, .Ordered, false) { return FmtReport { path, error: "could not be replaced" } }
+    try { std.sys.Fs.write_durable_os(std.path.OsPath.from_str(path), out, .Ordered, 0o600, false)? } catch {
+        std.sys.IoError { kind, .. } => return FmtReport { path, error: "could not be replaced: ${fmt_replace_reason(kind)}" }
+    }
     FmtReport { path, changed: true }
+}
+
+/// Why a replace failed, in the terms of the step that can fail that way.
+priv fn fmt_replace_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        // Writing the new file or renaming it needs write access to the directory.
+        .Denied => "its directory is not writable",
+        // Only the owner change that keeps the old file's owner and group is refused this way.
+        .NotPermitted => "its owner and group can't be kept (${kind.message()})",
+        _ => kind.message(),
+    }
 }
 
 /// Flushes each directory that gained a replaced file, once, after every rename in it. Until then
