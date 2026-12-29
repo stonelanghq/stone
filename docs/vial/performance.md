@@ -86,4 +86,9 @@ Each round runs every program, starting with the next one each time. A build is 
 - It prints a different answer than Vial's. LangArena's programs check their own, and have to say `OK`.
 - Twice the repeats take less than 1.7 times the instructions, three times in a row. The compiler skipped the loop, so the row only measures its setup.
 
+In two rows the programs don't all do the same thing, and the chart says so next to them:
+
+- **`Json::ParseDom`:** Vial and Blood use `std.json.Doc`, C uses yyjson and C++ simdjson. All four parse into a flat document that can only be read. Rust, Zig and Go build a tree they could change, which is more work, so part of Vial's lead over them comes from that. yyjson and simdjson also check that the text is valid UTF-8. Vial, Blood and Rust start from a string that already is.
+- **`Calculator::Interpreter`:** Rust's program copies the parsed tree before it runs, which puts the nodes in memory in the order it visits them. The others don't. Without the copy, Rust is slower than Vial.
+
 Read the verdict, not a single ratio. To see how noisy a machine is, compare one toolchain with itself: on the rented virtual machine we use, Vial came out level with itself on all 85 rows of our own, though its median time still moved by up to 21% and its cycles by up to 6%. Rows that jump around in megabytes of memory are worse, because other machines on the same host share the cache: the same binary took between 0.9 and 3 billion cycles for `sort_by`. Rerun a row like that before you believe it.
