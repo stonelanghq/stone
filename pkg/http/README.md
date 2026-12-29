@@ -170,7 +170,7 @@ layer App.Hello: http.App {
 A [runtime trap](../../docs/guide/traps.md) in an `App` handler, or in a task it started, fails that request: the client gets a 500, its connection closes and the trap is printed to stderr. Every other connection stays open.
 
 - **It leaks what the request held.** Its memory isn't freed, and its `defer`s don't run, so a file it had open stays open. A handler that holds 50 strings leaks about 4.7 KB each time.
-- **A `Mutex` it held can't be used again.** Every later request that needs it gets a 500 too.
+- **A `Mutex` it held can't be used again.** Every later request that needs it gets a 500 too. Outside a handler, such as in `on_tick` or after `serve` returns, using it would end the server: call `checked_with_mutex`, `checked_with` or `checked_into_inner` there, which fail with `std.sync.MutexPoisoned` instead.
 - **Some traps still end the server** with status `101`: in an `Exchange`, `StreamApp` or `Handler`, in a callback such as `on_tick`, on a `WorkerPool`, in a function that C called, on WebAssembly, and when memory or the stack runs out. All open connections then close, without `defer` or a graceful drain.
 
 For request data that might be invalid, use operations that return recoverable errors. For example, `checked_add` reports `std.Overflow` where `+` would trap on overflow in both dev and release builds. For a `Vec`, `v.get(i)?` reports `std.NotFound` and clones the element on success. Use `v.get_view(i)` to borrow it as an `Option` instead.

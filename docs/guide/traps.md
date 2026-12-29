@@ -16,7 +16,7 @@
 
 ## Runtime traps
 Native `blood test` prints `blood trap: <code>` and exits 1. Built programs exit 101 on traps, 1 on uncaught failures.
-- `std.catch_trap(input, { mut x => ... })` gives back `.Ok((x, answer))`, or `.Err(Trapped {})` after a trap. The closure can only change `x`. What it held leaks, and its `defer`s don't run.
+- `std.catch_trap(input, { mut x => ... })` gives back `.Ok((x, answer))`, or `.Err(Trapped {})` after a trap. The closure can only change `x`. What it held leaks, and its `defer`s don't run. Write the closure in the call. A `Mutex` it held then traps on `with`; `checked_with` fails with `std.sync.MutexPoisoned`.
 - Checked: `+ - *` and unary `-` (`integer_overflow`), shift counts (`shift_out_of_bounds`), division (`division_by_zero`). `@overflow(wrap)` wraps arithmetic and masks shift counts; `/ 0` and signed `MIN / -1` still trap.
 - Int conversions wrap (`(-4i64).to_u64()` is `std.u64.MAX - 3`); clamp first (`std.num.max`/`clamp`). Float-to-int saturates; NaN gives 0.
 - `utf8_boundary`: `s[a..b]` on a `str` cuts a character in two. `s.push_byte(b)` takes only ASCII (`requires_violation`). For text from outside, collect bytes in a `std.bytes.Bytes`, then `bytes.to_str()?`.
