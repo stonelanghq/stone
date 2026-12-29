@@ -389,8 +389,15 @@ priv struct VersusScript {
     /// Of the later side's instructions, in percent of the other's.
     priv vial_instructions: u64 = 100,
     priv load_end: str = "1.50",
+    /// What the builds raise the load to, and how often it's still that afterwards.
+    priv load_built: str = "9.50",
+    priv busy_looks: u64 = 0,
     /// The list of rows in the commit to compare with; none if it's empty.
     priv earlier_rows: str = "",
+    /// The list in any other commit.
+    priv later_rows: str = WORKLOADS,
+    /// The files that differ between two commits.
+    priv differing: str = "",
     /// Part of the path of programs that crash.
     priv crashing: str = "nothing",
 }
@@ -400,16 +407,22 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
         log_command(command)?
         if command.program == "/usr/sbin/sysctl" {
             if !command.args.contains("vm.loadavg") { return bench_output(0, "Apple M6\n27.0\n") }
-            // The timing itself raises the load.
-            let load = if read_fixture("/spawned")?.contains("/usr/bin/time") { script.load_end.clone() } else { script.load.clone() }
+            // Builds raise the load, and so does the timing itself.
+            let spawned = read_fixture("/spawned")?
+            let built = spawned.rfind(" build ") ?? spawned.len()
+            let looks = spawned[built..].count("vm.loadavg")
+            let load = if spawned.contains("/usr/bin/time") { script.load_end.clone() } else if looks > 0 && looks <= script.busy_looks { script.load_built.clone() } else { script.load.clone() }
             return bench_output(0, "{ ${load} 9.99 9.99 }\n")
         }
         if command.args.contains("status") { return bench_output(0, script.changed) }
         if command.args.contains("HEAD") { return bench_output(0, "dddddddddddddddd\n") }
         if command.args == ["--version"] { return bench_output(0, "blood 0.0.25 from ${command.program}\n") }
         let program = if command.program == "/usr/bin/time" { command.args[1].clone() } else { command.program.clone() }
-        if command.args.contains("ls-tree") { return bench_output(0, if script.earlier_rows.is_empty() { "" } else { "listed\n" }) }
-        if command.args.contains("show") { return bench_output(0, script.earlier_rows) }
+        if command.args.contains("gone^{commit}") { return bench_output(128, "") }
+        if command.args.contains("diff") { return bench_output(0, script.differing) }
+        let rows = if command.args.any({ argument => argument.starts_with("old-commit") }) { script.earlier_rows.clone() } else { script.later_rows.clone() }
+        if command.args.contains("ls-tree") { return bench_output(0, if rows.is_empty() { "" } else { "listed\n" }) }
+        if command.args.contains("show") { return bench_output(0, rows) }
         // A revision's commit has another name, so that taking one for the other shows.
         if program == "git" { return bench_output(0, "${command.args[command.args.len() - 1].replace("^{commit}", "-commit")}\n") }
         if program.contains(script.crashing) { return bench_output(139, "") }
@@ -487,7 +500,7 @@ test "a lead that doesn't last into a second set of rounds is level" {
 test "a program that prints something else when Vial builds it fails the run, and the other rows stay" {
     provide { GateHost } {
         std.sys.Stdio.Capture.clear_stderr()
-        assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { wrong: "workloads.main" })? == 1
+        assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { wrong: "workloads.main" })? == 3
         assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: left out: fib: the two builds print different answers\n"
         let table = read_fixture("/out.md")?
         assert table.contains("| `bjq` |") && table.contains("Left out:\n\n- `fib`: the two builds print different answers\n")
@@ -498,7 +511,7 @@ test "a row whose instructions don't grow with its repeats is left out and fails
     provide { GateHost } {
         for hoisted in ["/bin/blood-workloads", "/bin/vial-workloads"] {
             std.sys.Stdio.Capture.clear_stderr()
-            assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { vial_cycles: 500, hoisted: hoisted.clone() })? == 1
+            assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { vial_cycles: 500, hoisted: hoisted.clone() })? == 3
             assert std.sys.Stdio.Capture.stderr_text()?.contains("fib: twice the repeats take only 1.00 times the instructions in ")
             let table = read_fixture("/out.md")?
             assert table.contains("| `bjq` |") && !table.contains("| `fib` |") && table.contains("- `fib`: twice the repeats")
@@ -509,13 +522,34 @@ test "a row whose instructions don't grow with its repeats is left out and fails
 test "the scoreboard only starts on a quiet machine, unless told otherwise" {
     provide { GateHost } {
         std.sys.Stdio.Capture.clear_stderr()
-        assert run_scoreboard(["--rows", "fib"], VersusScript { load: "0.51" })? == 3
+        assert run_scoreboard(["--rows", "fib"], VersusScript { load: "0.51" })? == 4
         assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: the machine is busy: its 1-minute load is 0.51, and 0.5 is the most allowed\n"
         assert read_fixture("/spawned")? == "LC_ALL=C /usr/sbin/sysctl -n vm.loadavg\n"
         assert run_scoreboard(["--rows", "fib"], VersusScript { load: "0.50" })? == 0
-        assert run_scoreboard(["--rows", "fib", "--max-load", "2"], VersusScript { load: "2.01" })? == 3
+        assert run_scoreboard(["--rows", "fib", "--max-load", "2"], VersusScript { load: "2.01" })? == 4
         assert run_scoreboard(["--rows", "fib", "--max-load", "2"], VersusScript { load: "2.00" })? == 0
         assert run_scoreboard(["--rows", "fib", "--no-check-quiet"], VersusScript { load: "40.00" })? == 0
+    }
+}
+
+/// How often the load was read before the first round.
+priv fn looks_before_timing() -> u64 needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError } {
+    let spawned = read_fixture("/spawned")?
+    spawned[..spawned.find("/usr/bin/time")?].count("vm.loadavg")
+}
+
+test "the first round waits for the load of the builds to pass, and never starts above the limit" {
+    provide { GateHost } {
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { busy_looks: 7 })? == 0
+        // One look before the builds, seven at a busy machine, and the one that let it start.
+        assert looks_before_timing()? == 9 && read_fixture("/out.md")?.contains(" | 0.5 to 1.5 | ")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scoreboard(["--rows", "fib"], VersusScript { busy_looks: 1000 })? == 4
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("its 1-minute load is 9.5, and 0.5 is the most allowed\n")
+        // With no limit it still waits, so that cycles count, unless the machine was busy anyway.
+        assert run_commits(["--rows", "fib"], VersusScript { busy_looks: 7, vial_cycles: 1500 })? == 1
+        assert run_commits(["--rows", "fib"], VersusScript { load: "2.00", busy_looks: 7, vial_cycles: 1500 })? == 0
+        assert looks_before_timing()? == 2
     }
 }
 
@@ -552,14 +586,16 @@ test "scoreboard options that contradict each other are refused before anything 
         }
         assert refusal(["--versus", "/old", "--vial", "/new", "--runs", "9"])? == (2, "vial-bench: --runs must be at least 10 here (got 9)\n")
         assert run_scoreboard(["--rows", "nope"], VersusScript {})? == 2
-        assert run_scoreboard(["--allow", "nope"], VersusScript {})? == 2
+        assert run_scoreboard(["--fail-on-regression", "--allow", "nope"], VersusScript {})? == 2
         assert refusal(["--after", "topic"])? == (2, "vial-bench: --after needs --versus DIR or --before REV\n")
         assert refusal(["--versus", "/old", "--vial", "/new", "--after", "topic"])? == (2, "vial-bench: --after needs --before REV\n")
         assert refusal(["--versus", "/old", "--before", "main"])? == (2, "vial-bench: --versus can't be combined with --before\n")
+        assert refusal(["--fail-on-regression"])? == (2, "vial-bench: --fail-on-regression needs --versus DIR or --before REV\n")
+        assert refusal(["--versus", "/old", "--vial", "/new", "--allow", "fib"])? == (2, "vial-bench: --allow needs --before REV or --fail-on-regression\n")
         assert refusal(["--before", "main", "--vial", "/new"])? == (2, "vial-bench: --vial needs --versus DIR\n")
         assert refusal(["--before", "main", "--runs", "2"])? == (2, "vial-bench: --runs must be at least 3 here (got 2)\n")
         assert refusal(["--commit", "topic"])? == (2, "vial-bench: --commit needs --build-toolchains DIR\n")
-        for (flag, value) in [("--dry-run", ""), ("--versus", "/old"), ("--vial", "/new"), ("--before", "main"), ("--after", "topic"), ("--allow", "fib"), ("--rows", "fib"), ("--runs", "10"), ("--max-load", "2"), ("--no-check-quiet", ""), ("--markdown", ""), ("--markdown-out", "/out.md")] {
+        for (flag, value) in [("--dry-run", ""), ("--versus", "/old"), ("--vial", "/new"), ("--before", "main"), ("--after", "topic"), ("--allow", "fib"), ("--fail-on-regression", ""), ("--rows", "fib"), ("--runs", "10"), ("--max-load", "2"), ("--no-check-quiet", ""), ("--markdown", ""), ("--markdown-out", "/out.md")] {
             let args: Vec<str> = ["--build-toolchains", "/built", flag.clone()]
             if !value.is_empty() { args.push(value.clone()) }
             assert refusal(args)? == (2, "vial-bench: --build-toolchains can't be combined with ${flag}\n")
@@ -584,9 +620,7 @@ test "a saved scoreboard says what was compared, where, when and on which rows" 
     provide { GateHost } {
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1766966400123456789 })
         assert scoreboard_heading("aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", ["--rows", "fib"])? ==
-            "**No row is slower.**
-
-| Compiler | Version | Commit | Newest Anomaly commit in it |
+            "| Compiler | Version | Commit | Newest Anomaly commit in it |
 | --- | --- | --- | --- |
 | Blood | `blood 0.0.25 from /old/blood` | `aaaaaaaaaaaa` | `aaaaaaaaaaaa` |
 | Vial | `blood 0.0.25 from /new/blood` | `cccccccccccc` | `aaaaaaaaaaaa` |
@@ -627,7 +661,7 @@ test "a table made with changed programs says so, so that a missing row can't pa
 
 test "a run that leaves out every row still saves why" {
     provide { GateHost } {
-        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { wrong: "workloads.main" })? == 1
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { wrong: "workloads.main" })? == 3
         let saved = read_fixture("/out.md")?
         assert saved.contains("- `fib`: the two builds print different answers\n") && !saved.contains("Vial is ahead")
     }
@@ -693,7 +727,7 @@ test "a toolchain that's already built is kept, and one from another commit isn'
 test "a build that fails halfway is started over, not taken for a toolchain" {
     provide { GateHost } {
         let args = ["--build-toolchains", "/built"]
-        assert run_build(args, "--std-store")? == 2
+        assert run_build(args, "--std-store")? == 1
         assert !std.sys.Fs.exists("/built/blood/source.json")?
         save_fixture("/built/blood/std-store/half", "")?
         save_fixture("/built/blood.work/store/half", "")?
@@ -712,13 +746,15 @@ test "folders with someone else's files are refused, not emptied" {
             assert read_fixture(precious)? == "years of work"
             std.sys.Fs.remove_tree("/built")?
         }
-        // Even with a mark, when it was copied from elsewhere.
+        // Even with a mark, when it was moved or copied from elsewhere.
         assert run_scoreboard(["--rows", "fib"], VersusScript {})? == 0
         let mark = read_fixture("/repo/target/versus/.vial-bench")?
         std.sys.Fs.remove_tree("/repo/target/versus")?
         save_fixture("/repo/target/versus/.vial-bench", mark.replace("/repo", "/copied-from"))?
         save_fixture("/repo/target/versus/notes.txt", "years of work")?
+        std.sys.Stdio.Capture.clear_stderr()
         assert run_scoreboard(["--rows", "fib"], VersusScript {})? == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: /repo/target/versus is from another place: vial-bench made it there, and it was moved or copied here. Delete it if you don't need it\n"
         assert read_fixture("/repo/target/versus/notes.txt")? == "years of work"
     }
 }
@@ -750,7 +786,7 @@ test "two commits are built once each, and compared whatever the machine's load"
         assert run_commits(["--after", "new"], VersusScript { load: "40.00" })? == 0
         let spawned = read_fixture("/spawned")?
         assert spawned.contains("git -C /repo archive --output /repo/target/toolchains/old-commit.work/checkout.tar old-commit\n")
-        assert spawned.contains("\nBLOOD_STD_STORE=/repo/target/toolchains/new-commit/std-store /repo/target/toolchains/new-commit/blood --db /repo/target/versus/sources/workloads.main/after-store build workloads.main ")
+        assert spawned.contains("\nBLOOD_STD_STORE=/repo/target/toolchains/new-commit/std-store /repo/target/toolchains/new-commit/blood --db /repo/target/versus/sources/workloads.main@new-commit/after-store build workloads.main ")
         assert !spawned.contains("anomalyco")
         let table = read_fixture("/out.md")?
         assert table.starts_with("**No row is slower.**\n\nOnly instructions decided this: ")
@@ -778,7 +814,7 @@ test "cycles only count from a machine that stays quiet, over ten rounds" {
     provide { GateHost } {
         assert run_commits(["--rows", "fib"], VersusScript { vial_cycles: 1500 })? == 1
         assert std.sys.Stdio.Capture.stderr_text()?.ends_with("slower: fib: 1.50 times the cycles\n")
-        assert run_scoreboard(["--rows", "fib"], VersusScript { vial_cycles: 1500 })? == 1
+        assert run_scoreboard(["--rows", "fib", "--fail-on-regression"], VersusScript { vial_cycles: 1500 })? == 1
         // More instructions that take less time are no slowdown, where the time can be trusted.
         assert run_commits(["--rows", "fib"], VersusScript { vial_cycles: 500, vial_instructions: 124 })? == 0
         // `--max-load` lets a run start on a busier machine, but doesn't make its cycles worth more.
@@ -799,22 +835,62 @@ test "only the rows that are named may be slower" {
 
 test "a change can't drop a row or make it easier" {
     provide { GateHost } {
-        let earlier = "fib\tprograms\tworkloads.main\t99\tfib\t{repeats}\nlost\tprograms\tworkloads.main\t5\tlost\t{repeats}\n"
-        assert run_commits([], VersusScript { earlier_rows: earlier.clone() })? == 1
+        let earlier = "fib\tprograms\tworkloads.main\t99\tdeep_fib\t{repeats}\nlost\tprograms\tworkloads.main\t5\tlost\t{repeats}\n"
+        assert run_commits([], VersusScript { earlier_rows: earlier.clone() })? == 3
         assert std.sys.Stdio.Capture.stderr_text()?.ends_with("left out: lost: it's no longer in workloads.tsv, so nothing shows whether it's slower\n")
-        // `fib` runs with the repeats it had, and `bjq` is new.
-        assert read_fixture("/spawned")?.contains("/bin/after-workloads.main fib 99\n") && read_fixture("/out.md")?.contains("| `bjq` |")
+        // `fib` runs with the repeats and arguments it had, and `bjq` is new.
+        assert read_fixture("/spawned")?.contains("/bin/after-workloads.main@HEAD-commit deep_fib 99\n") && read_fixture("/out.md")?.contains("| `bjq` |")
         assert run_commits(["--allow", "lost"], VersusScript { earlier_rows: earlier.clone() })? == 0
         assert run_commits(["--allow", "other"], VersusScript { earlier_rows: earlier.clone() })? == 2
+        // Only a dropped row that was asked for matters.
+        assert run_commits(["--rows", "fib"], VersusScript { earlier_rows: earlier.clone() })? == 0
+        assert run_commits(["--rows", "fib,lost"], VersusScript { earlier_rows: earlier.clone() })? == 3
         assert run_scoreboard([], VersusScript { earlier_rows: earlier })? == 0
     }
 }
 
-test "a program or compiler that breaks doesn't pass for a slower row" {
+test "each commit builds its own programs, and a new row the later commit's on both sides" {
     provide { GateHost } {
-        assert run_commits([], VersusScript { crashing: "/bin/after-" })? == 2
-        assert run_commits([], VersusScript { crashing: "/new" })? == 0
-        assert run_scoreboard([], VersusScript { crashing: "/new/blood" })? == 2
+        let earlier = "fib\tprograms\tworkloads.main\t36\tfib\t{repeats}\n"
+        let later = "${earlier}new\tprograms\tworkloads.main\t36\tnew\t{repeats}\nfiles\tapps/bjq\tbjq.main\t-\t{inputs}/events.ndjson\n"
+        assert run_commits(["--after", "topic"], VersusScript { earlier_rows: earlier, later_rows: later, differing: "docs/a.md\nprograms/src/fib.blood\n" })? == 0
+        let spawned = read_fixture("/spawned")?
+        for commit in ["old-commit", "topic-commit"] {
+            assert spawned.contains("git -C /repo archive --output /repo/target/versus/sources/workloads.main@${commit}.tar ${commit} -- programs\n")
+        }
+        assert spawned.contains("/bin/before-workloads.main@old-commit fib 36\n") && spawned.contains("/bin/after-workloads.main@topic-commit fib 36\n")
+        assert spawned.contains("/bin/before-workloads.main@topic-commit new 36\n") && spawned.contains("/bin/after-workloads.main@topic-commit new 36\n")
+        // One generator writes the files for both.
+        assert spawned.contains("git -C /repo archive --output /repo/target/versus/sources/inputs.tar old-commit -- tools/vial/bench-vs-blood\n")
+        // Nothing comes from the working folder.
+        assert !spawned.lines().any({ line => line.starts_with("cp ") })
+        let table = read_fixture("/out.md")?
+        assert table.contains("The programs in `programs` differ between the two commits. Their rows compare those changes too.\n") && table.contains(" | each side's commit | all 3 |\n")
+        assert run_commits([], VersusScript { later_rows: "" })? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("vial-bench: HEAD-commit has no tools/vial/bench-vs-blood/workloads.tsv\n")
+    }
+}
+
+test "the exit code tells a slower row from a mistake, something broken and a busy machine" {
+    provide { GateHost } {
+        assert run_commits([], VersusScript {})? == 0
+        assert run_commits([], VersusScript { vial_cycles: 1500, vial_instructions: 150 })? == 1
+        assert run_commits(["--after", "gone"], VersusScript {})? == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: no commit called gone\n"
+        assert run_commits([], VersusScript { crashing: "/bin/after-" })? == 3
+        assert run_commits([], VersusScript { crashing: "HEAD-commit/blood" })? == 3
+        assert run_commits([], VersusScript { wrong: "workloads.main" })? == 3
+        assert run_commits(["--max-load", "1"], VersusScript { load: "2.00" })? == 4
+        // Until the broken row runs, nobody knows whether it's slower too. Both are named.
+        assert run_commits([], VersusScript { vial_cycles: 1500, vial_instructions: 150, wrong: "bjq" })? == 3
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("slower: fib: ") && std.sys.Stdio.Capture.stderr_text()?.contains("left out: bjq: ")
+        // The scoreboard only reports, unless it's told to fail.
+        assert run_scoreboard(["--markdown-out", "/out.md"], VersusScript { vial_cycles: 1500, vial_instructions: 150 })? == 0
+        assert read_fixture("/out.md")?.contains("behind on 2") && !read_fixture("/out.md")?.contains("Slower:")
+        assert run_scoreboard(["--fail-on-regression", "--markdown-out", "/out.md"], VersusScript { vial_cycles: 1500, vial_instructions: 150 })? == 1
+        assert read_fixture("/out.md")?.starts_with("**Slower:**\n\n- `fib`: ")
+        assert run_scoreboard(["--fail-on-regression", "--allow", "fib,bjq"], VersusScript { vial_cycles: 1500, vial_instructions: 150 })? == 0
+        assert run_scoreboard([], VersusScript { crashing: "/new/blood" })? == 3
     }
 }
 

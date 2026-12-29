@@ -23,17 +23,18 @@ target/vial-bench --build-toolchains target/toolchains
 target/vial-bench --versus target/toolchains/blood --vial target/toolchains/vial --markdown-out target/scoreboard.md
 ```
 
-Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder. It only empties folders it made, and stops at any other that has files in it. Keep the compilers out of `target/versus`, which every comparison empties.
+Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder. It only empties folders it made, and stops at any other that has files in it, or that was moved or copied since. Keep the compilers out of `target/versus`, which every comparison empties.
 
 The programs do come from your working folder. The table names its commit, and says so if anything there has changed.
 
 - `--rows fib,sort_u64` runs only those rows.
 - `--runs N` changes the number of rounds. Ten is the default and the fewest allowed.
 - `--markdown` also prints the table that `--markdown-out` saves.
+- `--fail-on-regression` fails when Vial is slower on a row, by the [rules below](#before-and-after-a-change). Without it, the table only reports, and a row that's behind doesn't change the exit code.
 
 ### Quiet machine
 
-The run stops with exit code `3` if the 1-minute load average is above 0.5. `--max-load LOAD` raises that and `--no-check-quiet` drops it, for a quick look while other work is running. The table then says it isn't for publishing. Only publish tables from a quiet machine.
+The run stops with exit code `4` if the 1-minute load average is above 0.5. It looks before it builds, and again right before the first round: its own builds raise the load, so it waits up to 5 minutes for that to pass. `--max-load LOAD` raises that and `--no-check-quiet` drops it, for a quick look while other work is running. The table then says it isn't for publishing. Only publish tables from a quiet machine.
 
 ## Before and after a change
 
@@ -43,31 +44,38 @@ The run stops with exit code `3` if the 1-minute load average is above 0.5. `--m
 target/vial-bench --before origin/main --after HEAD --markdown-out target/before-after.md
 ```
 
-It builds each commit's compiler and `std` the same way, into `target/toolchains/<commit>`, and keeps them for the next comparison. Each one takes about 300 MB, so delete the ones you're done with. The programs are the ones in your working folder, for both sides.
+It builds each commit's compiler and `std` the same way, into `target/toolchains/<commit>`, and keeps them for the next comparison. Each one takes about 300 MB, so delete the ones you're done with.
 
-The rows are the ones in your working folder too, but a row that `--before` has runs with the arguments it has there. So a change can't make the row it slowed down easier. A row that's gone from your list fails the run, unless `--allow` names it.
+Nothing comes from your working folder, so commit first. Each side builds the programs of its own commit, and the rows are the later commit's:
+
+- A row both commits have runs with the arguments it had before, so a change can't shorten the row it slowed down.
+- A new row runs the later commit's program on both sides.
+- A row the later commit dropped is left out, unless `--rows` or `--allow` says it doesn't matter.
+
+A change to a program itself counts too, for better or worse. The table names the packages that differ between the two commits.
 
 A row fails when either is true:
 
 - It takes more than 3% more instructions. Two builds of one compiler stay within 1%, on a busy machine too.
 - It's `behind` in cycles.
 
-Cycles only count from a machine that stays quiet: a load of at most 0.5 at the start and 1.5 at the end, and 10 rounds or more. Then a row that's clearly `ahead` in cycles also passes with more instructions. On a busier machine the table shows the cycles, and they may be noise.
+Cycles only count from a machine that stays quiet: a load of at most 0.5 right before the first round and 1.5 at the end, and 10 rounds or more. Then a row that's clearly `ahead` in cycles also passes with more instructions. On a busier machine the table shows the cycles, and they may be noise.
 
 Code can get slower without running more instructions. So a busy machine can't clear every slowdown, and the table says when only instructions decided.
 
 - `--allow fib,sum` accepts slower rows. The table still lists them, marked as allowed.
 - `--runs 3` is the fewest rounds, and enough for instructions.
-- `--max-load LOAD` stops with exit code `3` on a busier machine. It doesn't make cycles count above 0.5.
+- `--max-load LOAD` stops with exit code `4` on a busier machine. It doesn't make cycles count above 0.5.
 
 | Exit code | Meaning |
 | --- | --- |
 | `0` | No row is slower, or only allowed ones |
-| `1` | A row is slower or was left out. The message and the table name it |
-| `2` | A mistake in the command, a build or program that broke, or another comparison running in the same checkout |
-| `3` | The machine is busier than the load limit |
+| `1` | A row got slower. The message and the table name it |
+| `2` | A mistake in the command, or something it needs is missing or in use |
+| `3` | A build or program failed, or a row was left out, so it has no numbers. Slower rows are named too |
+| `4` | The machine is busier than the load limit |
 
-`--versus` follows the same rules and exit codes.
+`--versus` has the same exit codes, and only ends with `1` if you add `--fail-on-regression`.
 
 ## Read it
 
@@ -75,7 +83,7 @@ Code can get slower without running more instructions. So a busy machine can't c
 - **Instructions** is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
 - **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
 
-Each round runs both programs, and the order swaps every round. Two kinds of rows are left out, listed above the table with the reason, and fail the run:
+Each round runs both programs, and the order swaps every round. Two kinds of rows are left out, listed above the table with the reason, and end the run with exit code `3`:
 
 - The two builds print different answers. Against 0.0.25 that's `wyhash`: the hash itself has changed since.
 - Twice the repeats take less than 1.7 times the instructions. The compiler skipped the loop, so the row only measures its setup. The command-line tools read their input once and aren't checked.
