@@ -66,6 +66,8 @@ priv fn completion_context(text: str, offset: u64) -> Option<CompletionContext> 
     let i = n
     let prefix = ""
     let word_lo = offset
+    // A `///` doc comment is one token that ends at the cursor while it is typed.
+    if i > 0 && tokens[i - 1].kind is .Doc && tokens[i - 1].span.hi.to_u64() == offset { return .None }
     if i > 0 && tokens[i - 1].span.hi.to_u64() == offset && completion_word(tokens[i - 1].kind) {
         i -= 1
         word_lo = tokens[i].span.lo.to_u64()
@@ -197,14 +199,21 @@ priv fn completion_members(mut be: LspBackend, rel: str, hit: LspProbeHit, mut o
 priv fn completion_scope_defs(be: LspBackend, rel: str, scope: str, mut out: CompletionOut) needs { std.sys.Fs } {
     // Functions declared on a type are its methods.
     let on_type = false
+    let hidden = false
     if be.defs_by_parent.get_view_str(completion_parent(scope)) is .Some(ids) {
         for di in ids {
             let d = be.defs[di]
-            if d.display != scope || (d.is_private && d.path != rel) { continue }
+            if d.display != scope { continue }
+            if d.is_private && d.path != rel {
+                hidden = true
+                continue
+            }
             on_type = true
-            if d.tag == "struct" || d.tag == "enum" { completion_type_members(be, d, mut out) }
+            if d.tag == "struct" || d.tag == "enum" { completion_type_members(be, rel, d, mut out) }
         }
     }
+    // A type private to another file hides its methods too.
+    if hidden && !on_type { return }
     if be.defs_by_parent.get_view_str(scope) is .Some(ids) {
         for di in ids {
             let d = be.defs[di]
@@ -261,16 +270,18 @@ priv fn completion_std_names(mut be: LspBackend) -> [str] needs { std.sys.Fs } {
     be.std_names.view_of()
 }
 
-/// The fields of a struct or the variants of an enum, read from the source that declares it.
-priv fn completion_type_members(be: LspBackend, d: LspDefInfo, mut out: CompletionOut) needs { std.sys.Fs } {
+/// The fields of a struct or the variants of an enum, read from the source that declares it,
+/// less the private ones when `rel` is another file.
+priv fn completion_type_members(be: LspBackend, rel: str, d: LspDefInfo, mut out: CompletionOut) needs { std.sys.Fs } {
     let text = completion_source(be, d.path) ?? return
     let surf = blood.resolve.parse_for_path(d.path, text) ?? return
     let label = completion_leaf(d.display)
+    let mine = d.path == rel
     for it in surf.items {
         if it.name != label { continue }
         match it.kind {
-            .Struct { fields } => for f in fields { out.offer(f.name, blood.lsp.COMPLETION_FIELD, .Workspace) },
-            .Enum { variants } => for v in variants { out.offer(v.name, blood.lsp.COMPLETION_ENUM_MEMBER, .Workspace) },
+            .Struct { fields } => for f in fields { if mine || !f.private { out.offer(f.name, blood.lsp.COMPLETION_FIELD, .Workspace) } },
+            .Enum { variants } => for v in variants { if mine || !v.private { out.offer(v.name, blood.lsp.COMPLETION_ENUM_MEMBER, .Workspace) } },
             _ => (),
         }
     }
@@ -312,7 +323,8 @@ priv fn completion_kind(tag: str) -> u32 {
 }
 
 /// `defs` by the name each is declared in, and every namespace's child namespaces. Built once
-/// per index, so a request reads only the names that can apply to it.
+/// per index, so a request reads only the names that can apply to it. A private name is never a
+/// child: the file that declares it gets it from `defs` by parent.
 priv fn completion_namespaces(defs: [LspDefInfo]) -> (Map<str, Vec<u64>>, Map<str, Vec<str>>) {
     let by_parent: Map<str, Vec<u64>> = Map.new()
     for i in 0..defs.len() {
@@ -320,12 +332,14 @@ priv fn completion_namespaces(defs: [LspDefInfo]) -> (Map<str, Vec<u64>>, Map<st
     }
     let children: Map<str, Vec<str>> = Map.new()
     let seen: Set<str> = Set.new()
+    let hidden: Set<str> = Set.new()
+    for d in defs { if d.is_private { hidden.insert_str_view(d.display) } }
     for ns in by_parent.keys_view() {
         // `a.b.c` makes `c` a child of `a.b`, `b` of `a` and `a` of the root, each once.
         let name = ns.clone()
         while name.len() != 0 && seen.insert_str_view(name) {
             let parent = completion_parent(name)
-            children.push_entry<str, str>(parent.clone(), completion_leaf(name))
+            if !hidden.contains_str(name) { children.push_entry<str, str>(parent.clone(), completion_leaf(name)) }
             name = parent
         }
     }
