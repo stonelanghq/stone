@@ -7,6 +7,9 @@ priv const PROGRAMS_FOLDER: str = "tools/vial/bench-vs-blood"
 /// The program that also writes the files `{inputs}` stands for.
 priv const INPUTS_ENTRY: str = "workloads.main"
 
+/// The fewest rounds for counting instructions, which hardly differ from run to run.
+priv const MIN_COUNTED_ROUNDS: u64 = 3
+
 /// Fewer rounds call too many ties a win: Blood against itself came out ahead or behind on two rows
 /// of five with four.
 priv const MIN_ROUNDS: u64 = 10
@@ -28,8 +31,11 @@ priv struct Workload {
 /// The two compilers being compared, and where their programs and input files go: folders under one that
 /// starts out empty.
 priv struct Workbench {
-    priv blood: Toolchain,
-    priv vial: Toolchain,
+    /// The one to compare with.
+    priv base: Toolchain,
+    priv candidate: Toolchain,
+    /// Whether `base` is Anomaly's Blood, and not an earlier commit of ours.
+    priv against_blood: bool,
     priv sources: str,
     priv inputs: str,
     priv binaries: str,
@@ -66,6 +72,26 @@ priv fn parse_workloads(text: str) -> Vec<Workload> fails { Error } {
     workloads
 }
 
+/// The rows a comparison can run, and the ones it should have been able to.
+priv struct RowList {
+    priv rows: Vec<Workload>,
+    /// The commit to compare with has them, and the working folder doesn't any more.
+    priv dropped: Vec<str>,
+}
+
+/// The rows of `sides`. The working folder's list says which there are, but a row that the commit to compare with
+/// has too runs as it was there: a change can't make the row it slowed down easier, or drop it unseen.
+priv fn list_rows(repo: str, sides: Sides) -> RowList needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let list = "$PROGRAMS_FOLDER/workloads.tsv"
+    let now = parse_workloads(read_text(std.path.join(repo, list))?)?
+    let .Commits { before, .. } = sides else { return RowList { rows: now, dropped: [] } }
+    // Empty for a commit from before there was a list.
+    if git(repo, ["ls-tree", "--name-only", before.clone(), list.clone()])?.is_empty() { return RowList { rows: now, dropped: [] } }
+    let earlier = parse_workloads(git(repo, ["show", "${before}:${list}"])?)?
+    let rows = [(earlier.find({ other => other.id == row.id }) ?? row).clone() for row in now]
+    RowList { rows, dropped: [row.id.clone() for row in earlier if !now.any({ other => other.id == row.id })] }
+}
+
 /// The workloads named in `rows`, or all of them.
 priv fn select_workloads(move workloads: Vec<Workload>, rows: Option<str>) -> Vec<Workload> fails { Error } {
     let .Some(ids) = rows else { return workloads }
@@ -91,13 +117,13 @@ priv fn stage_program(repo: str, folder: str, packages: Vec<str>) needs { std.sy
 }
 
 priv fn binary_path(bench: Workbench, toolchain: Toolchain, entry: str) -> str {
-    std.path.join(bench.binaries, "${toolchain.name}-${entry}")
+    std.path.join(bench.binaries, "${toolchain.side.files}-${entry}")
 }
 
 /// Builds the program in `sources` to `binary` with `toolchain`'s compiler and std.
 priv fn build_program(toolchain: Toolchain, sources: str, entry: str, binary: str) needs { std.sys.Env, std.sys.Process } fails { Error } {
     let compiler = std.path.join(toolchain.folder, "blood")
-    let store = std.path.join(sources, "${toolchain.name}-store")
+    let store = std.path.join(sources, "${toolchain.side.files}-store")
     let command = command_of([compiler, "--db", store, "build", entry.clone(), "-o", binary.clone()])
     command.cwd = sources.clone()
     command.env = .Some(env_with("BLOOD_STD_STORE", std.path.join(toolchain.folder, "std-store")))
@@ -111,8 +137,8 @@ priv fn build_programs(repo: str, bench: Workbench, workloads: Vec<Workload>) ne
         if built.contains(workload.entry) { continue }
         let sources = std.path.join(bench.sources, workload.entry)
         stage_program(repo, sources, workload.packages)?
-        build_program(bench.blood, sources, workload.entry, binary_path(bench, bench.blood, workload.entry))?
-        build_program(bench.vial, sources, workload.entry, binary_path(bench, bench.vial, workload.entry))?
+        build_program(bench.base, sources, workload.entry, binary_path(bench, bench.base, workload.entry))?
+        build_program(bench.candidate, sources, workload.entry, binary_path(bench, bench.candidate, workload.entry))?
         built.push(workload.entry.clone())
     }
 }
@@ -125,7 +151,7 @@ priv fn write_inputs(repo: str, bench: Workbench) needs { std.sys.Env, std.sys.F
     let sources = std.path.join(bench.sources, "inputs")
     stage_program(repo, sources, [PROGRAMS_FOLDER])?
     let generator = std.path.join(bench.binaries, "inputs")
-    build_program(bench.blood, sources, INPUTS_ENTRY, generator)?
+    build_program(bench.base, sources, INPUTS_ENTRY, generator)?
     let _ = run_checked(command_of([generator, "inputs", bench.inputs.clone()]))?
 }
 
@@ -139,9 +165,9 @@ priv fn workload_argv(bench: Workbench, toolchain: Toolchain, workload: Workload
 
 /// Whether both programs print the same thing: a faster wrong answer is no win.
 priv fn same_output(bench: Workbench, workload: Workload) -> bool needs { std.sys.Process } fails { Error } {
-    let from_blood = run_checked(command_of(workload_argv(bench, bench.blood, workload, 1)))?
-    let from_vial = run_checked(command_of(workload_argv(bench, bench.vial, workload, 1)))?
-    from_blood.stdout == from_vial.stdout
+    let from_base = run_checked(command_of(workload_argv(bench, bench.base, workload, 1)))?
+    let from_candidate = run_checked(command_of(workload_argv(bench, bench.candidate, workload, 1)))?
+    from_base.stdout == from_candidate.stdout
 }
 
 /// The number at the start of `report`'s line that ends in `label`, as macOS's `time -l` prints it.
@@ -170,15 +196,15 @@ priv fn measure(argv: Vec<str>) -> Sample needs { std.sys.Process } fails { Erro
 
 /// Adds `rounds` runs of both programs to `result`, swapping which goes first so drift falls on both.
 priv fn add_rounds(mut result: Score, bench: Workbench, workload: Workload, rounds: u64) needs { std.sys.Process } fails { Error } {
-    let blood_argv = workload_argv(bench, bench.blood, workload, 1)
-    let vial_argv = workload_argv(bench, bench.vial, workload, 1)
+    let base_argv = workload_argv(bench, bench.base, workload, 1)
+    let candidate_argv = workload_argv(bench, bench.candidate, workload, 1)
     for round in 0..rounds {
         if round % 2 == 0 {
-            result.blood.push(measure(blood_argv)?)
-            result.vial.push(measure(vial_argv)?)
+            result.base.push(measure(base_argv)?)
+            result.candidate.push(measure(candidate_argv)?)
         } else {
-            result.vial.push(measure(vial_argv)?)
-            result.blood.push(measure(blood_argv)?)
+            result.candidate.push(measure(candidate_argv)?)
+            result.base.push(measure(base_argv)?)
         }
     }
 }
@@ -186,7 +212,7 @@ priv fn add_rounds(mut result: Score, bench: Workbench, workload: Workload, roun
 /// Times `workload`, and times it again unless it's level: over 84 rows, luck alone gives some of
 /// them a lead in nine rounds of ten, but hardly ever one that lasts.
 priv fn score(bench: Workbench, workload: Workload, rounds: u64) -> Score needs { std.sys.Process } fails { Error } {
-    let result = Score { id: workload.id.clone(), blood: [], vial: [] }
+    let result = Score { id: workload.id.clone(), base: [], candidate: [] }
     add_rounds(mut result, bench, workload, rounds)?
     if standing_of(result) != .Level { add_rounds(mut result, bench, workload, rounds)? }
     result
@@ -199,23 +225,22 @@ priv fn skipped_work(bench: Workbench, toolchain: Toolchain, workload: Workload,
     let doubled = measure(workload_argv(bench, toolchain, workload, 2))?.instructions.to_f64()
     let growth = doubled / median_instructions(samples)
     if growth >= MIN_DOUBLED_WORK { return .None }
-    .Some("twice the repeats take only ${two_decimals(growth)} times the instructions in ${toolchain.name}'s build")
+    .Some("twice the repeats take only ${two_decimals(growth)} times the instructions in ${toolchain.side.table}'s build")
 }
 
 /// Times `workload`, or says why its numbers would mean nothing.
 priv fn judge(bench: Workbench, workload: Workload, rounds: u64) -> Verdict needs { std.sys.Process } fails { Error } {
     if !same_output(bench, workload)? { return .Excluded { reason: "the two builds print different answers" } }
     let result = score(bench, workload, rounds)?
-    if skipped_work(bench, bench.blood, workload, result.blood)? is .Some(reason) { return .Excluded { reason } }
-    if skipped_work(bench, bench.vial, workload, result.vial)? is .Some(reason) { return .Excluded { reason } }
+    if skipped_work(bench, bench.base, workload, result.base)? is .Some(reason) { return .Excluded { reason } }
+    if skipped_work(bench, bench.candidate, workload, result.candidate)? is .Some(reason) { return .Excluded { reason } }
     .Timed { score: result }
 }
 
-/// Puts `blood` and `vial` on a workbench under the repository's ignored `target/`.
-priv fn open_workbench(repo: str, move blood: Toolchain, move vial: Toolchain) -> Workbench needs { std.sys.Fs } fails { Error } {
-    let root = std.path.join(resolved(repo), "target/versus")
+/// Puts `base` and `candidate` on a workbench under the repository's ignored `target/`.
+priv fn open_workbench(root: str, move base: Toolchain, move candidate: Toolchain, against_blood: bool) -> Workbench needs { std.sys.Fs } fails { Error } {
     claim_folder(root)?
-    let bench = Workbench { blood, vial, sources: "$root/sources", inputs: "$root/inputs", binaries: "$root/bin" }
+    let bench = Workbench { base, candidate, against_blood, sources: "$root/sources", inputs: "$root/inputs", binaries: "$root/bin" }
     make_folder(bench.sources)?
     make_folder(bench.inputs)?
     make_folder(bench.binaries)?
@@ -227,37 +252,74 @@ priv fn programs_source(repo: str) -> ProgramsSource needs { std.sys.Process } f
     ProgramsSource { commit: git(repo, ["rev-parse", "HEAD"])?, dirty: !git(repo, ["status", "--porcelain"])?.is_empty() }
 }
 
-/// Builds the workloads with the compilers in `blood` and `vial`, times them and writes the table.
-/// A workload whose numbers would mean nothing is only named in it, and fails the run at the end.
-priv fn run_versus(options: Options, blood: str, vial: str, max_load: Option<f64>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
-    let table = read_text(std.path.join(options.repo, "$PROGRAMS_FOLDER/workloads.tsv"))?
-    let every = parse_workloads(table)?
-    let total = every.len()
-    let workloads = select_workloads(move every, options.rows)?
+/// The rows to time in one comparison, and what's known before the first one is.
+priv struct Plan {
+    priv workloads: Vec<Workload>,
+    /// How many rows there are to choose from.
+    priv total: u64,
+    priv excluded: Vec<RowNote>,
+    priv allowed: Vec<str>,
+    priv load: f64,
+}
+
+priv fn plan_contest(options: Options, contest: Contest) -> Plan needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let every = list_rows(options.repo, contest.sides)?
+    let allowed = allowed_rows(options, every)?
+    let excluded = [RowNote { id: id.clone(), reason: "it's no longer in workloads.tsv, so nothing shows whether it's slower" } for id in every.dropped if !allowed.contains(id)]
+    let total = every.rows.len()
+    let workloads = select_workloads(move every.rows, options.rows)?
     let load = machine_load()?
-    check_quiet(load, max_load)?
+    check_quiet(load, contest.max_load)?
+    Plan { workloads, total, excluded, allowed, load }
+}
+
+/// Builds the workloads with both compilers, times them and writes the table. Fails when a row is slower
+/// than the rules in [[slowdown]] allow, or has no numbers that mean anything.
+priv fn run_contest(options: Options, contest: Contest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let plan = plan_contest(options, contest)?
+    let root = std.path.join(resolved(options.repo), "target/versus")
+    time_contest(options, contest, plan, root)?
+}
+
+priv fn time_contest(options: Options, contest: Contest, plan: Plan, root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let started = std.sys.Clock.wall()
     let programs = programs_source(options.repo)?
-    let bench = open_workbench(options.repo, open_toolchain("blood", blood)?, open_toolchain("vial", vial)?)?
-    build_programs(options.repo, bench, workloads)?
-    if workloads.any({ workload => reads_inputs(workload) }) { write_inputs(options.repo, bench)? }
+    let (base, candidate) = open_sides(options.repo, contest.sides)?
+    let bench = open_workbench(root, move base, move candidate, contest.sides is .Folders { .. })?
+    build_programs(options.repo, bench, plan.workloads)?
+    if plan.workloads.any({ workload => reads_inputs(workload) }) { write_inputs(options.repo, bench)? }
     let rounds = options.runs ?? MIN_ROUNDS
     let scores: Vec<Score> = []
-    let excluded: Vec<Exclusion> = []
-    for workload in workloads {
+    let excluded = plan.excluded.clone()
+    for workload in plan.workloads {
         match judge(bench, workload, rounds)? {
             .Timed { score } => scores.push(score),
-            .Excluded { reason } => excluded.push(Exclusion { id: workload.id.clone(), reason }),
+            .Excluded { reason } => excluded.push(RowNote { id: workload.id.clone(), reason }),
         }
     }
+    let load_end = machine_load()?
+    let cycles_count = cycles_can_decide(plan.load, load_end, rounds)
+    let slower = Slower { rows: slower_rows(scores, cycles_count), allowed: plan.allowed.clone() }
     let conditions = Conditions {
-        machine: machine_name()?, started, load, load_end: machine_load()?, max_load, rounds, programs, rows: options.rows.clone(), total,
+        machine: machine_name()?, started, load: plan.load, load_end, max_load: contest.max_load, cycles_count, rounds, programs, rows: options.rows.clone(), total: plan.total,
     }
-    let markdown = render_scoreboard(move scores, excluded, bench, conditions)
+    let markdown = render_scoreboard(move scores, excluded, slower, bench, conditions)
     if options.markdown_out is .Some(path) { write_file(path, markdown)? }
     if options.markdown || options.markdown_out is .None { write_stdout(markdown)? }
-    if !excluded.is_empty() {
-        let lines = ["${row.id}: ${row.reason}" for row in excluded]
-        fail Error { code: 1, message: "left out:\n${std.text.join(lines, "\n")}" }
-    }
+    report_failures(excluded, not_allowed(slower))?
+}
+
+/// The rows `--allow` names, which all have to exist.
+priv fn allowed_rows(options: Options, every: RowList) -> Vec<str> fails { Error } {
+    let .Some(ids) = options.allow else { return [] }
+    let allowed = ids.split(",")
+    for id in allowed { if !every.rows.any({ workload => workload.id == id }) && !every.dropped.contains(id) { fail usage_error("no workload called ${id}") } }
+    allowed
+}
+
+priv fn report_failures(excluded: Vec<RowNote>, slower: Vec<RowNote>) fails { Error } {
+    let lines: Vec<str> = []
+    for row in slower { lines.push("slower: ${row.id}: ${row.reason}") }
+    for row in excluded { lines.push("left out: ${row.id}: ${row.reason}") }
+    if !lines.is_empty() { fail Error { code: 1, message: std.text.join(lines, "\n") } }
 }

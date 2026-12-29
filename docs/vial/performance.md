@@ -35,13 +35,47 @@ The programs do come from your working folder. The table names its commit, and s
 
 The run stops with exit code `3` if the 1-minute load average is above 0.5. `--max-load LOAD` raises that and `--no-check-quiet` drops it, for a quick look while other work is running. The table then says it isn't for publishing. Only publish tables from a quiet machine.
 
+## Before and after a change
+
+`--before` compares two commits of this repository instead, and fails when a row got slower. It's for pull requests that change speed, and for merging Anomaly's work:
+
+```sh
+target/vial-bench --before origin/main --after HEAD --markdown-out target/before-after.md
+```
+
+It builds each commit's compiler and `std` the same way, into `target/toolchains/<commit>`, and keeps them for the next comparison. Each one takes about 300 MB, so delete the ones you're done with. The programs are the ones in your working folder, for both sides.
+
+The rows are the ones in your working folder too, but a row that `--before` has runs with the arguments it has there. So a change can't make the row it slowed down easier. A row that's gone from your list fails the run, unless `--allow` names it.
+
+A row fails when either is true:
+
+- It takes more than 3% more instructions. Two builds of one compiler stay within 1%, on a busy machine too.
+- It's `behind` in cycles.
+
+Cycles only count from a machine that stays quiet: a load of at most 0.5 at the start and 1.5 at the end, and 10 rounds or more. Then a row that's clearly `ahead` in cycles also passes with more instructions. On a busier machine the table shows the cycles, and they may be noise.
+
+Code can get slower without running more instructions. So a busy machine can't clear every slowdown, and the table says when only instructions decided.
+
+- `--allow fib,sum` accepts slower rows. The table still lists them, marked as allowed.
+- `--runs 3` is the fewest rounds, and enough for instructions.
+- `--max-load LOAD` stops with exit code `3` on a busier machine. It doesn't make cycles count above 0.5.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | No row is slower, or only allowed ones |
+| `1` | A row is slower or was left out. The message and the table name it |
+| `2` | A mistake in the command, or a build or program that broke |
+| `3` | The machine is busier than the load limit |
+
+`--versus` follows the same rules and exit codes.
+
 ## Read it
 
 - **Vial / Blood** is Vial's median cycles over Blood's. The worst rows for Vial come first.
 - **Instructions** is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
 - **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
 
-Each round runs both programs, and the order swaps every round. Two kinds of rows are left out, listed above the table with the reason, and make the run exit with `1`:
+Each round runs both programs, and the order swaps every round. Two kinds of rows are left out, listed above the table with the reason, and fail the run:
 
 - The two builds print different answers. Against 0.0.25 that's `wyhash`: the hash itself has changed since.
 - Twice the repeats take less than 1.7 times the instructions. The compiler skipped the loop, so the row only measures its setup. The command-line tools read their input once and aren't checked.
@@ -54,4 +88,4 @@ Read the verdict, not a single ratio. On a busy machine, two copies of the same 
 
 Both compilers build the same source, so a row can only use packages both can read. `bgrep` is missing so that the scoreboard also runs against the 0.0.25 release: on main it uses parts of std that 0.0.25 doesn't have.
 
-A pull request that claims a speedup reports its row, and adds one if none covers it.
+A pull request that claims a speedup reports its row from a `--before` run, and adds one if none covers it.
