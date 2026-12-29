@@ -21,12 +21,13 @@ pub fn agg_member(env: Env, fields: Vec<blood.SigField>, owner: blood.SlotPath, 
 
 /// `agg_member` through a name index built once per literal (`[]` scans). The miss names the
 /// same code and the same accessible declared fields either way.
-pub fn agg_member_at(env: Env, fields: Vec<blood.SigField>, index: Vec<u64>, owner: blood.SlotPath, name: str, at: blood.Site, code: blood.Code, access: AggFieldAccess) -> u64 fails { blood.Rejected, blood.Unsupported } {
+pub fn agg_member_at(env: Env, fields: Vec<blood.SigField>, index: Vec<u64>, owner: blood.SlotPath, name: str, at: blood.Site, code: blood.Code, access: AggFieldAccess, literal: Vec<std.meta.FieldInit> = []) -> u64 fails { blood.Rejected, blood.Unsupported } {
     let found: Option<u64> = if index.len() == 0 { agg_scan_member(fields, name) } else { agg_indexed_member(fields, index, name) }
     let Option.Some(i) = found else {
-        if code is blood.Code.UnknownField {
-            let miss = agg_field_miss(env, owner, name, fields, at, access)?
-            fail miss
+        if code is .UnknownField || code is .ExtraStructField {
+            // The names a literal wrote are wanted only on a miss, so they're gathered here.
+            let written: Vec<str> = [f.name.clone() for f in literal]
+            fail agg_field_miss(env, owner, name, fields, at, access, written, code)?
         }
         fail agg_name_error(at, code, name)
     }
@@ -63,17 +64,20 @@ priv fn agg_indexed_member(decl: Vec<blood.SigField>, index: Vec<u64>, name: str
 /// so the line says what to write instead of only what was. `priv` fields are hidden when
 /// `agg_field_sealed` says `access` is sealed from them. When a visible declared field matches
 /// `blood.near_field_edits`, the closest one (first on ties) is placed first among the three listed
-/// fields.
-pub fn agg_field_miss(env: Env, owner: blood.SlotPath, name: str, fields: Vec<blood.SigField>, at: blood.Site, access: AggFieldAccess) -> blood.Rejected fails { blood.Unsupported } {
+/// fields. A field a literal already set (`written`) is never offered, and isn't listed when it's
+/// close to `name`, so the first listed field reads as a suggestion only when it is one. `code`
+/// is `ExtraStructField` for a struct literal and `UnknownField` everywhere else.
+pub fn agg_field_miss(env: Env, owner: blood.SlotPath, name: str, fields: Vec<blood.SigField>, at: blood.Site, access: AggFieldAccess, written: Vec<str> = [], code: blood.Code = .UnknownField) -> blood.Rejected fails { blood.Unsupported } {
     let args: Vec<blood.DiagArg> = [blood.DiagArg.Word { text: name.clone() }, blood.DiagArg.Word { text: agg_owner_text(env, owner, at)? }]
     let sealed = agg_field_sealed(env, owner, at, access)?
-    let near: u64 = agg_near_field(fields, name, sealed) ?? fields.len()
+    let near: u64 = agg_near_field(fields, name, sealed, written) ?? fields.len()
     if near < fields.len() { args.push(blood.DiagArg.Word { text: fields[near].name.clone() }) }
     let visible: u64 = 0u64
     for k in 0..fields.len() {
         if sealed && fields[k].private { continue }
         visible += 1u64
         if k == near { continue }
+        if written.contains(fields[k].name) && blood.near_field_edits(name, fields[k].name) is .Some { continue }
         if args.len() < 5u64 { args.push(blood.DiagArg.Word { text: fields[k].name.clone() }) }
     }
     if visible > 3u64 {
@@ -81,16 +85,17 @@ pub fn agg_field_miss(env: Env, owner: blood.SlotPath, name: str, fields: Vec<bl
     } else if visible == 0u64 && fields.len() > 0u64 {
         args.push(blood.DiagArg.Num { n: 1u64 })
     }
-    reject(at, blood.Code.UnknownField, args)
+    reject(at, code, args)
 }
 
 /// Index of the declared field `name` most plausibly misspells (first wins on ties), or `None`.
-/// When `sealed`, `priv` fields are skipped.
-priv fn agg_near_field(fields: Vec<blood.SigField>, name: str, sealed: bool) -> Option<u64> {
+/// When `sealed`, `priv` fields are skipped, and so are the `written` ones a literal already set.
+priv fn agg_near_field(fields: Vec<blood.SigField>, name: str, sealed: bool, written: Vec<str>) -> Option<u64> {
     let best: Option<u64> = Option<u64>.None
     let best_dist: u64 = blood.NEAR_FIELD_EDITS + 1u64
     for i in 0..fields.len() {
         if sealed && fields[i].private { continue }
+        if written.contains(fields[i].name) { continue }
         if blood.near_field_edits(name, fields[i].name) is Option.Some(d) && d < best_dist {
             best = Option<u64>.Some(i)
             best_dist = d
@@ -164,12 +169,13 @@ pub fn agg_name_error(at: blood.Site, code: blood.Code, name: str) -> blood.Reje
     reject(at, code, [blood.DiagArg.Word { text: name.clone() }])
 }
 
-/// `missing_struct_field` keeping the field name at `args[0]`, followed by `Def(owner)`,
+/// `missing_struct_field` keeping the first field's name at `args[0]`, followed by `Def(owner)`,
 /// `Word(owner_name)` (empty when unnamed so renderers fall back to `Def`), and `Ty(field_ty)`
-/// when the field type imports cleanly without open inference variables.
+/// when the field type imports cleanly without open inference variables. Every other missing
+/// field follows as its `Word(name)`, then its `Ty` on the same terms.
 priv fn agg_missing_field(
     env: Env, mut s: State, owner: Target, pending: Infer,
-    field: blood.SigField, variant: Option<u32>, at: blood.Site,
+    fields: Vec<blood.SigField>, variant: Option<u32>, at: blood.Site,
 ) -> blood.Rejected fails { blood.Unsupported } {
     let raw_owner = agg_owner_text(env, owner.path, at)?
     let base_name = if raw_owner == "this type" { "" } else { raw_owner }
@@ -179,16 +185,19 @@ priv fn agg_missing_field(
         _ => base_name
     }
     let args: Vec<blood.DiagArg> = [
-        .Word { text: field.name.clone() },
+        .Word { text: fields[0].name.clone() },
         .Def { slot: owner.path.clone() },
         .Word { text: owner_name },
     ]
     let cut = ty_cut(s)
     defer { ty_cut_back(mut s, cut) }
-    if infer_hint(env, mut s, owner.sig, owner.path, pending, field.ty, at)? is .Some(ft)
-        && !ty_open(mut s, ft)
-    {
-        args.push(.Ty { ty: blood.detach_ty(s.b.g.types, ft) })
+    for i in 0..fields.len() {
+        if i > 0 { args.push(.Word { text: fields[i].name.clone() }) }
+        if infer_hint(env, mut s, owner.sig, owner.path, pending, fields[i].ty, at)? is .Some(ft)
+            && !ty_open(mut s, ft)
+        {
+            args.push(.Ty { ty: blood.detach_ty(s.b.g.types, ft) })
+        }
     }
     reject(at, blood.Code.MissingStructField, args)
 }
@@ -1314,7 +1323,7 @@ pub fn agg_build(env: Env, mut s: State, r: Request, owner: Target, mut pending:
     for k in seq {
         let f = fields[k]
         let code = if variant is Option.Some { blood.Code.UnknownField } else { blood.Code.ExtraStructField }
-        let i = agg_member_at(env, decl, index, owner.path, f.name, site(f.value), code, AggFieldAccess.Build)?
+        let i = agg_member_at(env, decl, index, owner.path, f.name, site(f.value), code, AggFieldAccess.Build, fields)?
         if decl[i].private && agg_build_sealed(env, owner.path, at)? { fail agg_name_error(site(f.value), blood.Code.SealedFieldWrite, f.name) }
         if is_union {
             // The literal exposes the written value's bytes through every plain member.
@@ -1350,10 +1359,10 @@ pub fn agg_build(env: Env, mut s: State, r: Request, owner: Target, mut pending:
             values.push(v_operand(mut s, m, n)?)
         }
     }
-    for k in 0..decl.len() {
-        if !is_union && !seen[k] && base is Option.None && !decl[k].has_default {
-            fail agg_missing_field(env, mut s, owner, pending, decl[k], variant, at)?
-        }
+    if !is_union && base is .None {
+        let missing: Vec<blood.SigField> = []
+        for k in 0..decl.len() { if !seen[k] && !decl[k].has_default { missing.push(decl[k].clone()) } }
+        if missing.len() != 0 { fail agg_missing_field(env, mut s, owner, pending, missing, variant, at)? }
     }
     if pending.open() && variant is Option.Some(vi) && base is Option.None && fields.len() == decl.len() && !s.b.is_dead() {
         let defer_ok = match r.ctx.elab {
