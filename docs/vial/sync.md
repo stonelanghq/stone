@@ -17,7 +17,7 @@ The sync stops just before a commit that needs a person, so everything older sti
 
 - **It conflicts with ours.** Keep what both sides meant. Find the Vial pull request behind our side of each conflict before you choose.
 - **It changes files that need reading first:** `.github/workflows`, `.github/actions`, `.github/release` or `tools/vial`. They run with access to our repository, or decide what does.
-  - For a new workflow, delete the file in the merge, so it never gets here. Later changes to it then conflict, and stop the sync again.
+  - For a new workflow, delete the file in the merge, so it never gets here. Later changes to it then conflict, and stop the sync again. If you keep one, add it to `THEIRS` in `vial-sync.yml`, which lists the workflows it turns off.
   - For a changed one, check that it's off: `gh workflow list --all`.
   - For `seed.json`, check that the version and the sums are the ones on [Anomaly's release page](https://github.com/anomalyco/blood/releases).
 
@@ -113,4 +113,6 @@ vial-ci pace origin/main anomaly/dev --now "$(date +%s)" --day today --header
 
 ## Access
 
-The workflow acts as the vialhq app, because GitHub's own token can't push changes to workflow files, and pull requests it opens start no checks. No key is stored. The app has a [workload federation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/making-authenticated-api-requests-with-a-github-app-in-a-github-actions-workflow) policy for one `job_workflow_ref`, `vial-lang/vial/.github/workflows/vial-sync.yml@refs/heads/main`, in this repository's ID.
+The workflow acts as the vialhq app, because GitHub's own token can't push changes to workflow files, and pull requests it opens start no checks. The app has a [workload federation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/making-authenticated-api-requests-with-a-github-app-in-a-github-actions-workflow) policy for one `job_workflow_ref`, `vial-lang/vial/.github/workflows/vial-sync.yml@refs/heads/main`, in this repository's ID. Only the job that syncs can use it, not the one that builds `vial-ci`.
+
+So GitHub's secrets hold no key. The app's private key is on the owner's Mac mini, and a token made with it can do everything the app can, including posting a benchmark. Whoever has that key can get a slow sync past the gate.
