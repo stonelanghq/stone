@@ -2,7 +2,7 @@
 
 Build Vial from source on Ubuntu or macOS and run your first program.
 
-There's no release to download yet. Tagged releases are coming. Until then, building takes about 6 minutes on 8 cores, and the compiler build needs 12 GB of memory, so use a machine with 16 GB.
+There's no release to download yet. Tagged releases are coming. Until then, building takes about 2 to 6 minutes. The compiler build needs about 12 GB of memory on Linux and 15 to 18 GB on macOS, so use 16 GB on Linux and at least 24 GB on a Mac. With less it will swap and take much longer.
 
 ## Ubuntu 24.04, x86-64
 
@@ -84,12 +84,14 @@ Each step from a clean machine. Peak memory is the most the step held at once.
 | Step | Ubuntu time | Ubuntu peak memory | macOS time | macOS peak memory |
 |---|---|---|---|---|
 | `apt-get update` and `apt-get install` | 53 s | 96 MB | | |
-| `xcode-select --install` | | | Pending | Pending |
-| `git clone` | 16 s | 65 MB | Pending | Pending |
-| `seed.sh` | 3 s | 20 MB | Pending | Pending |
-| `stage-bootstrap-ws.sh` | 1 s | 2 MB | Pending | Pending |
-| Compiler build | 5 min 9 s | 11.6 GB | Pending | Pending |
-| `--std-store` build | 32 s | 1.4 GB | Pending | Pending |
-| `vial new`, `vial test`, `vial run` | 2 s | 197 MB | Pending | Pending |
+| `xcode-select --install` | | | not timed | |
+| `git clone` | 16 s | 65 MB | 14 s | 69 MB |
+| `seed.sh` | 3 s | 20 MB | 3 s | 5 MB |
+| `stage-bootstrap-ws.sh` | 1 s | 2 MB | 0.4 s | 3 MB |
+| Compiler build | 5 min 9 s | 11.6 GB | 2 min 9 s | 15.1 GB |
+| `--std-store` build | 32 s | 1.4 GB | 22 s | 1.6 GB |
+| `vial new`, `vial test`, `vial run` | 2 s | 197 MB | 2 s | 373 MB |
 
 Ubuntu ran in a fresh `ubuntu:24.04` container on 8 AMD EPYC cores with 16 GB, at commit `b474921`. Times are wall clock. The build uses 2.6 GB of disk: 1.5 GB of Blood's build cache in `~/.cache/blood`, 391 MB for the seed, 316 MB for the checkout, 255 MB for the install in `~/.local/vial` and 134 MB of temporary files. On Ubuntu the packages add 620 MB.
+
+macOS ran on an Apple M6 with 12 cores and 32 GB, macOS 27.0, at commit `c848d7787`, with a fresh home folder. Other work was running, so expect 1 to 2 minutes for the compiler on an idle machine. One run peaked at 17.9 GB. It used 2.5 GB of disk, 1.5 GB of it Blood's build cache. `xcode-select --install` opens a dialog, so it wasn't timed.
