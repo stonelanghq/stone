@@ -15,6 +15,7 @@
 | `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
 | `vial-ci verdict KNOWN REPORT...` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
 | `vial-ci jobs WORKFLOW RESULTS [JOB...]` | Fails unless every job of the workflow succeeded, or was skipped and is one of `JOB`. It decides `vial-ci ok`, the one check a pull request has to pass. |
+| `vial-ci nightly-title WORKFLOW JOBS` | Prints the title of the issue for a nightly run that didn't succeed: that it's failing, or that it got no runner. |
 
 Build and try it from the repository root:
 
@@ -44,7 +45,12 @@ Build and try it from the repository root:
    where a std change that breaks the compiler's tests shows up.
 3. If everything passes, that commit becomes main, and the push builds the compiler from nothing and has it
    build itself. If something fails, the pull request leaves the queue.
-4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens.
+4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens. A run
+   that never got a runner is noted in a standing issue of its own.
+
+`vial-macos` runs std's tests, and those of the packages that talk to the system, on Apple silicon every
+night at 08:47 UTC. It doesn't run on pull requests, because GitHub rarely has such a machine free and drops
+the jobs untested, so start it by hand for a change to macOS code.
 
 To run the full suite on a branch, start `vial-ci` by hand from the repository's Actions page.
 
