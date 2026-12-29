@@ -44,9 +44,10 @@ frame folds its counts and transition/pick state into an observable `sink` check
 Warm-frame loops are additionally enforced at runtime with `@budget(max_heap_allocs: 0)` and
 `ui.Tape.run` `allocs_from(1) == 0`.
 
-`long`, `long_10k` and `long_50k` also count retired instructions per frame (`insts_per_iter`,
-Linux PMU) and report `bytes_per_node`: the heap bytes allocated to open the scene and draw its
-first frame, divided by its nodes.
+Every row counts retired instructions per frame or event (`insts_per_iter`, Linux PMU), so
+`bench-run --compare` gates it on instructions where the baseline has them and on `median_ns`
+elsewhere. `long`, `long_10k` and `long_50k` also report `bytes_per_node`: the heap bytes allocated
+to open the scene and draw its first frame, divided by its nodes.
 
 The last four rows (`wheel_probe_long`, `on_input_move_long`, `drag_probe_long`, and
 `typing_probe_long`) belong to `--suite probe` (also included in `--suite all`). They wrap
