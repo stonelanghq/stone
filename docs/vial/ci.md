@@ -54,29 +54,38 @@ the jobs untested, so start it by hand for a change to macOS code.
 
 To run the full suite on a branch, start `vial-ci` by hand from the repository's Actions page.
 
-## The nightly benchmark
+## The nightly runs on our Mac
 
-GitHub's machines can't count cycles, so a Mac of ours compares main's speed with the night before.
-[`nightly-bench.sh`](../../tools/vial/ci/nightly-bench.sh) starts at 4:00, takes the `heavy` slot in dibs,
-builds both compilers, waits up to 90 minutes for a load of 0.5 or less, and runs `vial-bench` for 10
-rounds. It opens an issue, or comments on the open one, in two cases:
+GitHub's machines can't count cycles, and it rarely has Apple silicon free, so a Mac of ours checks main at
+night. [`nightly-mac.sh`](../../tools/vial/ci/nightly-mac.sh) starts at 4:00, takes the `heavy` slot in dibs
+and does two things in it:
 
-- **"… is failing"**: a row got slower, or the comparison couldn't run.
-- **"… got no quiet window"**: nothing was measured. The next night covers both days.
+1. **The benchmark** compares main's speed with the night before. It builds both compilers, waits up to 90
+   minutes for a load of 0.5 or less, and runs `vial-bench` for 10 rounds.
+2. **The macOS tests** are those `vial-macos` runs, judged the same way.
 
-To install it on an Apple silicon Mac that has dibs, `gh`, and a program at `~/.config/vial/vialhq-token`
-that prints a GitHub token:
+Each opens an issue of its own, or comments on the one it has, when the night didn't go well:
+
+- **"… is failing"**: a row got slower, a test failed, or it couldn't run.
+- **"… got no quiet window"**: the Mac was busy, or the slot came too late: 6:00 for the benchmark, 7:00
+  for the tests. The next benchmark covers both days.
+- **"… got no disk space"**: less than 5 GB was free, so it didn't start.
+
+The last two are standing issues, opened again if someone closed them.
+
+To install it on an Apple silicon Mac that has Apple's command line tools, dibs, `gh`, and a program at
+`~/.config/vial/vialhq-token` that prints a GitHub token:
 
 ```sh
 mkdir -p ~/vial-nightly/toolchain
 git clone https://github.com/vial-lang/vial.git ~/vial-nightly/vial
-cp ~/vial-nightly/vial/tools/vial/ci/nightly-bench.plist ~/Library/LaunchAgents/org.vial-lang.nightly-bench.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.vial-lang.nightly-bench.plist
+cp ~/vial-nightly/vial/tools/vial/ci/nightly-mac.plist ~/Library/LaunchAgents/org.vial-lang.nightly-mac.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/org.vial-lang.nightly-mac.plist
 ```
 
-It keeps everything in `~/vial-nightly`, and downloads the Blood it builds with. The output of the last run is
-in `last-run.log`. To remove it, run `launchctl bootout gui/$(id -u)/org.vial-lang.nightly-bench` and delete
-the plist and `~/vial-nightly`.
+It keeps everything in `~/vial-nightly`, and downloads the Blood it builds with. The logs of the last night
+are `last-run.log` and `results/`. To remove it, run `launchctl bootout gui/$(id -u)/org.vial-lang.nightly-mac`
+and delete the plist and `~/vial-nightly`.
 
 ## Known gaps
 
