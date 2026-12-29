@@ -18,6 +18,7 @@
 | `vial-ci nightly-title WORKFLOW JOBS` | Prints the title of the issue for a nightly run that didn't succeed: that it's failing, or that it got no runner. |
 | `vial-ci sync MAIN UPSTREAM --branch NAME --now SECONDS` | Merges Anomaly's new commits towards `main` through one pull request. |
 | `vial-ci speed HEAD TABLE --exit-code CODE` | Posts a benchmark of the open sync, and lets that commit merge unless a row got slower. |
+| `vial-ci release --now SECONDS` | Opens an issue when Anomaly's newest release is over 12 hours old and doesn't build Vial yet. |
 
 Build and try it from the repository root:
 
