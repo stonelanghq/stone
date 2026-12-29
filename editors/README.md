@@ -65,7 +65,7 @@ See [editors/textmate/README.md](./textmate/README.md) for how to package it as 
 
 ## Zed
 
-`editors/zed/extension.toml` points `[grammars.blood]` at `https://github.com/anomalyco/tree-sitter-blood`, which holds the generated `src/parser.c` at its repository root. Language server configuration (`blood lsp`) is planned for a follow-up release; this extension provides syntax highlighting and language configuration only.
+`editors/zed/extension.toml` points `[grammars.blood]` at `https://github.com/anomalyco/tree-sitter-blood`, which holds the generated `src/parser.c` at its repository root. Language server configuration (`vial lsp`) is planned for a follow-up release; this extension provides syntax highlighting and language configuration only.
 
 ### SHA-pinning flow
 
