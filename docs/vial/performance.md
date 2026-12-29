@@ -15,7 +15,7 @@ To say that Vial is faster than Blood, compare it with the exact Anomaly commit 
 They're in [`rust/`](../../tools/vial/bench-vs-blood/rust), one for each small program that Rust can write with its standard library alone. Each uses the same algorithm and data as the Vial one, written the way Rust usually is, and has to print the same answer.
 
 - **Build:** a plain `cargo build --release`, with Rust 1.101.0, which `rust-toolchain.toml` pins.
-- **Overflow:** Vial stops when a number overflows. A Rust release build doesn't check, so Vial does more work on some rows. The ratio counts that against Vial.
+- **Overflow:** Vial stops when a number overflows. A Rust release build doesn't check, so Vial does more work on some rows, and the verdict counts that against Vial. "Cycles with checks" compares with the same Rust built with overflow checks, to show how much of a gap they explain.
 - **Rows without Rust:** its standard library has no CRC-32, wyhash or BLAKE3, and the command-line tools have no Rust twin of the same design. `rg` or `jq` would compare designs, not languages.
 
 [rustup](https://rustup.rs) installs Rust and picks the pinned version by itself.
