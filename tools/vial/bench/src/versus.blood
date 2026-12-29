@@ -36,7 +36,7 @@ priv struct Workbench {
 
 /// One build of a workload's program.
 priv struct Program {
-    priv side: Side,
+    priv language: Language,
     priv path: str,
 }
 
@@ -123,17 +123,33 @@ priv fn build_program(toolchain: Toolchain, sources: str, entry: str, binary: st
     let _ = run_checked(command)?
 }
 
-/// Builds each program the workloads run once per compiler.
-priv fn build_programs(repo: str, bench: Workbench, builds: Builds, workloads: Vec<Workload>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
-    let built: Vec<str> = []
+priv fn seconds_since(started: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - started).to_f64() / 1000000000.0 }
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.stat(path)?.len } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't read ${path}: ${kind}" },
+    }
+}
+
+/// Builds each program the workloads run once per compiler, each time from an empty store, and
+/// answers what each build cost.
+priv fn build_programs(repo: str, bench: Workbench, builds: Builds, workloads: Vec<Workload>) -> Vec<BuildCost> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let costs: Vec<BuildCost> = []
     for workload in workloads {
-        if built.contains(workload.entry) { continue }
+        if costs.any({ cost => cost.program == workload.entry }) { continue }
         let sources = std.path.join(bench.sources, workload.entry)
         stage_program(repo, sources, workload.packages)?
-        build_program(builds.blood, sources, workload.entry, binary_path(bench, builds.blood, workload.entry))?
-        build_program(builds.vial, sources, workload.entry, binary_path(bench, builds.vial, workload.entry))?
-        built.push(workload.entry.clone())
+        costs.push(build_cost(builds.blood, .Blood, bench, sources, workload.entry)?)
+        costs.push(build_cost(builds.vial, .Vial, bench, sources, workload.entry)?)
     }
+    costs
+}
+
+priv fn build_cost(toolchain: Toolchain, language: Language, bench: Workbench, sources: str, entry: str) -> BuildCost needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Error } {
+    let binary = binary_path(bench, toolchain, entry)
+    let started = std.sys.Clock.now()
+    build_program(toolchain, sources, entry, binary)?
+    BuildCost { program: entry.clone(), language, seconds: seconds_since(started), bytes: file_size(binary)? }
 }
 
 priv fn reads_inputs(workload: Workload) -> bool { workload.args.any({ argument => argument.contains("{inputs}") }) }
@@ -148,23 +164,31 @@ priv fn write_inputs(repo: str, bench: Workbench, toolchain: Toolchain) needs { 
     let _ = run_checked(command_of([generator, "inputs", bench.inputs.clone()]))?
 }
 
-/// Builds the Rust programs with a plain `cargo build --release` and answers Cargo's version. Runs in
-/// their folder, where `rust-toolchain.toml` picks the compiler.
-priv fn build_rust(repo: str, bench: Workbench, cargo: str) -> str needs { std.sys.Process } fails { Error } {
+priv fn rust_binary(bench: Workbench) -> str { std.path.join(bench.binaries, "rust/release/workloads") }
+
+/// Copies the Rust programs to a folder of their own. Everything about them runs there, because
+/// `rust-toolchain.toml` picks the compiler by folder.
+priv fn stage_rust(repo: str, bench: Workbench) -> str needs { std.sys.Process } fails { Error } {
     let sources = std.path.join(bench.sources, "rust")
     let _ = run_checked(command_of(["cp", "-R", std.path.join(repo, "$PROGRAMS_FOLDER/rust"), sources.clone()]))?
-    let _ = run_in(sources, [cargo.clone(), "build", "--release", "--locked", "--target-dir", std.path.join(bench.binaries, "rust")])?
-    run_in(sources, [cargo.clone(), "--version"])?.trim().clone()
+    sources
 }
 
-/// The builds of `workload` to compare; not every workload is also in Rust.
+/// Builds the Rust programs with a plain `cargo build --release`.
+priv fn build_rust(cargo: str, sources: str, bench: Workbench) -> BuildCost needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Error } {
+    let started = std.sys.Clock.now()
+    let _ = run_in(sources, [cargo.clone(), "build", "--release", "--locked", "--target-dir", std.path.join(bench.binaries, "rust")])?
+    BuildCost { program: INPUTS_ENTRY, language: .Rust, seconds: seconds_since(started), bytes: file_size(rust_binary(bench))? }
+}
+
+/// The builds of `workload` to compare, Vial's first; not every workload is also in Rust.
 priv fn programs_of(workload: Workload, bench: Workbench, builds: Builds) -> Vec<Program> {
     let programs: Vec<Program> = [
-        Program { side: .Blood, path: binary_path(bench, builds.blood, workload.entry) },
-        Program { side: .Vial, path: binary_path(bench, builds.vial, workload.entry) },
+        Program { language: .Vial, path: binary_path(bench, builds.vial, workload.entry) },
+        Program { language: .Blood, path: binary_path(bench, builds.blood, workload.entry) },
     ]
     if builds.rust is .Some(_) && workload.in_rust {
-        programs.push(Program { side: .Rust, path: std.path.join(bench.binaries, "rust/release/workloads") })
+        programs.push(Program { language: .Rust, path: rust_binary(bench) })
     }
     programs
 }
@@ -195,18 +219,20 @@ priv fn measure(argv: Vec<str>) -> Sample needs { std.sys.Process } fails { Erro
     let command = command_of(timed)
     command.stdout = .Null
     let report = run_checked(command)?.stderr
-    let (.Some(cycles), .Some(instructions)) = (counter(report, "cycles elapsed"), counter(report, "instructions retired")) else {
+    let (.Some(cycles), .Some(instructions), .Some(memory)) =
+        (counter(report, "cycles elapsed"), counter(report, "instructions retired"), counter(report, "peak memory footprint"))
+    else {
         fail Error { code: 2, message: "/usr/bin/time -l counted no cycles: the scoreboard needs macOS on Apple silicon" }
     }
-    Sample { cycles, instructions }
+    Sample { cycles, instructions, memory }
 }
 
-/// The first program that prints something else than Blood's: a faster wrong answer is no win.
-priv fn odd_one_out(programs: Vec<Program>, workload: Workload, bench: Workbench) -> Option<Side> needs { std.sys.Process } fails { Error } {
+/// The first rival that prints something else than Vial: a faster wrong answer is no win.
+priv fn odd_one_out(programs: Vec<Program>, workload: Workload, bench: Workbench) -> Option<Language> needs { std.sys.Process } fails { Error } {
     let expected = run_checked(command_of(workload_argv(programs[0], workload, bench, 1)))?.stdout
     for program in programs[1..] {
         let printed = run_checked(command_of(workload_argv(program, workload, bench, 1)))?.stdout
-        if printed != expected { return .Some(program.side) }
+        if printed != expected { return .Some(program.language) }
     }
     .None
 }
@@ -216,9 +242,8 @@ priv fn odd_one_out(programs: Vec<Program>, workload: Workload, bench: Workbench
 priv fn add_rounds(mut result: Score, programs: Vec<Program>, workload: Workload, bench: Workbench, rounds: u64) needs { std.sys.Process } fails { Error } {
     for round in 0..rounds {
         for turn in 0..programs.len() {
-            let program = programs[(round + turn) % programs.len()]
-            let sample = measure(workload_argv(program, workload, bench, 1))?
-            add_sample(mut result, program.side, sample)
+            let at = (round + turn) % programs.len()
+            result.runs[at].samples.push(measure(workload_argv(programs[at], workload, bench, 1))?)
         }
     }
 }
@@ -226,7 +251,7 @@ priv fn add_rounds(mut result: Score, programs: Vec<Program>, workload: Workload
 /// Times `workload`, and times it again unless Vial is level with every rival: over 84 rows, luck
 /// alone gives some of them a lead in nine rounds of ten, but hardly ever one that lasts.
 priv fn score(programs: Vec<Program>, workload: Workload, bench: Workbench, rounds: u64) -> Score needs { std.sys.Process } fails { Error } {
-    let result = Score { id: workload.id.clone(), blood: [], vial: [], rust: [] }
+    let result = Score { id: workload.id.clone(), runs: [Runs { language: program.language, samples: [] } for program in programs] }
     add_rounds(mut result, programs, workload, bench, rounds)?
     if !all_level(result) { add_rounds(mut result, programs, workload, bench, rounds)? }
     result
@@ -239,17 +264,17 @@ priv fn skipped_work(program: Program, workload: Workload, bench: Workbench, sam
     let doubled = measure(workload_argv(program, workload, bench, 2))?.instructions.to_f64()
     let growth = doubled / median_instructions(samples)
     if growth >= MIN_DOUBLED_WORK { return .None }
-    .Some("twice the repeats take only ${two_decimals(growth)} times the instructions in ${label(program.side)}'s build")
+    .Some("twice the repeats take only ${two_decimals(growth)} times the instructions in ${language_name(program.language)}'s build")
 }
 
 /// Times `workload`, or says why its numbers would mean nothing.
 priv fn judge(programs: Vec<Program>, workload: Workload, bench: Workbench, rounds: u64) -> Verdict needs { std.sys.Process } fails { Error } {
-    if odd_one_out(programs, workload, bench)? is .Some(side) {
-        return .Excluded { reason: "${label(side)}'s build prints a different answer than Blood's" }
+    if odd_one_out(programs, workload, bench)? is .Some(language) {
+        return .Excluded { reason: "${language_name(language)}'s build prints a different answer than Vial's" }
     }
     let result = score(programs, workload, bench, rounds)?
-    for program in programs {
-        if skipped_work(program, workload, bench, samples_of(result, program.side))? is .Some(reason) { return .Excluded { reason } }
+    for i in 0..programs.len() {
+        if skipped_work(programs[i], workload, bench, result.runs[i].samples)? is .Some(reason) { return .Excluded { reason } }
     }
     .Timed { score: result }
 }
@@ -282,12 +307,13 @@ priv fn run_versus(options: Options, contest: Contest) needs { std.sys.Clock, st
     check_quiet(load, contest.max_load)?
     let started = std.sys.Clock.wall()
     let bench = open_workbench(options.repo)?
-    let builds = Builds {
-        blood: open_toolchain("blood", contest.blood)?,
-        vial: open_toolchain("vial", contest.vial)?,
-        rust: match contest.cargo { .Some(cargo) => .Some(build_rust(options.repo, bench, cargo)?), .None => .None },
+    let builds = Builds { blood: open_toolchain("blood", contest.blood)?, vial: open_toolchain("vial", contest.vial)?, rust: .None }
+    let costs = build_programs(options.repo, bench, builds, workloads)?
+    if contest.cargo is .Some(cargo) {
+        let sources = stage_rust(options.repo, bench)?
+        builds.rust = .Some(run_in(sources, [cargo.clone(), "--version"])?.trim().clone())
+        costs.push(build_rust(cargo, sources, bench)?)
     }
-    build_programs(options.repo, bench, builds, workloads)?
     if workloads.any({ workload => reads_inputs(workload) }) { write_inputs(options.repo, bench, builds.blood)? }
     let rounds = options.runs ?? MIN_ROUNDS
     let scores: Vec<Score> = []
@@ -301,7 +327,7 @@ priv fn run_versus(options: Options, contest: Contest) needs { std.sys.Clock, st
     let conditions = Conditions {
         machine: machine_name()?, started, load, load_end: machine_load()?, max_load: contest.max_load, rounds, rows: options.rows.clone(), total,
     }
-    let markdown = render_scoreboard(move scores, excluded, builds, conditions)
+    let markdown = render_scoreboard(Results { builds, conditions, excluded: excluded.clone(), costs, scores })
     if options.markdown_out is .Some(path) { write_file(path, markdown)? }
     if options.markdown || options.markdown_out is .None { write_stdout(markdown)? }
     if !excluded.is_empty() {

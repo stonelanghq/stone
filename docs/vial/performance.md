@@ -1,6 +1,6 @@
 # Vial against Blood and Rust
 
-Vial has to be measurably faster than Blood, and no slower than Rust because of the language. The scoreboard shows where it stands: it builds the same programs with all three, runs them in turn, and puts a Vial / Blood and a Vial / Rust ratio on every row. Below 1.00, Vial used fewer processor cycles.
+Vial has to be measurably faster than Blood, and no slower than Rust because of the language. The scoreboard shows where it stands: it builds the same programs with all three, runs them in turn, and gives Vial's ratio to each rival on every row. Below 1.00, Vial used fewer processor cycles.
 
 It's a mode of the [benchmark gate](benchmarks.md), which answers a different question: whether a change made Vial slower than it was.
 
@@ -47,9 +47,14 @@ The run stops with exit code `3` if the 1-minute load average is above 0.5. `--m
 
 ## Read it
 
-- **Vial / Blood** and **Vial / Rust** are Vial's median cycles over the rival's. The worst rows for Vial come first.
-- **Instructions**, after each, is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
-- **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
+"Where Vial is behind" lists every row where some rival is faster, biggest gap first. Then each rival has its own table:
+
+- **Vial / rival** is Vial's median cycles over the rival's.
+- **Instructions** is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
+- **Peak memory** is the ratio of the most memory each run used at once.
+- **Vial is** `ahead` or `behind` only when the medians of the cycles differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
+
+"Binaries" has the size of every program and how long each compiler took to build it from nothing. The small workloads are one program, so they share a size.
 
 Each round runs every program, starting with the next one each time. Two kinds of rows are left out, listed above the table with the reason, and make the run exit with `1`:
 
