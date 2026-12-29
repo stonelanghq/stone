@@ -9,6 +9,10 @@ namespace race_recv_e2e;
 const EACH: u64 = 200
 /// What an arm answers instead of a message.
 const NONE: u64 = 2 * EACH
+/// The one kind of channel a receive can read without its lock: a power of two of room.
+const RING: u64 = 256
+/// Longer than any receive here should wait.
+const LONG_NS: u64 = 20_000_000_000
 
 enum Event { Left(u64), Right(u64) }
 
@@ -154,6 +158,50 @@ fn cancelled() -> bool needs { std.tasks.Tasks } {
     seen.each_once()
 }
 
+/// The receive never has an item, and holds the race for a moment each time it looks.
+fn beside_an_empty_channel() -> bool needs { std.tasks.Tasks } {
+    let empty = std.sync.Channel.new<u64>(RING)
+    defer empty.release()
+    for _ in 0..100_000 {
+        let got = race { empty.recv() ?? NONE, 7u64 }
+        if got != 7 { return false }
+    }
+    true
+}
+
+fn sum(a: std.sync.Channel<u64>, b: std.sync.Channel<u64>) -> u64 fails { std.sync.ChannelClosed } { a.recv()? + b.recv()? }
+
+/// Neither receive ends the arm that calls `sum`, so taking the first message must not end it either.
+fn in_a_helper() -> bool needs { std.tasks.Tasks } {
+    let (a, b) = (std.sync.Channel.new<u64>(RING), std.sync.Channel.new<u64>(RING))
+    defer { a.release(); b.release() }
+    let _ = a.send(1)
+    let _ = b.send(2)
+    let got = try { with_timeout(std.time.seconds(20)) { sum(a, b)? } } catch { std.tasks.Timeout {} | std.sync.ChannelClosed {} => 0 }
+    got == 3
+}
+
+fn timed(cap: u64) -> bool needs { std.tasks.Tasks } {
+    let (a, b) = (std.sync.Channel.new<u64>(cap), std.sync.Channel.new<u64>(cap))
+    defer { a.release(); b.release() }
+    fill(a, b)
+    let seen = Seen.new()
+    while left(a, b) {
+        let got = race { a.recv_timeout(LONG_NS), b.recv_timeout(LONG_NS) }
+        match got { .Ok(n) => seen.add(n), .Err(_) => return false }
+    }
+    seen.each_once()
+}
+
+/// A receive whose time runs out ends its race like any other arm.
+fn timed_out() -> bool needs { std.tasks.Tasks } {
+    let (a, b) = (std.sync.Channel.new<u64>(RING), std.sync.Channel.new<u64>(0))
+    defer { a.release(); b.release() }
+    let first = race { a.recv_timeout(1_000_000), b.recv_timeout(LONG_NS) }
+    let second = race { a.recv_timeout(LONG_NS), b.recv_timeout(1_000_000) }
+    first is .Err(.Timeout) && second is .Err(.Timeout)
+}
+
 fn failed_case() -> u8 needs { std.tasks.Tasks } fails { std.sync.ChannelClosed } {
     if !both_ready(EACH)? { return 1 }
     if !both_ready(0)? { return 2 }
@@ -166,6 +214,11 @@ fn failed_case() -> u8 needs { std.tasks.Tasks } fails { std.sync.ChannelClosed 
     if !work_after() { return 9 }
     if !built()? { return 10 }
     if !cancelled() { return 11 }
+    if !both_ready(RING)? { return 13 }
+    if !beside_an_empty_channel() { return 14 }
+    if !in_a_helper() { return 15 }
+    if !timed(RING) || !timed(0) { return 16 }
+    if !timed_out() { return 17 }
     0
 }
 
@@ -177,6 +230,8 @@ test "a receive that loses a race leaves its message, on fibers" {
         assert built()?
         assert first_ok()?
         assert against_a_value()
+        assert timed(0)
+        assert timed_out()
     }
 }
 
