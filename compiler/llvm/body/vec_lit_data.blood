@@ -1,0 +1,98 @@
+/// Constant Vec literals as read-only data: a planned literal whose elements are all scalar
+/// constants is written by one copy from a private global instead of one store per element.
+/// LLVM's time on a block of stores grows faster than the block, while a global costs it little
+/// more than the bytes.
+namespace compiler;
+
+/// The shortest literal copied from data. Shorter ones keep their stores, which run faster: past
+/// a few dozen elements the copy is a call to `memcpy`, measured 5% to 28% slower per fill on
+/// x86-64 than the inline stores it replaces. Their compile time is what grows: 82 ms of LLVM time
+/// for 1,024 `u64` stores and 486 ms for 4,096, against about 20 ms as data.
+pub const VEC_LIT_DATA_MIN_LEN: u64 = 1024
+
+/// How the `count` pushes starting at flat op `first_push` write their elements: from data when
+/// the literal is long enough and every element is a constant of a scalar type, else one store
+/// each.
+pub fn vec_lit_elems(m: BirModule, frame: ValueFrame, ops: Vec<BirOp>, first_push: u64, count: u64, elem_ty: u32) -> VecLitElems {
+    if count < VEC_LIT_DATA_MIN_LEN || !vec_lit_data_ty(m, elem_ty) { return .Stored }
+    for i in 0..count {
+        let BirOp.BufPush { elem, .. } = ops[first_push + i] else { return .Stored }
+        if vec_lit_const_bits(frame, elem) is .None { return .Stored }
+    }
+    .Data
+}
+
+/// Booleans and scalars up to 64 bits: a `BirLiteral` holds at most 64 bits, and neither kind
+/// has padding or a drop.
+priv fn vec_lit_data_ty(m: BirModule, elem_ty: u32) -> bool {
+    match m.types[elem_ty.to_u64()] {
+        BirTypeNode.Bool => true
+        BirTypeNode.Scalar { scalar } => bit_width(scalar) <= 64
+        _ => false
+    }
+}
+
+/// The bits a constant element stores in memory, or `None` when `reg` holds no constant.
+pub fn vec_lit_const_bits(frame: ValueFrame, reg: u32) -> Option<u64> {
+    let idx = reg.to_u64()
+    if idx >= frame.consts.len() { return .None }
+    match frame.consts[idx] {
+        .Some(BirLiteral.Scalar { bits, .. }) => .Some(bits)
+        .Some(BirLiteral.Bool { value }) => .Some(if value { 1 } else { 0 })
+        _ => .None
+    }
+}
+
+/// Copies the elements of `pushes` (the literal's `BufPush` ops, all constants) into `dst` from a
+/// private global. Element bits are written as integers of the element's width, so a float keeps
+/// its exact bits, NaN payloads and signed zero included.
+pub fn emit_vec_lit_data(mut out: str, mut fe: FnEmitter, pushes: [BirOp], dst: str, size: u64, align: u64) fails { BodyGap } {
+    let bits: Vec<u64> = Vec.with_capacity(pushes.len())
+    for op in pushes {
+        let BirOp.BufPush { elem, .. } = op else { fail BodyGap { reason: "VecLit data expected BufPush" } }
+        let .Some(b) = vec_lit_const_bits(fe.frame, elem) else { fail BodyGap { reason: "VecLit data element is not a constant" } }
+        bits.push(b)
+    }
+    let (sym, text) = vec_lit_data_global(size * 8, align, bits)
+    fe.traps.sites.push(global_row(sym.clone(), text, true))
+    out.push("  call void @llvm.memcpy.p0.p0.i64(ptr align $align $dst, ptr align $align $sym, i64 ${pushes.len() * size}, i1 false)")
+    push_inst_end(mut out, fe)
+}
+
+/// The symbol and definition of a private constant array of `bits`, each `width` bits wide. The
+/// symbol is a hash of the contents, so equal literals in one shard share a global, and names
+/// don't depend on the body's symbol key, which can be unset. Two different literals in one shard
+/// with the same 64-bit hash would stop the build with a conflicting shard record; they can't
+/// be emitted wrong.
+pub fn vec_lit_data_global(width: u64, align: u64, bits: Vec<u64>) -> (str, str) {
+    let ty = "i$width"
+    let value = "[${bits.len()} x $ty] "
+    if !bits.any(|b| b != 0) {
+        value.push("zeroinitializer")
+    } else {
+        let lane = vec_lit_lane_scalar(width)
+        value.push("[")
+        for i in 0..bits.len() {
+            if i != 0 { value.push(", ") }
+            value.push(ty)
+            value.push(" ")
+            value.push(int_literal(lane, bits[i]))
+        }
+        value.push("]")
+    }
+    value.push(", align $align")
+    let sym = "@.vlit_${std.text.fmt_hex_u64(std.hash.fnv1a(value), 16)}"
+    let text = "$sym = private unnamed_addr constant $value\n"
+    (sym, text)
+}
+
+/// The signed scalar whose literal spelling [[int_literal]] gives for a `width`-bit lane: the low
+/// `width` bits, which is what memory holds.
+priv fn vec_lit_lane_scalar(width: u64) -> BirScalar {
+    match width {
+        8 => BirScalar.I8
+        16 => BirScalar.I16
+        32 => BirScalar.I32
+        _ => BirScalar.I64
+    }
+}

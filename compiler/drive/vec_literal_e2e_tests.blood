@@ -63,6 +63,113 @@ priv fn ir_count(ir_dir: str, name: str, pattern: str) -> Option<u64> needs { st
     .Some(count_occurrences(body, pattern))
 }
 
+/// Builds `app` with `main.blood` holding `source` into `out`: IR shards when `emit_ir`, else a
+/// binary.
+priv fn build_app(dir: str, source: str, out: str, emit_ir: bool, dev: bool)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.os.Errno, blood.emit.EmitFault, blood.drive_core.IoFailed, blood.drive_core.BackingRefused }
+{
+    let (lib, id) = vec_literal_workspace(dir)?
+    tgt_write("$dir/app/src/main.blood", source)?
+    k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: out.clone(), emit_ir, dev }, mut lib, id)?
+}
+
+/// The scalar types [[typed_literals_app]] covers, and how its checks read an element as bits.
+priv const TYPED_NAMES: [str; 10] = ["u8", "i8", "u16", "i32", "u32", "i64", "u64", "f32", "f64", "bool"]
+priv const TYPED_READS: [str; 10] = ["xs[i].to_u64()", "xs[i].to_u64()", "xs[i].to_u64()", "xs[i].to_u64()", "xs[i].to_u64()", "xs[i].to_u64()", "xs[i]", "xs[i].to_bits().to_u64()", "xs[i].to_bits()", "(if xs[i] { 1u64 } else { 0u64 })"]
+
+/// Values per type in [[TYPED_VALUES]] and [[TYPED_BITS]].
+priv const TYPED_VALUES_PER_TYPE: u64 = 6
+
+/// Six values per type, in [[TYPED_NAMES]] order: each type's extremes, signed zero,
+/// infinities and NaN.
+priv const TYPED_VALUES: [str; 60] = [
+    "0", "1", "127", "128", "255", "200",
+    "-128", "-1", "0", "1", "127", "-77",
+    "0", "1", "32768", "65535", "4660", "65534",
+    "-2147483648", "-1", "0", "2147483647", "-305419896", "7",
+    "0", "1", "2147483648", "4294967295", "305419896", "7",
+    "-9223372036854775808", "-1", "0", "9223372036854775807", "-4294967296", "7",
+    "0", "1", "9223372036854775808", "18446744073709551615", "4294967296", "7",
+    "0.0", "-0.0", "1.5", "-3.25", "std.f32.NAN", "std.f32.INFINITY",
+    "0.0", "-0.0", "1.5", "-3.25", "std.f64.NAN", "std.f64.NEG_INFINITY",
+    "true", "false", "false", "true", "true", "false"
+]
+
+/// The bits each of [[TYPED_VALUES]] must read back as, widened to `u64`.
+priv const TYPED_BITS: [str; 60] = [
+    "0", "1", "127", "128", "255", "200",
+    "18446744073709551488", "18446744073709551615", "0", "1", "127", "18446744073709551539",
+    "0", "1", "32768", "65535", "4660", "65534",
+    "18446744071562067968", "18446744073709551615", "0", "2147483647", "18446744073404131720", "7",
+    "0", "1", "2147483648", "4294967295", "305419896", "7",
+    "9223372036854775808", "18446744073709551615", "0", "9223372036854775807", "18446744069414584320", "7",
+    "0", "1", "9223372036854775808", "18446744073709551615", "4294967296", "7",
+    "0", "2147483648", "1069547520", "3226468352", "std.f32.NAN.to_bits().to_u64()", "2139095040",
+    "0", "9223372036854775808", "4609434218613702656", "13837872805049270272", "std.f64.NAN.to_bits()", "18442240474082181120",
+    "1", "0", "0", "1", "1", "0"
+]
+
+/// One `len`-element literal per type in [[TYPED_NAMES]], cycling through its values. `main` exits
+/// with the 1-based number of the first literal that reads back wrong, comparing bits.
+priv fn typed_literals_app(len: u64) -> str {
+    let per = TYPED_VALUES_PER_TYPE
+    let source = "namespace app\n\n"
+    for t in 0..TYPED_NAMES.len() {
+        let first = t * per
+        source.push("priv fn check_${TYPED_NAMES[t]}() -> bool {\n    let xs: Vec<${TYPED_NAMES[t]}> = [")
+        for i in 0..len {
+            if i != 0 { source.push(", ") }
+            source.push(TYPED_VALUES[first + i % per])
+        }
+        source.push("]\n    let want: [u64; $per] = [")
+        for k in 0..per {
+            if k != 0 { source.push(", ") }
+            source.push(TYPED_BITS[first + k])
+        }
+        source.push("]\n    if xs.len() != $len { return false }\n")
+        source.push("    for i in 0..$len { if ${TYPED_READS[t]} != want[i % $per] { return false } }\n    true\n}\n\n")
+    }
+    source.push("pub fn main() -> u8 {\n")
+    for t in 0..TYPED_NAMES.len() { source.push("    if !check_${TYPED_NAMES[t]}() { return ${t + 1} }\n") }
+    source.push("    0\n}\n")
+    source
+}
+
+/// The literal `[first, 1, 2, ..]` of `len` elements, as Blood source.
+priv fn numbered_literal(first: str, len: u64) -> str {
+    let text = "[$first"
+    for i in 1..len { text.push(", "); text.push_u64(i) }
+    text.push("]")
+    text
+}
+
+/// `app.build(x)` returning a `len`-element literal whose first element is the parameter.
+priv fn computed_element_app(len: u64) -> str {
+    let literal = numbered_literal("x", len)
+    "namespace app\npub fn build(x: u64) -> Vec<u64> { $literal }\npub fn main() -> u8 { if build(7).len() == $len { 0 } else { 1 } }\n"
+}
+
+/// A `len`-element constant literal in a body that reads the heap allocation counter.
+priv fn counted_literal_app(len: u64) -> str {
+    let literal = numbered_literal("0", len)
+    "namespace app\npub fn main() -> u8 {\n    let before = std.perf.heap_allocs()\n    let xs: Vec<u64> = $literal\n    if std.perf.heap_allocs() < before || xs.len() != $len { 1 } else { 0 }\n}\n"
+}
+
+/// Two equal `len`-element constant literals in one body.
+priv fn equal_literals_app(len: u64) -> str {
+    let literal = numbered_literal("9", len)
+    "namespace app\npub fn main() -> u8 {\n    let xs: Vec<u64> = $literal\n    let ys: Vec<u64> = $literal\n    if xs[0] + ys[1] == 10 { 0 } else { 1 }\n}\n"
+}
+
+/// `app.main` holding a literal of `count` zeros.
+priv fn zero_literal_main(count: u64) -> str {
+    let source = "namespace app\npub fn main() -> u8 {\n    let xs: Vec<u64> = [0"
+    for _ in 1..count { source.push(", 0") }
+    source.push("]\n    if xs.len() == $count { 0 } else { 1 }\n}\n")
+    source
+}
+
 test "a long Vec literal reserves its storage in one call" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = build_scratch()?
@@ -83,5 +190,93 @@ test "a long Vec literal reads back every element" {
         k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: "$dir/app.bin" }, mut lib, id)?
         let ran = std.sys.Process.run_status(std.sys.argv_command(["$dir/app.bin"]))?
         assert blood.drive_core.exit_code(ran.status) == 0
+    }
+}
+
+test "a constant Vec literal is copied from one read-only global" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, vec_literal_main(SPLIT_LITERAL_LEN, 0), "$dir/ir", true, false)?
+        assert ir_count("$dir/ir", "_app.main$$", "@llvm.memcpy.p0.p0.i64(ptr align 8 %vlp_")? == .Some(1)
+        assert ir_count("$dir/ir", "_app.main$$", "%vlep_")? == .Some(0)
+    }
+}
+
+test "a constant Vec literal is copied from data at the threshold length and stored below it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, vec_literal_main(compiler.VEC_LIT_DATA_MIN_LEN - 1, 0), "$dir/below", true, false)?
+        build_app(dir, vec_literal_main(compiler.VEC_LIT_DATA_MIN_LEN, 0), "$dir/at", true, false)?
+        assert ir_count("$dir/below", "_app.main$$", "@.vlit")? == .Some(0)
+        assert ir_count("$dir/at", "_app.main$$", "@.vlit")? == .Some(1)
+    }
+}
+
+test "a Vec literal with a computed element keeps its stores" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, computed_element_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        assert ir_count("$dir/ir", "_app.build$$", "@.vlit")? == .Some(0)
+    }
+}
+
+test "a Vec literal under the allocation counters keeps its stores" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, counted_literal_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        assert ir_count("$dir/ir", "_app.main$$", "@.vlit")? == .Some(0)
+    }
+}
+
+test "an all-zero constant Vec literal is copied from zeroinitializer" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, zero_literal_main(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        let .Some((_, shard)) = function_ir("$dir/ir", "_app.main$$")? else { assert false; return }
+        assert shard.contains(" = private unnamed_addr constant [${compiler.VEC_LIT_DATA_MIN_LEN} x i64] zeroinitializer, align 8")
+    }
+}
+
+test "equal constant Vec literals share one global and each get their copy" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, equal_literals_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        let .Some((body, shard)) = function_ir("$dir/ir", "_app.main$$")? else { assert false; return }
+        assert count_occurrences(shard, " = private unnamed_addr constant [${compiler.VEC_LIT_DATA_MIN_LEN} x i64]") == 1
+        assert count_occurrences(body, "@llvm.memcpy.p0.p0.i64(ptr align 8 %vlp_") == 2
+    }
+}
+
+test "a constant Vec literal of every scalar type is copied from data" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_app(dir, typed_literals_app(compiler.VEC_LIT_DATA_MIN_LEN), "$dir/ir", true, false)?
+        let checked: u64 = 0
+        for name in TYPED_NAMES {
+            assert ir_count("$dir/ir", "_app.check_$name$$", "@.vlit")? == .Some(1)
+            checked += 1
+        }
+        assert checked == 10
+    }
+}
+
+test "constant Vec literals of every scalar type read back exactly in release and dev builds" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let source = typed_literals_app(compiler.VEC_LIT_DATA_MIN_LEN)
+        build_app(dir, source, "$dir/release.bin", false, false)?
+        build_app(dir, source, "$dir/dev.bin", false, true)?
+        let release = std.sys.Process.run_status(std.sys.argv_command(["$dir/release.bin"]))?
+        let dev = std.sys.Process.run_status(std.sys.argv_command(["$dir/dev.bin"]))?
+        assert blood.drive_core.exit_code(release.status) == 0
+        assert blood.drive_core.exit_code(dev.status) == 0
     }
 }
