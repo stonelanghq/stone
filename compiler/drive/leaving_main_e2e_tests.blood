@@ -1,0 +1,71 @@
+/// Runs programs whose `main` fails and checks the line each one ends with. Built by this checkout's
+/// compiler, which decides what an error leaving `main` says.
+namespace blood.drive;
+
+priv const LEAVING_MAIN_APP_SRC: str = """
+namespace leaving_main;
+
+struct BadPort { port: u64 }
+impl std.Show for BadPort {
+    fn show(x: Self, mut s: str) { s.push("port $${x.port} is out of range") }
+}
+
+@derive(std.Show)
+enum Parse { Empty, At { line: u64 } }
+
+/// Owns memory, which is freed before the line is printed.
+struct Refused { reason: str }
+impl std.Show for Refused { fn show(x: Self, mut s: str) { s.push(x.reason) } }
+
+struct Silent { code: u64 }
+
+fn refuse(which: str) fails { BadPort, Parse, Refused, Silent } {
+    if which == "own" { fail BadPort { port: 70000 } }
+    if which == "derived" { fail Parse.At { line: 3 } }
+    if which == "heap" { fail Refused { reason: std.text.repeat("too long ", 8) } }
+    if which == "silent" { fail Silent { code: 7 } }
+}
+
+fn main() fails { std.sys.IoError, BadPort, Parse, Refused, Silent } {
+    provide { std.sys.Host } {
+        let which = std.sys.Env.arg(0) ?? ""
+        defer std.sys.Stdio.eprintln("cleaned up")
+        if which == "file" { let _ = std.sys.Fs.read("no/such/file.txt")? }
+        refuse(which)?
+    }
+}
+"""
+
+test "drive e2e: an error leaving main prints its type and what it says about itself" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        ro_write("$dir/package.blood", "Package {\n    name: \"leaving_main\"\n    src: \"src\"\n}\n")?
+        ro_write("$dir/src/app.blood", LEAVING_MAIN_APP_SRC)?
+        let bin = "$dir/app"
+        let built = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "leaving_main.main", out: bin.clone() }), dir, mut std_lib, std_id)?
+        if built.code != 0 { std.os.eprint(built.text)? }
+        assert built.code == 0
+        for (which, want) in [
+            ("file", "blood failure: std.sys.IoError: no/such/file.txt: No such file or directory\n"),
+            ("own", "blood failure: leaving_main.BadPort: port 70000 is out of range\n"),
+            ("derived", "blood failure: leaving_main.Parse: Parse.At { line: 3 }\n"),
+            ("heap", "blood failure: leaving_main.Refused: ${std.text.repeat("too long ", 8)}\n"),
+            ("silent", "blood failure: leaving_main.Silent\n"),
+        ] {
+            let run = std.sys.command(bin)
+            std.sys.arg(mut run, which)
+            let out = std.sys.Process.run_status(run)?
+            assert out.stderr == "cleaned up\n$want"
+            assert blood.drive_core.exit_code(out.status) == 1
+        }
+        let clean = std.sys.Process.run_status(std.sys.command(bin))?
+        assert clean.stderr == "cleaned up\n"
+        assert blood.drive_core.exit_code(clean.status) == 0
+    }
+}
