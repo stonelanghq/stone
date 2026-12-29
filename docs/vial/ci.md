@@ -10,6 +10,7 @@
 | `vial-ci commits BASE HEAD --blood BIN --seed BIN` | Type-checks each commit by itself: the packages and Vial tools it changes, plus `compiler/` if the compiler is built from any of them. It checks out each commit in turn. |
 | `vial-ci scope BASE HEAD` | Prints how much of CI a change needs: `docs` or `tools` for changes only to Vial's own, which skip the compiler and the test suite, or `everything`. `vial-ci` itself needs everything, because it decides which failures count. |
 | `vial-ci names --blood BIN --dir DIR --upstream REF` | Starts the compiler as `blood`, `blood vial` and `vial`, and checks the version, a type-check, `update` and a pinned project under each. Fails if `compiler/vial/pins.blood` is wrong about whether the Blood underneath is a release, going by Anomaly's tags and their branch `REF`. |
+| `vial-ci packages --blood BIN --dir DIR` | Adds `http` to a new project with `vial pkg add`, then builds a server with it and has it answer a request. Fails if a package isn't ours, at the commit the compiler was built beside. |
 | `vial-ci plan --times FILE [--base COMMIT --head COMMIT]` | Prints the test jobs as a GitHub matrix: the ones near a change, or all 18 without `--base`. The suites and what they cover are in [`plan.blood`](../../tools/vial/ci/src/plan.blood). |
 | `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
 | `vial-ci verdict KNOWN REPORT...` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
