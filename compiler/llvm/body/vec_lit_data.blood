@@ -1,7 +1,6 @@
-/// Constant Vec literals as read-only data: a planned literal whose elements are all scalar
-/// constants is written by one copy from a private global instead of one store per element.
-/// LLVM's time on a block of stores grows faster than the block, while a global costs it little
-/// more than the bytes.
+/// Constant Vec literals as read-only data: a planned literal whose elements are all constants is
+/// written by one copy from a private global instead of one store per element. LLVM's time on a
+/// block of stores grows faster than the block, while a global costs it little more than the bytes.
 namespace compiler;
 
 /// The shortest literal copied from data. Shorter ones keep their stores, which run faster: past
@@ -10,26 +9,121 @@ namespace compiler;
 /// for 1,024 `u64` stores and 486 ms for 4,096, against about 20 ms as data.
 pub const VEC_LIT_DATA_MIN_LEN: u64 = 1024
 
-/// How the `count` pushes starting at flat op `first_push` write their elements: from data when
-/// the literal is long enough and every element is a constant of a scalar type, else one store
-/// each.
-pub fn vec_lit_elems(m: BirModule, frame: ValueFrame, ops: Vec<BirOp>, first_push: u64, count: u64, elem_ty: u32) -> VecLitElems {
-    if count < VEC_LIT_DATA_MIN_LEN || !vec_lit_data_ty(m, elem_ty) { return .Stored }
-    for i in 0..count {
-        let BirOp.BufPush { elem, .. } = ops[first_push + i] else { return .Stored }
-        if vec_lit_const_bits(frame, elem) is .None { return .Stored }
-    }
-    .Data
+/// How deep structs and tuples may nest inside an element copied from data.
+priv const VEC_LIT_MAX_DEPTH: u64 = 8
+
+/// No op defines the register.
+priv const VEC_LIT_NO_DEF: u64 = std.u64.MAX
+
+/// More than one op defines the register, so no one constant is its value.
+priv const VEC_LIT_MANY_DEFS: u64 = std.u64.MAX - 1
+
+/// A run of bytes inside one constant element: an integer `width` bits wide, or a global's address.
+pub enum VecLitChunk {
+    Int { offset: u64, width: u64, bits: u64 }
+    Addr { offset: u64, sym: str }
 }
 
-/// Booleans and scalars up to 64 bits: a `BirLiteral` holds at most 64 bits, and neither kind
-/// has padding or a drop.
-priv fn vec_lit_data_ty(m: BirModule, elem_ty: u32) -> bool {
-    match m.types[elem_ty.to_u64()] {
-        BirTypeNode.Bool => true
-        BirTypeNode.Scalar { scalar } => bit_width(scalar) <= 64
+priv fn VecLitChunk.offset(chunk: VecLitChunk) -> u64 {
+    match chunk { .Int { offset, .. } => offset, .Addr { offset, .. } => offset }
+}
+
+/// Reads an element's bytes from what the emitter already knows about its registers: the
+/// constants and static strings bound in `frame`, and, for structs and tuples, the op that
+/// builds each one.
+priv struct VecLitReader {
+    m: view BirModule
+    frame: view ValueFrame
+    ops: view Vec<BirOp>
+    reg_types: view Vec<u32>
+    /// The flat op defining each register, [[VEC_LIT_NO_DEF]] or [[VEC_LIT_MANY_DEFS]].
+    defs: Vec<u64>
+    /// A static string's handle is written as 64-bit words; 32-bit targets keep their stores.
+    ptr64: bool
+}
+
+priv fn VecLitReader.new(m: view BirModule, frame: view ValueFrame, ops: view Vec<BirOp>, reg_types: view Vec<u32>, ptr64: bool) -> VecLitReader {
+    let defs = Vec.filled(reg_types.len(), VEC_LIT_NO_DEF)
+    let sc_defs: Vec<u32> = []
+    let sc_reads: Vec<u32> = []
+    let sc_slots: Vec<u32> = []
+    for i in 0..ops.len() {
+        sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+        home_push_operands(ops[i], mut sc_defs, mut sc_reads, mut sc_slots)
+        for d in sc_defs {
+            let du = d.to_u64()
+            if du < defs.len() { defs[du] = if defs[du] == VEC_LIT_NO_DEF { i } else { VEC_LIT_MANY_DEFS } }
+        }
+    }
+    VecLitReader { m, frame, ops, reg_types, defs, ptr64 }
+}
+
+/// The runs of bytes in register `reg`'s constant value, sorted by offset, or `None` when the
+/// value isn't one this path can write: a scalar or bool constant, a static string, or a struct
+/// or tuple built from those.
+priv fn VecLitReader.element(r: VecLitReader, mut abi: AbiMemo, reg: u32) -> Option<Vec<VecLitChunk>> {
+    let chunks: Vec<VecLitChunk> = []
+    if !r.add(mut abi, reg, 0, 0, mut chunks) { return .None }
+    chunks.sort_by(|a: VecLitChunk, b: VecLitChunk| -> Ordering { a.offset().cmp(b.offset()) })
+    .Some(chunks)
+}
+
+priv fn VecLitReader.add(r: VecLitReader, mut abi: AbiMemo, reg: u32, base: u64, depth: u64, mut out: Vec<VecLitChunk>) -> bool {
+    let ru = reg.to_u64()
+    if depth > VEC_LIT_MAX_DEPTH || ru >= r.defs.len() || r.defs[ru] >= VEC_LIT_MANY_DEFS { return false }
+    let ty = r.reg_types[ru]
+    match r.m.types[ty.to_u64()] {
+        BirTypeNode.Bool | BirTypeNode.Scalar { .. } => {
+            let .Some(bits) = vec_lit_const_bits(r.frame, reg) else { return false }
+            let size = type_size_align(r.m, mut abi, ty).size
+            if size == 0 || size > 8 { return false }
+            out.push(.Int { offset: base, width: size * 8, bits })
+            true
+        }
+        BirTypeNode.Str => {
+            let .Some(lit) = r.frame.str_lits.get_cloned(reg) else { return false }
+            if !r.ptr64 { return false }
+            // The handle `push_str_literal` builds for a static literal: its bytes, their length,
+            // and a capacity of 0, which marks the bytes as static.
+            out.push(.Addr { offset: base, sym: lit.sym })
+            out.push(.Int { offset: base + 8, width: 64, bits: lit.len })
+            out.push(.Int { offset: base + 16, width: 64, bits: 0 })
+            true
+        }
+        BirTypeNode.Struct { def } => {
+            if ty_is_union(r.m, abi, ty) { return false }
+            let BirOp.MakeStruct { fields, .. } = r.ops[r.defs[ru]] else { return false }
+            let .Some(plan) = struct_plan(r.m, mut abi, def) else { return false }
+            r.add_fields(mut abi, fields, plan.offsets, base, depth, mut out)
+        }
+        BirTypeNode.Tuple { .. } => {
+            let BirOp.MakeTuple { elems, .. } = r.ops[r.defs[ru]] else { return false }
+            let .Some(plan) = tuple_plan(r.m, mut abi, ty) else { return false }
+            r.add_fields(mut abi, elems, plan.offsets, base, depth, mut out)
+        }
         _ => false
     }
+}
+
+priv fn VecLitReader.add_fields(r: VecLitReader, mut abi: AbiMemo, fields: Vec<u32>, offsets: Vec<u64>, base: u64, depth: u64, mut out: Vec<VecLitChunk>) -> bool {
+    if fields.len() != offsets.len() { return false }
+    for i in 0..fields.len() {
+        if !r.add(mut abi, fields[i], base + offsets[i], depth + 1, mut out) { return false }
+    }
+    true
+}
+
+/// How the `count` pushes starting at flat op `first_push` write their elements: from data when
+/// the literal is long enough and every element is a constant, else one store each. Elements share
+/// the literal's type, whose layout places every run, so one LLVM type spells them all.
+pub fn vec_lit_elems(m: BirModule, mut abi: AbiMemo, frame: ValueFrame, ops: Vec<BirOp>, reg_types: Vec<u32>, first_push: u64, count: u64) -> VecLitElems {
+    if count < VEC_LIT_DATA_MIN_LEN { return .Stored }
+    let r = VecLitReader.new(m, frame, ops, reg_types, abi.ptr is PtrWidth.B64)
+    for i in 0..count {
+        let BirOp.BufPush { elem, .. } = ops[first_push + i] else { return .Stored }
+        if r.element(mut abi, elem) is .None { return .Stored }
+    }
+    .Data
 }
 
 /// The bits a constant element stores in memory, or `None` when `reg` holds no constant.
@@ -43,40 +137,40 @@ pub fn vec_lit_const_bits(frame: ValueFrame, reg: u32) -> Option<u64> {
     }
 }
 
-/// Copies the elements of `pushes` (the literal's `BufPush` ops, all constants) into `dst` from a
-/// private global. Element bits are written as integers of the element's width, so a float keeps
-/// its exact bits, NaN payloads and signed zero included.
-pub fn emit_vec_lit_data(mut out: str, mut fe: FnEmitter, pushes: [BirOp], dst: str, size: u64, align: u64) fails { BodyGap } {
-    let bits: Vec<u64> = Vec.with_capacity(pushes.len())
-    for op in pushes {
-        let BirOp.BufPush { elem, .. } = op else { fail BodyGap { reason: "VecLit data expected BufPush" } }
-        let .Some(b) = vec_lit_const_bits(fe.frame, elem) else { fail BodyGap { reason: "VecLit data element is not a constant" } }
-        bits.push(b)
+/// Copies the `count` elements pushed from flat op `first_push` on, each `size` bytes, into `dst`
+/// from a private global. Integers are written at their width, so a float keeps its exact bits,
+/// NaN payloads and signed zero included.
+pub fn emit_vec_lit_data(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut abi: AbiMemo, ops: Vec<BirOp>, first_push: u64, count: u64, size: u64, align: u64, dst: str) fails { BodyGap } {
+    let r = VecLitReader.new(m, fe.frame, ops, c.f.reg_types, abi.ptr is PtrWidth.B64)
+    let elements: Vec<Vec<VecLitChunk>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let BirOp.BufPush { elem, .. } = ops[first_push + i] else { fail BodyGap { reason: "VecLit data expected BufPush" } }
+        let .Some(chunks) = r.element(mut abi, elem) else { fail BodyGap { reason: "VecLit data element is not a constant" } }
+        elements.push(chunks)
     }
-    let (sym, text) = vec_lit_data_global(size * 8, align, bits)
+    let (sym, text) = vec_lit_data_global(elements, size, align)
     fe.traps.sites.push(global_row(sym.clone(), text, true))
-    out.push("  call void @llvm.memcpy.p0.p0.i64(ptr align $align $dst, ptr align $align $sym, i64 ${pushes.len() * size}, i1 false)")
+    out.push("  call void @llvm.memcpy.p0.p0.i64(ptr align $align $dst, ptr align $align $sym, i64 ${count * size}, i1 false)")
     push_inst_end(mut out, fe)
 }
 
-/// The symbol and definition of a private constant array of `bits`, each `width` bits wide. The
+/// The symbol and definition of a private constant array of `elements`, each `size` bytes. The
 /// symbol is a hash of the contents, so equal literals in one shard share a global, and names
 /// don't depend on the body's symbol key, which can be unset. Two different literals in one shard
 /// with the same 64-bit hash would stop the build with a conflicting shard record; they can't
 /// be emitted wrong.
-pub fn vec_lit_data_global(width: u64, align: u64, bits: Vec<u64>) -> (str, str) {
-    let ty = "i$width"
-    let value = "[${bits.len()} x $ty] "
-    if !bits.any(|b| b != 0) {
+pub fn vec_lit_data_global(elements: Vec<Vec<VecLitChunk>>, size: u64, align: u64) -> (str, str) {
+    let ty = vec_lit_element_ty(elements[0], size)
+    let value = "[${elements.len()} x $ty] "
+    if !elements.any(|e| vec_lit_has_bits(e)) {
         value.push("zeroinitializer")
     } else {
-        let lane = vec_lit_lane_scalar(width)
         value.push("[")
-        for i in 0..bits.len() {
+        for i in 0..elements.len() {
             if i != 0 { value.push(", ") }
             value.push(ty)
             value.push(" ")
-            value.push(int_literal(lane, bits[i]))
+            push_vec_lit_element(mut value, elements[i], size)
         }
         value.push("]")
     }
@@ -84,6 +178,69 @@ pub fn vec_lit_data_global(width: u64, align: u64, bits: Vec<u64>) -> (str, str)
     let sym = "@.vlit_${std.text.fmt_hex_u64(std.hash.fnv1a(value), 16)}"
     let text = "$sym = private unnamed_addr constant $value\n"
     (sym, text)
+}
+
+/// Whether an element holds anything but zero bytes.
+priv fn vec_lit_has_bits(chunks: Vec<VecLitChunk>) -> bool {
+    chunks.any(|c| match c { .Int { bits, .. } => bits != 0, .Addr { .. } => true })
+}
+
+/// An element laid out as `chunks` in `size` bytes, as LLVM parts in offset order, each a type
+/// and its constant: the runs, with a zeroed `[n x i8]` for each gap.
+priv fn vec_lit_parts(chunks: Vec<VecLitChunk>, size: u64) -> Vec<(str, str)> {
+    let parts: Vec<(str, str)> = []
+    let at: u64 = 0
+    for chunk in chunks {
+        let offset = chunk.offset()
+        if offset > at { parts.push(("[${offset - at} x i8]", "zeroinitializer")) }
+        match chunk {
+            .Int { width, bits, .. } => {
+                parts.push(("i$width", int_literal(vec_lit_lane_scalar(width), bits)))
+                at = offset + width / 8
+            }
+            .Addr { sym, .. } => {
+                parts.push(("ptr", sym.clone()))
+                at = offset + 8
+            }
+        }
+    }
+    if size > at { parts.push(("[${size - at} x i8]", "zeroinitializer")) }
+    parts
+}
+
+/// Whether one integer covers the whole element, so it is spelled as that integer rather than a
+/// one-member struct.
+priv fn vec_lit_bare_int(chunks: Vec<VecLitChunk>, size: u64) -> bool {
+    chunks.len() == 1 && (match chunks[0] { .Int { offset, width, .. } => offset == 0 && width == size * 8, .Addr { .. } => false })
+}
+
+/// The LLVM type of an element: its one integer, or a packed struct of its parts.
+priv fn vec_lit_element_ty(chunks: Vec<VecLitChunk>, size: u64) -> str {
+    let parts = vec_lit_parts(chunks, size)
+    if vec_lit_bare_int(chunks, size) { let (ty, _) = parts[0]; return ty.clone() }
+    let ty = "<{ "
+    for i in 0..parts.len() {
+        if i != 0 { ty.push(", ") }
+        let (part_ty, _) = parts[i]
+        ty.push(part_ty)
+    }
+    ty.push(" }>")
+    ty
+}
+
+/// An element's constant value, spelled to match [[vec_lit_element_ty]].
+priv fn push_vec_lit_element(mut out: str, chunks: Vec<VecLitChunk>, size: u64) {
+    let parts = vec_lit_parts(chunks, size)
+    if vec_lit_bare_int(chunks, size) { let (_, value) = parts[0]; out.push(value); return }
+    out.push("<{ ")
+    for i in 0..parts.len() {
+        if i != 0 { out.push(", ") }
+        let (part_ty, value) = parts[i]
+        out.push(part_ty)
+        out.push(" ")
+        out.push(value)
+    }
+    out.push(" }>")
 }
 
 /// The signed scalar whose literal spelling [[int_literal]] gives for a `width`-bit lane: the low
