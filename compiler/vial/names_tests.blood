@@ -1,38 +1,101 @@
 /// How Vial reads its own command line.
 namespace blood.drive
 
-test "blood vial VERB reaches the parser as VERB" {
-    assert drop_vial_word(["vial", "check", "a.blood"]) == ["check", "a.blood"]
-    assert drop_vial_word(["vial"]).is_empty()
-    assert drop_vial_word([]).is_empty()
-}
-
-test "only the first word can be the vial in blood vial" {
-    let kept: Vec<Vec<str>> = [["check", "vial"], ["--json", "vial", "check"], ["run", "app", "--", "vial"], ["vial.blood"]]
-    for args in kept { assert drop_vial_word(args) == args }
-}
-
-test "command_args reads the process's arguments without that word" {
-    provide { std.sys.Env.Test } {
-        for word in ["vial", "lsp", "--stdio"] { std.sys.Env.Test.push_arg(word) }
-        assert command_args() == ["lsp", "--stdio"]
-        assert !auto_prune_warnings_allowed(command_args())
+test "the name the program was started under picks vial, wherever it lives" {
+    for name in ["vial", "./vial", "/opt/blood/bin/vial", "vial-0.1"] {
+        let line = read_words(name, ["check"])
+        assert line.mode == .Vial && line.args == ["check"]
+    }
+    // A folder called vial says nothing about the program in it, and neither does a renamed blood.
+    for name in ["blood", "/opt/vial/blood", "blood-vial", "/tmp/blood-new", ".vial-wrapped", ""] {
+        assert read_words(name, ["check"]).mode == .Blood
     }
 }
 
-/// Adds the sources under `dir` that read the command line for themselves.
-priv fn find_raw_argument_readers(dir: str, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+test "case never matters in the program's name" {
+    for name in ["VIAL", "Vial", "/usr/local/bin/VIAL", "C:\\tools\\VIAL.EXE", "Vial.exe"] {
+        assert read_words(name, ["check"]).mode == .Vial
+    }
+    for name in ["C:\\vial\\blood.exe", "/opt/Vial/BLOOD"] { assert read_words(name, ["check"]).mode == .Blood }
+}
+
+test "blood vial VERB reaches the parser as VERB" {
+    let line = read_words("/usr/bin/blood", ["vial", "check", "a.blood"])
+    assert line.mode == .BloodVial && line.args == ["check", "a.blood"]
+    let bare = read_words("blood", ["vial"])
+    assert bare.mode == .BloodVial && bare.args.is_empty()
+}
+
+test "only the first word can be the vial in blood vial" {
+    let kept: Vec<Vec<str>> = [["check", "vial"], ["--json", "vial", "check"], ["run", "app", "--", "vial"], ["vial.blood"], []]
+    for args in kept {
+        let line = read_words("blood", args)
+        assert line.mode == .Blood && line.args == args
+    }
+}
+
+test "vial vial and vial blood stay unknown commands" {
+    for word in ["vial", "blood"] {
+        let line = read_words("vial", [word.clone(), "check"])
+        assert line.args == [word.clone(), "check"]
+        assert try { let _ = parse_args(line.args, DRIVE_DEFAULT_DB, .Compact)?; false } catch {
+            e => e is CliError.UnknownCommand { verb } && verb == word
+        }
+    }
+}
+
+/// The process environment of `blood vial lsp --stdio`, or of `vial lsp --stdio`.
+priv layer VialLspEnv(started_as: str, words: Vec<str>): std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { words.get_cloned(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(started_as)
+        .Some(move raw)
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        let .Some(word) = words.get_cloned(i) else { return .None }
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(word)
+        .Some(move raw)
+    }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "command_line reads both the program's name and its arguments" {
+    provide { VialLspEnv("blood", ["vial", "lsp", "--stdio"]) } {
+        assert command_line().mode == .BloodVial
+        assert command_args() == ["lsp", "--stdio"]
+        // Taking `vial` for the verb would print cache warnings into an editor's log.
+        assert !auto_prune_warnings_allowed(command_args())
+    }
+    provide { VialLspEnv("/usr/local/bin/vial", ["lsp", "--stdio"]) } {
+        assert command_line().mode == .Vial
+        assert command_args() == ["lsp", "--stdio"]
+    }
+}
+
+/// `line` without what's inside its string literals, which hold code for people to write.
+priv fn outside_strings(line: str) -> str {
+    let parts = line.split("\"")
+    std.text.join([parts[i].clone() for i in 0..parts.len() if i % 2 == 0], "\"")
+}
+
+/// Every source under `dir`, tests aside, with code that holds one of `needles`.
+priv fn find_sources(dir: str, needles: Vec<str>, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     for entry in std.sys.Fs.list(dir)? {
         let path = "$dir/${entry.name}"
         if entry.kind is .Dir {
-            find_raw_argument_readers(path, mut found)?
+            find_sources(path, needles, mut found)?
             continue
         }
         if !path.ends_with(".blood") || path.ends_with("_tests.blood") { continue }
         for line in std.sys.Fs.read_text(path)?.lines() {
-            let code = line.trim()
-            // The guide holds `std.os.args()` in a string, as code for people to write.
-            if code.contains("std.os.args()") && !code.starts_with("//") && !code.contains("GUIDE_HOST_CLI") {
+            if line.trim().starts_with("//") { continue }
+            let code = outside_strings(line)
+            if for n in needles { if code.contains(n) { break true } } else { false } {
                 found.push(path.clone())
                 break
             }
@@ -40,10 +103,13 @@ priv fn find_raw_argument_readers(dir: str, mut found: Vec<str>) needs { std.sys
     }
 }
 
-test "nothing in the driver reads the command line around command_args" {
+test "only names.blood reads the command line" {
     provide { std.sys.SystemFs } {
         let found: Vec<str> = []
-        find_raw_argument_readers("compiler/drive", mut found)?
-        assert found.is_empty()
+        let readers: Vec<str> = ["std.os.args(", "std.os.args_bytes(", "std.os.arg_bytes(", "std.os.argv0_bytes(", "std.os.Argv.", "Env.arg(", "Env.arg_bytes(", "Env.arg0_bytes("]
+        find_sources("compiler", readers, mut found)?
+        found.sort()
+        // `rewrite` only checks that the raw bytes are text, so the extra word does no harm there.
+        assert found == ["compiler/drive/cli/rewrite.blood", "compiler/vial/names.blood"]
     }
 }
