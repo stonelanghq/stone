@@ -30,7 +30,24 @@ priv fn physical_path_io_errno(kind: std.sys.IoKind) -> i32 {
 priv fn physical_path_darwin(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
     let fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
     defer std.os.close_quiet(move fd)
-    std.sys.darwin_fd_path(fd.borrow().raw_fd())?
+    let found = std.sys.darwin_fd_path(fd.borrow().raw_fd())?
+    let meta = std.sys.stat_meta(fd.fstat()?)
+    if meta.kind is .Dir || meta.nlink <= 1 { found } else { darwin_link_path(path, found)? }
+}
+
+/// The path of the hard link that `path` names. `F_GETPATH` answered `found`, which can be any of the
+/// file's names: the kernel keeps the one looked up last, by any process.
+priv fn darwin_link_path(path: str, found: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let named = physical_path_resolve(path)?
+    let leaf = std.path.file_name(named) ?? return found.clone()
+    let dir = std.path.parent(named) ?? return found.clone()
+    let real_dir = physical_path_darwin(dir) ?? dir
+    let kept = std.path.join(real_dir, leaf)
+    if kept == found { return kept }
+    let entries = provide { std.sys.SystemFs } { std.sys.Fs.list(real_dir) ?? [] }
+    for e in entries { if e.name == leaf { return kept } }
+    for e in entries { if std.text.eq_ignore_ascii_case(e.name, leaf) { return std.path.join(real_dir, e.name) } }
+    kept
 }
 
 /// Returns the kernel's path for an open Darwin descriptor via `F_GETPATH`, retrying `EINTR` and
@@ -119,13 +136,16 @@ priv fn physical_path_windows(path: str) -> str fails { std.os.Errno } {
     }
 }
 
-priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
-    let _ = std.os.stat_bytes(path)?
-    let resolved = try {
-        provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? }
-    } catch {
+/// `path` made absolute, with symlinks expanded and dots folded one segment at a time.
+priv fn physical_path_resolve(path: str) -> str fails { std.os.Errno } {
+    try { provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? } } catch {
         std.sys.IoError { kind, .. } => fail std.os.Errno { code: physical_path_io_errno(kind) }
     }
+}
+
+priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = std.os.stat_bytes(path)?
+    let resolved = physical_path_resolve(path)?
     let st = std.os.lstat(resolved)?
     if resolve_needs_dir_in(.Posix, path) && !(std.sys.stat_meta(st).kind is .Dir) {
         fail std.os.Errno { code: std.os.ENOTDIR }
@@ -141,7 +161,8 @@ priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.
 /// inspecting `missing` (while POSIX fails `ENOENT`).
 ///
 /// On macOS (`F_GETPATH`) and Windows (`GetFinalPathNameByHandleW`), the returned path uses the
-/// filesystem's stored case. On macOS, `F_GETPATH` opens the target with `O_RDONLY`, so search-only
+/// filesystem's stored case. A file with several hard links resolves to the link that `path` names.
+/// On macOS, `F_GETPATH` opens the target with `O_RDONLY`, so search-only
 /// (`0111`) directories fail with `EACCES`. On Windows, a leading `\\?\` verbatim prefix is
 /// stripped only when reopening the normalized path without following reparse points yields the
 /// same `FileIdInfo` identity; otherwise the verbatim path is kept. On Linux, symlink expansion
