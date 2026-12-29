@@ -12,7 +12,7 @@ To say that Vial is faster than Blood, compare it with the exact Anomaly commit 
 
 ## Run it
 
-It needs macOS on Apple silicon, because it reads cycles from `/usr/bin/time -l`, and a `blood` on `PATH` to build with. From the repository root:
+It needs a processor whose cycles it can count, and a `blood` on `PATH` to build with. That's macOS on Apple silicon, through `/usr/bin/time -l`, or Linux where `perf stat -e cycles:u true` prints a number. Most Linux systems first need `sudo sysctl kernel.perf_event_paranoid=2`, and many virtual machines never can, GitHub's runners included. From the repository root:
 
 ```sh
 (cd tools/vial/bench && blood build vial_bench.main -o ../../../target/vial-bench)

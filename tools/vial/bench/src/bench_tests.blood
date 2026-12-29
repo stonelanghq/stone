@@ -402,15 +402,20 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
         if command.args.contains("status") { return bench_output(0, script.changed) }
         if command.args.contains("HEAD") { return bench_output(0, "dddddddddddddddd\n") }
         if command.args == ["--version"] { return bench_output(0, "blood 0.0.25 from ${command.program}\n") }
-        let program = if command.program == "/usr/bin/time" { command.args[1].clone() } else { command.program.clone() }
+        let on_linux = command.program == "perf"
+        let program = if on_linux { command.args[6].clone() } else if command.program == "/usr/bin/time" { command.args[1].clone() } else { command.program.clone() }
         if program == "git" { return bench_output(0, "${command.args[command.args.len() - 1].replace("^{commit}", "")}\n") }
         let by_vial = program.contains("/bin/vial-") || program.contains("/bin/after-")
         let cycles = if by_vial { script.vial_cycles } else { script.blood_cycles }
-        let timings = read_fixture("/spawned")?.lines().filter({ line => line.starts_with("/usr/bin/time") && line.contains(program) })
+        let timings = read_fixture("/spawned")?.lines().filter({ line => (line.starts_with("/usr/bin/time") || line.starts_with("perf ")) && line.contains(program) })
         if by_vial && timings.len() <= script.lucky_runs { cycles = cycles / 2 }
         let repeats = std.num.parse_u64(command.args[command.args.len() - 1]) ?? 36
         let instructions = if program.contains(script.hoisted) { 500 } else { 500 * repeats }
         if by_vial { instructions = instructions * script.vial_instructions / 100 }
+        if on_linux {
+            let (cycles, instructions) = if script.counters { ("$cycles", "$instructions") } else { ("<not supported>", "<not supported>") }
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "a line of the program's\n${cycles},,cycles:u,250000,100.00,,\n${instructions},,instructions:u,250000,100.00,0.50,insn per cycle\n" }
+        }
         let counted = script.counters && command.program == "/usr/bin/time"
         std.sys.Output {
             status: .Code { code: 0 },
@@ -422,13 +427,13 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
 }
 
 /// Runs the scoreboard over [[WORKLOADS]] and answers its exit code; `/spawned` has its commands.
-priv fn run_scoreboard(args: [str], move script: VersusScript) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
+priv fn run_scoreboard(args: [str], move script: VersusScript, system: std.os.Os = .MacOs) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { cli.Usage, std.sys.IoError } {
     save_fixture("/repo/tools/vial/bench-vs-blood/workloads.tsv", WORKLOADS)?
     if std.sys.Fs.exists("/spawned")? { std.sys.Fs.remove("/spawned")? }
     let argv: Vec<str> = ["--repo", "/repo", "--versus", "/old", "--vial", "/new"]
     for argument in args { argv.push(argument.clone()) }
     let options = cli.parse<Options>(argv)?
-    provide { std.sys.Process.Versus(move script) } { run_cli(options) }
+    provide { std.sys.Process.Versus(move script) } { run_cli(options, system) }
 }
 
 test "each compiler builds with its own std and store, and the programs take turns" {
@@ -524,7 +529,32 @@ test "the scoreboard stops when the machine can't count cycles" {
     provide { GateHost } {
         std.sys.Stdio.Capture.clear_stderr()
         assert run_scoreboard(["--rows", "fib"], VersusScript { counters: false })? == 2
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("needs macOS on Apple silicon")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("this machine counts no cycles")
+    }
+}
+
+test "on Linux, perf counts the programs and /proc describes the machine" {
+    provide { GateHost } {
+        save_fixture("/proc/loadavg", "0.42 9.99 9.99 1/234 5678\n")?
+        save_fixture("/proc/cpuinfo", "processor\t: 0\nmodel name\t: AMD EPYC\nprocessor\t: 1\nmodel name\t: AMD EPYC\n")?
+        assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { vial_cycles: 500, vial_instructions: 90 }, .Linux)? == 0
+        let table = read_fixture("/out.md")?
+        assert table.contains("| `fib` | 0.00 | 0.00 | 0.50 | 0.90 | 0%, 0% | ahead |")
+        assert table.contains("| `AMD EPYC, Linux` | ") && table.contains(" | 0.42 to 0.42 | ")
+        let spawned = read_fixture("/spawned")?
+        assert spawned.contains("perf stat -x , -e cycles:u,instructions:u -- /repo/target/versus/bin/vial-workloads.main fib 36\n")
+        assert !spawned.contains("sysctl") && !spawned.contains("/usr/bin/time")
+    }
+}
+
+test "on Linux, a busy machine and one that can't count stop the scoreboard" {
+    provide { GateHost } {
+        save_fixture("/proc/loadavg", "0.51 0.00 0.00 1/234 5678\n")?
+        save_fixture("/proc/cpuinfo", "processor\t: 0\n")?
+        assert run_scoreboard(["--rows", "fib"], VersusScript {}, .Linux)? == 3
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scoreboard(["--rows", "fib", "--no-check-quiet"], VersusScript { counters: false }, .Linux)? == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("this machine counts no cycles")
     }
 }
 
@@ -728,7 +758,7 @@ priv fn run_commits(args: [str], move script: VersusScript) -> u8 needs { std.sy
     let argv: Vec<str> = ["--repo", "/repo", "--before", "old", "--markdown-out", "/out.md"]
     argv.append_cloned(args.to_vec())
     let options = cli.parse<Options>(argv)?
-    provide { std.sys.Process.Versus(move script) } { run_cli(options) }
+    provide { std.sys.Process.Versus(move script) } { run_cli(options, .MacOs) }
 }
 
 test "two commits are built once each, and compared whatever the machine's load" {

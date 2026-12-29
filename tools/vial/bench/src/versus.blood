@@ -37,6 +37,8 @@ priv struct Workbench {
     priv sources: str,
     priv inputs: str,
     priv binaries: str,
+    /// What the programs run on.
+    priv system: std.os.Os,
 }
 
 priv enum Verdict {
@@ -160,14 +162,31 @@ priv fn counter(report: str, label: str) -> Option<u64> {
     .None
 }
 
-priv fn measure(argv: Vec<str>) -> Sample needs { std.sys.Process } fails { Error } {
-    let timed: Vec<str> = ["/usr/bin/time", "-l"]
+/// The number that Linux's `perf stat -x ,` gives for `event`, as in `1000,,cycles:u,250000,100.00,,`.
+priv fn perf_counter(report: str, event: str) -> Option<u64> {
+    for line in report.lines() {
+        let fields = line.split(",")
+        if fields.len() > 2 && fields[2] == event {
+            return .Some(std.num.parse_u64(fields[0]) catch { std.Malformed { .. } | std.Overflow => return .None })
+        }
+    }
+    .None
+}
+
+priv fn measure(argv: Vec<str>, system: std.os.Os) -> Sample needs { std.sys.Process } fails { Error } {
+    let linux = system is .Linux
+    let timed: Vec<str> = if linux { ["perf", "stat", "-x", ",", "-e", "cycles:u,instructions:u", "--"] } else { ["/usr/bin/time", "-l"] }
     timed.append_cloned(argv)
     let command = command_of(timed)
     command.stdout = .Null
     let report = run_checked(command)?.stderr
-    let (.Some(cycles), .Some(instructions)) = (counter(report, "cycles elapsed"), counter(report, "instructions retired")) else {
-        fail Error { code: 2, message: "/usr/bin/time -l counted no cycles: the scoreboard needs macOS on Apple silicon" }
+    let counted = if linux {
+        (perf_counter(report, "cycles:u"), perf_counter(report, "instructions:u"))
+    } else {
+        (counter(report, "cycles elapsed"), counter(report, "instructions retired"))
+    }
+    let (.Some(cycles), .Some(instructions)) = counted else {
+        fail Error { code: 2, message: "this machine counts no cycles: the scoreboard needs macOS on Apple silicon, or Linux where `perf stat -e cycles:u true` works" }
     }
     Sample { cycles, instructions }
 }
@@ -178,11 +197,11 @@ priv fn add_rounds(mut result: Score, bench: Workbench, workload: Workload, roun
     let candidate_argv = workload_argv(bench, bench.candidate, workload, 1)
     for round in 0..rounds {
         if round % 2 == 0 {
-            result.base.push(measure(base_argv)?)
-            result.candidate.push(measure(candidate_argv)?)
+            result.base.push(measure(base_argv, bench.system)?)
+            result.candidate.push(measure(candidate_argv, bench.system)?)
         } else {
-            result.candidate.push(measure(candidate_argv)?)
-            result.base.push(measure(base_argv)?)
+            result.candidate.push(measure(candidate_argv, bench.system)?)
+            result.base.push(measure(base_argv, bench.system)?)
         }
     }
 }
@@ -200,7 +219,7 @@ priv fn score(bench: Workbench, workload: Workload, rounds: u64) -> Score needs 
 /// twice the instructions `samples` took.
 priv fn skipped_work(bench: Workbench, toolchain: Toolchain, workload: Workload, samples: Vec<Sample>) -> Option<str> needs { std.sys.Process } fails { Error } {
     if workload.repeats is .None { return .None }
-    let doubled = measure(workload_argv(bench, toolchain, workload, 2))?.instructions.to_f64()
+    let doubled = measure(workload_argv(bench, toolchain, workload, 2), bench.system)?.instructions.to_f64()
     let growth = doubled / median_instructions(samples)
     if growth >= MIN_DOUBLED_WORK { return .None }
     .Some("twice the repeats take only ${two_decimals(growth)} times the instructions in ${toolchain.name}'s build")
@@ -216,10 +235,10 @@ priv fn judge(bench: Workbench, workload: Workload, rounds: u64) -> Verdict need
 }
 
 /// Puts `base` and `candidate` on a workbench under the repository's ignored `target/`.
-priv fn open_workbench(repo: str, move base: Toolchain, move candidate: Toolchain) -> Workbench needs { std.sys.Fs } fails { Error } {
+priv fn open_workbench(repo: str, system: std.os.Os, move base: Toolchain, move candidate: Toolchain) -> Workbench needs { std.sys.Fs } fails { Error } {
     let root = std.path.join(resolved(repo), "target/versus")
     claim_folder(root)?
-    let bench = Workbench { base, candidate, sources: "$root/sources", inputs: "$root/inputs", binaries: "$root/bin" }
+    let bench = Workbench { base, candidate, sources: "$root/sources", inputs: "$root/inputs", binaries: "$root/bin", system }
     make_folder(bench.sources)?
     make_folder(bench.inputs)?
     make_folder(bench.binaries)?
@@ -233,18 +252,18 @@ priv fn programs_source(repo: str) -> ProgramsSource needs { std.sys.Process } f
 
 /// Builds the workloads with both compilers, times them and writes the table. Fails when a row is slower
 /// than the rules in [[slowdown]] allow, or has no numbers that mean anything.
-priv fn run_contest(options: Options, contest: Contest) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+priv fn run_contest(options: Options, contest: Contest, system: std.os.Os) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let table = read_text(std.path.join(options.repo, "$PROGRAMS_FOLDER/workloads.tsv"))?
     let every = parse_workloads(table)?
     let total = every.len()
     let allowed = allowed_rows(options, every)?
     let workloads = select_workloads(move every, options.rows)?
-    let load = machine_load()?
+    let load = machine_load(system)?
     check_quiet(load, contest.max_load)?
     let started = std.sys.Clock.wall()
     let programs = programs_source(options.repo)?
     let (base, candidate) = open_sides(options.repo, contest.sides)?
-    let bench = open_workbench(options.repo, move base, move candidate)?
+    let bench = open_workbench(options.repo, system, move base, move candidate)?
     build_programs(options.repo, bench, workloads)?
     if workloads.any({ workload => reads_inputs(workload) }) { write_inputs(options.repo, bench)? }
     let rounds = options.runs ?? MIN_ROUNDS
@@ -259,7 +278,7 @@ priv fn run_contest(options: Options, contest: Contest) needs { std.sys.Clock, s
     let cycles_count = rounds >= MIN_ROUNDS && load <= (contest.max_load ?? QUIET_LOAD)
     let slower = slower_rows(scores, cycles_count)
     let conditions = Conditions {
-        machine: machine_name()?, started, load, load_end: machine_load()?, max_load: contest.max_load, cycles_count, rounds, programs, rows: options.rows.clone(), total,
+        machine: machine_name(system)?, started, load, load_end: machine_load(system)?, max_load: contest.max_load, cycles_count, rounds, programs, rows: options.rows.clone(), total,
     }
     let markdown = render_scoreboard(move scores, excluded, Slower { rows: slower.clone(), allowed: allowed.clone() }, bench, conditions)
     if options.markdown_out is .Some(path) { write_file(path, markdown)? }
