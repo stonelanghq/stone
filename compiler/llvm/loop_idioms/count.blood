@@ -1,0 +1,508 @@
+/// Loops that count the bytes passing one comparison: `for b in bytes { if b == k { n += 1 } }`.
+/// LLVM keeps such a count in lanes as wide as `n`, so a vector holds 4 of them where 32 bytes fit.
+/// [[push_count_idiom]] counts 8 bytes or more in byte lanes, instead of the loop.
+namespace compiler;
+
+pub struct CountIdiom {
+    priv idx_slot: u32
+    priv end: IdiomScalar
+    priv source: CountSource
+    /// The byte read is `source[offset + i]`.
+    priv offset: IdiomScalar
+    priv mask: Option<CountByte>
+    priv compare: BirBinOp
+    priv key: CountByte
+    priv count_slot: u32
+    priv count_bits: u64
+}
+
+@derive(Copy)
+priv enum CountSource {
+    Bytes { slot: u32, kind: IdiomBufKind }
+    Text { slot: u32 }
+}
+
+/// A byte that is the same every time around the loop.
+@derive(Copy)
+priv enum CountByte {
+    Const { value: u64 }
+    Slot { slot: u32 }
+}
+
+/// A counting loop's blocks after the header, in the order of its [[IdiomSeq]]: up to its branch on `cond`,
+/// then the branch's two sides, then from where they meet to the latch. The steps of each part end
+/// where the next one's start, counted from the header's end.
+priv struct CountPath {
+    priv blocks: Vec<u64>
+    priv cond: u32
+    priv test_end: u64
+    priv then_end: u64
+    priv else_end: u64
+}
+
+/// The branch's test: `byte & mask <compare> key`, true when the byte counts.
+priv struct CountTest {
+    priv mask: Option<CountByte>
+    priv compare: BirBinOp
+    priv key: CountByte
+    /// The ops that make it up.
+    priv flats: Vec<u64>
+}
+
+/// A matched loop, with what [[idiom_loop_ok]] needs to know about it.
+priv struct CountMatch {
+    priv count: CountIdiom
+    priv seq: IdiomSeq
+    priv watch_slots: Vec<u32>
+    priv temps: Vec<u32>
+}
+
+/// Where the byte is read, and from what.
+@derive(Copy)
+priv struct CountRead {
+    priv pos: u64
+    priv source: CountSource
+    priv idx_reg: u32
+}
+
+/// What the body stores: the index, the count, and slots written before they are read each time around.
+priv struct CountStores {
+    priv idx_pos: u64
+    priv count_slot: u32
+    priv count_pos: u64
+    priv temps: Vec<u32>
+    priv temp_wpos: Vec<u64>
+}
+
+/// The blocks from `from` to `latch`, when each one only jumps to the next.
+priv fn count_jumps(cfg: IdiomCfg, frame: IdiomFrame, body_mark: StampBuf, from: u64) -> Option<Vec<u64>> {
+    let path: Vec<u64> = []
+    let at = from
+    while path.len() < IDIOM_MAX_BLOCKS {
+        if at >= cfg.f.blocks.len() || body_mark.get(at) != frame.h_gen { return .None }
+        path.push(at)
+        if at == frame.latch { return .Some(path) }
+        let .Jump { target } = cfg.f.blocks[at].term else { return .None }
+        at = target.to_u64()
+    }
+    .None
+}
+
+/// The body of a loop with one two-way branch, whose sides meet again before the latch ends.
+priv fn count_path(cfg: IdiomCfg, frame: IdiomFrame, sc: IdiomScratch) -> Option<CountPath> {
+    let blocks: Vec<u64> = []
+    let at = frame.body
+    loop {
+        if at >= cfg.f.blocks.len() || at == frame.latch || sc.body_mark.get(at) != frame.h_gen || blocks.len() >= IDIOM_MAX_BLOCKS { return .None }
+        blocks.push(at)
+        match cfg.f.blocks[at].term {
+            .Jump { target } => { at = target.to_u64() }
+            .Branch => break
+            _ => return .None
+        }
+    }
+    let .Branch { cond, then_bb, else_bb, .. } = cfg.f.blocks[at].term else { return .None }
+    let then_path = count_jumps(cfg, frame, sc.body_mark, then_bb.to_u64()) ?? return .None
+    let else_path = count_jumps(cfg, frame, sc.body_mark, else_bb.to_u64()) ?? return .None
+    let shared: u64 = 0
+    while shared < then_path.len() && shared < else_path.len()
+        && then_path[then_path.len() - 1 - shared] == else_path[else_path.len() - 1 - shared] { shared += 1 }
+    let test_end = count_insts(cfg.f, blocks)
+    let then_side = then_path[0..then_path.len() - shared]
+    let else_side = else_path[0..else_path.len() - shared]
+    for b in then_side { blocks.push(b) }
+    let then_end = count_insts(cfg.f, blocks)
+    for b in else_side { blocks.push(b) }
+    let else_end = count_insts(cfg.f, blocks)
+    for b in else_path[else_side.len()..else_path.len()] { blocks.push(b) }
+    if blocks.len() + 1 != sc.body_list.len() { return .None }
+    .Some(CountPath { blocks, cond, test_end, then_end, else_end })
+}
+
+priv fn count_insts(f: BirFunction, blocks: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for b in blocks { n += f.blocks[b].insts.len() }
+    n
+}
+
+/// A move of the `()` that an `if` without an `else` leaves in a slot for the block after it.
+priv fn count_unit_step(ctx: IdiomCtx, inst: BirInst, op: BirOp) -> bool {
+    let slot: u32 = match op {
+        .StorePlace { place, src } if place.projections.len() == 0 && idiom_store_own_ok(inst, place, src) => place.root
+        .TakeSlot { slot, .. } if inst.ownership is .None | .Some(.Take) => slot
+        _ => return false
+    }
+    slot.to_u64() < ctx.f.slots.len() && !ctx.f.slots[slot.to_u64()].guarded
+        && ctx.m.types[ctx.f.slots[slot.to_u64()].ty.to_u64()] is .Unit
+}
+
+/// The loop's one byte read: `buffer[i]`, or a byte of a text. A text comes from a load of its slot, which
+/// `text_pos` gives.
+priv fn count_read_at(c: FnCtx, ctx: IdiomCtx, pos: u64) -> Option<(CountRead, Option<u64>)> {
+    let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+    let read: Option<IdiomRead> = match ctx.ops[ctx.seq.steps.flat[pos]] {
+        .LoadPlace { dst, place } => idiom_classify_read(ctx.m, c, ctx.env, inst, dst, place)
+        .BufGet { dst, source, index, take: false, .. } => idiom_classify_buf_read(ctx.m, c, ctx.env, inst, dst, source, index)
+        .StrByte { src, index, .. } if inst.ownership is .None => {
+            let .InLoop { pos: text_pos } = idiom_resolve(ctx, src, pos) else { return .None }
+            let .LoadPlace { dst, place } = ctx.ops[ctx.seq.steps.flat[text_pos]] else { return .None }
+            let text_inst = ctx.f.blocks[ctx.seq.steps.blk[text_pos]].insts[ctx.seq.steps.idx[text_pos]]
+            // Only a lend: loading a copy of the text would clone it.
+            if place.projections.len() != 0 || !(text_inst.ownership is .Some(.Read)) || !idiom_load_own_ok(text_inst, dst, place) { return .None }
+            let source = count_text_source(ctx, place.root) ?? return .None
+            return .Some((CountRead { pos, source, idx_reg: index }, .Some(text_pos)))
+        }
+        _ => .None
+    }
+    let read = read ?? return .None
+    if !idiom_is_u8_ty(ctx.m, read.elem_ty) { return .None }
+    .Some((CountRead { pos, source: .Bytes { slot: read.slot, kind: read.kind }, idx_reg: read.idx_reg }, .None))
+}
+
+priv fn count_text_source(ctx: IdiomCtx, slot: u32) -> Option<CountSource> {
+    let s = ctx.f.slots[slot.to_u64()]
+    if s.guarded || !idiom_local_handle_ok(ctx.f, ctx.env.slot_homes, slot) { return .None }
+    if is_view_str(ctx.m, s.ty) {
+        return if idiom_slot_has_slice_storage(ctx.env.frame, slot) { .Some(.Bytes { slot, kind: .Slice }) } else { .None }
+    }
+    if ctx.m.types[s.ty.to_u64()] is .Str && idiom_slot_has_ptr(ctx.env.frame, slot) { .Some(.Text { slot }) } else { .None }
+}
+
+/// The body's stores, when all they change is the index, one count on one side of the branch, and slots
+/// that hold nothing from the time before.
+priv fn count_stores(ctx: IdiomCtx, idx_slot: u32, sides: (u64, u64)) -> Option<CountStores> {
+    let idx_pos: Option<u64> = .None
+    let count: Option<(u32, u64)> = .None
+    let temps: Vec<u32> = []
+    let temp_wpos: Vec<u64> = []
+    for pos in ctx.seq.hdr_end..ctx.seq.steps.flat.len() {
+        let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+        let op = ctx.ops[ctx.seq.steps.flat[pos]]
+        let .StorePlace { place, src } = op else { continue }
+        if count_unit_step(ctx, inst, op) { continue }
+        let slot = place.root
+        if place.projections.len() != 0 || !idiom_store_own_ok(inst, place, src) || ctx.plain_kind.get(slot.to_u64()) != 1 { return .None }
+        if slot == idx_slot {
+            if idx_pos is .Some || ctx.seq.steps.blk[pos] != ctx.seq.latch { return .None }
+            idx_pos = .Some(pos)
+        } else if pos >= sides.0 && pos < sides.1 {
+            if count is .Some { return .None }
+            count = .Some((slot, pos))
+        } else {
+            if temps.contains(slot) { return .None }
+            temps.push(slot)
+            temp_wpos.push(pos)
+        }
+    }
+    let (count_slot, count_pos) = count ?? return .None
+    if temps.contains(count_slot) { return .None }
+    // A slot read before it's written holds what the last time around left, so it isn't a temp.
+    for pos in 0..ctx.seq.steps.flat.len() {
+        let .LoadPlace { place, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { continue }
+        if place.projections.len() != 0 { continue }
+        if idiom_temp_pos(temps, temp_wpos, place.root) is .Some(written) && pos <= written { return .None }
+        if place.root == idx_slot && idx_pos is .Some(stepped) && pos > stepped { return .None }
+    }
+    .Some(CountStores { idx_pos: idx_pos ?? return .None, count_slot, count_pos, temps, temp_wpos })
+}
+
+/// `reg` as a literal, or a slot of bytes. The loop writes no such slot but those `idiom_resolve` follows.
+priv fn count_byte(ctx: IdiomCtx, reg: u32, use_pos: u64) -> Option<CountByte> {
+    match idiom_resolve(ctx, reg, use_pos) {
+        .Const { scalar: .U8, bits } => .Some(.Const { value: bits })
+        .InLoop { pos } => {
+            let .LoadPlace { place, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { return .None }
+            let slot = place.root.to_u64()
+            if place.projections.len() != 0 || ctx.plain_kind.get(slot) == 0 { return .None }
+            if idiom_is_u8_ty(ctx.m, ctx.f.slots[slot].ty) { .Some(.Slot { slot: place.root }) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// `reg` as the byte read at `read_pos`, or as that byte `& mask`. Gives the mask and the `&`'s op.
+priv fn count_tested_byte(ctx: IdiomCtx, reg: u32, use_pos: u64, read_pos: u64) -> Option<(Option<CountByte>, Option<u64>)> {
+    let .InLoop { pos } = idiom_resolve(ctx, reg, use_pos) else { return .None }
+    if pos == read_pos { return .Some((.None, .None)) }
+    let .Binary { op: .BitAnd, lhs, rhs, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { return .None }
+    for (byte, mask) in [(lhs, rhs), (rhs, lhs)] {
+        if idiom_resolve(ctx, byte, pos) is .InLoop { pos: at } && at == read_pos && count_byte(ctx, mask, pos) is .Some(m) {
+            return .Some((.Some(m), .Some(ctx.seq.steps.flat[pos])))
+        }
+    }
+    .None
+}
+
+/// The comparison that holds exactly when `op` doesn't.
+priv fn count_not(op: BirBinOp) -> Option<BirBinOp> {
+    match op {
+        .Eq => .Some(.Ne)
+        .Ne => .Some(.Eq)
+        .Lt => .Some(.Ge)
+        .Ge => .Some(.Lt)
+        .Le => .Some(.Gt)
+        .Gt => .Some(.Le)
+        _ => .None
+    }
+}
+
+/// The comparison `b op a` for `a op b`.
+priv fn count_swapped(op: BirBinOp) -> BirBinOp {
+    match op {
+        .Lt => .Gt
+        .Gt => .Lt
+        .Le => .Ge
+        .Ge => .Le
+        _ => op
+    }
+}
+
+priv fn count_test(ctx: IdiomCtx, cond: u32, use_pos: u64, read_pos: u64, counts_when: bool) -> Option<CountTest> {
+    let .InLoop { pos } = idiom_resolve(ctx, cond, use_pos) else { return .None }
+    let .Binary { operand_ty, op, lhs, rhs, .. } = ctx.ops[ctx.seq.steps.flat[pos]] else { return .None }
+    let opposite = count_not(op) ?? return .None
+    if !idiom_is_u8_ty(ctx.m, operand_ty) { return .None }
+    let byte_left = count_tested_byte(ctx, lhs, pos, read_pos)
+    let (mask, and_flat) = (if byte_left is .Some { byte_left } else { count_tested_byte(ctx, rhs, pos, read_pos) }) ?? return .None
+    let key = count_byte(ctx, if byte_left is .Some { rhs } else { lhs }, pos) ?? return .None
+    let compare = if counts_when { op } else { opposite }
+    let flats: Vec<u64> = [ctx.seq.steps.flat[pos]]
+    if and_flat is .Some(flat) { flats.push(flat) }
+    .Some(CountTest { mask, compare: if byte_left is .Some { compare } else { count_swapped(compare) }, key, flats })
+}
+
+/// The loop's first byte read. [[count_steps_clean]] refuses any other.
+priv fn count_read(c: FnCtx, ctx: IdiomCtx) -> Option<(CountRead, Option<u64>)> {
+    for pos in ctx.seq.hdr_end..ctx.seq.steps.flat.len() {
+        if count_read_at(c, ctx, pos) is .Some(read) { return .Some(read) }
+    }
+    .None
+}
+
+/// Whether every step does no more than the ones named, moves loop-local values, or leaves a `()`.
+priv fn count_steps_clean(ctx: IdiomCtx, idx_slot: u32, count_slot: u32, reads: (u64, Option<u64>), allowed: Vec<u64>) -> bool {
+    for pos in ctx.seq.hdr_end..ctx.seq.steps.flat.len() {
+        if pos == reads.0 || reads.1 == .Some(pos) { continue }
+        let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+        if count_unit_step(ctx, inst, ctx.ops[ctx.seq.steps.flat[pos]]) { continue }
+        if !idiom_step_clean(ctx, .Forbid, pos, idx_slot, .Some(count_slot), allowed) { return false }
+    }
+    true
+}
+
+/// The counting loop headed at `h`.
+priv fn idiom_match_count(c: FnCtx, base: IdiomCtx, cfg: IdiomCfg, frame: IdiomFrame, sc: IdiomScratch, start: buf<u64>, h: u64) -> Option<CountMatch> {
+    let path = count_path(cfg, frame, sc) ?? return .None
+    let seq = idiom_build_seq(cfg.f, start, h, frame.latch, path.blocks) ?? return .None
+    let hdr_ctx = IdiomCtx { seq, ..base }
+    let hdr = idiom_match_header(hdr_ctx, h, frame.cond) ?? return .None
+    let test_end = seq.hdr_end + path.test_end
+    let stores = count_stores(hdr_ctx, hdr.idx_slot, (test_end, seq.hdr_end + path.else_end)) ?? return .None
+    let ctx = IdiomCtx { temps: stores.temps, temp_wpos: stores.temp_wpos, ..hdr_ctx }
+
+    let (read, text_pos) = count_read(c, ctx) ?? return .None
+    if read.pos >= test_end { return .None }
+    let passes = count_test(ctx, path.cond, test_end, read.pos, stores.count_pos < seq.hdr_end + path.then_end) ?? return .None
+    let count_bits = idiom_acc_bits(ctx.m, ctx.f.slots[stores.count_slot.to_u64()].ty)
+    if count_bits == 0 { return .None }
+
+    let written = stores.temps.clone()
+    written.push(hdr.idx_slot)
+    written.push(stores.count_slot)
+    let offset = idiom_match_offset_plus_idx(ctx, written, hdr.idx_slot, read.idx_reg, read.pos) ?? return .None
+    let end = idiom_match_invar_u64(ctx, written, hdr.cmp_rhs, hdr.cond_pos) ?? return .None
+    let allowed = passes.flats.clone()
+    allowed.push(count_step(ctx, stores.count_slot, count_bits, stores.count_pos) ?? return .None)
+    allowed.push(count_step(ctx, hdr.idx_slot, 64, stores.idx_pos) ?? return .None)
+    if offset.add_flat is .Some(flat) { allowed.push(flat) }
+    if !count_steps_clean(ctx, hdr.idx_slot, stores.count_slot, (read.pos, text_pos), allowed) { return .None }
+
+    let count = CountIdiom {
+        idx_slot: hdr.idx_slot, end, source: read.source, offset: offset.base,
+        mask: passes.mask, compare: passes.compare, key: passes.key, count_slot: stores.count_slot, count_bits,
+    }
+    let watch_slots = count_watch_slots(count)
+    .Some(CountMatch { count, seq, watch_slots, temps: stores.temps.clone() })
+}
+
+/// The slots `count` reads or writes, which must be set when the loop is reached.
+priv fn count_watch_slots(count: CountIdiom) -> Vec<u32> {
+    let slots: Vec<u32> = [count.idx_slot, count.count_slot]
+    match count.source { .Bytes { slot, .. } | .Text { slot } => slots.push(slot) }
+    idiom_push_scalar_slot(mut slots, count.offset)
+    idiom_push_scalar_slot(mut slots, count.end)
+    if count.key is .Slot { slot } { slots.push(slot) }
+    if count.mask is .Some(.Slot { slot }) { slots.push(slot) }
+    slots
+}
+
+/// The add in `slot = slot + 1`, stored at `write_pos`.
+priv fn count_step(ctx: IdiomCtx, slot: u32, bits: u64, write_pos: u64) -> Option<u64> {
+    let .StorePlace { src, .. } = ctx.ops[ctx.seq.steps.flat[write_pos]] else { return .None }
+    idiom_match_unit_step(ctx, slot, bits, src, write_pos)
+}
+
+priv const COUNT_LANES: u64 = 32
+/// A lane holds up to 255. The two loads for the end of the range may add one each to a block's.
+priv const COUNT_MAX_VECTORS: u64 = 253
+
+/// `<32 x i8>` of `byte` in every lane.
+priv fn push_count_splat(mut out: str, fe: FnEmitter, tag: str, n: u64, byte: CountByte) -> str fails { BodyGap } {
+    let value = match byte {
+        .Const { value } => "${value}"
+        .Slot { slot } => {
+            let loaded = "%lc_${tag}b_$n"
+            push_ir_load(mut out, fe, loaded, "i8", slot_ptr(fe, slot)?, 1)
+            loaded
+        }
+    }
+    emit_ir2(mut out, fe, "  %lc_~0i_~n = insertelement <32 x i8> poison, i8 ~1, i64 0\n  %lc_~0_~n = shufflevector <32 x i8> %lc_~0i_~n, <32 x i8> poison, <32 x i32> zeroinitializer\n", n, tag, value)
+    "%lc_${tag}_$n"
+}
+
+/// Which of `width` bytes from index `at` on pass the comparison, as `%lc_<tag>_<n>`.
+priv fn push_count_test(mut out: str, fe: FnEmitter, count: CountIdiom, n: u64, tag: str, width: u64, base: str, at: str, mask: Option<str>, key: str) {
+    emit_unsigned_gep(mut out, fe, "%lc_${tag}p_$n", "%lc_${tag}pi_$n", "i8", base, at)
+    emit_ir2(mut out, fe, "  %lc_~0v_~n = load <~1 x i8>, ptr %lc_~0p_~n, align 1\n", n, tag, "$width")
+    let tested = "%lc_${tag}v_$n"
+    if mask is .Some(m) {
+        emit_ir4(mut out, fe, "  %lc_~0m_~n = and <~1 x i8> ~2, ~3\n", n, tag, "$width", tested, m)
+        tested = "%lc_${tag}m_$n"
+    }
+    emit_ir4(mut out, fe, "  %lc_~0_~n = ~1 <~2 x i8> ~3, ", n, tag, simple_binary(count.compare, .Unsigned), "$width", tested)
+    out.push(key); push_inst_end(mut out, fe)
+}
+
+/// Counts blocks of up to 253 vectors of 32 bytes, each lane keeping its own count in a byte. Then the
+/// last 0 to 31 bytes: 16 if they are there, and the rest from a load of the range's last 16 bytes, less
+/// the lanes already counted. A range of 8 to 15 bytes is its first 8 and last 8, the same way.
+///
+/// Runs when the range has at least 8 bytes and the loop would reach its end without a trap: every
+/// index in bounds, and room in the count for all of them. Otherwise the loop runs from the start. It
+/// is never entered halfway, so that LLVM still knows where it starts.
+priv fn push_count_idiom(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, memo: EmitMemo, n: u64, header: u32, exit_br: str, count: CountIdiom) fails { BodyGap } {
+    let idx_ptr = slot_ptr(fe, count.idx_slot)?
+    let count_ptr = slot_ptr(fe, count.count_slot)?
+    let count_ty = "i${count.count_bits}"
+    let count_align = count.count_bits / 8
+    let loop_label = "%bb_$header"
+
+    push_ir_load(mut out, fe, "%lc_i0_$n", "i64", idx_ptr, 8)
+    let end = push_idiom_u64(mut out, fe, "%lc_end_", n, count.end)?
+    emit_ir2(mut out, fe, "  %lc_len_~n = sub i64 ~0, %lc_i0_~n\n  %lc_some_~n = icmp ult i64 %lc_i0_~n, ~0\n  %lc_enough_~n = icmp uge i64 %lc_len_~n, 8\n  %lc_long_~n = and i1 %lc_some_~n, %lc_enough_~n\n  br i1 %lc_long_~n, label %lc_check_~n, label ~1\nlc_check_~:", n, end, loop_label)
+
+    let offset = push_idiom_u64(mut out, fe, "%lc_off_", n, count.offset)?
+    let (bytes, len) = match count.source {
+        .Bytes { slot, kind } => push_idiom_bytes(mut out, fe, c, m, memo, fresh_tmp(mut fe), slot, kind)?
+        .Text { slot } => {
+            let text = str_ptr_len_at(mut out, mut fe, slot_ptr(fe, slot)?)
+            (text.ptr.clone(), text.len.clone())
+        }
+    }
+    push_ir_load(mut out, fe, "%lc_c_$n", count_ty, count_ptr, count_align)
+    let count_before = "%lc_c_$n"
+    if count.count_bits < 64 {
+        emit_ir1(mut out, fe, "  %lc_cw_~n = zext ~0 %lc_c_~n to i64\n", n, count_ty)
+        count_before = "%lc_cw_$n"
+    }
+    let count_max = std.u64.MAX >> (64 - count.count_bits)
+    emit_ir3(mut out, fe, "  %lc_off_ok_~n = icmp ule i64 ~0, ~1\n  %lc_past_~n = sub i64 ~1, ~0\n  %lc_in_~n = icmp ule i64 ~2, %lc_past_~n\n  %lc_bounds_~n = and i1 %lc_off_ok_~n, %lc_in_~n\n", n, offset, len, end)
+    emit_ir3(mut out, fe, "  %lc_room_~n = sub i64 ~0, ~1\n  %lc_fits_~n = icmp ule i64 %lc_len_~n, %lc_room_~n\n  %lc_ok_~n = and i1 %lc_bounds_~n, %lc_fits_~n\n  br i1 %lc_ok_~n, label %lc_fast_~n, label ~2~E\nlc_fast_~:", n, ir_id("", count_max), count_before, loop_label)
+
+    let base = push_idiom_byte_gep(mut out, fe, "%lc_base_", "%lc_basei_", n, bytes, count.offset, offset)
+    let key = push_count_splat(mut out, fe, "key", n, count.key)?
+    let mask: Option<str> = if count.mask is .Some(byte) { .Some(push_count_splat(mut out, fe, "mask", n, byte)?) } else { .None }
+    emit_ir0(mut out, fe, "  %lc_whole_~n = icmp uge i64 %lc_len_~n, 16\n  br i1 %lc_whole_~n, label %lc_block_~n, label %lc_short_~n\n", n)
+    push_count_short(mut out, fe, count, n, base, end, mask, key)
+    emit_ir1(mut out, fe, "lc_block_~:  %lc_at_~n = phi i64 [ %lc_i0_~n, %lc_fast_~n ], [ %lc_from_~n, %lc_sum_~n ]\n  %lc_found_~n = phi i64 [ 0, %lc_fast_~n ], [ %lc_total_~n, %lc_sum_~n ]\n  %lc_left_~n = sub nuw i64 ~0, %lc_at_~n\n  %lc_vectors_~n = udiv i64 %lc_left_~n, ${COUNT_LANES}\n  %lc_most_~n = icmp ult i64 %lc_vectors_~n, ${COUNT_MAX_VECTORS}\n  %lc_take_~n = select i1 %lc_most_~n, i64 %lc_vectors_~n, i64 ${COUNT_MAX_VECTORS}\n  %lc_span_~n = mul nuw i64 %lc_take_~n, ${COUNT_LANES}\n  %lc_stop_~n = add nuw i64 %lc_at_~n, %lc_span_~n\n  %lc_any_~n = icmp ne i64 %lc_take_~n, 0\n  br i1 %lc_any_~n, label %lc_vec_~n, label %lc_mid_~n\n", n, end)
+
+    emit_ir0(mut out, fe, "lc_vec_~:  %lc_i_~n = phi i64 [ %lc_at_~n, %lc_block_~n ], [ %lc_i1_~n, %lc_vec_~n ]\n  %lc_lanes_~n = phi <32 x i8> [ zeroinitializer, %lc_block_~n ], [ %lc_lanes1_~n, %lc_vec_~n ]\n", n)
+    push_count_test(mut out, fe, count, n, "hit", COUNT_LANES, base, "%lc_i_$n", mask, key)
+    emit_ir0(mut out, fe, "  %lc_ones_~n = zext <32 x i1> %lc_hit_~n to <32 x i8>\n  %lc_lanes1_~n = add <32 x i8> %lc_lanes_~n, %lc_ones_~n\n  %lc_i1_~n = add nuw i64 %lc_i_~n, ${COUNT_LANES}\n  %lc_more_~n = icmp ult i64 %lc_i1_~n, %lc_stop_~n\n  br i1 %lc_more_~n, label %lc_vec_~n, label %lc_mid_~n\n", n)
+
+    emit_ir1(mut out, fe, "lc_mid_~:  %lc_mlanes_~n = phi <32 x i8> [ zeroinitializer, %lc_block_~n ], [ %lc_lanes1_~n, %lc_vec_~n ]\n  %lc_rest_~n = sub nuw i64 ~0, %lc_stop_~n\n  %lc_again_~n = icmp uge i64 %lc_rest_~n, ${COUNT_LANES}\n  br i1 %lc_again_~n, label %lc_sum_~n, label %lc_tail_~n\n", n, end)
+    push_count_tail(mut out, fe, count, n, base, end, mask, key)
+    emit_ir1(mut out, fe, "lc_sum_~:  %lc_all_~n = phi <32 x i8> [ %lc_mlanes_~n, %lc_mid_~n ], [ %lc_elanes_~n, %lc_last_~n ], [ %lc_slanes_~n, %lc_short_~n ]\n  %lc_had_~n = phi i64 [ %lc_found_~n, %lc_mid_~n ], [ %lc_found_~n, %lc_last_~n ], [ 0, %lc_short_~n ]\n  %lc_from_~n = phi i64 [ %lc_stop_~n, %lc_mid_~n ], [ ~0, %lc_last_~n ], [ ~0, %lc_short_~n ]\n  %lc_go_~n = phi i1 [ true, %lc_mid_~n ], [ false, %lc_last_~n ], [ false, %lc_short_~n ]\n  %lc_add32_~n = zext <32 x i8> %lc_all_~n to <32 x i16>\n", n, end)
+    push_count_sum(mut out, fe, n)
+    emit_ir0(mut out, fe, "  %lc_sum16_~n = extractelement <32 x i16> %lc_add1_~n, i64 0\n  %lc_sum64_~n = zext i16 %lc_sum16_~n to i64\n  %lc_total_~n = add nuw i64 %lc_had_~n, %lc_sum64_~n\n  br i1 %lc_go_~n, label %lc_block_~n, label %lc_done_~n\nlc_done_~:", n)
+
+    let total = "%lc_total_$n"
+    if count.count_bits < 64 {
+        emit_ir1(mut out, fe, "  %lc_tn_~n = trunc i64 %lc_total_~n to ~0\n", n, count_ty)
+        total = "%lc_tn_$n"
+    }
+    emit_ir2(mut out, fe, "  %lc_new_~n = add nuw ~0 %lc_c_~n, ~1\n", n, count_ty, total)
+    push_ir_store(mut out, fe, count_ty, "%lc_new_$n", count_ptr, count_align)
+    push_ir_store(mut out, fe, "i64", end, idx_ptr, 8)
+    inst_push(mut out, fe, exit_br)
+}
+
+/// The low `width` lanes of `%lc_<tag>_<n>`'s splat, as `%lc_<tag><width>_<n>`.
+priv fn push_count_narrow(mut out: str, fe: FnEmitter, n: u64, tag: str, width: u64, splat: str) -> str {
+    emit_ir4(mut out, fe, "  %lc_~0~1_~n = shufflevector <32 x i8> ~2, <32 x i8> poison, <~1 x i32> ~3\n", n, tag, "$width", splat, lane_range_mask(0, width))
+    "%lc_${tag}${width}_$n"
+}
+
+/// `%lc_<hit>_<n>`, a test of the range's last `width` bytes, without the first `%lc_<seen>_<n>` lanes, which
+/// are counted already. Gives `%lc_<hit>u_<n>`.
+priv fn push_count_unseen(mut out: str, fe: FnEmitter, n: u64, hit: str, seen: str, width: u64) {
+    let numbers: str = "<"
+    for lane in 0..width {
+        if lane > 0 { numbers.push(", ") }
+        numbers.push("i8 $lane")
+    }
+    numbers.push(">")
+    emit_ir4(mut out, fe, "  %lc_~0t_~n = trunc i64 %lc_~1_~n to i8\n  %lc_~0i_~n = insertelement <~2 x i8> poison, i8 %lc_~0t_~n, i64 0\n  %lc_~0s_~n = shufflevector <~2 x i8> %lc_~0i_~n, <~2 x i8> poison, <~2 x i32> zeroinitializer\n  %lc_~0n_~n = icmp uge <~2 x i8> ~3, %lc_~0s_~n\n  %lc_~0u_~n = and <~2 x i1> %lc_~0_~n, %lc_~0n_~n\n", n, hit, seen, "$width", numbers)
+}
+
+/// Counts a range of 8 to 15 bytes into `%lc_slanes_<n>`.
+priv fn push_count_short(mut out: str, fe: FnEmitter, count: CountIdiom, n: u64, base: str, end: str, mask: Option<str>, key: str) {
+    emit_ir0(mut out, fe, "lc_short_~:", n)
+    let key8 = push_count_narrow(mut out, fe, n, "key", 8, key)
+    let mask8: Option<str> = if mask is .Some(m) { .Some(push_count_narrow(mut out, fe, n, "mask", 8, m)) } else { .None }
+    push_count_test(mut out, fe, count, n, "first", 8, base, "%lc_i0_$n", mask8, key8)
+    emit_ir1(mut out, fe, "  %lc_end8_~n = sub nuw i64 ~0, 8\n  %lc_twice_~n = sub nuw i64 16, %lc_len_~n\n", n, end)
+    push_count_test(mut out, fe, count, n, "second", 8, base, "%lc_end8_$n", mask8, key8)
+    push_count_unseen(mut out, fe, n, "second", "twice", 8)
+    emit_ir1(mut out, fe, "  %lc_both_~n = shufflevector <8 x i1> %lc_first_~n, <8 x i1> %lc_secondu_~n, <16 x i32> ~0\n", n, lane_range_mask(0, 16))
+    push_count_low_lanes(mut out, fe, n, "both", "zeroinitializer", "slanes")
+    emit_ir0(mut out, fe, "  br label %lc_sum_~n\n", n)
+}
+
+/// Adds the last 0 to 31 bytes, `%lc_rest_<n>` of them from `%lc_stop_<n>` on, to `%lc_mlanes_<n>` as
+/// `%lc_elanes_<n>`.
+priv fn push_count_tail(mut out: str, fe: FnEmitter, count: CountIdiom, n: u64, base: str, end: str, mask: Option<str>, key: str) {
+    emit_ir0(mut out, fe, "lc_tail_~:", n)
+    let key16 = push_count_narrow(mut out, fe, n, "key", 16, key)
+    let mask16: Option<str> = if mask is .Some(m) { .Some(push_count_narrow(mut out, fe, n, "mask", 16, m)) } else { .None }
+    emit_ir0(mut out, fe, "  %lc_half_~n = icmp uge i64 %lc_rest_~n, 16\n  br i1 %lc_half_~n, label %lc_mid16_~n, label %lc_last_~n\nlc_mid16_~:", n)
+    push_count_test(mut out, fe, count, n, "next", 16, base, "%lc_stop_$n", mask16, key16)
+    push_count_low_lanes(mut out, fe, n, "next", "%lc_mlanes_$n", "hlanes")
+    emit_ir0(mut out, fe, "  br label %lc_last_~n\nlc_last_~:  %lc_tlanes_~n = phi <32 x i8> [ %lc_mlanes_~n, %lc_tail_~n ], [ %lc_hlanes_~n, %lc_mid16_~n ]\n", n)
+    emit_ir1(mut out, fe, "  %lc_end16_~n = sub nuw i64 ~0, 16\n", n, end)
+    push_count_test(mut out, fe, count, n, "final", 16, base, "%lc_end16_$n", mask16, key16)
+    emit_ir0(mut out, fe, "  %lc_odd_~n = and i64 %lc_rest_~n, 15\n  %lc_seen_~n = sub nuw i64 16, %lc_odd_~n\n", n)
+    push_count_unseen(mut out, fe, n, "final", "seen", 16)
+    push_count_low_lanes(mut out, fe, n, "finalu", "%lc_tlanes_$n", "elanes")
+    emit_ir0(mut out, fe, "  br label %lc_sum_~n\n", n)
+}
+
+/// `lanes` with one more in each of its low 16 that `%lc_<hit>_<n>` has set, as `%lc_<sum>_<n>`.
+priv fn push_count_low_lanes(mut out: str, fe: FnEmitter, n: u64, hit: str, lanes: str, sum: str) {
+    emit_ir4(mut out, fe, "  %lc_~0o_~n = zext <16 x i1> %lc_~0_~n to <16 x i8>\n  %lc_~0w_~n = shufflevector <16 x i8> %lc_~0o_~n, <16 x i8> zeroinitializer, <32 x i32> ~3\n  %lc_~2_~n = add <32 x i8> ~1, %lc_~0w_~n\n", n, hit, lanes, sum, lane_range_mask(0, COUNT_LANES))
+}
+
+/// Adds up the 16-bit lanes of `%lc_add32_<n>` into lane 0 of `%lc_add1_<n>`, half onto half. LLVM turns
+/// the whole of it into one `psadbw` or `uaddlv`.
+priv fn push_count_sum(mut out: str, fe: FnEmitter, n: u64) {
+    let half = COUNT_LANES / 2
+    while half > 0 {
+        let lanes: str = ""
+        for lane in 0..COUNT_LANES {
+            if lane > 0 { lanes.push(", ") }
+            lanes.push(if lane < half { "i32 ${half + lane}" } else { "i32 poison" })
+        }
+        emit_ir3(mut out, fe, "  %lc_up~0_~n = shufflevector <32 x i16> %lc_add~1_~n, <32 x i16> poison, <32 x i32> <~2>\n  %lc_add~0_~n = add <32 x i16> %lc_add~1_~n, %lc_up~0_~n\n", n, "$half", "${half * 2}", lanes)
+        half /= 2
+    }
+}
