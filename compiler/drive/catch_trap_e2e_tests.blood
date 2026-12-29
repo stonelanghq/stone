@@ -8,11 +8,35 @@ namespace catch_trap_e2e;
 
 fn item(items: Vec<u64>, at: u64) -> u64 { items[at] }
 
+/// Traps while it holds a few hundred kilobytes.
+fn hold(move words: Vec<str>, more: bool) -> u64 {
+    let longer: Vec<str> = [std.text.repeat(w, 2) for w in words]
+    let maybe: Option<Vec<str>> = if more { .Some(longer.clone()) } else { .None }
+    let n = longer.len() + item([1, 2, 3], 7)
+    n + words.len() + (if maybe is .Some(m) { m.len() } else { 0 })
+}
+
+fn traps(times: u64) {
+    for i in 0..times {
+        let _ = std.catch_trap((), { mut _: () => hold([std.text.repeat("0123456789abcdef", 2048) for _ in 0..4], i % 2 == 0) })
+    }
+}
+
+/// How many megabytes the program grew by over 400 caught traps, after 50 to warm up.
+fn megabytes_kept() -> u64 {
+    traps(50)
+    let before = std.perf.rss_bytes() ?? 0
+    traps(400)
+    let after = std.perf.rss_bytes() ?? 0
+    if after > before { (after - before) >> 20 } else { 0 }
+}
+
 /// Catches one trap. Then a background task traps outside any guard, beside one that needs a minute.
 pub fn main() {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemStdio } {
         if std.catch_trap((), { mut _: () => item([1], 5) }) is .Err(_) { std.sys.Stdio.eprintln("caught") }
         let _ = std.catch_trap((), { mut _: () => scope { let bad = fork { item([1], 7) }; bad.join_ok() } })
+        std.sys.Stdio.eprintln("kept $${megabytes_kept()} MB")
         scope {
             let slow = fork { std.sys.Clock.sleep(std.time.seconds(60)) }
             let bad = fork { item([1], 9) }
@@ -20,6 +44,57 @@ pub fn main() {
             let _ = bad.join_ok()
         }
     }
+}
+"""
+
+priv const HALF_MOVED_SRC: str = """
+/// Traps at a moment when a value is out of its place, or partly given away.
+namespace catch_trap_e2e
+
+fn item(items: Vec<u64>, at: u64) -> u64 { items[at] }
+fn words(n: u64) -> Vec<str> { ["one $$n is long enough for the heap", "two $$n is long enough for the heap"] }
+struct Pair { left: Vec<str>, right: Vec<str> }
+
+fn out_and_back(mut all: Vec<str>, at: u64) -> u64 {
+    let held = move all
+    let n = item([1], at)
+    all = move held
+    n
+}
+
+fn call(f: () -> u64) -> u64 { f() }
+
+fn lent(at: u64) -> u64 { let all = words(at); out_and_back(mut all, at) + all.len() }
+fn lent_field(at: u64) -> u64 { let p = Pair { left: words(at), right: words(at) }; out_and_back(mut p.right, at) + p.left.len() }
+fn moved_field(at: u64) -> u64 { let p = Pair { left: words(at), right: words(at) }; let l = move p.left; item([1], at) + l.len() + p.right.len() }
+fn lent_element(at: u64) -> u64 { let rows = [words(at), words(at)]; out_and_back(mut rows[1], at) + rows.len() }
+fn lent_by_loop(at: u64) -> u64 { let rows = [words(at), words(at)]; let n: u64 = 0; for row in mut rows { n += out_and_back(mut row, at) }; n }
+fn captured(at: u64) -> u64 { let all = words(at); call({ => out_and_back(mut all, at) }) + all.len() }
+fn given_away(at: u64) -> u64 { let n: u64 = 0; for w in move words(at) { n += w.len() + item([1], if n > 0 { at } else { 0 }) }; n }
+fn sorted(at: u64) -> u64 { let all = words(at); all.sort_by({ a, b => { let _ = item([1], at); a.cmp(b) } }); all.len() }
+fn locked(at: u64) -> u64 { let m = std.sync.Mutex.new(words(at)); let n = m.with({ mut w => out_and_back(mut w, at) }); let all = std.sync.Mutex.into_inner(move m); n + all.len() }
+fn shared(at: u64) -> u64 { let s = std.sync.Shared.new(std.sync.Mutex.new(words(at))); defer s.release_mutex(); s.with_mutex({ mut w => out_and_back(mut w, at) }) }
+
+fn all_cases(at: u64) -> u64 {
+    let caught: u64 = 0
+    if std.catch_trap(at, { mut n: u64 => lent(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => lent_field(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => moved_field(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => lent_element(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => lent_by_loop(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => captured(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => given_away(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => sorted(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => locked(n) }) is .Err(_) { caught += 1 }
+    if std.catch_trap(at, { mut n: u64 => shared(n) }) is .Err(_) { caught += 1 }
+    let own = std.catch_trap(words(at), { mut all: Vec<str> => out_and_back(mut all, at) })
+    caught + if own is .Err(_) { 1 } else { 0 }
+}
+
+pub fn main() {
+    let caught: u64 = 0
+    for i in 0..50 { caught += all_cases(i + 1) }
+    provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("caught $$caught") }
 }
 """
 
@@ -53,7 +128,10 @@ test "drive e2e: only a guarded call catches a trap, and its closure can't chang
         assert std.text.count(ended.stderr, "index 9 out of bounds for len 1") == 1
         // Caught twice, by the task and by the guard around it, and printed once.
         assert std.text.count(ended.stderr, "index 7 out of bounds for len 1") == 1
-        assert std.text.count(ended.stderr, "blood trap: ") == 3
+        assert std.text.count(ended.stderr, "blood trap: ") == 3 + 450
+        // The 400 traps held about 150 MB between them.
+        let kept = std.text.split(ended.stderr, "kept ")[1]
+        assert std.text.parse_u64(kept[0..kept.find(" MB")?])? < 10
 
         for (body, why) in [
             ("let n: u64 = 0; let _ = std.catch_trap((), { mut _: () => n += 1 }); n", "can't change a local outside it"),
@@ -69,5 +147,31 @@ test "drive e2e: only a guarded call catches a trap, and its closure can't chang
             assert refused.code != 0
             assert refused.text.contains(why)
         }
+    }
+}
+
+@timeout(ms: 600000)
+test "drive e2e: a trap frees nothing twice when a value is out of its place" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        ro_write("$dir/package.blood", "Package {\n    name: \"catch_trap_e2e\"\n    src: \"src\"\n    caps: [.Stdio]\n}\n")?
+        ro_write("$dir/src/app.blood", HALF_MOVED_SRC)?
+        let bin = "$dir/app"
+        let built = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "catch_trap_e2e.main", out: bin.clone() }), dir, mut std_lib, std_id)?
+        if built.code != 0 { std.os.eprint(built.text)? }
+        assert built.code == 0
+        // A second free aborts at once: freed blocks go back to the system, overwritten.
+        let run = std.sys.command(bin)
+        run.env = .Some(["BLOOD_RT_NOCACHE=1", "BLOOD_RT_SCRUB=1"])
+        std.sys.timeout(mut run, 60_000_000_000)
+        let ended = std.sys.Process.run_status(run)?
+        assert ended.stderr.contains("caught 550\n")
+        assert blood.drive_core.exit_code(ended.status) == 0
     }
 }

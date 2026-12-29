@@ -86,10 +86,13 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
         "clear_unwind:\n  %utc_cw = getelementptr inbounds [64 x i64], ptr %mdp, i64 0, i64 $unwind_tc_word\n  store i64 0, ptr %utc_cw, align 8\n  br label %done\n"
     } else { "" }
     let report = if frame == "guard" { "  call void @__blood_trap_report()\n" } else { "" }
-    out.push("define ${link}void @__blood_export_unwind(ptr %jp) cold noinline #0 {\nentry:\n$report  call void @__blood_ctx_restore_unwind(ptr %jp)\n  %cwu_save = alloca i64, align 8\n  store i64 0, ptr %cwu_save, align 8\n  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)\n${depth}  %md0 = load i64, ptr %mdw, align 8\n  %mdc = alloca i64, align 8\n  store i64 %md0, ptr %mdc, align 8\n${unwind_tc_set}${cont_save_clear}")
+    let frees = frees_on_trap(rt_mode, target)
+    let unwind_sym: str = if frees { write_trap_leave(mut out, link, pal, mode, target); "internal void @__blood_export_unwind_held" } else { "${link}void @__blood_export_unwind" }
+    out.push("define ${unwind_sym}(ptr %jp) cold noinline #0 {\nentry:\n$report  call void @__blood_ctx_restore_unwind(ptr %jp)\n  %cwu_save = alloca i64, align 8\n  store i64 0, ptr %cwu_save, align 8\n  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)\n${depth}  %md0 = load i64, ptr %mdw, align 8\n  %mdc = alloca i64, align 8\n  store i64 %md0, ptr %mdc, align 8\n${unwind_tc_set}${cont_save_clear}")
     out.push("next:\n  %f = load ptr, ptr %hp, align $pal\n  %none = icmp eq ptr %f, null\n  br i1 %none, label %unwind_caps, label %check\ncheck:\n  %f1 = getelementptr inbounds $ty, ptr %f, i64 0, i64 1\n  %fj = load ptr, ptr %f1, align $pal\n  %mine = icmp eq ptr %fj, %jp\n  br i1 %mine, label %pop, label %unwind_caps\n")
-    out.push(export_frame_pop_ir(ty, pal, mode, "next"))
-    out.push("unwind_caps:\n  call void @__blood_stack_cap_unwind(ptr %jp)\n${cont_write}${unwind_tc_clear}done:\n  %uitp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  store i8 0, ptr %uitp, align 1\n  ret void\n}\n\n")
+    out.push(export_frame_pop_ir(ty, pal, if frees { FrameArena.Held } else { frame_arena(mode) }, "next"))
+    let trap_done: str = if frees { "" } else { TRAP_DONE_IR }
+    out.push("unwind_caps:\n  call void @__blood_stack_cap_unwind(ptr %jp)\n${cont_write}${unwind_tc_clear}done:\n${trap_done}  ret void\n}\n\n")
     // Darwin per-frame Objective-C/C++ unwind helper invoked from `@__blood_export_personality`
     // during libunwind phase-2 cleanup, right before libunwind unwinds out of the wrapper (and
     // before any enclosing C++ destructor or `@finally` landing pad can overwrite the callee stack
@@ -149,13 +152,132 @@ priv fn write_export_unwind_marked(mut out: str, fn_link: str, fn_name: str, ty:
     let cont_save_clear = export_cont_save_clear_ir(rt_mode, target, "%cwu_save", "next")
     let cont_write = export_cont_restore_from_ptr_ir(rt_mode, target, "ccr", "%cwu_save", "done")
     out.push("define ${fn_link}void @${fn_name}() cold noinline nounwind #0 {\nentry:\n  %mdc = alloca i64, align 8\n  %cwu_save = alloca i64, align 8\n  store i64 0, ptr %cwu_save, align 8\n  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it_old = load i8, ptr %itp, align 1\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_old = load ptr, ptr %jpa, align $pal\n  store i8 1, ptr %itp, align 1\n  store ptr null, ptr %jpa, align $pal\n  %chp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_ctx_restore_head)\n  br label %cnext\ncnext:\n  %cn = load ptr, ptr %chp, align $pal\n  %cnone = icmp eq ptr %cn, null\n  br i1 %cnone, label %cdone, label %cpop\ncpop:\n  %cslp = getelementptr inbounds [4 x ptr], ptr %cn, i64 0, i64 1\n  %cslot = load ptr, ptr %cslp, align $pal\n  %cop = getelementptr inbounds [4 x ptr], ptr %cn, i64 0, i64 2\n  %cis_mask = icmp eq ptr %cslot, %cslp\n  br i1 %cis_mask, label %cpop_mask, label %cpop_other\ncpop_other:\n  %cjpp = getelementptr inbounds [4 x ptr], ptr %cn, i64 0, i64 3\n  %cis_cont = icmp eq ptr %cslot, %cjpp\n  br i1 %cis_cont, label %cpop_cont, label %cpop_slot\ncpop_cont:\n  %ccsp = getelementptr inbounds { [4 x ptr], i64 }, ptr %cn, i64 0, i32 1\n${cont_restore}cpop_slot:\n  %cold = load ptr, ptr %cop, align $pal\n  store ptr %cold, ptr %cslot, align $pal\n  %cprev = load ptr, ptr %cn, align $pal\n  store ptr %cprev, ptr %chp, align $pal\n  %is_mark = icmp eq ptr %cslot, %cop\n  br i1 %is_mark, label %cmark, label %cnext\ncpop_mask:\n${mask_restore}cpop_madv:\n  %cmprev = load ptr, ptr %cn, align $pal\n  store ptr %cmprev, ptr %chp, align $pal\n  br label %cnext\ncmark:\n  %cscp = getelementptr inbounds [5 x ptr], ptr %cn, i64 0, i64 4\n  %csc = load ptr, ptr %cscp, align $pal\n  br label %cdone\ncdone:\n  %target_f = phi ptr [ null, %cnext ], [ %cold, %cmark ]\n  %sc_stop = phi ptr [ null, %cnext ], [ %csc, %cmark ]\n  %no_target = icmp eq ptr %target_f, null\n  br i1 %no_target, label %done, label %init\ninit:\n  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)\n${depth}  %md0 = load i64, ptr %mdw, align 8\n  store i64 %md0, ptr %mdc, align 8\n${cont_save_clear}next:\n  %f = load ptr, ptr %hp, align $pal\n  %none = icmp eq ptr %f, null\n  br i1 %none, label %unwind_caps, label %pop\n")
-    out.push(export_frame_pop_ir(ty, pal, mode, "after_pop"))
+    out.push(export_frame_pop_ir(ty, pal, frame_arena(mode), "after_pop"))
     out.push("after_pop:\n  %hit = icmp eq ptr %f, %target_f\n  br i1 %hit, label %unwind_caps, label %next\nunwind_caps:\n  call void @__blood_stack_cap_unwind_to(ptr %sc_stop)\n${cont_write}done:\n  store ptr %jp_old, ptr %jpa, align $pal\n  store i8 %it_old, ptr %itp, align 1\n  ret void\n}\n\n")
+}
+
+priv const TRAP_DONE_IR: str = "  %uitp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  store i8 0, ptr %uitp, align 1\n"
+
+/// What popping a frame does with the arena its call used.
+priv enum FrameArena {
+    /// Frees the block the call opened with `opened_exit`, or rewinds the one it borrowed.
+    Release { opened_exit: str }
+    /// Leaves it for `@__blood_arena_unwind`: the call's landing pads still read what is in it.
+    Held
+}
+
+/// An embedded library (`--cdylib`) keeps the block a trapped call opened with its thread and gives
+/// back only the overflow a program or a host-export build would hand to the host.
+priv fn frame_arena(mode: ExportFrameMode) -> FrameArena {
+    .Release { opened_exit: if mode is .Embedded { "call void @__blood_arena_scratch_reset()" } else { "call void @__blood_arena_foreign_exit()" } }
+}
+
+/// `@__blood_trap_leave(jp)`, how a caught trap gets back to the guard whose jump buffer is `jp`:
+/// 1. `@__blood_export_unwind_held` joins the call's tasks and undoes its thread state, while the
+///    frames that hold those records are intact.
+/// 2. `_Unwind_Backtrace` finds the guard's frame, the last whose stack pointer is not past `jp`.
+/// 3. `_Unwind_ForcedUnwind` walks the frames below it through their landing pads (`trap_pads.blood`),
+///    which free what each owns. The guard's own frame keeps its pads for what it calls next.
+/// 4. `@__blood_trap_land` gives the arena back and jumps to the guard.
+/// A stack with no unwind tables ends step 3 early, and what the rest of it held leaks.
+priv fn write_trap_leave(mut out: str, link: str, pal: u64, mode: ExportFrameMode, target: LlvmTarget) {
+    let FrameArena.Release { opened_exit } = frame_arena(mode) else { return }
+    let jump = "@${target_setjmp_abi(target).longjmp_sym}"
+    let skip = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_SKIP)
+    ensure_rt_decl(mut out, "@_Unwind_ForcedUnwind", "declare i32 @_Unwind_ForcedUnwind(ptr, ptr, ptr)")
+    ensure_rt_decl(mut out, "@_Unwind_Backtrace", "declare i32 @_Unwind_Backtrace(ptr, ptr)")
+    ensure_rt_decl(mut out, "@_Unwind_GetCFA", "declare i64 @_Unwind_GetCFA(ptr) nounwind")
+    out.push(std.text.join([
+        "@__blood_unwind_arena = internal thread_local global ptr $skip, align $pal",
+        "@__blood_unwind_wm = internal thread_local global i64 0, align 8",
+        "@__blood_unwind_guard_sp = internal thread_local global i64 0, align 8",
+        "@__blood_unwind_exception = internal thread_local global [4 x i64] zeroinitializer, align 16",
+        "",
+        "define internal void @__blood_arena_unwind() cold noinline #0 {",
+        "entry:",
+        "  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_arena)",
+        "  %owned = load ptr, ptr %ap, align $pal",
+        "  store ptr $skip, ptr %ap, align $pal",
+        "  %skip = icmp eq ptr %owned, $skip",
+        "  br i1 %skip, label %done, label %rewind",
+        "rewind:",
+        "  %wp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_wm)",
+        "  %wm = load i64, ptr %wp, align 8",
+        "  call void @__blood_arena_restore(i64 %wm)",
+        "  %opened = icmp ne ptr %owned, null",
+        "  br i1 %opened, label %close, label %done",
+        "close:",
+        "  $opened_exit",
+        "  br label %done",
+        "done:",
+        "$TRAP_DONE_IR  ret void",
+        "}",
+        "",
+        "define ${link}void @__blood_export_unwind(ptr %jp) cold noinline #0 {",
+        "entry:",
+        "  call void @__blood_export_unwind_held(ptr %jp)",
+        "  call void @__blood_arena_unwind()",
+        "  ret void",
+        "}",
+        "",
+        "define internal void @__blood_trap_land(ptr %jp) cold noreturn noinline #0 {",
+        "entry:",
+        "  call void @__blood_arena_unwind()",
+        "  call void $jump(ptr %jp, i32 1)",
+        "  unreachable",
+        "}",
+        "",
+        "define internal i32 @__blood_trap_frame(ptr %ctx, ptr %jp) #0 {",
+        "entry:",
+        "  %sp = call i64 @_Unwind_GetCFA(ptr %ctx)",
+        "  %jpi = ptrtoint ptr %jp to i64",
+        "  %past = icmp ugt i64 %sp, %jpi",
+        "  br i1 %past, label %stop, label %keep",
+        "stop:",
+        "  ret i32 5",
+        "keep:",
+        "  %gp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_guard_sp)",
+        "  store i64 %sp, ptr %gp, align 8",
+        "  ret i32 0",
+        "}",
+        "",
+        "define internal i32 @__blood_trap_stop(i32 %ver, i32 %act, i64 %cls, ptr %exn, ptr %ctx, ptr %jp) #0 {",
+        "entry:",
+        "  %last = and i32 %act, 16",
+        "  %out_of_frames = icmp ne i32 %last, 0",
+        "  %sp = call i64 @_Unwind_GetCFA(ptr %ctx)",
+        "  %gp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_guard_sp)",
+        "  %guard = load i64, ptr %gp, align 8",
+        "  %at_guard = icmp uge i64 %sp, %guard",
+        "  %stop = or i1 %out_of_frames, %at_guard",
+        "  br i1 %stop, label %land, label %on",
+        "land:",
+        "  call void @__blood_trap_land(ptr %jp)",
+        "  unreachable",
+        "on:",
+        "  ret i32 0",
+        "}",
+        "",
+        "define internal void @__blood_trap_leave(ptr %jp) cold noreturn noinline #0 {",
+        "entry:",
+        "  call void @__blood_export_unwind_held(ptr %jp)",
+        "  %gp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_guard_sp)",
+        "  store i64 0, ptr %gp, align 8",
+        "  %b = call i32 @_Unwind_Backtrace(ptr @__blood_trap_frame, ptr %jp)",
+        "  %exn = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_exception)",
+        "  call void @llvm.memset.p0.i64(ptr align 16 %exn, i8 0, i64 32, i1 false)",
+        "  %r = call i32 @_Unwind_ForcedUnwind(ptr %exn, ptr @__blood_trap_stop, ptr %jp)",
+        "  call void @__blood_trap_land(ptr %jp)",
+        "  unreachable",
+        "}",
+        "",
+        "",
+    ], "\n"))
 }
 
 /// Shared `pop:`..`rewind:` frame-teardown block for `@__blood_export_unwind` and
 /// `@__blood_export_unwind_frame`; caller emits `done:` (and any intermediate label).
-priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: str) -> str {
+priv fn export_frame_pop_ir(ty: str, pal: u64, arena: FrameArena, next_lbl: str) -> str {
     let out = std.text.join([
         "pop:",
         "  %r11s = getelementptr inbounds $ty, ptr %f, i64 0, i64 11",
@@ -178,6 +300,8 @@ priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: 
     let cs_w = std.rt.TLS_CONTRACT_STEPS / 8
     for cell in export_frame_cells() {
         let (k, sym, lty): (u64, str, str) = cell
+        // `@__blood_arena_unwind` drops the nodes this frame linked, which takes the list back too.
+        if arena is .Held && sym == "@__blood_arena_drops" { continue }
         let al: u64 = if lty == "i1" { 1u64 } else if lty == "ptr" { pal } else { 8u64 }
         out.push("  %r$k = getelementptr inbounds $ty, ptr %f, i64 0, i64 $k\n  %ra$k = call ptr @llvm.threadlocal.address.p0(ptr $sym)\n")
         if lty == "i1" { out.push("  %rw$k = load i64, ptr %r$k, align 8\n  %rb$k = and i64 %rw$k, 1\n  %rv$k = icmp ne i64 %rb$k, 0\n  store i1 %rv$k, ptr %ra$k, align 1\n") }
@@ -225,10 +349,15 @@ priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: 
     // A trap inside the clone drain abandons its pending field-clone entries and heap spill: reset
     // the TLS clone stack so the next clone on this thread starts empty and a spill block is freed.
     out.push("  %cl_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_len)\n  store i64 0, ptr %cl_p, align 8\n  %cg_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cloning)\n  store i1 false, ptr %cg_p, align 1\n  %ch_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_head)\n  %ch = load ptr, ptr %ch_p, align $pal\n  %c_heap = icmp ne ptr %ch, null\n  br i1 %c_heap, label %clone_free, label %clone_kept\nclone_free:\n  call void @free(ptr %ch)\n  store ptr null, ptr %ch_p, align $pal\n  %cc_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_clone_cap)\n  store i64 0, ptr %cc_p, align 8\n  br label %clone_kept\nclone_kept:\n")
+    let opened_exit = match arena {
+        .Release { opened_exit } => opened_exit
+        .Held => {
+            // The last frame popped is the outermost, which says where the arena goes back to.
+            out.push("  %f4 = getelementptr inbounds $ty, ptr %f, i64 0, i64 4\n  %owned = load ptr, ptr %f4, align $pal\n  %f3 = getelementptr inbounds $ty, ptr %f, i64 0, i64 3\n  %wm = load i64, ptr %f3, align 8\n  %uap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_arena)\n  store ptr %owned, ptr %uap, align $pal\n  %uwp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_unwind_wm)\n  store i64 %wm, ptr %uwp, align 8\n  br label %$next_lbl\n")
+            return out
+        }
+    }
     out.push("  %f4 = getelementptr inbounds $ty, ptr %f, i64 0, i64 4\n  %owned = load ptr, ptr %f4, align $pal\n  %skip_a = icmp eq ptr %owned, ${export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_SKIP)}\n  br i1 %skip_a, label %$next_lbl, label %chk_arena\nchk_arena:\n  %opened = icmp ne ptr %owned, null\n  br i1 %opened, label %free_arena, label %rewind\n")
-    // An embedded library (`--cdylib`) keeps the block a trapped call opened with its thread and
-    // gives back only the overflow a program or a host-export build would hand to the host.
-    let opened_exit: str = if mode is ExportFrameMode.Embedded { "call void @__blood_arena_scratch_reset()" } else { "call void @__blood_arena_foreign_exit()" }
     out.push("free_arena:\n  $opened_exit\n  br label %$next_lbl\nrewind:\n  %f3 = getelementptr inbounds $ty, ptr %f, i64 0, i64 3\n  %wm = load i64, ptr %f3, align 8\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  store i64 %wm, ptr %wmp, align 8\n  br label %$next_lbl\n")
     out
 }
