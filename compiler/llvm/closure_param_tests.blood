@@ -1,0 +1,72 @@
+/// A closure `A -> B` is handed to a function as its `{ code, env }` pair, so clang can see which
+/// code runs and call it directly, even in a function that is never inlined.
+namespace compiler
+
+priv const CP_EACH: u32 = 0
+priv const CP_CALLER: u32 = 1
+priv const CP_CODE: u32 = 2
+priv const CP_CLOSURE: u32 = 3
+priv const CP_FN: u32 = 4
+
+/// `each(f, n) { f(f(n)) }`, never inlined; `caller(n) { each({ x => x * 3 }, n) }`; and the code of
+/// that closure. `callable` is the type `each` takes: a closure or a `fn(u64) -> u64`.
+priv fn cp_module(callable: u32) -> BirModule {
+    let m = empty_module()
+    let takes_u64: Vec<BirFnParam> = [BirFnParam { ty: 1, convention: .Read }]
+    m.types = [.Unit, ty_scalar(.U64), .Bool, .Closure { params: takes_u64.clone(), ret: 1 }, .Fn { params: takes_u64, ret: 1 }]
+    m.refs = [tcallee(0xC10), tcallee(0xC11), tcallee(0xC12)]
+    let n_param = BirParam { name: "n", slot: 1, ty: 1, convention: .Read }
+    let n_slot = BirSlot { id: 1, name: "n", ty: 1, kind: .ParamValue }
+    let each = ir_probe_fn(CP_EACH, [BirParam { name: "f", slot: 0, ty: callable, convention: .Read }, n_param],
+        [BirSlot { id: 0, name: "f", ty: callable, kind: .ParamBorrow }, n_slot], 1, [callable, 1, 1, 1], [
+            ir_probe_copy_load(0, life_place(0)), ir_probe_copy_load(1, life_place(1)),
+            ir_probe_inst(.CallFn { dst: 2, callee: 0, args: [.ByValue { reg: 1, convention: .Read }] }),
+            ir_probe_inst(.CallFn { dst: 3, callee: 0, args: [.ByValue { reg: 2, convention: .Read }] }),
+        ], 3)
+    each.inline_never = true
+    let caller = ir_probe_fn(CP_CALLER, [BirParam { name: "n", slot: 0, ty: 1, convention: .Read }],
+        [BirSlot { id: 0, name: "n", ty: 1, kind: .ParamValue }, BirSlot { id: 1, name: "g", ty: callable, kind: .Local }], 1, [callable, 1, 1], [
+            ir_probe_inst(.MakeFn { dst: 0, code: CP_CODE, captures: [] }), life_store(1, 0), ir_probe_copy_load(1, life_place(0)),
+            ir_probe_inst(.Call { dst: 2, callee: CP_EACH, args: [
+                .ByPlace { place: life_place(1), convention: .Read }, .ByValue { reg: 1, convention: .Read },
+            ] }),
+        ], 2)
+    let code = ir_probe_fn(CP_CODE, [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }],
+        [BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue }], 1, [1, 1, 1], [
+            ir_probe_copy_load(0, life_place(0)), ir_probe_const(1, .Scalar { scalar: .U64, bits: 3 }),
+            ir_probe_inst(.Binary { dst: 2, operand_ty: 1, op: .IntMulWrap, lhs: 0, rhs: 1 }),
+        ], 2)
+    m.functions = [BirFunctionEntry { def: CP_EACH, function: each }, BirFunctionEntry { def: CP_CALLER, function: caller },
+        BirFunctionEntry { def: CP_CODE, function: code }]
+    m
+}
+
+priv fn cp_wire(target: str, callable: u32) -> BirWire {
+    BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: cp_module(callable), library: .None }
+}
+
+test "a function given one closure calls its code directly though it's never inlined" {
+    let host = ir_judge_host_target()
+    let wire = cp_wire(host, CP_CLOSURE)
+    let units: Vec<UnitInput> = [fixture_unit_input(wire, def, .Off, false)? for def in [CP_EACH, CP_CALLER, CP_CODE]]
+    let each = fn_symbol(tsym(0xC10))
+    // The planner makes `each` private when every caller shares its shard.
+    let ir = std.text.replace(emit_fn_shard(units, ShardConfig { target: host })?, "define hidden fastcc noundef i64 $each(", "define internal fastcc noundef i64 $each(")
+    assert ir.contains("define internal fastcc noundef i64 $each(")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-closure-param")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/u.ll", ir)?
+        dot_run_cc(cc, ["-O3", "-Wno-override-module", "-S", "-emit-llvm", "$dir/u.ll", "-o", "$dir/o.ll"], "closure param")?
+        let out = provide { std.sys.SystemFs } { std.sys.Fs.read_text("$dir/o.ll")? }
+        assert out.contains("define internal fastcc ")
+        assert !out.contains("call fastcc i64 %")
+    }
+}
+
+test "a fn pointer keeps crossing as the caller's place, which a returned view may name" {
+    let each = emit_fn_unit(fixture_unit_input(cp_wire(ir_judge_host_target(), CP_FN), CP_EACH, .Off, false)?)?
+    assert each.contains("(ptr noalias nonnull readonly align 8 dereferenceable(16) %arg_0,")
+}
