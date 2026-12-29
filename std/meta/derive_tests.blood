@@ -1825,3 +1825,84 @@ test "derive_default stays within step budget on large schemas and nested arrays
     let p_dir = default_struct_plan(four_u8x4, tys, scram)
     assert_default_emit(p_dir, (0, 0))
 }
+
+/// One field of each kind a derived compare tells apart: integers of either sign and any size, and the
+/// ones it leaves to their own `Ord`. With seven, the last few are past the nested ones.
+@derive(std.Eq, std.Ord)
+priv struct SevenKinds {
+    priv a: u64,
+    priv b: i8,
+    priv c: f64,
+    priv d: u16,
+    priv e: str,
+    priv f: i64,
+    priv g: bool,
+}
+
+/// The value whose fields are low or high by the bits of `n`, the first field by the highest.
+priv fn seven_kinds(n: u64) -> SevenKinds {
+    SevenKinds {
+        // Low and high differ in the top bit, so a compare with the wrong sign gets them the wrong way round.
+        a: if n & 64 == 0 { 1 } else { std.u64.MAX }
+        b: if n & 32 == 0 { -128 } else { 127 }
+        c: if n & 16 == 0 { -1.5 } else { 0.5 }
+        d: if n & 8 == 0 { 7 } else { 65535 }
+        e: if n & 4 == 0 { "a" } else { "b" }
+        f: if n & 2 == 0 { std.i64.MIN } else { 3 }
+        g: n & 1 == 1
+    }
+}
+
+test "derived Ord goes by the first field that differs, whatever the fields are" {
+    for i in 0..128u64 {
+        for j in 0..128u64 {
+            // The bits stand for the fields in order, so the numbers compare as the structs should.
+            assert std.Ord.cmp(seven_kinds(i), seven_kinds(j)) == std.Ord.cmp(i, j)
+        }
+    }
+}
+
+@derive(Copy, std.Ord)
+priv struct FloatThenId { priv at: f64, priv id: u64 }
+
+test "derived Ord goes on to the next field after two floats that compare equal" {
+    let nan = 0.0f64 / 0.0f64
+    // Zero and minus zero, and one NaN and another, are equal to `Ord`. A NaN isn't `==` itself.
+    for (x, y) in [(nan, nan), (0.0f64, -0.0f64), (1.5f64, 1.5f64)] {
+        assert std.Ord.cmp(x, y) is .Equal
+        assert std.Ord.cmp(FloatThenId { at: x, id: 1 }, FloatThenId { at: y, id: 2 }) is .Less
+        assert std.Ord.cmp(FloatThenId { at: x, id: 2 }, FloatThenId { at: y, id: 1 }) is .Greater
+        assert std.Ord.cmp(FloatThenId { at: x, id: 1 }, FloatThenId { at: y, id: 1 }) is .Equal
+    }
+}
+
+/// How many of a plan's integer questions (`==`) and merged ones (a `match` on a `match`) it has.
+priv fn ord_questions(exprs: std.Vec<std.meta.ExprNode>) -> (u64, u64) {
+    let direct: u64 = 0
+    let merged: u64 = 0
+    for e in exprs {
+        if e is .Binary { op: .Eq, .. } { direct += 1 }
+        if e is .Match { scrutinee, .. } {
+            let at = scrutinee.id
+            while exprs[at] is .Quoted { expr, .. } { at = expr.id }
+            if exprs[at] is .Match { .. } { merged += 1 }
+        }
+    }
+    (direct, merged)
+}
+
+test "derive_ord asks each field by itself, and integers with ==" {
+    let types: std.Vec<std.meta.TyNode> = [
+        .SelfType, .Bool, .Named { def: std.meta.Def { id: 2 }, args: [] },
+        .Scalar { kind: .U64 }, .Scalar { kind: .F64 },
+    ]
+    for (ty, direct) in [(3u64, 3u64), (4u64, 0u64)] {
+        let fields: std.Vec<std.meta.Field> = [mk_field("w", ty), mk_field("x", ty), mk_field("y", ty), mk_field("z", ty)]
+        let plan = std.meta.derive_ord(ord_struct_schema(fields, types, [std.meta.Ty { id: ty }], .Read))
+        let .Emit { exprs, .. } = plan else { assert false; return }
+        // A question about a merged answer makes LLVM jump on "less", which the CPU can't guess.
+        let (asked, merged) = ord_questions(exprs)
+        assert merged == 0u64
+        assert asked == direct
+    }
+}

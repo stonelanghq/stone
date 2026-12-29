@@ -486,37 +486,29 @@ priv fn hash_array_expr(
     quote { $tr.$member(..$args) }
 }
 
-priv fn ord_fields(
-    mut b: std.meta.Builder,
-    s: std.meta.Schema,
-    ordering: std.meta.Def,
-    sig: std.meta.FnSig,
-    fields: std.Vec<std.meta.Field>,
-    left: std.Vec<std.meta.Operand>,
-    right: std.Vec<std.meta.Operand>,
-    mask: buf<u8>,
-) -> std.meta.Expr fails { std.meta.Refused } {
-    let parts: std.Vec<std.meta.Expr> = std.Vec.new()
-    let read_only: bool = ord_sig_read_only(sig)
-    let n: u64 = fields.len()
-    for i in 0..n {
-        let f: std.meta.Field = fields[i]
-        if field_uses_array_loop(s, mask, f, read_only) {
-            let le: std.meta.Expr = std.meta.read_op(mut b, left[i])
-            let re: std.meta.Expr = std.meta.read_op(mut b, right[i])
-            parts.push(ord_cmp_array_expr(mut b, s, mask, ordering, sig, f.ty, le, re, 0))
-        } else if field_takes_part_in(s, mask, f)? {
-            let le: std.meta.Expr = std.meta.read_op(mut b, left[i])
-            let re: std.meta.Expr = std.meta.read_op(mut b, right[i])
-            parts.push(
-                call_two_typed(mut b, s.trait_def, sig, std.meta.field_self(f), le, re),
-            )
-        }
-    }
-    if parts.len() == 0 {
-        return quote { $ordering.Equal {} }
-    }
-    let cur = parts
+/// How many fields [[ord_chain]] nests one inside the other. The first few settle nearly every compare,
+/// and each one nested makes the expression deeper.
+priv const ORD_NESTED_FIELDS: u64 = 4
+
+/// One field's turn in a compare: its answer, and the two sides if they're integers.
+priv struct OrdStep {
+    answer: std.meta.Expr,
+    integers: std.Option<(std.meta.Operand, std.meta.Operand)>,
+}
+
+priv fn is_integer_ty(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    std.meta.ty_node(s, ty) is std.meta.TyNode.Scalar { kind } && !(kind is .F16 | .F32 | .F64 | .Bool)
+}
+
+/// Compares `steps` in order until one isn't equal.
+///
+/// The first few are nested, `a, then (b, then c)`, so that each asks whether the field before was equal,
+/// which is easy to guess. In a balanced tree, `(a, then b), then c`, the last field asks about an answer
+/// that is already merged. LLVM sorts that out with a jump on "less", which nobody can guess. Only a wide
+/// struct's later fields are balanced, to keep it from getting too deep.
+priv fn ord_chain(mut b: std.meta.Builder, ordering: std.meta.Def, steps: std.Vec<OrdStep>) -> std.meta.Expr {
+    let nested: u64 = std.num.min(steps.len() - 1, ORD_NESTED_FIELDS)
+    let cur: std.Vec<std.meta.Expr> = [steps[i].answer for i in nested..steps.len()]
     while cur.len() > 1 {
         let next: std.Vec<std.meta.Expr> = std.Vec.new()
         let i: u64 = 0
@@ -527,7 +519,54 @@ priv fn ord_fields(
         if i < cur.len() { next.push(cur[i]) }
         cur = next
     }
-    cur[0]
+    let chain: std.meta.Expr = cur[0]
+    for k in 0..nested {
+        let step: OrdStep = steps[nested - 1 - k]
+        let answer: std.meta.Expr = step.answer
+        chain = match step.integers {
+            .Some((left, right)) => {
+                let l: std.meta.Expr = std.meta.read_op(mut b, left)
+                let r: std.meta.Expr = std.meta.read_op(mut b, right)
+                quote { if $l == $r { $chain } else { $answer } }
+            }
+            .None => ord_then(mut b, ordering, answer, chain)
+        }
+    }
+    chain
+}
+
+priv fn ord_fields(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    ordering: std.meta.Def,
+    sig: std.meta.FnSig,
+    fields: std.Vec<std.meta.Field>,
+    left: std.Vec<std.meta.Operand>,
+    right: std.Vec<std.meta.Operand>,
+    mask: buf<u8>,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let steps: std.Vec<OrdStep> = std.Vec.new()
+    let is_std: bool = trait_path_is(s, "std.Ord")
+    let read_only: bool = ord_sig_read_only(sig)
+    let n: u64 = fields.len()
+    for i in 0..n {
+        let f: std.meta.Field = fields[i]
+        if field_uses_array_loop(s, mask, f, read_only) {
+            let le: std.meta.Expr = std.meta.read_op(mut b, left[i])
+            let re: std.meta.Expr = std.meta.read_op(mut b, right[i])
+            steps.push(OrdStep { answer: ord_cmp_array_expr(mut b, s, mask, ordering, sig, f.ty, le, re, 0), integers: .None })
+        } else if field_takes_part_in(s, mask, f)? {
+            let le: std.meta.Expr = std.meta.read_op(mut b, left[i])
+            let re: std.meta.Expr = std.meta.read_op(mut b, right[i])
+            let integers: std.Option<(std.meta.Operand, std.meta.Operand)> =
+                if is_std && f.refined is .None && is_integer_ty(s, f.ty) { .Some((left[i].clone(), right[i].clone())) } else { .None }
+            steps.push(OrdStep { answer: call_two_typed(mut b, s.trait_def, sig, std.meta.field_self(f), le, re), integers })
+        }
+    }
+    if steps.len() == 0 {
+        return quote { $ordering.Equal {} }
+    }
+    ord_chain(mut b, ordering, steps)
 }
 
 priv fn compare_enum(
