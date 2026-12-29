@@ -564,7 +564,7 @@ priv fn live_solve_owner_liveness(ctx: LiveSolveCtx, groups: Vec<Option<OwnPathI
     LiveOwnerTables { before_owner, term_owner, mut_param_mask, obuf }
 }
 /// Clears `dropped` flags for leaves covered by an `Op.Fill` or `Op.Bind` destination at `oi`.
-priv fn live_clear_def_drops(g: blood.cfg.Cfg, domains: BodyDomains, oi: u64, mut dropped: Vec<bool>) {
+priv fn live_clear_def_drops(g: blood.cfg.Cfg, domains: BodyDomains, oi: u64, mut dropped: Vec<bool>, mut cleared: Vec<u64>) {
     let def_path: Option<OwnPathId> = match g.ops.rows[oi] {
         blood.cfg.Op.Fill { dst, .. } => Option<OwnPathId>.Some(flow_path(g, domains, dst))
         blood.cfg.Op.Bind { local, .. } => flow_root(domains, blood.cfg.Root.Local { local })
@@ -577,7 +577,32 @@ priv fn live_clear_def_drops(g: blood.cfg.Cfg, domains: BodyDomains, oi: u64, mu
     let hi = domains.local_leaf_off[rli + 1].to_u64()
     for k in lo..hi {
         let li = domains.local_leaf_ids[k].to_u64()
-        if own_path_covers(domains.tree, path, domains.leaves[li].path) { dropped[li] = false }
+        if own_path_covers(domains.tree, path, domains.leaves[li].path) {
+            dropped[li] = false
+            cleared.push(li)
+        }
+    }
+}
+/// Pushes onto `out` every leaf whose 2-bit state word differs between `before` and `after`
+/// (leaf states start at word `leaf_off`, 32 leaves a word).
+priv fn live_leaf_state_changes(before: Vec<u64>, after: Vec<u64>, leaf_off: u64, nleaves: u64, mut out: Vec<u64>) {
+    let words = flow_words_2bit(nleaves)
+    for k in 0..words {
+        if before[leaf_off + k] == after[leaf_off + k] { continue }
+        let lo = k * 32u64
+        let hi = if lo + 32u64 < nleaves { lo + 32u64 } else { nleaves }
+        for li in lo..hi { out.push(li) }
+    }
+}
+/// Pushes onto `out` every leaf set in the owner row at `prev` and clear in the one at `now`.
+priv fn live_owner_cleared(prev: Vec<u64>, po: u64, now: Vec<u64>, no: u64, w: u64, nleaves: u64, mut out: Vec<u64>) {
+    for k in 0..w {
+        let word = prev[po + k] & ~now[no + k]
+        while word != 0u64 {
+            let li = k * 64u64 + word.trailing_zeros()
+            word = word & (word - 1u64)
+            if li < nleaves { out.push(li) }
+        }
     }
 }
 /// Emits leaf and whole-enum drops at block entries and after ops across all reachable blocks.
@@ -589,6 +614,10 @@ priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<b
     let dropped = Vec.filled(nleaves, false)
     let owners = LiveBits { bits: move obuf }
     let dying: Vec<u64> = []
+    // Leaves that may start dying after an op: only these can, every other owned leaf was
+    // dropped at an earlier point or is still owned (see the per-op loop below).
+    let cands: Vec<u64> = []
+    let prev_leaves = Vec.filled(fw, 0u64)
     let makes = LiveEnumMakes { ready: false, by_temp: [] }
     let named_paths: Vec<bool> = []
     let can_exit_blocks = if dctx.buf_taken.len() > 0 { live_can_exit_blocks(ctx.g, ctx.mode) } else { [] }
@@ -625,13 +654,29 @@ priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<b
             }
         }
         if dying.len() > 0 { live_emit_drops(ctx, dctx, LiveDropAt { leaves: cur.leaves, off: leaf_off, block: bid, count: 0, at: blood.cfg.Point.BlockEntry { block: bid }, skip_linear, can_exit }, dying, mut makes, mut named_paths, mut result) }
+        // After each op an owned leaf dies when it is not dropped, not owned after the op, and
+        // standing. Every owned leaf failing that at the previous point (block entry, or the op
+        // before) was marked dropped then or is owned, so only a leaf whose owner bit just cleared,
+        // whose state just changed, or whose drop a definition just reset can start dying here.
         for i in 0..n {
             let id = ctx.g.blocks.rows[b].ops[i]
             let oi = blood.Ordinal.index(id)
-            live_clear_def_drops(ctx.g, ctx.domains, oi, mut dropped)
+            cands.truncate(0)
+            live_clear_def_drops(ctx.g, ctx.domains, oi, mut dropped, mut cands)
+            for k in 0..fw { prev_leaves[k] = cur.leaves[k] }
             flow_step_standing_op(ctx.g, ctx.domains, ctx.mode, id, mut cur)
+            live_leaf_state_changes(prev_leaves, cur.leaves, leaf_off, nleaves, mut cands)
+            if i == 0 {
+                live_owner_cleared(result.owner_entry, b * ctx.ow, after, 0, ctx.ow, nleaves, mut cands)
+            } else {
+                live_owner_cleared(after, (i - 1) * ctx.ow, after, i * ctx.ow, ctx.ow, nleaves, mut cands)
+            }
+            cands.sort()
             dying.truncate(0)
-            for li in 0..nleaves {
+            let last: u64 = std.u64.MAX
+            for li in cands {
+                if li == last { continue }
+                last = li
                 if !dctx.owned_leaf[li] || dropped[li] || own_bit(after, i * ctx.ow, li) { continue }
                 if flow_get2(cur.leaves, leaf_off, li) >= 2 {
                     dying.push(li)
