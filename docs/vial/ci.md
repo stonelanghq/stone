@@ -12,7 +12,7 @@
 | `vial-ci names --blood BIN --dir DIR --mirror REF --live URL` | Starts the compiler as `blood`, `blood vial` and `vial`, and checks the version, a type-check, `update` and a pinned project under each. If `HEAD`, a merge of one pull request, may bring Anomaly's commits or changes the version or `compiler/vial/pins.blood`, it also asks `URL` for their tags, and fails if `pins.blood` is wrong about whether the Blood underneath is a release. |
 | `vial-ci lint-range MIRROR --live URL --blood BIN` | Prints the two commits whose lint findings to compare. The older one is the last of Anomaly's commits that `HEAD` brings, or else what it's merged into. If `HEAD` changes `blood-lint.json`, it prints copies of the two that both have the new one, and fails if `BIN` doesn't accept that. It finds theirs as `landing` does. |
 | `vial-ci packages --blood BIN --dir DIR` | Adds `http` to a new project with `vial pkg add`, then builds a server with it and has it answer a request. Fails if a package isn't ours, at the commit the compiler was built beside. |
-| `vial-ci plan --times FILE [--base COMMIT --head COMMIT]` | Prints the test jobs as a GitHub matrix: the ones near a change, or all 18 without `--base`. The suites and what they cover are in [`plan.blood`](../../tools/vial/ci/src/plan.blood). |
+| `vial-ci plan --times FILE [--base COMMIT --head COMMIT]` | Prints the test jobs as a GitHub matrix: the ones near a change, or all 15 without `--base`. The suites and what they cover are in [`plan.blood`](../../tools/vial/ci/src/plan.blood). |
 | `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
 | `vial-ci verdict KNOWN REPORT...` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
 | `vial-ci jobs WORKFLOW RESULTS [JOB...]` | Fails unless every job of the workflow succeeded, or was skipped and is one of `JOB`. It decides `vial-ci ok`, the one check a pull request has to pass. |
@@ -38,11 +38,10 @@ Build and try it from the repository root:
 
    | Changed | Tests |
    | --- | --- |
+   | `std/` | All of std's |
+   | `compiler/drive/` | All of the compiler driver's |
+   | Another folder of `compiler/`, `pkg/`, `apps/`, `bench/` or `docs/` | That folder's |
    | Only `*_tests.blood` files | The folders they're in |
-   | `std/` | std, packages and apps |
-   | `pkg/` | Packages and apps |
-   | `compiler/` | The compiler's |
-   | `apps/`, `bench/`, `docs/` | Apps, benchmarks and docs |
    | CI itself | std's, to try the change out |
    | Only `docs/vial/` or Vial's other tools | None |
    | Anything else | All |
@@ -51,7 +50,8 @@ Build and try it from the repository root:
 
 2. Once `vial-ci ok` passes, the pull request can join the merge queue. The queue merges it with main and
    whatever is ahead of it, then runs all tests and the compiler's self-build on that commit. This is
-   where a std change that breaks the compiler's tests shows up.
+   where a change that breaks the tests of code using it shows up. When the queue builds a pull request
+   again, because one ahead of it left, the new build cancels the old one.
 3. If everything passes, that commit becomes main, and the push builds the compiler from nothing and has it
    build itself. If something fails, the pull request leaves the queue.
 4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens. A run
