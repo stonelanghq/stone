@@ -261,6 +261,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     slice_len_assumes(mut e.out, mut run.state, c.abi, e.memo.abi.ptr)
     let cscan = bounded_loop_counters_full(f, m, ops, blocks, c.with_cap_defs, Option<view FnOwnership>.Some(c.ownership))
     let nofull_pushes = cscan.nofull_pushes
+    let nofull_reserves = nofull_reserves_ready(run.state.frame, cscan.nofull_reserves, mut nofull_pushes)
     mark_straight_line_nofull_pushes(c, m, ops, mut nofull_pushes)
     let vec_lits: Vec<VecLitPlan> = plan_vec_literals(
         c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes,
@@ -328,6 +329,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         block_lifetime_ends: homes.block_lifetime_ends,
         nowrap_adds: cscan.bits,
         nofull_pushes,
+        nofull_reserves,
         wide_muls,
         loop_idioms,
         buf_pushes: homes.buf_pushes,
@@ -394,6 +396,41 @@ priv fn push_noalias_scope_decl(mut out: str, fe: FnEmitter, list_id: u64) {
     push_inst_end(mut out, fe)
 }
 
+/// The reserves the emitter can write, by preheader block: one whose bound is a slot needs that
+/// slot in memory to read it there, and a constant bound must fit an `i64` literal. The push of a
+/// reserve dropped here keeps its full check.
+priv fn nofull_reserves_ready(frame: ValueFrame, reserves: Vec<NofullReserve>, mut nofull_pushes: buf<u64>) -> Vec<NofullReserve> {
+    let out: Vec<NofullReserve> = []
+    for r in reserves {
+        let ok = match r.limit {
+            NofullLimit.Const { value } => value <= 9223372036854775807u64
+            NofullLimit.Slot { slot } => slot.to_u64() < frame.slots.len() && frame.slots[slot.to_u64()] is SlotStorage.Ptr
+        }
+        if ok {
+            out.push(r.clone())
+        } else {
+            let w = r.push >> 6u64
+            if w < nofull_pushes.len() { nofull_pushes.set(w, nofull_pushes.get(w) & (std.u64.MAX ^ (1u64 << (r.push & 63u64)))) }
+        }
+    }
+    out.sort_by(|a: NofullReserve, b: NofullReserve| -> Ordering { a.block.cmp(b.block) })
+    out
+}
+
+/// Room for a counted loop's pushes, made at the end of its preheader (`NofullReserve`).
+priv fn emit_nofull_reserve(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, r: NofullReserve) fails { BodyGap } {
+    let extra: str = match r.limit {
+        NofullLimit.Const { value } => ir_id("", value)
+        NofullLimit.Slot { slot } => {
+            let (p, _) = walk_place(mut out, mut fe, c, m, mut memo, BirPlace { root: slot, projections: [] }, false)?
+            let n = fresh_tmp(mut fe)
+            emit_ir1(mut out, fe, "  %nfrl_~n = load i64, ptr ~0, align 8\n", n, p)
+            ir_id("%nfrl_", n)
+        }
+    }
+    push_nofull_reserve(mut out, mut fe, c, m, mut memo, r.place, move extra)?
+}
+
 priv fn emit_vec_lit_step(
     mut e: Emit, mut run: FnEmit, m: BirModule, vl: ActiveVecLit, next: u64,
 ) -> bool fails { BodyGap } {
@@ -457,6 +494,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let block_end_marker: u64 = 0
     let buf_cursor: u64 = 0
     let veclit_cursor: u64 = 0u64
+    let reserve_cursor: u64 = 0u64
     let active_veclit: Option<ActiveVecLit> = Option.None
     let tri_pre_cursor: u64 = 0u64
     let tri_inst_cursor: u64 = 0u64
@@ -715,6 +753,12 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
             let scope = dwarf_origin_scope(run.flow, origin)
             let (ln, col) = profile_origin_loc(run.source, origin)
             run.state.debug = DebugInfo.Dwarfd { location: debug_location_col(mut e.md, scope, ln, col) }
+        }
+        while reserve_cursor < run.flow.nofull_reserves.len() && run.flow.nofull_reserves[reserve_cursor].block <= b {
+            if run.flow.nofull_reserves[reserve_cursor].block == b {
+                emit_nofull_reserve(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.flow.nofull_reserves[reserve_cursor])?
+            }
+            reserve_cursor += 1u64
         }
         if block_end_marker < run.flow.block_lifetime_ends.len() {
             push_block_lifetime_ends(mut e.out, run.state, run.flow.block_lifetime_ends, mut block_end_marker, b)?

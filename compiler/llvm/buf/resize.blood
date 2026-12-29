@@ -253,17 +253,45 @@ priv fn push_buf_drop_from(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModu
     push_ir_label(mut out, bdf_done)
 }
 
+/// The room a grow asks for: at least a capacity register's value (`BufGrowU8`), or room for an
+/// `extra` count of elements past the buffer's length ([[push_nofull_reserve]]).
+priv enum GrowWant {
+    Cap { ssa: str }
+    Extra { ssa: str }
+}
+
 priv fn push_buf_grow_u8(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, used: u32, new_cap: u32, bounds: Bounds) fails { BodyGap } {
-    invalidate_union_caps(mut out, fe, place)
     let used_ssa = reg_ssa(fe, used)
-    let cap_ssa = reg_ssa(fe, new_cap)
+    let want = GrowWant.Cap { ssa: reg_ssa(fe, new_cap) }
+    push_buf_grow(mut out, mut fe, c, m, mut memo, place, used_ssa, want, bounds)?
+}
+
+/// Room for `extra` (an `i64` SSA value) more elements in the buffer at `place`, keeping its length
+/// and elements: the grow a counted loop's preheader makes before pushes that skip their check
+/// (`NofullReserve`). A length plus `extra` past `u64` traps as out of memory, as the pushes would.
+pub fn push_nofull_reserve(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, move extra: str) fails { BodyGap } {
+    push_buf_grow(mut out, mut fe, c, m, mut memo, place, "0", GrowWant.Extra { ssa: extra }, Bounds.Proved)?
+}
+
+priv fn push_buf_grow(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, used_ssa: str, want: GrowWant, bounds: Bounds) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, place)
     let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
     let stack_handle = buf_stack_handle(c, fe, m, place, ty, BufHandleAccess.Write)
     let elem = buf_resize_elem(m, ty, "grow expects buffer")?
     let bytes = type_size_align(m, mut memo.abi, elem).size
-    let byte_buffer = m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U8 }
+    // A byte buffer's `BufGrowU8` also sets its length to the target; a reserve never does.
+    let byte_buffer = want is GrowWant.Cap && m.types[elem.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U8 }
     let n = fresh_tmp(mut fe)
     let (uh, len, cap): (str, str, str) = buf_handle_load(mut out, fe, ir_id("bgw", n), p)
+    let cap_ssa: str = match want {
+        GrowWant.Cap { ssa } => ssa.clone()
+        GrowWant.Extra { ssa } => {
+            emit_ir2(mut out, fe, "  %bgwx_~n = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 ~0, i64 ~1)\n  %bgwxo_~n = extractvalue { i64, i1 } %bgwx_~n, 1\n  br i1 %bgwxo_~n, label %bgw_oom_~n, label %bgw_room_~n~T\nbgw_oom_~:", n, len, ssa)
+            push_body_trap(mut out, mut fe, pos_origin(fe), BirTrapKind.ArenaOutOfMemory)
+            emit_ir0(mut out, fe, "bgw_room_~:  %bgwxs_~n = extractvalue { i64, i1 } %bgwx_~n, 0\n", n)
+            ir_id("%bgwxs_", n)
+        }
+    }
     if !(bounds is Bounds.Proved) {
         emit_ir2(mut out, fe, "  %bgwoob_~n = icmp ugt i64 ~0, ~1\n  br i1 %bgwoob_~n, label %bgw_trap_~n, label %bgw_ok_~n~T\nbgw_trap_~:", n, used_ssa, len)
         rt_bounds_trap(mut out, mut fe)

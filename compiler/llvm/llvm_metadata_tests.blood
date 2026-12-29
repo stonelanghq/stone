@@ -2138,12 +2138,13 @@ priv fn nf_scan(f: BirFunction, m: BirModule) -> BoundedCounterScan {
     bounded_loop_counters_full(f, m, flat_ops_of(f.blocks), function_debug_blocks(f))
 }
 
+/// Pushes proved to find room from how the buffer starts, not from a reserve made for them.
 priv fn nf_count_defs(f: BirFunction, m: BirModule, defs: Vec<u32>) -> u64 {
     let scan = bounded_loop_counters_full(f.clone(), m, flat_ops_of(f.blocks), function_debug_blocks(f), defs)
     let ops = flat_ops_of(f.blocks)
     let n: u64 = 0u64
     for flat: u64 in 0u64..ops.len() {
-        if ops[flat] is BirOp.BufPush { .. } && is_nofull_push(scan.nofull_pushes, flat) { n += 1u64 }
+        if ops[flat] is BirOp.BufPush { .. } && is_nofull_push(scan.nofull_pushes, flat) && !scan.nofull_reserves.any(|r| r.push == flat) { n += 1u64 }
     }
     n
 }
@@ -3463,10 +3464,42 @@ test "emit_fn_unit omits BufPush capacity guard only for proved nofull loops" {
     let ok_f = nf_fn(nf_spec())
     let ok_ir = nf_emit_ir(0x7201, mut ok_f)?
     assert ok_ir.contains("%bpwant_") && !ok_ir.contains("bp_grow_")
-    let neg = nf_spec(); neg.cap_val = 50u64; neg.limit_val = 100u64
-    let neg_f = nf_fn(neg)
-    let neg_ir = nf_emit_ir(0x7202, mut neg_f)?
-    assert neg_ir.contains("bp_grow_")
+    // Room for 50 of 100 pushes: the preheader grows the buffer for 100 more instead.
+    let short = nf_spec(); short.cap_val = 50u64; short.limit_val = 100u64
+    let short_f = nf_fn(short)
+    let short_ir = nf_emit_ir(0x7202, mut short_f)?
+    assert short_ir.contains("%bgwx_") && !short_ir.contains("bp_grow_")
+    let filtered = nf_spec(); filtered.cap_val = 50u64; filtered.limit_val = 100u64; filtered.filtered = true
+    let filtered_f = nf_fn(filtered)
+    let filtered_ir = nf_emit_ir(0x7203, mut filtered_f)?
+    assert filtered_ir.contains("bp_grow_") && !filtered_ir.contains("%bgwx_")
+}
+
+test "a counted loop whose buffer start proves too little room reserves its count, unless it may push fewer times" {
+    let m = nf_module()
+    let short = nf_spec(); short.cap_val = 50u64; short.limit_val = 100u64
+    let scan = nf_scan(nf_fn(short), m)
+    assert scan.nofull_reserves.len() == 1u64
+    let r = scan.nofull_reserves[0u64]
+    assert r.block == 0u64 && r.limit is NofullLimit.Const { value: 100u64 } && is_nofull_push(scan.nofull_pushes, r.push)
+    // Room already proved: no reserve.
+    assert nf_scan(nf_fn(nf_spec()), m).nofull_reserves.len() == 0u64
+    // A filtered push may run fewer times than the loop counts.
+    let filtered = nf_spec(); filtered.cap_val = 50u64; filtered.limit_val = 100u64; filtered.filtered = true
+    let fscan = nf_scan(nf_fn(filtered), m)
+    assert fscan.nofull_reserves.len() == 0u64 && nf_count(nf_fn(filtered), m) == 0u64
+    // A body that may leave the loop early (`break`) keeps the check; one that may only trap reserves.
+    let brk = nf_fn(short)
+    let r_b = nf_add_reg(mut brk, 2u32)
+    brk.blocks[2u32].insts.push(quiet_inst(BirOp.Const { dst: r_b, value: BirLiteral.Bool { value: true } }))
+    brk.blocks[2u32].term = BirTerminator.Branch { cond: r_b, then_bb: 3u32, else_bb: 4u32, weights: Option.None }
+    assert nf_scan(brk, m).nofull_reserves.len() == 0u64
+    let trap = nf_fn(short)
+    let r_t = nf_add_reg(mut trap, 2u32)
+    trap.blocks[2u32].insts.push(quiet_inst(BirOp.Const { dst: r_t, value: BirLiteral.Bool { value: true } }))
+    trap.blocks[2u32].term = BirTerminator.Branch { cond: r_t, then_bb: 3u32, else_bb: 5u32, weights: Option.None }
+    trap.blocks.push(BirBlock { id: 5u32, label: "trap", insts: Vec.new(), term: BirTerminator.Trap { kind: BirTrapKind.AssertionFailed, origin: Option.None }, loop_origin: Option.None })
+    assert nf_scan(trap, m).nofull_reserves.len() == 1u64
 }
 
 priv fn nofull_struct_table_module(n: u64) -> BirModule {

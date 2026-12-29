@@ -3,10 +3,22 @@ namespace compiler;
 
 priv const NOFULL_MAX_CANDS: u64 = 64u64
 
+/// A counted loop's bound: a constant, or a `u64` slot the loop never writes.
 @derive(Copy)
-priv enum NofullLimit {
+pub enum NofullLimit {
     Const { value: u64 },
     Slot { slot: u32 },
+}
+
+/// Room for `limit` more elements in the buffer at `place`, made at the end of `block`, the
+/// preheader of a counted loop that pushes into it once on every iteration and leaves only through
+/// its header. That loop pushes exactly `limit` times, so with the room made first none of its
+/// pushes (`push`, a flat op index) can find the buffer full.
+pub struct NofullReserve {
+    pub block: u64
+    pub place: BirPlace
+    pub push: u64
+    pub limit: NofullLimit
 }
 
 @derive(Copy)
@@ -1117,16 +1129,62 @@ priv fn nofull_reg_is_zero_in_ph(
     nofull_const_none(f, ctx, ops, mut st, src) is Option.Some(0u64)
 }
 
+/// Whether the push at flat op `push_flat` runs exactly once on every iteration of the loop at
+/// `hdr`: its block is in the body (not the header), every path from the header's body successor
+/// to a latch passes through it, and no body block leaves the loop except into a block that traps.
+/// A loop that may `break`, return or skip the push would make fewer pushes than its bound, so a
+/// room made for the bound could be far more than the loop ever fills.
+priv fn nofull_push_every_iteration(
+    f: BirFunction, ctx: CounterIndex, mut st: CounterScanState, hdr: CounterHeader,
+    body_gen: u32, blocks: Vec<DebugBlock>, push_flat: u64,
+) -> bool {
+    if push_flat >= ctx.block_of.len() { return false }
+    let pb = ctx.block_of.get(push_flat)
+    if pb == hdr.header || pb >= ctx.nb || st.body_mark.get(pb) != body_gen { return false }
+    for u in st.body_list {
+        if u == hdr.header { continue }
+        if u >= blocks.len() { return false }
+        for t in blocks[u].edges {
+            if !nofull_charge(mut st, 1u64) { return false }
+            let tu = t.to_u64()
+            if tu >= ctx.nb || tu >= f.blocks.len() { return false }
+            if st.body_mark.get(tu) == body_gen { continue }
+            if !(f.blocks[tu].term is BirTerminator.Trap) { return false }
+        }
+    }
+    if hdr.then_bb == pb { return true }
+    // Walk the body from the header's successor without entering the push's block: reaching a
+    // latch means some iteration skips the push.
+    let seen: Vec<u64> = [hdr.then_bb]
+    let work: Vec<u64> = [hdr.then_bb]
+    while work.len() > 0 {
+        let u = work.pop() ?? break
+        if st.latches.contains(u.to_u32()) { return false }
+        if u >= blocks.len() { return false }
+        for t in blocks[u].edges {
+            if !nofull_charge(mut st, 1u64) { return false }
+            let tu = t.to_u64()
+            if tu == pb || tu == hdr.header || tu >= ctx.nb || st.body_mark.get(tu) != body_gen || seen.contains(tu) { continue }
+            seen.push(tu)
+            work.push(tu)
+        }
+    }
+    true
+}
+
 /// Counted-loop preheader push prover for non-wrapped buffers initialized by `BufNew + BufGrowU8`
 /// (plus `BufTruncate(0)` for `u8`) or a verified `with_cap_defs` call, and for single-field
 /// struct-wrapped `Vec<T>` buffers initialized inline (`nofull_wrapped_grow_init`) or by such a
 /// `with_capacity` call; commits each
-/// candidate only after body, preheader, capacity, and escape checks hold. Budget exhaustion
+/// candidate only after body, preheader, capacity, and escape checks hold. A buffer whose start
+/// proves no room (a comprehension's `Vec.new()`) is committed with a [[NofullReserve]] instead
+/// when its push runs once on every iteration (`nofull_push_every_iteration`). Budget exhaustion
 /// abandons remaining candidates in the loop while retaining already-committed ones.
 priv fn collect_nofull_pushes(
     f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState,
     hdr: CounterHeader, order: Vec<u64>, body_gen: u32, with_cap_defs: Vec<u32>,
-    ownership: Option<view FnOwnership>, mut nofull_out: buf<u64>,
+    ownership: Option<view FnOwnership>, blocks: Vec<DebugBlock>, mut nofull_out: buf<u64>,
+    mut reserves: Vec<NofullReserve>,
 ) {
     if st.nofull_rem == 0u64 || ctx.has_setjmp || hdr.bw_i != 64u64 { return }
     if !nofull_own_defs_ok(f, ops, ctx, mut st) { return }
@@ -1168,8 +1226,7 @@ priv fn collect_nofull_pushes(
     let .Some(limit) = nofull_classify_limit(f, m, ops, ctx, mut st, hdr) else { return }
     if st.nofull_rem == 0u64 { return }
     let cands: Vec<u32> = []
-    let allow_wrapped = with_cap_defs.len() > 0u64 || ctx.has_buf_grow
-    let .Some(cand_gen) = nofull_scan_order(f, m, ops, ctx, mut st, hdr, body_gen, order, allow_wrapped, mut cands) else { return }
+    let .Some(cand_gen) = nofull_scan_order(f, m, ops, ctx, mut st, hdr, body_gen, order, true, mut cands) else { return }
     if cands.len() == 0u64 || st.nofull_rem == 0u64 { return }
     if !nofull_scan_body(f, m, ops, ctx, mut st, hdr, limit, body_gen, cand_gen, info, mut writes) { return }
     if st.nofull_rem == 0u64 { return }
@@ -1208,6 +1265,12 @@ priv fn collect_nofull_pushes(
                 false
             }
             if proved {
+                bitset_set(mut nofull_out, ops.len(), pend.flat)
+            } else if st.nofull_rem == 0u64 {
+                return
+            } else if nofull_push_every_iteration(f, ctx, mut st, hdr, body_gen, blocks, pend.flat)
+                && ops[pend.flat] is BirOp.BufPush { place, .. } {
+                reserves.push(NofullReserve { block: ph, place: place.clone(), push: pend.flat, limit })
                 bitset_set(mut nofull_out, ops.len(), pend.flat)
             } else if st.nofull_rem == 0u64 {
                 return
