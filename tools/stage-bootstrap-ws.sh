@@ -211,3 +211,17 @@ done <<EOF
 ${members%"$nl"}
 EOF
 printf 'Workspace { members: [%s] }\n' "$ws_members" > "$dst/workspace.blood"
+
+# Vial: `vial pkg` takes packages from the last commit that changed them. The build can't ask Git, because
+# the copy isn't a checkout. In a shallow clone that's the only commit there is, which has the same files.
+pin=$dst/compiler/vial/packages_commit.blood
+commit=
+if [ -z "$(git -C "$root" rev-parse --show-cdup 2>&1)" ]; then
+    commit=$(git -C "$root" log -1 --format=%H -- pkg workspace.blood)
+fi
+if [ -n "$commit" ]; then
+    sed "s/^\(pub const VIAL_PACKAGES_COMMIT: str = \)\"\"\$/\1\"$commit\"/" "$root/compiler/vial/packages_commit.blood" > "$pin"
+    grep -q "\"$commit\"" "$pin" || die "cannot write the packages' commit into $pin"
+else
+    printf 'stage-bootstrap-ws.sh: %s is no Git checkout, so `vial pkg add` will not work in this build\n' "$root" >&2
+fi

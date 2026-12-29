@@ -1964,7 +1964,7 @@ test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boun
     assert !rt_host_reach_only_boundary_label("buf_copy_val_aligned") && rt_host_reach_boundary_label("buf_copy_val_aligned")
     assert rt_host_reach_only_boundary_label("cell_alloc_aligned") && rt_host_reach_boundary_label("cell_alloc_aligned")
     assert rt_host_reach_only_boundary_label("slab_alloc") && rt_host_reach_boundary_label("slab_alloc")
-    let expected_need_allowed: [str; 24] = [
+    let expected_need_allowed: [str; 25] = [
         "arena_alloc", "arena_release",
         "box_alloc_cell",
         "buf_alloc_exact_buf", "buf_alloc_zeroed_buf",
@@ -1973,7 +1973,7 @@ test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boun
         "buf_grow_val", "buf_grow_val_aligned",
         "buf_regrow_u8_val", "buf_regrow_u8_val_aligned",
         "monotonic_ns", "str_char", "str_copy_bytes", "str_join",
-        "str_push_bytes", "str_push_slow_place",
+        "str_push_ascii", "str_push_bytes", "str_push_slow_place",
         "str_free_val", "str_clone_val", "str_slice_v2", "slab_free",
     ]
     let expected_process_only: [str; 2] = ["rt_alloc", "rt_free"]
@@ -1999,11 +1999,11 @@ test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boun
         if need_allowed || process_only { admitted = admitted + 1u64 }
         if expected_deny { denied = denied + 1u64 }
     }
-    assert expected_need_allowed.len() == 24u64
+    assert expected_need_allowed.len() == 25u64
     assert expected_process_only.len() == 2u64
     assert expected_denied.len() == 12u64
-    assert helper_boundaries == 24u64
-    assert admitted == 26u64
+    assert helper_boundaries == 25u64
+    assert admitted == 27u64
     assert denied == 12u64
     for label in ["arg_at", "wall_ns", "print_str", "print_f64", "print_i64", "print_u64", "str_equal", "str_utf8_valid"] {
         assert !rt_host_reach_boundary_label(label)
@@ -2372,8 +2372,8 @@ pub fn std.mem.trim_heap() -> bool {
 }
 pub linear struct ReadMap { priv fd: u64 }
 pub fn ReadMap.empty() -> ReadMap { ReadMap { fd: 0u64 } }
-pub enum MmapAdvice { Normal, Random, Sequential, WillNeed, DontNeed }
-pub fn ReadMap.advise(m: ReadMap, advice: MmapAdvice) {
+pub enum std.sys.AccessAdvice { Normal, Random, Sequential, WillNeed, DontNeed }
+pub fn ReadMap.advise(m: ReadMap, advice: std.sys.AccessAdvice) {
     let _ = advice
     let _ = std.rt.read_map_advise_raw(m.fd, 0u64, 0i32)
 }
@@ -2454,7 +2454,11 @@ pub fn call_proc_fs_fake() -> u64 {
 }
 pub fn call_pure_need() -> u64 { provide { std.sys.NullLog } { std.sys.leaky_pure_need() } }
 pub fn call_trim() -> bool { std.mem.trim_heap() }
-pub fn call_readmap() { let m = std.ReadMap.empty(); std.ReadMap.advise(m, std.MmapAdvice.DontNeed); std.ReadMap.close(move m) }
+pub fn call_readmap() {
+    let m = std.ReadMap.empty()
+    std.ReadMap.advise(m, std.sys.AccessAdvice.DontNeed)
+    std.ReadMap.close(move m)
+}
 pub fn call_pure() -> u64 { std.sys.mono_elapsed() }
 pub layer ExtWrap: std.sys.Clock { fn now() -> u64 { 0u64 } }
 pub fn call_ext_layer() -> u64 { provide { ExtWrap } { std.sys.Clock.now() } }
@@ -4653,14 +4657,35 @@ pub fn use_local() -> u64 {
             // Service default method bodies are still refused at Access.
             default_call_expect_scoped(fixture, "ctl-svc-body", ScopedRefusal { root: "ext.DefaultBody", owner: "ext.DefaultBody" })?
 
-            // Service op parameter defaults are rejected at parse/import before signing.
+            // Service op parameter defaults (bodyless and with default body) are checked at Access.
+            let svc_ext = """
+namespace ext
+pub service S { fn m(p: u64 = std.sys.leaky_no_need()) -> u64 }
+pub service SB { fn m(p: u64 = std.sys.leaky_no_need()) -> u64 { p } }
+"""
+            let svc_app = """
+namespace app
+layer L: ext.S { fn m(p: u64) -> u64 { p } }
+layer LB: ext.SB {}
+pub fn use_s() -> u64 { provide { L } { ext.S.m() } }
+pub fn use_sb() -> u64 { provide { LB } { ext.SB.m() } }
+"""
+            let svc_fx = default_call_init(DefaultCallSources { tag: "svc-param-ok", ext_source: svc_ext, app_source: svc_app })?
+            default_call_expect_scoped(svc_fx, "ctl-svc-p", ScopedRefusal { root: "ext.S", owner: "ext.S" })?
+            default_call_expect_scoped(svc_fx, "ctl-svc-pu", ScopedRefusal { root: "app.use_s", owner: "ext.S" })?
+            default_call_expect_scoped(svc_fx, "ctl-svc-pb", ScopedRefusal { root: "app.use_sb", owner: "ext.SB" })?
+            let svc_ffi = default_call_run(svc_fx, DefaultCallQuery { cache_tag: "ctl-svc-ffi", ext_caps: blood.Cap.Ffi.bit() }, ["ext.S", "ext.SB", "app.use_s", "app.use_sb"])?
+            defer svc_ffi.close()
+            default_call_expect_clean(svc_ffi, "service op defaults with Cap.Ffi")
+
+            // Extern service op parameter defaults stay rejected at parse/import before signing.
             let invalid_service = """
 namespace ext
-pub service S {
-    fn m(p: u64 = std.sys.leaky_no_need()) -> u64
+pub extern service S {
+    fn m(p: u64 = std.sys.leaky_no_need()) -> u64 = "c_m"
 }
 """
-            let expected_message = "default parameter values are only allowed on `fn` and `trait` declarations"
+            let expected_message = "an `extern service` operation cannot have default parameter values"
             let rejected = try {
                 let _ = default_call_init(DefaultCallSources { tag: "svc-param", ext_source: invalid_service })?
                 false

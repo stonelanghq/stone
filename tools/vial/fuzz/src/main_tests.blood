@@ -1,0 +1,104 @@
+namespace vial_fuzz;
+
+/// A compiler that accepts any program with `safe` in it and crashes on any other that has `boom`.
+priv const FRAGILE: str = "#!/bin/sh\ngrep -q safe main.blood && exit 0\ngrep -q boom main.blood && kill -SEGV $$$$\nexit 1\n"
+
+priv fn make_executable(path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("chmod")
+    std.sys.arg(mut cmd, "+x")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+@timeout(ms: 120000)
+test "a crash is found, shrunk to its cause and saved once" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Null } {
+        let folder = std.r#test.TempDir.with_prefix("vial-fuzz-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let blood = folder.join("blood")?
+        std.sys.write_text(blood, FRAGILE)?
+        make_executable(blood)?
+        let corpus = folder.join("corpus.blood")?
+        std.sys.write_text(corpus, "namespace t; fn safe() { boom(1) }")?
+        let options = Options { files: [corpus], blood, out: folder.join("out")?, from: 0, count: 100, seconds: 60, megabytes: 4096 }
+        let work = folder.join("work")?
+        std.sys.Fs.make_dir_all(work)?
+        assert fuzz(options, work, .None)? == 1
+        let saved = std.sys.Fs.list(options.out)?
+        assert saved.len() == 1
+        assert std.sys.Fs.read_text(std.path.join(options.out, saved[0].name))? == "boom"
+    }
+}
+
+/// Fuzzes `program` with a compiler that runs `script` and answers what it saved, by file name.
+priv fn finds_of(script: str, count: u64, program: str = "namespace t; fn safe() { alpha(1) beta(2) }") -> Map<str, str>
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, Stopped, Error }
+{
+    let folder = std.r#test.TempDir.with_prefix("vial-fuzz-test")?
+    defer std.r#test.TempDir.close_quiet(move folder)
+    let blood = folder.join("blood")?
+    std.sys.write_text(blood, "#!/bin/sh\n$script\n")?
+    make_executable(blood)?
+    let corpus = folder.join("corpus.blood")?
+    std.sys.write_text(corpus, program)?
+    let work = folder.join("work")?
+    std.sys.Fs.make_dir_all(work)?
+    let _ = fuzz(Options { files: [corpus], blood, out: folder.join("out")?, from: 0, count, seconds: 60, megabytes: 4096 }, work, .None)?
+    let finds: Map<str, str> = Map.new()
+    for entry in std.sys.Fs.list(folder.join("out")?)? { finds.insert(entry.name.clone(), std.sys.Fs.read_text(std.path.join(folder.join("out")?, entry.name))?) }
+    finds
+}
+
+@timeout(ms: 120000)
+test "two bugs that look alike are both saved, and shrinking one doesn't turn it into the other" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Null } {
+        // `alpha` hides `beta`, so a shrinker that only looks at the kind ends with either.
+        let finds = finds_of("grep -q safe main.blood && exit 0\ngrep -q alpha main.blood && { echo '[check] rejected internal_error: ALPHA'; exit 1; }\ngrep -q beta main.blood && { echo '[lower] invalid_bir (rule 3): BETA'; exit 1; }\nexit 1", 300)?
+        assert finds.len() == 2
+        assert finds.values_view().any({ text => text == "alpha" }) && finds.values_view().any({ text => text == "beta" })
+    }
+}
+
+@timeout(ms: 120000)
+test "two crashes in different places are both saved, each with its own cause" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Null } {
+        let finds = finds_of("die() { echo backtrace:; echo \"  #0 $$1\"; kill -SEGV $$$$; }\ngrep -q safe main.blood && exit 0\ngrep -q alpha main.blood && die blood.a\ngrep -q beta main.blood && die blood.b\nexit 1", 100)?
+        assert finds.len() == 2
+        assert finds.values_view().any({ text => text == "alpha" }) && finds.values_view().any({ text => text == "beta" })
+    }
+}
+
+test "a built test is told how long it may take" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Null } {
+        // This compiler accepts every program, and crashes if it's to run one's tests without a limit.
+        let finds = finds_of("case \"$$*\" in *test*--timeout=15*) ;; *test*) kill -SEGV $$$$ ;; esac", 5, "namespace t; test \"a\" { assert 1 == 1 }")?
+        assert finds.is_empty()
+    }
+}
+
+test "a short run leaves a test less time than itself" {
+    for (seconds, one) in [(0u64, 1u64), (10, 2), (60, 15), (600, 30)] {
+        assert test_seconds(Limits { seconds, megabytes: 1 }) == one
+    }
+}
+
+@timeout(ms: 120000)
+test "a find is on disk while it's being shrunk" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Null } {
+        // The second failing run finds the first one's program saved, and leaves its mark there.
+        let finds = finds_of("grep -q safe main.blood && exit 0\ngrep -q alpha main.blood || exit 1\nfor f in ../out/*; do [ -s \"$$f\" ] && [ ! -e ../out/seen ] && cp \"$$f\" ../out/seen; done\nkill -SEGV $$$$", 100)?
+        assert finds.contains("seen") && (finds.get_cloned("seen") ?? "") != "alpha"
+    }
+}
+
+test "files the compiler refuses are the wrong ones to start from" {
+    provide { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Signals.Live } {
+        let folder = std.r#test.TempDir.with_prefix("vial-fuzz-test")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let bench = Bench { blood: "false", dir: folder.path(), limits: Limits { seconds: 60, megabytes: 4096 } }
+        let usable: Map<u64, bool> = Map.new()
+        let picked: Option<str> = try pick_program(bench, ["namespace t"], mut usable, mut std.rand.seeded(1))
+        assert picked is .None
+    }
+}

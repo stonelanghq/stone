@@ -228,6 +228,32 @@ priv fn evidence_impl_idx(ev_table_len: u64, n: u32, ev: blood.EvidenceId, depth
     i
 }
 
+/// Calls `visit` with the row of `ev` and of all evidence nested in it, children first and each row
+/// with children once. Nested evidence is shared: following every path to a row takes twice as long
+/// for each level of `(T, T)`. Fails `sg_malformed(n)` on a cycle, a missing row, or nesting past
+/// `MAX_TYPE_DEPTH`.
+pub fn each_evidence_row(ev_table: Vec<blood.Evidence>, n: u32, ev: blood.EvidenceId, visit: u64 -> ()) fails { blood.Unsupported } {
+    let heights: Map<u64, u32> = Map.new()
+    let _ = visit_evidence_row(ev_table, n, ev, 0, mut heights, visit)?
+}
+
+/// Visits `ev` and returns how many levels are nested in it. `heights` holds the rows already visited.
+priv fn visit_evidence_row(ev_table: Vec<blood.Evidence>, n: u32, ev: blood.EvidenceId, depth: u32, mut heights: Map<u64, u32>, visit: u64 -> ()) -> u32 fails { blood.Unsupported } {
+    let i = evidence_impl_idx(ev_table.len(), n, ev, depth)?
+    if heights.lookup(i) is .Some(height) {
+        if depth + height > MAX_TYPE_DEPTH { fail sg_malformed(n) }
+        return height
+    }
+    let height: u32 = 0
+    if ev_table[i] is .Impl { inner, .. } {
+        for child in inner { height = std.num.max(height, visit_evidence_row(ev_table, n, child, depth + 1, mut heights, visit)? + 1) }
+    }
+    // A row without children is as cheap to visit again as to look up.
+    if height > 0 { heights.insert(i, height) }
+    visit(i)
+    height
+}
+
 /// Outcome of validating one concrete `Evidence.Impl` node's header and arity.
 @derive(Copy)
 priv enum EvidenceNode { Invalid, Ok, Layer { row: u32 } }
@@ -322,9 +348,19 @@ priv fn evidence_node_valid(
 /// marker traits carry no published summary). Rejects `Bound` rows, mismatched type-arg,
 /// `op_needs`, or `inner` arity, out-of-range ops, non-provider rows, foreign/non-service needs,
 /// truncated tables (including `env.lineages`), and unresolved edges.
-priv fn sg_evidence_state_plain(grants: TypeGrants, g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ev: blood.EvidenceId, depth: u32, role: EvidenceRole, sig_check: SlotSigCheck, slot_sigs: Vec<Option<blood.FactsSig>>) -> bool {
-    let i = blood.Ordinal.index(ev)
-    if depth > MAX_TYPE_DEPTH || i >= g.evidence.len() { return false }
+priv fn sg_evidence_state_plain(grants: TypeGrants, g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ev: blood.EvidenceId, role: EvidenceRole, sig_check: SlotSigCheck, slot_sigs: Vec<Option<blood.FactsSig>>) -> bool {
+    let root = blood.Ordinal.index(ev)
+    let plain = true
+    try {
+        each_evidence_row(g.evidence, 0, ev) { i =>
+            plain = plain && sg_row_state_plain(grants, g, env, mut m, i, if i == root { role } else { .Any }, sig_check, slot_sigs)
+        }?
+        plain
+    } catch { blood.Unsupported { .. } => false }
+}
+
+/// [[sg_evidence_state_plain]] for row `i` alone.
+priv fn sg_row_state_plain(grants: TypeGrants, g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, i: u64, role: EvidenceRole, sig_check: SlotSigCheck, slot_sigs: Vec<Option<blood.FactsSig>>) -> bool {
     let blood.Evidence.Impl { slot, args, inner } = g.evidence[i] else { return false }
     match evidence_node_valid(env, slot, args, inner.len(), role, sig_check, slot_sigs) {
         EvidenceNode.Invalid => return false
@@ -339,9 +375,6 @@ priv fn sg_evidence_state_plain(grants: TypeGrants, g: blood.cfg.Cfg, env: blood
                 }
             }
         }
-    }
-    for child in inner {
-        if !sg_evidence_state_plain(grants, g, env, mut m, child, depth + 1, EvidenceRole.Any, sig_check, slot_sigs) { return false }
     }
     true
 }
@@ -402,7 +435,7 @@ priv fn spliced_calls_walk_plain(g: blood.cfg.Cfg, env: blood.Sigs, grants: Type
         let Option.Some { value: recv_role } = spliced_call_valid_role(env, sc.forwarded_caps, sc.callee, sc.evidence.len()) else { return false }
         for ei in 0..sc.evidence.len() {
             let role = if ei == 0 { recv_role } else { EvidenceRole.Any }
-            if !sg_evidence_state_plain(grants, g, env, mut memo, sc.evidence[ei], 0, role, sig_check, slot_sigs) { return false }
+            if !sg_evidence_state_plain(grants, g, env, mut memo, sc.evidence[ei], role, sig_check, slot_sigs) { return false }
         }
     }
     true
@@ -473,7 +506,7 @@ pub fn cfg_has_elided_nonplain_layer_state(g: blood.cfg.Cfg, env: blood.Sigs) ->
     let memo = type_memo_new()
     if has_spliced && !spliced_calls_walk_plain(g, env, grants, mut memo, SlotSigCheck.Skip, no_sigs) { return true }
     for ev in forwarded {
-        if !sg_evidence_state_plain(grants, g, env, mut memo, ev, 0, EvidenceRole.Any, SlotSigCheck.Skip, no_sigs) { return true }
+        if !sg_evidence_state_plain(grants, g, env, mut memo, ev, EvidenceRole.Any, SlotSigCheck.Skip, no_sigs) { return true }
     }
     false
 }
@@ -488,14 +521,17 @@ pub fn cfg_has_elided_nonplain_layer_state(g: blood.cfg.Cfg, env: blood.Sigs) ->
 /// `SigNode.Trait` (empty `ops` and `defaults`) only under `EvidenceRole.Any`, skipping
 /// `slot_sigs`. Open `Bound` rows, missing summaries, and truncated or unresolved tables fail
 /// closed (`false`); depth overflow and out-of-range evidence ids fail `sg_malformed(n)`.
-priv fn sg_evidence_deterministic(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, ev: blood.EvidenceId, depth: u32, role: EvidenceRole) -> bool fails { blood.Unsupported } {
-    let i = evidence_impl_idx(ev_table.len(), n, ev, depth)?
-    let blood.Evidence.Impl { slot, args, inner } = ev_table[i] else { return false }
-    if evidence_node_valid(env, slot, args, inner.len(), role, SlotSigCheck.Require, slot_sigs) is EvidenceNode.Invalid { return false }
-    for child in inner {
-        if !sg_evidence_deterministic(ev_table, env, slot_sigs, n, child, depth + 1, EvidenceRole.Any)? { return false }
-    }
-    true
+priv fn sg_evidence_deterministic(ev_table: Vec<blood.Evidence>, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, n: u32, ev: blood.EvidenceId, role: EvidenceRole) -> bool fails { blood.Unsupported } {
+    let root = blood.Ordinal.index(ev)
+    let valid = true
+    each_evidence_row(ev_table, n, ev) { i => valid = valid && sg_row_deterministic(ev_table[i], env, slot_sigs, if i == root { role } else { .Any }) }?
+    valid
+}
+
+/// [[sg_evidence_deterministic]] for one row, without what's nested in it.
+priv fn sg_row_deterministic(row: blood.Evidence, env: blood.Sigs, slot_sigs: Vec<Option<blood.FactsSig>>, role: EvidenceRole) -> bool {
+    let .Impl { slot, args, inner } = row else { return false }
+    !(evidence_node_valid(env, slot, args, inner.len(), role, SlotSigCheck.Require, slot_sigs) is .Invalid)
 }
 
 /// Whether a non-foreign service or trait op's call-site evidence and trailing layer-state views
@@ -506,9 +542,9 @@ priv fn sg_op_deterministic(g: blood.cfg.Cfg, env: blood.Sigs, slot_sigs: Vec<Op
     if evidence.len() == 0 { return false }
     for ei in 0..evidence.len() {
         let role: EvidenceRole = if ei == 0 && service { EvidenceRole.ServiceOp } else if ei == 0 { EvidenceRole.TraitOp { op: which } } else { EvidenceRole.Any }
-        if !sg_evidence_deterministic(g.evidence, env, slot_sigs, n, evidence[ei], 0, role)? { return false }
+        if !sg_evidence_deterministic(g.evidence, env, slot_sigs, n, evidence[ei], role)? { return false }
     }
-    if args.len() != param_count + state_count { return false }
+    if args.len() != param_count.saturating_add(state_count) { return false }
     if param_count == args.len() { return true }
     let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
     let memo = type_memo_new()

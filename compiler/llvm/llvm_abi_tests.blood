@@ -1058,15 +1058,7 @@ test "8- and 24-byte tagged fallible test and main entries use FallibleCoerced o
 
 test "8-byte default tagged enums cross 64-bit fastcc in one non-noundef word" {
     let m: BirModule = empty_module()
-    m.refs = [
-        tlayout(0x740), tlayout(0x741), tlayout(0x742), tlayout(0x743),
-        tlayout(0x744), tlayout(0x745), tlayout(0x746), tlayout(0x747),
-        tlayout(0x748), tlayout(0x749), tlayout(0x74A), tlayout(0x74B),
-        tlayout(0x74C), tlayout(0x74D), tlayout(0x74E), tlayout(0x74F),
-        tlayout(0x750), tlayout(0x751), tlayout(0x752), tlayout(0x753),
-        tlayout(0x754), tlayout(0x755), tlayout(0x756), tlayout(0x757),
-        tlayout(0x758), tlayout(0x759),
-    ]
+    for k in 0u64..26u64 { m.refs.push(tlayout(0x740 + k)) }
     // 0: u8, 1: u16, 2: u32, 3: u64, 4: f32, 5: [u8; 7], 6: [u16; 3], 7: [u32; 2],
     // 8: C4 (def 0, dense 4B), 9: Pad6 (def 1, @repr(C) 6B w/ holes),
     // 10..15: eligible 8B (defs 2..7), 16..20: excluded 8B (defs 8..12),
@@ -1090,9 +1082,7 @@ test "8-byte default tagged enums cross 64-bit fastcc in one non-noundef word" {
     ]
     let c_repr = BirRepr.C { nopad: false }
     m.structs = [
-        BirStructDef {
-            def: 0, fields: fields([("x", 2)]), field_ranges: no_ranges(), repr: c_repr,
-        },
+        BirStructDef { def: 0, fields: fields([("x", 2)]), field_ranges: [], repr: c_repr },
         BirStructDef {
             def: 1, fields: fields([("a", 0), ("b", 1), ("c", 0)]),
             field_ranges: no_ranges(), repr: c_repr,
@@ -1165,8 +1155,8 @@ test "8-byte default tagged enums cross 64-bit fastcc in one non-noundef word" {
         (38u32, 2u64, 1u64),
     ]
     let excl_tys: Vec<(u32, u64)> = [
-        (16u32, 8u64), (17u32, 8u64), (18u32, 8u64), (19u32, 8u64), (20u32, 8u64),
-        (23u32, 12u64), (24u32, 16u64), (35u32, 6u64), (36u32, 2u64), (37u32, 2u64),
+        (16u32, 8u64), (17u32, 8u64), (18u32, 8u64), (19u32, 8u64),
+        (23u32, 12u64), (24u32, 16u64), (36u32, 2u64), (37u32, 2u64),
     ]
     for tgt in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64Windows] {
         let memo = emit_memo_for(m, tgt)
@@ -1197,6 +1187,15 @@ test "8-byte default tagged enums cross 64-bit fastcc in one non-noundef word" {
             let (aty, aal) = reg_alloca_ty_align(m, mut memo, ty)
             assert aty == WORD_PAIR_TY && aal == 8u64
         }
+        // Padded payloads (Option<Pad6>, Option<Pad4>) avoid widened i64 loads via LargeAggregate.
+        for (ty, want_sz) in [(20u32, 8u64), (35u32, 6u64)] {
+            assert type_size_align(m, mut memo.abi, ty).size == want_sz
+            assert return_abi(m, mut memo.abi, ty) is RetAbi.Sret
+                && param_abi(m, mut memo.abi, ty, .Move) is ParamAbi.AggregateByMovePtr
+            assert word_pair(m, mut memo.abi, ty) is .None
+                && reg_alloca_bytes(m, mut memo.abi, ty) == want_sz
+            assert reg_alloca_ty_align(m, mut memo, ty).0.starts_with("%E_")
+        }
     }
     let m32 = emit_memo_for(m, LlvmTarget.Wasm32Unknown)
     for (ty, sz) in [(10u32, 8u64), (21u32, 2u64), (22u32, 4u64), (31u32, 3u64)] {
@@ -1204,6 +1203,7 @@ test "8-byte default tagged enums cross 64-bit fastcc in one non-noundef word" {
         assert param_abi(m, mut m32.abi, ty, ParamConvention.Move) is ParamAbi.Coerced
         assert word_pair(m, mut m32.abi, ty) == Option.Some(sz)
     }
+    assert return_abi(m, mut m32.abi, 35u32) is RetAbi.Sret
 
     // Zeroing rule clears strictly `size` bytes (including tag-to-payload padding) at the enum's
     // alignment; trampoline staging uses padding-free `{ i64 }` so `zeroinitializer` clears it.
@@ -3020,4 +3020,127 @@ test "readonly non-sret signatures cap dereferenceable below 64 bytes" {
     assert render_sret_sized("%Big", 128, 8, .Writable, "%out") == "ptr noalias nonnull writable sret(%Big) align 8 dereferenceable(128) %out"
     assert render_call_param(ro_63, .NoAlias) == "ptr noalias nonnull readonly align 1"
     assert render_call_param(ro_64, .NoAlias) == "ptr noalias nonnull readonly align 8"
+}
+
+test "recording what a nested tuple type uses visits each level once" {
+    // Type `i` is a pair of type `i - 1`, so there are 2^40 paths to the struct at the bottom.
+    let m = empty_module()
+    m.types = [BirTypeNode.Struct { def: 0 }]
+    for i in 0u32..40 { m.types.push(.Tuple { items: [i, i] }) }
+    let memo = emit_memo_at(m, .B64)
+    reset_type_tracking(mut memo, .On)
+    record_used_value_ty(m, mut memo, 40)
+    assert memo.used_structs.contains(0) && memo.used_tuples.len() == 40
+    reset_type_tracking(mut memo, .Off)
+    assert memo.used_tuples.is_empty()
+}
+
+/// `u64` at type `first`, then `levels` types that are each a pair of the one before.
+priv fn pair_chain(first: u32, levels: u32) -> BirModule {
+    let m = empty_module()
+    m.types = Vec.filled(first.to_u64(), .Unit)
+    m.types.push(ty_scalar(BirScalar.U64))
+    for i in first..first + levels { m.types.push(.Tuple { items: [i, i] }) }
+    m
+}
+
+test "looking for a union or padding in a nested tuple visits each level once" {
+    // Each type is four of the one before, so there are 2^60 paths to the empty array at the bottom.
+    let m = empty_module()
+    m.types = [ty_scalar(BirScalar.U64), .Array { elem: 0, len: 0 }]
+    for i in 1u32..30 { m.types.push(.Tuple { items: [i, i, i, i] }) }
+    let memo = emit_memo_at(m, .B64)
+    assert !ty_contains_union(m, memo.abi, 30, 0) && !ty_may_have_padding(m, mut memo.abi, 30, 0)
+}
+
+priv fn glue_key_of(m: BirModule, memo: EmitMemo, ty: u32) -> str fails { BodyGap } {
+    let key = ""
+    let walk = GlueKeyWalk {}
+    push_glue_key(mut key, m, memo, Map.new<u32, LayoutHash>(), ty, mut walk)?
+    key
+}
+
+test "a nested tuple's glue key is its hash once it's long" {
+    let m = pair_chain(0, 30)
+    let memo = emit_memo_at(m, .B64)
+    let literal = glue_key_of(m, memo, 3)?
+    assert literal.starts_with("Tup(Tup(Tup(K:u64,K:u64)") && literal.len() == 82
+    // Level 4 takes 170 bytes in full. From there on every level is a hash of its own.
+    let keys = [glue_key_of(m, memo, i)? for i in [4u32, 5, 6, 29, 30]]
+    for i in 0..keys.len() {
+        assert keys[i].starts_with("Tup#t_") && keys[i].len() == 70
+        assert i == 0 || keys[i] != keys[i - 1]
+    }
+}
+
+/// A module whose last type is a tuple of `a` values of type `x`, then `b` of type `y`.
+priv fn flat_tuple(x: BirScalar, a: u64, y: BirScalar, b: u64) -> BirModule {
+    let m = empty_module()
+    let items = [if i < a { 0u32 } else { 1u32 } for i in 0..a + b]
+    m.types = [ty_scalar(x), ty_scalar(y), .Tuple { items }]
+    m
+}
+
+test "a tuple of 128 bytes is still spelled out in a glue key, and one of 129 isn't" {
+    for (wide, narrow, len) in [(18u64, 3u64, 127u64), (19, 2, 128), (20, 1, 129)] {
+        let m = flat_tuple(.U64, wide, .U8, narrow)
+        let key = glue_key_of(m, emit_memo_at(m, .B64), 2)?
+        assert if len > 128 { key.starts_with("Tup#t_") } else { key.starts_with("Tup(K:u64") && key.len() == len }
+    }
+}
+
+test "a long tuple type is used by name, so text doesn't double with nesting" {
+    let m = pair_chain(0, 30)
+    let memo = emit_memo_at(m, .B64)
+    let literal = llvm_ty(m, mut memo, 3)
+    assert llvm_ty(m, mut memo, 1) == "{ i64, i64 }" && literal.starts_with("{ { { i64, i64 }")
+    let name = llvm_ty(m, mut memo, 4)
+    assert name.starts_with("%T_") && llvm_ty(m, mut memo, 5) == "{ $name, $name }"
+    assert llvm_ty(m, mut memo, 30).len() == name.len()
+    // Another module numbers its types differently, and its shard still declares the same names.
+    let other = pair_chain(3, 30)
+    let other_memo = emit_memo_at(other, .B64)
+    assert llvm_ty(other, mut other_memo, 7) == name
+
+    let typedefs = ""
+    push_unit_typedefs(mut typedefs, m, mut memo, [30], [], [])?
+    assert typedefs.contains("$name = type { $literal, $literal }\n")
+    // A pair of two names is short, so every second level gets one: 4, 6, .. 30.
+    assert typedefs.split("\n").filter({ line => line.contains(" = type ") }).len() == 14
+}
+
+test "a tuple type of 128 bytes is still written out, and one of 129 gets a name" {
+    for (ints, floats, len) in [(25u64, 0u64, 127u64), (22, 2, 128), (19, 4, 129)] {
+        let m = flat_tuple(.U64, ints, .F64, floats)
+        let memo = emit_memo_at(m, .B64)
+        let BirTypeNode.Tuple { items } = m.types[2] else { fail std.NotFound {} }
+        assert tuple_body(m, mut memo, 2, items).len() == len
+        assert llvm_ty(m, mut memo, 2).starts_with(if len > 128 { "%T_" } else { "{ i64" })
+    }
+}
+
+test "two different tuple types under one name are refused" {
+    let m = pair_chain(0, 6)
+    let memo = emit_memo_at(m, .B64)
+    let name = llvm_ty(m, mut memo, 4)
+    assert tuple_typedef_rows(m, mut memo, [4, 4])?.len() == 1
+    memo.ty_names.set(6, name)
+    assert (try tuple_typedef_rows(m, mut memo, [4, 6])) is .Err(BodyGap { reason }) && reason.contains("tuple typedef name collision")
+}
+
+test "a unit declares each long tuple type it writes, spelled first there or read back from the memo" {
+    let m = pair_chain(0, 30)
+    let memo = emit_memo_at(m, .B64)
+    let glue_names = glue_types_of(m, mut memo, [30])
+    assert glue_names.len() == 14
+    for spelled in [emit_memo_at(m, .B64), memo] {
+        let unit = spelled.clone()
+        reset_type_tracking(mut unit, .On)
+        let _ = llvm_ty(m, mut unit, 30)
+        let rows: Vec<EmitRow> = []
+        push_used_typedef_rows(mut rows, m, mut unit)?
+        let declared = [r.key.clone() for r in rows]
+        declared.sort()
+        assert declared == glue_names
+    }
 }
