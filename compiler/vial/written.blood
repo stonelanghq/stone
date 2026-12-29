@@ -1,0 +1,73 @@
+/// Which of a function's checks count as promises, going by its source.
+namespace blood.vial
+
+/// What the source says and BIR doesn't, by the number of the expression a check came from.
+pub struct Written {
+    /// Each written operator that can go wrong, such as `a + b`, `a / b` or `-a`.
+    pub operators: Set<u32> = Set.new()
+    /// Each expression that names an index or a range.
+    pub indexes: Set<u32> = Set.new()
+    /// Every expression inside a `defer`.
+    pub deferred: Set<u32> = Set.new()
+}
+
+/// A compiled function, or a closure written in one, with its checks.
+pub struct Body { pub function: view compiler.BirFunction, pub checks: view Vec<Promise> }
+
+/// The instruction that makes the written index check of each expression: an open one, or else the first.
+/// The compiler adds others with the same number, for the elements of `for x in rows[i]` or to pass
+/// `rows[i]` on as a slice.
+priv fn written_indexes(checks: Vec<Promise>) -> Map<u32, (u32, u32)> {
+    let out: Map<u32, (u32, u32)> = Map.new()
+    for open in [true, false] {
+        for p in checks {
+            if p.kind is .Bounds && (p.proof is .Open) == open && p.origin is .Some(at) && !out.contains(at) { out.insert(at, (p.block, p.inst)) }
+        }
+    }
+    out
+}
+
+/// Whether the source asked for a check that turned out to be proven. Blood adds many of its own, to
+/// step a loop, to pass an array on as a slice, or in what it expands a call to.
+priv fn Written.asks_for(w: Written, p: Promise, indexes: Map<u32, (u32, u32)>) -> bool {
+    match p.kind {
+        .Overflow | .Division | .Shift => p.origin is .Some(at) && w.operators.contains(at)
+        .Bounds => p.origin is .Some(at) && w.indexes.contains(at) && indexes.lookup(at) == .Some((p.block, p.inst))
+        // Blood leaves every one of these open.
+        .Text | .Stated | .Call | .CBoundary | .Unreachable | .Budget => true
+    }
+}
+
+/// The checks that count. An open one always does, because it can fail. A proven one does if the source
+/// asked for it, so nobody's share grows from checks they didn't write.
+priv fn Written.asked(w: Written, checks: Vec<Promise>) -> Vec<Promise> {
+    let indexes = written_indexes(checks)
+    [p for p in checks if p.proof is .Open || w.asks_for(p, indexes)]
+}
+
+/// The checks of a function and its closures that count as promises, each with the position of its body.
+/// A deferred check counts once for all its copies, and is open if any of them is. Copies are matched by
+/// their order, so two checks of one copy stay two.
+pub fn Written.counted(w: Written, bodies: Vec<Body>) -> Vec<(u64, Promise)> {
+    let out: Vec<(u64, Promise)> = []
+    // Where in `out` the nth check like this one in any copy is.
+    let merged: Map<(PromiseKind, u32, u32, u64), u64> = Map.new()
+    for b in 0..bodies.len() {
+        let copies = copies_in(bodies[b].function, w.deferred)
+        let seen: Map<(u64, PromiseKind, u32, u32), u64> = Map.new()
+        for p in w.asked(bodies[b].checks) {
+            if !(p.origin is .Some(at) && w.deferred.contains(at)) { out.push((b, p)); continue }
+            let at = p.origin ?? 0
+            let place = (copies[p.block.to_u64()], p.kind, at, p.part)
+            let nth = seen.lookup(place) ?? 0
+            seen.insert(place, nth + 1)
+            if merged.lookup((p.kind, at, p.part, nth)) is .Some(first) {
+                if p.proof is .Open { out[first].1.proof = .Open }
+                continue
+            }
+            merged.insert((p.kind, at, p.part, nth), out.len())
+            out.push((b, p))
+        }
+    }
+    out
+}

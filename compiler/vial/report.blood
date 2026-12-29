@@ -1,0 +1,225 @@
+/// Counts the promises of a closed program and prints them: `blood check --proof`.
+namespace blood.vial
+
+/// One function of a closed program.
+pub struct Subject {
+    pub name: str
+    pub function: compiler.BirFunction
+    pub written: Written = Written {}
+    /// The subject each called `def` names. A `def` with no entry is code nothing is known about.
+    pub callees: Map<u32, u64> = Map.new()
+    /// Whether the person asked about it, or it was only reached.
+    pub named: bool = false
+    /// For a closure or a parameter's default, the function it's written in. They count as one, since a
+    /// `defer` is compiled again for each way out, closures and all.
+    pub part_of: Option<u64> = .None
+}
+
+/// One promise nobody has proven.
+@derive(Eq, std.Show, std.Json)
+pub struct OpenPromise {
+    pub file: str
+    pub line: u64
+    pub col: u64
+    pub kind: str
+    pub function: str
+}
+
+/// A function the named ones reach, and how many promises it leaves open.
+@derive(Eq, std.Show, std.Json)
+pub struct ReachedFunction { pub name: str, pub left: u64 }
+
+/// What `blood check --proof` answers, as `--json` prints it. Every reached function counts, because
+/// a crash in one is a crash in whoever called it.
+@derive(Eq, std.Show, std.Json)
+pub struct ProofReport {
+    pub schema_version: u64 = 1
+    pub ok: bool = true
+    pub promises: u64 = 0
+    pub proven: u64 = 0
+    pub by_blood: u64 = 0
+    pub by_vial: u64 = 0
+    /// The part of `promises` and `proven` in the functions the person named.
+    pub named_promises: u64 = 0
+    pub named_proven: u64 = 0
+    /// What the named functions leave open, one by one.
+    pub open: Vec<OpenPromise> = []
+    /// What everything they reach leaves open, by function.
+    pub reached: Vec<ReachedFunction> = []
+    pub open_functions: u64 = 0
+    /// Reached functions that use raw memory or C, which nothing here checks.
+    pub trusted: Vec<str> = []
+    /// Reached functions that can call themselves with no limit on how deep, so the stack can run out.
+    pub recursive: Vec<str> = []
+    /// Reached functions that take memory with no limit on how much, so it can run out.
+    pub allocating: Vec<str> = []
+    /// Named functions that nothing was compiled for, such as a generic nobody calls.
+    pub not_counted: Vec<str> = []
+    /// Named tests. They don't ship, so they don't count and no goal waits for them.
+    pub tests: u64 = 0
+}
+
+pub fn kind_name(kind: PromiseKind) -> str {
+    match kind {
+        .Overflow => "overflow"
+        .Bounds => "bounds"
+        .Division => "division"
+        .Shift => "shift"
+        .Text => "text"
+        .Stated => "stated"
+        .Call => "call"
+        .CBoundary => "c boundary"
+        .Unreachable => "unreachable"
+        .Budget => "budget"
+    }
+}
+
+/// Every subject's promises, in order. A call to unknown code owes one promise.
+pub fn program_promises(program: Vec<Subject>) -> Vec<Promises> {
+    let rules = [promises_of(s.function, { _ => 0 }).entry_rules for s in program]
+    [
+        promises_of(s.function, { callee => match s.callees.lookup(callee) { .Some(at) => rules[at], .None => 1 } })
+        for s in program
+    ]
+}
+
+/// `std/rt` is trusted, so its functions and what only they call stay out of the count.
+pub fn is_runtime(name: str) -> bool { name.starts_with("std.rt.") }
+
+/// Marks every subject a named one can call, however indirectly, without going through `std/rt`.
+priv fn reached_subjects(program: Vec<Subject>) -> Vec<bool> {
+    let seen = [s.named for s in program]
+    let todo = [i for i in 0..program.len() if program[i].named]
+    loop {
+        let at = todo.pop() ?? break
+        for callee in program[at].callees.values_view() {
+            if !seen[callee] && !is_runtime(program[callee].name) {
+                seen[callee] = true
+                todo.push(callee)
+            }
+        }
+    }
+    seen
+}
+
+priv fn uses_c(f: compiler.BirFunction) -> bool {
+    for block in f.blocks {
+        for inst in block.insts { if inst.op is .CCall { return true } }
+    }
+    false
+}
+
+/// Each function that's reached, with the closures in it that are, by position in `program`.
+priv fn functions_with_parts(program: Vec<Subject>, seen: Vec<bool>) -> Vec<Vec<u64>> {
+    let parts: Vec<Vec<u64>> = [[] for _ in program]
+    for i in 0..program.len() {
+        if !seen[i] { continue }
+        let whole = i
+        loop { whole = program[whole].part_of ?? break }
+        parts[whole].push(i)
+    }
+    [p.clone() for p in parts if !p.is_empty()]
+}
+
+/// Adds the promises of `subject` to the count, each with where it is.
+priv fn ProofReport.add(mut r: ProofReport, subject: Subject, promises: Vec<(Promise, (str, u64, u64))>) {
+    for (p, (file, line, col)) in promises {
+        match p.proof {
+            .Blood => r.by_blood += 1
+            .Vial => r.by_vial += 1
+            .Open => if subject.named {
+                r.open.push(OpenPromise { file: file.clone(), line, col, kind: kind_name(p.kind), function: subject.name.clone() })
+            }
+        }
+    }
+    let left = promises.count({ p => p.0.proof is .Open })
+    let proven = promises.len() - left
+    r.promises += promises.len()
+    r.proven += proven
+    if left > 0 { r.open_functions += 1 }
+    if subject.named {
+        r.named_promises += promises.len()
+        r.named_proven += proven
+    } else if left > 0 {
+        r.reached.push(ReachedFunction { name: subject.name.clone(), left })
+    }
+}
+
+/// Counts every function `program`'s named ones reach. `locate` turns a promise of the subject at an
+/// index into its file, line and column.
+pub fn proof_report(program: Vec<Subject>, locate: (u64, Promise) -> (str, u64, u64)) -> ProofReport {
+    let report = ProofReport {}
+    let promises = program_promises(program)
+    let unlimited = unlimited_in(program)
+    for parts in functions_with_parts(program, reached_subjects(program)) {
+        let whole = program[parts[0]]
+        if parts.any({ i => promises[i].raw_ops > 0 || uses_c(program[i].function) }) { report.trusted.push(whole.name.clone()) }
+        // Instances of one generic function share its name.
+        if parts.any({ i => unlimited.depth[i] }) && !report.recursive.contains(whole.name) { report.recursive.push(whole.name.clone()) }
+        if parts.any({ i => unlimited.memory[i] }) && !report.allocating.contains(whole.name) { report.allocating.push(whole.name.clone()) }
+        let bodies = [Body { function: program[i].function, checks: promises[i].list } for i in parts]
+        report.add(whole, [(p, locate(parts[b], p)) for (b, p) in whole.written.counted(bodies)])
+    }
+    report
+}
+
+/// Whether everything reached was looked at, and nothing in it can run out of stack or memory.
+priv fn ProofReport.is_whole(r: ProofReport) -> bool {
+    r.trusted.is_empty() && r.not_counted.is_empty() && r.recursive.is_empty() && r.allocating.is_empty()
+}
+
+/// Tenths of a percent proven, rounded down, or `None` when there was nothing to count. Only a proof
+/// of everything named and reached, with nothing left beside it, reads 100%.
+priv fn ProofReport.tenths(r: ProofReport) -> Option<u64> {
+    if r.promises == 0 { return .None }
+    let share = r.proven * 1000 / r.promises
+    .Some(if share == 1000 && !r.is_whole() { 999 } else { share })
+}
+
+/// Whether at least `goal` percent is proven. Nobody knows the share while a named function isn't
+/// counted, or when there was nothing to count, so then no goal is met.
+pub fn ProofReport.meets(r: ProofReport, goal: u64) -> bool {
+    r.not_counted.is_empty() && r.tenths() is .Some(tenths) && tenths >= goal * 10
+}
+
+priv fn count_of(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+priv fn ProofReport.text(r: ProofReport) -> str {
+    let out = ""
+    for p in r.open {
+        out.push(p.file)
+        if p.line > 0 { out.push(":${p.line}:${p.col}") }
+        out.push("  ${p.kind}  ${p.function}\n")
+    }
+    if r.open.len() > 0 { out.push("\n") }
+    if r.tenths() is .Some(tenths) {
+        out.push("proof: ${r.proven} of ${count_of(r.promises, "promise", "promises")} proven (${tenths / 10}.${tenths % 10}%)")
+        if r.proven < r.promises { out.push(", ${r.promises - r.proven} left in ${count_of(r.open_functions, "function", "functions")}") }
+        out.push("\n       ${r.named_proven} of ${r.named_promises} in the code you named, ")
+        out.push("${r.proven - r.named_proven} of ${r.promises - r.named_promises} in what it calls\n")
+        out.push("       ${r.by_blood} by Blood's prover, ${r.by_vial} by Vial's checker\n")
+    } else {
+        out.push("proof: nothing to count, so no goal is met\n")
+    }
+    if r.reached.len() > 0 {
+        let names = ["${f.name} (${f.left} left)" for f in r.reached]
+        out.push("left in what it calls: ${std.text.join(names, ", ")}\n")
+    }
+    if r.trusted.len() > 0 { out.push("taken on trust, for raw memory or C: ${std.text.join(r.trusted, ", ")}\n") }
+    if r.recursive.len() > 0 { out.push("no limit on recursion, so 100% isn't met: ${std.text.join(r.recursive, ", ")}\n") }
+    if r.allocating.len() > 0 { out.push("no limit on memory, so 100% isn't met: ${std.text.join(r.allocating, ", ")}\n") }
+    if r.not_counted.len() > 0 {
+        out.push("not counted, so no goal is met: ${std.text.join(r.not_counted, ", ")} (nothing here says which types or services they'd run with, so there's no code to check)\n")
+    }
+    if r.tests > 0 { out.push("${count_of(r.tests, "test", "tests")} left out, since tests don't ship\n") }
+    out
+}
+
+/// The report as text or JSON. It fails when `goal`, a percentage, isn't met.
+pub fn ProofReport.render(move r: ProofReport, goal: Option<u64>, format: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    let missed = goal is .Some(want) && !r.meets(want)
+    let code: u8 = if missed { 1 } else { 0 }
+    r.ok = !missed
+    if format is .Json { return blood.diag.Rendered.json(r, code) }
+    blood.diag.Rendered { text: r.text(), code }
+}

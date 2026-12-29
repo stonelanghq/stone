@@ -1,0 +1,87 @@
+/// Which small programs have no limit on depth or memory.
+namespace blood.vial
+
+priv fn lm_function(ops: Vec<compiler.BirOp>, callees: Vec<(u32, u64)>) -> Subject {
+    let table: Map<u32, u64> = Map.new()
+    for (def, at) in callees { table.insert(def, at) }
+    Subject { name: "app.f", function: sites_body(ops, .Return { value: 0, origin: .None }), callees: move table }
+}
+
+priv fn lm_call(callee: u32) -> compiler.BirOp { .Call { dst: 1, callee, args: [] } }
+priv fn lm_number(bits: u64) -> compiler.BirOp { .Const { dst: 2, value: .Scalar { scalar: .U64, bits } } }
+priv fn lm_filled() -> compiler.BirOp { .BufFilled { dst: 1, count: 2, elem_ty: 0, elem: 3 } }
+
+test "a function that calls itself has no limit on depth, straight or through others" {
+    assert unlimited_in([lm_function([lm_call(7)], [(7, 0)])]).depth == [true]
+    // 0 calls 1, 1 and 2 call each other, and 3 is only called.
+    let four: Vec<Subject> = [lm_function([lm_call(7)], [(7, 1)]), lm_function([lm_call(7), lm_call(8)], [(7, 2), (8, 3)]), lm_function([lm_call(7)], [(7, 1)]), lm_function([], [])]
+    assert unlimited_in(four).depth == [false, true, true, false]
+}
+
+test "a function that's called back by the closure it makes has no limit on depth" {
+    let maker = lm_function([.MakeFn { dst: 1, code: 7, captures: [] }], [(7, 1)])
+    assert unlimited_in([maker, lm_function([lm_call(7)], [(7, 0)])]).depth == [true, true]
+}
+
+test "a list has a limit only if the source gives a small length" {
+    let filled: Vec<Vec<compiler.BirOp>> = [[lm_number(4096), lm_filled()], [lm_number(4097), lm_filled()], [lm_number(1 << 40), lm_number(16), lm_filled()]]
+    assert [unlimited_in([lm_function(ops, [])]).memory[0] for ops in filled] == [false, true, true]
+    // The length of a text, which can be anything.
+    assert unlimited_in([lm_function([.StrLen { dst: 2, src: 1 }, lm_filled()], [])]).memory == [true]
+}
+
+/// `fn fill(n) { filled(n) }`
+priv fn lm_fill() -> Subject {
+    let out = lm_function([.LoadPlace { dst: 2, place: compiler.BirPlace { root: 4, projections: [] } }, lm_filled()], [])
+    out.function.params = [compiler.BirParam { name: "n", slot: 4, ty: 0, convention: .Read }]
+    out
+}
+
+/// A function that calls the one at index 1 with register 2, once it has done `ops`.
+priv fn lm_asks(ops: Vec<compiler.BirOp>) -> Subject {
+    let all = ops.clone()
+    all.push(.Call { dst: 1, callee: 7, args: [.ByValue { reg: 2, convention: .Read }] })
+    lm_function(all, [(7, 1)])
+}
+
+test "a length keeps its limit in a slot that's set once" {
+    let slot = compiler.BirPlace { root: 5, projections: [] }
+    let store: compiler.BirOp = .StorePlace { place: slot.clone(), src: 3 }
+    let load: compiler.BirOp = .LoadPlace { dst: 2, place: slot }
+    let eight: compiler.BirOp = .Const { dst: 3, value: .Scalar { scalar: .U64, bits: 8 } }
+    let once: Vec<compiler.BirOp> = [eight.clone(), store.clone(), load.clone(), lm_filled()]
+    let twice: Vec<compiler.BirOp> = [eight, store.clone(), store, load, lm_filled()]
+    assert [unlimited_in([lm_function(ops, [])]).memory[0] for ops in [once, twice]] == [false, true]
+}
+
+test "whoever picks the length answers for the memory" {
+    assert unlimited_in([lm_asks([lm_number(8)]), lm_fill()]).memory == [false, false]
+    assert unlimited_in([lm_asks([lm_number(1 << 40)]), lm_fill()]).memory == [true, false]
+    // A length passed on is up to the next caller, and to anyone when the person named the function.
+    let passes_on = lm_asks([lm_fill().function.blocks[0].insts[0].op.clone()])
+    passes_on.function.params = lm_fill().function.params
+    assert unlimited_in([passes_on.clone(), lm_fill()]).memory == [false, false]
+    assert unlimited_in([Subject { named: true, ..passes_on }, lm_fill()]).memory == [true, false]
+    // A parameter that's changed isn't what the caller gave.
+    let slot = compiler.BirPlace { root: 4, projections: [] }
+    let changed = lm_function([.StorePlace { place: slot.clone(), src: 1 }, .LoadPlace { dst: 2, place: slot }, lm_filled()], [])
+    changed.function.params = lm_fill().function.params
+    assert unlimited_in([lm_asks([lm_number(8)]), changed]).memory == [false, true]
+    // One that's passed on as a value can be given anything.
+    assert unlimited_in([lm_function([.MakeFn { dst: 1, code: 7, captures: [] }], [(7, 1)]), lm_fill()]).memory == [true, false]
+}
+
+test "adding to a list, a text or a recursive value has no limit" {
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let grows: Vec<compiler.BirOp> = [
+        .BufPush { place: place.clone(), elem: 1 }, .StrPush { place, src: 1 }, .StrConcat { dst: 1, lhs: 2, rhs: 3 }, .ConstructRec { dst: 1, enum_hash: 0, variant_idx: 0, fields: [] }
+    ]
+    assert [unlimited_in([lm_function([op.clone()], [])]).memory[0] for op in grows] == [true, true, true, true]
+}
+
+test "memory that the runtime takes counts for its caller, and other callees answer for themselves" {
+    for (name, caller_takes) in [("std.rt.alloc", true), ("std.list", false)] {
+        let taking = Subject { name: name.clone(), ..lm_function([.StrConcat { dst: 1, lhs: 2, rhs: 3 }], []) }
+        assert unlimited_in([lm_function([lm_call(7)], [(7, 1)]), taking]).memory == [caller_takes, true]
+    }
+}
