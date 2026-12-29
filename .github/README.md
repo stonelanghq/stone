@@ -26,7 +26,7 @@ Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's program
 
 ## Proofs for safety, numbers for speed
 
-Speed claims come with benchmarks anyone can rerun, raw data included. Every comparison with Rust gets three columns: Rust as it was, Vial, and Vial's design ported back to Rust. If Vial only wins because of a redesign, that table will say so. Nothing merges if a number gets worse.
+Speed claims come with benchmarks anyone can rerun, raw data included. Every comparison with Rust gets three columns: Rust as it was, Vial, and Vial's design ported back to Rust. If Vial only wins because of a redesign, that table will say so. Once the benchmark gate is in place, a change that makes any of these numbers worse won't merge.
 
 ## Roadmap
 
