@@ -2382,6 +2382,76 @@ priv fn slice_pack_u64_le<T: std.Hash + ?Discard>(xs: [T], at: u64, mut hi: u64)
         | ((b7 & 0xff) << 56)
 }
 
+/// One lane step of [[slice_hash_wide]]: the 8 items at `a` and the 8 at `b` folded into lane `l`.
+@inline(always)
+@overflow(wrap)
+priv fn slice_wide_lane<T: std.Hash + ?Discard>(l: u64, xs: [T], a: u64, b: u64, k: u64, mut hi: u64) -> u64 {
+    let x: u64 = slice_pack_u64_le<T>(xs, a, mut hi);
+    let y: u64 = slice_pack_u64_le<T>(xs, b, mut hi);
+    wy_lane(l, x, y, k)
+}
+
+/// The hash of a byte-valued slice longer than 40 items, in the same lanes as a `str`'s
+/// (`hash_bytes_wide` in `num.blood`), so a byte slice and a `str` of the same bytes agree. Kept
+/// out of line so the short paths of [[std.slice.hash]] stay small where they are copied in.
+@cold
+@overflow(wrap)
+priv fn slice_hash_wide<T: std.Hash + ?Discard>(xs: [T], mut hi: u64) -> u64 {
+    let n: u64 = xs.len;
+    if n <= 40 {
+        return 0
+    };
+    let k: u64 = n ^ WY_P0;
+    if n <= 64 {
+        let a: u64 = slice_wide_lane<T>(WY_LANE[0], xs, 0, 16, k, mut hi);
+        let b: u64 = slice_wide_lane<T>(WY_LANE[1], xs, 8, 24, k, mut hi);
+        let c: u64 = slice_wide_lane<T>(WY_LANE[2], xs, n - 32, n - 16, k, mut hi);
+        let d: u64 = slice_wide_lane<T>(WY_LANE[3], xs, n - 24, n - 8, k, mut hi);
+        return wy_lanes_finish(a, b, c, d, k)
+    };
+    if n <= 128 {
+        let e: u64 = n - 64;
+        let a: u64 = slice_wide_lane<T>(WY_LANE[0], xs, 0, 32, k, mut hi) ^ slice_wide_lane<T>(WY_LANE[0] ^ WY_P0, xs, e, e + 32, k, mut hi);
+        let b: u64 = slice_wide_lane<T>(WY_LANE[1], xs, 8, 40, k, mut hi) ^ slice_wide_lane<T>(WY_LANE[1] ^ WY_P0, xs, e + 8, e + 40, k, mut hi);
+        let c: u64 = slice_wide_lane<T>(WY_LANE[2], xs, 16, 48, k, mut hi) ^ slice_wide_lane<T>(WY_LANE[2] ^ WY_P0, xs, e + 16, e + 48, k, mut hi);
+        let d: u64 = slice_wide_lane<T>(WY_LANE[3], xs, 24, 56, k, mut hi) ^ slice_wide_lane<T>(WY_LANE[3] ^ WY_P0, xs, e + 24, e + 56, k, mut hi);
+        return wy_lanes_finish(a, b, c, d, k)
+    };
+    let l0: u64 = WY_LANE[0];
+    let l1: u64 = WY_LANE[1];
+    let l2: u64 = WY_LANE[2];
+    let l3: u64 = WY_LANE[3];
+    let at: u64 = 0;
+    if n > 256 {
+        let l4: u64 = WY_LANE[0] ^ WY_P0;
+        let l5: u64 = WY_LANE[1] ^ WY_P0;
+        while n - at > 256 {
+            l0 = slice_wide_lane<T>(l0, xs, at, at + 48, k, mut hi);
+            l1 = slice_wide_lane<T>(l1, xs, at + 8, at + 56, k, mut hi);
+            l2 = slice_wide_lane<T>(l2, xs, at + 16, at + 64, k, mut hi);
+            l3 = slice_wide_lane<T>(l3, xs, at + 24, at + 72, k, mut hi);
+            l4 = slice_wide_lane<T>(l4, xs, at + 32, at + 80, k, mut hi);
+            l5 = slice_wide_lane<T>(l5, xs, at + 40, at + 88, k, mut hi);
+            at += 96
+        };
+        l0 = l0 ^ l4;
+        l1 = l1 ^ l5
+    };
+    while at + 64 < n {
+        l0 = slice_wide_lane<T>(l0, xs, at, at + 32, k, mut hi);
+        l1 = slice_wide_lane<T>(l1, xs, at + 8, at + 40, k, mut hi);
+        l2 = slice_wide_lane<T>(l2, xs, at + 16, at + 48, k, mut hi);
+        l3 = slice_wide_lane<T>(l3, xs, at + 24, at + 56, k, mut hi);
+        at += 64
+    };
+    let e: u64 = n - 64;
+    l0 = slice_wide_lane<T>(l0, xs, e, e + 32, k, mut hi);
+    l1 = slice_wide_lane<T>(l1, xs, e + 8, e + 40, k, mut hi);
+    l2 = slice_wide_lane<T>(l2, xs, e + 16, e + 48, k, mut hi);
+    l3 = slice_wide_lane<T>(l3, xs, e + 24, e + 56, k, mut hi);
+    wy_lanes_finish(l0, l1, l2, l3, k)
+}
+
 /// Hashes `xs` from its items' hashes: byte-valued slices (`[u8]`, `Vec<u8>`) fold 8-byte words
 /// through [[wy_fold]] identically to `str`, while wider item slices fold 64-bit item hashes
 /// with FNV-1a from `std.hash.FNV_BASIS`.
@@ -2400,21 +2470,25 @@ pub fn std.slice.hash<T: std.Hash + ?Discard>(xs: [T]) -> u64 {
             let a: u64 = slice_pack_u64_le<T>(xs, 0, mut hi);
             let b: u64 = slice_pack_u64_le<T>(xs, n - 8, mut hi);
             hash_short8(a, b, n)
+        } else if n > 40 {
+            slice_hash_wide<T>(xs, mut hi)
         } else {
             let w0: u64 = slice_pack_u64_le<T>(xs, 0, mut hi);
             let w1: u64 = slice_pack_u64_le<T>(xs, 8, mut hi);
             let h: u64 = wy_fold(w0, w1, n);
-            let at: u64 = 16;
-            while at + 8 <= n {
-                let wk: u64 = slice_pack_u64_le<T>(xs, at, mut hi);
-                h = wy_fold(h ^ wk, at, n);
-                at += 8
-            };
-            if at < n {
-                let wt: u64 = slice_pack_u64_le<T>(xs, n - 8, mut hi);
-                h = wy_fold(h ^ wt, at, n)
-            };
-            h
+            let wt: u64 = slice_pack_u64_le<T>(xs, n - 8, mut hi);
+            if n < 24 {
+                wy_fold(h ^ wt, 16, n)
+            } else {
+                let h2: u64 = wy_fold(h ^ slice_pack_u64_le<T>(xs, 16, mut hi), 16, n);
+                if n == 24 {
+                    h2
+                } else if n <= 32 {
+                    wy_fold(h2 ^ wt, 24, n)
+                } else {
+                    wy_fold(wy_fold(h2 ^ slice_pack_u64_le<T>(xs, 24, mut hi), 24, n) ^ wt, 32, n)
+                }
+            }
         }
     } else if n >= 4 {
         let lo: u64 = slice_pack_u32_le<T>(xs, 0, mut hi);

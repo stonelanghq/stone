@@ -288,21 +288,125 @@ priv fn hash_short1_3(b0: u8, b_mid: u8, b_last: u8, n: u64) -> u64 {
     b0.to_u64() | (b_mid.to_u64() << 8) | (b_last.to_u64() << 16) | (n << 24)
 }
 
+/// The starting states of the lanes the hash of a string longer than 40 bytes runs: wyhash's secret words, so no two
+/// lanes start equal. Lanes 4 and 5 start at lanes 0 and 1 xored with [[WY_P0]].
+priv const WY_LANE: [u64; 4] = [0xe703_7ed1_a0b4_28db, 0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3, 0x1d8e_4e27_c47d_124f];
+
+/// One lane step of a wide hash: the words `a` and `b` folded into lane `l` under the key `k`
+/// (the length xored with [[WY_P0]]), so `wy_lane(l, a, b, k)` is `wy_fold(a ^ l ^ WY_P0, b, n)`.
+@inline(always)
+@overflow(wrap)
+priv fn wy_lane(l: u64, a: u64, b: u64, k: u64) -> u64 {
+    let x: u64 = a ^ l
+    let y: u64 = b ^ k
+    x.mul_hi(y) ^ x.wrapping_mul(y)
+}
+
+/// Four lanes of a wide hash folded into one word under the key `k`, in one multiply.
+@inline(always)
+@overflow(wrap)
+priv fn wy_lanes_finish(l0: u64, l1: u64, l2: u64, l3: u64, k: u64) -> u64 { wy_lane(l0, l2, l1 ^ l3, k) }
+
 /// Tail fold of [[hash_bytes]] for strings longer than 16 bytes; kept out of line so
 /// [[hash_bytes]] stays small enough to inline its 0..=16 byte paths into non-LTO callers
 /// without spilling callee-saved registers. Callers pass `s.len > 16`; reading `s.len` with an
 /// `n < 16` guard (returning `0`) keeps all four `load_u64_le` calls proved in-bounds without
-/// trusting a caller-supplied length.
+/// trusting a caller-supplied length. 17 to 40 bytes chain one fold a word, without a loop: the
+/// words at 0 and 8, at 16 from 24 bytes up, at 24 from 33 up, and the last word unless 24 bytes
+/// end on it. 41 to 64 bytes fold in four lanes at once, the first and last 32 bytes two lanes
+/// each, and 65 to 128 in [[hash_bytes_two_blocks]]. Longer strings take [[hash_bytes_wide]].
 @cold
 @overflow(wrap)
 priv fn hash_bytes_long(s: str) -> u64 {
     let n: u64 = s.len
     if n < 16 { return 0u64 }
+    if n > 40 {
+        if n > 128 { return hash_bytes_wide(s) }
+        if n > 64 { return hash_bytes_two_blocks(s) }
+        let k: u64 = n ^ WY_P0
+        return wy_lanes_finish(
+            wy_lane(WY_LANE[0], std.bytes.load_u64_le(s, 0), std.bytes.load_u64_le(s, 16), k),
+            wy_lane(WY_LANE[1], std.bytes.load_u64_le(s, 8), std.bytes.load_u64_le(s, 24), k),
+            wy_lane(WY_LANE[2], std.bytes.load_u64_le(s, n - 32), std.bytes.load_u64_le(s, n - 16), k),
+            wy_lane(WY_LANE[3], std.bytes.load_u64_le(s, n - 24), std.bytes.load_u64_le(s, n - 8), k),
+            k,
+        )
+    }
     let h: u64 = wy_fold(std.bytes.load_u64_le(s, 0), std.bytes.load_u64_le(s, 8), n)
-    let at: u64 = 16
-    while at + 8 <= n { h = wy_fold(h ^ std.bytes.load_u64_le(s, at), at, n); at = at + 8 }
-    if at < n { h = wy_fold(h ^ std.bytes.load_u64_le(s, n - 8), at, n) }
-    h
+    if n < 24 { return wy_fold(h ^ std.bytes.load_u64_le(s, n - 8), 16, n) }
+    let h2: u64 = wy_fold(h ^ std.bytes.load_u64_le(s, 16), 16, n)
+    if n == 24 { return h2 }
+    if n <= 32 { return wy_fold(h2 ^ std.bytes.load_u64_le(s, n - 8), 24, n) }
+    wy_fold(wy_fold(h2 ^ std.bytes.load_u64_le(s, 24), 24, n) ^ std.bytes.load_u64_le(s, n - 8), 32, n)
+}
+
+/// The hash of a 65- to 128-byte string: the first and last 64 bytes in
+/// eight lanes at once, the last block's lanes starting from [[WY_LANE]] xored with [[WY_P0]],
+/// then each pair xored and the four folded into one. Two multiplies deep, with no loop.
+@inline(never)
+@overflow(wrap)
+priv fn hash_bytes_two_blocks(s: str) -> u64 {
+    let n: u64 = s.len
+    if n < 64 { return 0u64 }
+    let k: u64 = n ^ WY_P0
+    let e: u64 = n - 64
+    wy_lanes_finish(
+        wy_lane(WY_LANE[0], std.bytes.load_u64_le(s, 0), std.bytes.load_u64_le(s, 32), k)
+            ^ wy_lane(WY_LANE[0] ^ WY_P0, std.bytes.load_u64_le(s, e), std.bytes.load_u64_le(s, e + 32), k),
+        wy_lane(WY_LANE[1], std.bytes.load_u64_le(s, 8), std.bytes.load_u64_le(s, 40), k)
+            ^ wy_lane(WY_LANE[1] ^ WY_P0, std.bytes.load_u64_le(s, e + 8), std.bytes.load_u64_le(s, e + 40), k),
+        wy_lane(WY_LANE[2], std.bytes.load_u64_le(s, 16), std.bytes.load_u64_le(s, 48), k)
+            ^ wy_lane(WY_LANE[2] ^ WY_P0, std.bytes.load_u64_le(s, e + 16), std.bytes.load_u64_le(s, e + 48), k),
+        wy_lane(WY_LANE[3], std.bytes.load_u64_le(s, 24), std.bytes.load_u64_le(s, 56), k)
+            ^ wy_lane(WY_LANE[3] ^ WY_P0, std.bytes.load_u64_le(s, e + 24), std.bytes.load_u64_le(s, e + 56), k),
+        k,
+    )
+}
+
+/// The hash of a string longer than 128 bytes, in independent lanes that each fold 16 bytes per
+/// multiply, so the multiplies overlap instead of waiting on each other (foldhash's layout): six
+/// lanes over 96-byte blocks while more than 256 bytes are left, then four over 64-byte blocks,
+/// then the last 64 bytes, which overlap the blocks before them unless the length lands on a
+/// block, so every byte is in a load. [[std.slice.hash]] folds byte slices the same way.
+@inline(never)
+@overflow(wrap)
+priv fn hash_bytes_wide(s: str) -> u64 {
+    let n: u64 = s.len
+    if n <= 128 { return 0u64 }
+    let k: u64 = n ^ WY_P0
+    let l0: u64 = WY_LANE[0]
+    let l1: u64 = WY_LANE[1]
+    let l2: u64 = WY_LANE[2]
+    let l3: u64 = WY_LANE[3]
+    let at: u64 = 0
+    if n > 256 {
+        let l4: u64 = WY_LANE[0] ^ WY_P0
+        let l5: u64 = WY_LANE[1] ^ WY_P0
+        while n - at > 256 {
+            l0 = wy_lane(l0, std.bytes.load_u64_le(s, at), std.bytes.load_u64_le(s, at + 48), k)
+            l1 = wy_lane(l1, std.bytes.load_u64_le(s, at + 8), std.bytes.load_u64_le(s, at + 56), k)
+            l2 = wy_lane(l2, std.bytes.load_u64_le(s, at + 16), std.bytes.load_u64_le(s, at + 64), k)
+            l3 = wy_lane(l3, std.bytes.load_u64_le(s, at + 24), std.bytes.load_u64_le(s, at + 72), k)
+            l4 = wy_lane(l4, std.bytes.load_u64_le(s, at + 32), std.bytes.load_u64_le(s, at + 80), k)
+            l5 = wy_lane(l5, std.bytes.load_u64_le(s, at + 40), std.bytes.load_u64_le(s, at + 88), k)
+            at = at + 96
+        }
+        l0 = l0 ^ l4
+        l1 = l1 ^ l5
+    }
+    while at + 64 < n {
+        l0 = wy_lane(l0, std.bytes.load_u64_le(s, at), std.bytes.load_u64_le(s, at + 32), k)
+        l1 = wy_lane(l1, std.bytes.load_u64_le(s, at + 8), std.bytes.load_u64_le(s, at + 40), k)
+        l2 = wy_lane(l2, std.bytes.load_u64_le(s, at + 16), std.bytes.load_u64_le(s, at + 48), k)
+        l3 = wy_lane(l3, std.bytes.load_u64_le(s, at + 24), std.bytes.load_u64_le(s, at + 56), k)
+        at = at + 64
+    }
+    let e: u64 = n - 64
+    l0 = wy_lane(l0, std.bytes.load_u64_le(s, e), std.bytes.load_u64_le(s, e + 32), k)
+    l1 = wy_lane(l1, std.bytes.load_u64_le(s, e + 8), std.bytes.load_u64_le(s, e + 40), k)
+    l2 = wy_lane(l2, std.bytes.load_u64_le(s, e + 16), std.bytes.load_u64_le(s, e + 48), k)
+    l3 = wy_lane(l3, std.bytes.load_u64_le(s, e + 24), std.bytes.load_u64_le(s, e + 56), k)
+    wy_lanes_finish(l0, l1, l2, l3, k)
 }
 
 /// A `str`'s hash: 8-byte word loads folded by [[wy_fold]], so the 5- to 12-byte keys a map is
