@@ -430,11 +430,31 @@ pub fn std.text.count(s: str, needle: str) -> u64 {
     } else if needle.len == 2 && needle.byte(0) != needle.byte(1) {
         count_distinct_pair(s, needle.byte(0), needle.byte(1))
     } else {
-        let near = no_near_matches()
-        loop (start: u64 = 0, n: u64 = 0) {
-            let at: u64 = next_match(mut near, s, start, needle)
-            if at == s.len { break n }
+        if s.len < NEAR_TEXT_MIN { count_matches<FarMatches>(s, 0, needle) } else { count_long(s, needle) }
+    }
+}
+
+/// [[std.text.count]] where matches may be close together, which shows after the first one.
+@inline(never)
+priv fn count_long(s: str, needle: str) -> u64 {
+    let first: u64 = s.find_sub_in(0, s.len, needle) ?? s.len
+    if first == s.len { return 0 }
+    let start: u64 = first + needle.len
+    1 + (if may_be_near(s, start, needle) { count_near(s, start, needle) } else { count_matches<FarMatches>(s, start, needle) })
+}
+
+@inline(never)
+priv fn count_near(s: str, from: u64, needle: str) -> u64 { count_matches<NearMatches>(s, from, needle) }
+
+@inline(always)
+priv fn count_matches<F: MatchFinder + std.Storable>(s: str, from: u64, needle: str) -> u64 {
+    let end: u64 = s.len
+    let finder: F = MatchFinder.from_start()
+    loop (start: u64 = from, n: u64 = 0) {
+        if MatchFinder.next(mut finder, s, end, start, needle) is Option.Some(at) {
             continue(at + needle.len, n + 1)
+        } else {
+            break n
         }
     }
 }
@@ -1000,13 +1020,23 @@ priv fn replace_eq(s: str, from: str, to: str) -> str
     grow_u8(mut out, 0, n)
     out.copy_from_str(0, s, 0, n)
     let dst = std.buf.slice_u8_mut(mut out, 0, n)
-    let at = first
-    let near = no_near_matches()
-    while at < n {
-        text_write_rep(mut dst, at, to_b, tlen)
-        at = next_match(mut near, s, at + flen, from)
-    }
+    if may_be_near(s, first + flen, from) { overwrite_near(mut dst, s, first, from, to_b) } else { overwrite_matches<FarMatches>(mut dst, s, first, from, to_b) }
     text_into_str(out, n)
+}
+
+@inline(never)
+priv fn overwrite_near(mut dst: [u8], s: str, first: u64, from: str, to: [u8]) { overwrite_matches<NearMatches>(mut dst, s, first, from, to) }
+
+/// Puts `to` over every `from`, which is as long, in `dst`, a copy of `s` whose first match is at `first`.
+@inline(always)
+priv fn overwrite_matches<F: MatchFinder + std.Storable>(mut dst: [u8], s: str, first: u64, from: str, to: [u8]) {
+    let end: u64 = s.len
+    let finder: F = MatchFinder.from_start()
+    let at: u64 = first
+    while at < end {
+        copy_bytes_range(mut dst, at, to, 0, to.len)
+        at = MatchFinder.next(mut finder, s, end, at + from.len, from) ?? end
+    }
 }
 
 /// Replaces every `from` in `s` with strictly shorter `to`.
@@ -1046,22 +1076,34 @@ priv fn replace_shrink(s: str, from: str, to: str) -> str
     let dst = std.buf.slice_u8_mut(mut out, 0, n)
     copy_bytes_range(mut dst, 0, src, 0, first)
     if tlen > 0 { copy_bytes_range(mut dst, first, to_b, 0, tlen) }
-    let w = first + tlen
-    let start = first + flen
-    let near = no_near_matches()
+    let w = if may_be_near(s, first + flen, from) { shrink_near(mut dst, s, first, from, to_b) } else { shrink_matches<FarMatches>(mut dst, s, first, from, to_b) }
+    text_into_str(out, w)
+}
+
+@inline(never)
+priv fn shrink_near(mut dst: [u8], s: str, first: u64, from: str, to: [u8]) -> u64 { shrink_matches<NearMatches>(mut dst, s, first, from, to) }
+
+/// Copies the rest of `s` to `dst`, which has everything up to and including the replaced match at `first`, with
+/// `to` for every `from`. Answers how long it got.
+@inline(always)
+priv fn shrink_matches<F: MatchFinder + std.Storable>(mut dst: [u8], s: str, first: u64, from: str, to: [u8]) -> u64 {
+    let src: [u8] = s
+    let end: u64 = s.len
+    let finder: F = MatchFinder.from_start()
+    let w: u64 = first + to.len
+    let start: u64 = first + from.len
     loop {
-        let at = next_match(mut near, s, start, from)
-        let seg = at - start
+        let at: u64 = MatchFinder.next(mut finder, s, end, start, from) ?? end
+        let seg: u64 = at - start
         copy_run(mut dst, w, src, start, seg)
         w += seg
-        if at == n { break }
-        if tlen > 0 {
-            text_write_rep(mut dst, w, to_b, tlen)
-            w += tlen
+        if at == end { break w }
+        if to.len > 0 {
+            copy_bytes_range(mut dst, w, to, 0, to.len)
+            w += to.len
         }
-        start = at + flen
+        start = at + from.len
     }
-    text_into_str(out, w)
 }
 
 /// Replaces every `from` in `s` with strictly longer `to`.
@@ -1116,19 +1158,27 @@ priv fn replace_grow(s: str, from: str, to: str) -> str
         out.push_str(to)
         tail_start = first + flen
     }
-    let near = no_near_matches()
-    loop (st = tail_start) {
-        let at = next_match(mut near, s, st, from)
-        if at == n {
-            bytes_push_range(mut out, s, st, n - st)
-            break
-        }
-        bytes_push_range(mut out, s, st, at - st)
-        out.push_str(to)
-        continue(at + flen)
-    }
+    out = if may_be_near(s, tail_start, from) { grow_near(move out, s, tail_start, from, to) } else { grow_matches<FarMatches>(move out, s, tail_start, from, to) }
     let len = out.len()
     text_into_str(out.into_buf(), len)
+}
+
+@inline(never)
+priv fn grow_near(move out: std.bytes.Bytes, s: str, tail_start: u64, from: str, to: str) -> std.bytes.Bytes { grow_matches<NearMatches>(move out, s, tail_start, from, to) }
+
+/// `out` with `s` from `tail_start` on after it, with `to` for every `from`.
+@inline(always)
+priv fn grow_matches<F: MatchFinder + std.Storable>(move out: std.bytes.Bytes, s: str, tail_start: u64, from: str, to: str) -> std.bytes.Bytes {
+    let grown: std.bytes.Bytes = move out
+    let end: u64 = s.len
+    let finder: F = MatchFinder.from_start()
+    loop (start: u64 = tail_start) {
+        let at: u64 = MatchFinder.next(mut finder, s, end, start, from) ?? end
+        bytes_push_range(mut grown, s, start, at - start)
+        if at == end { break move grown }
+        grown.push_str(to)
+        continue(at + from.len)
+    }
 }
 
 /// `s` with every `from` replaced by `to`, left to right without overlaps
