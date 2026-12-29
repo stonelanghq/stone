@@ -1,0 +1,57 @@
+# Vial against Blood
+
+Vial has to be measurably faster than Blood. The scoreboard shows whether it is: it builds the same programs with Blood and with Vial, runs them in turn, and puts a Vial / Blood ratio on every row. Below 1.00, Vial used fewer processor cycles.
+
+It's a mode of the [benchmark gate](benchmarks.md), which answers a different question: whether a change made Vial slower than it was.
+
+## Which Blood to compare with
+
+To say that Vial is faster than Blood, compare it with the exact Anomaly commit it's based on. A release won't do. Vial's main has about 1,600 Anomaly commits that 0.0.25 doesn't, and against 0.0.25 it came out ahead on 17 of 84 rows. The biggest leads, `blake3` at 0.71 and `map_read` at 0.79, were Anomaly's work: against the commit Vial is based on, both are level.
+
+`--build-toolchains` finds that commit and builds both sides the same way. The table names the commits, and starts with a warning when Blood's isn't the one Vial is based on.
+
+## Run it
+
+It needs macOS on Apple silicon, because it reads cycles from `/usr/bin/time -l`, and a `blood` on `PATH` to build with. From the repository root:
+
+```sh
+(cd tools/vial/bench && blood build vial_bench.main -o ../../../target/vial-bench)
+
+# Blood and Vial, from the commit you're on
+target/vial-bench --build-toolchains target/toolchains
+
+target/vial-bench --versus target/toolchains/blood --vial target/toolchains/vial --markdown-out target/scoreboard.md
+```
+
+Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder. It only empties folders it made, and stops at any other that has files in it.
+
+The programs do come from your working folder. The table names its commit, and says so if anything there has changed.
+
+- `--rows fib,sort_u64` runs only those rows.
+- `--runs N` changes the number of rounds. Ten is the default and the fewest allowed.
+- `--markdown` also prints the table that `--markdown-out` saves.
+
+### Quiet machine
+
+The run stops with exit code `3` if the 1-minute load average is above 0.5. `--max-load LOAD` raises that and `--no-check-quiet` drops it, for a quick look while other work is running. The table then says it isn't for publishing. Only publish tables from a quiet machine.
+
+## Read it
+
+- **Vial / Blood** is Vial's median cycles over Blood's. The worst rows for Vial come first.
+- **Instructions** is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
+- **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
+
+Each round runs both programs, and the order swaps every round. Two kinds of rows are left out, listed above the table with the reason, and make the run exit with `1`:
+
+- The two builds print different answers. Against 0.0.25 that's `wyhash`: the hash itself has changed since.
+- Twice the repeats take less than 1.7 times the instructions. The compiler skipped the loop, so the row only measures its setup. The command-line tools read their input once and aren't checked.
+
+Read the verdict, not a single ratio. On a busy machine, two copies of the same compiler were 37% apart on a `level` row with the same number of instructions. To see how noisy yours is, compare one toolchain with itself.
+
+## Workloads
+
+[`workloads.tsv`](../../tools/vial/bench-vs-blood/workloads.tsv) lists them. Most are small programs in the folder beside it: arithmetic, text, collections, sorting, hashing and buffered input and output. The rest are command-line tools from `apps/`, on generated files.
+
+Both compilers build the same source, so a row can only use packages both can read. `bgrep` is missing so that the scoreboard also runs against the 0.0.25 release: on main it uses parts of std that 0.0.25 doesn't have.
+
+A pull request that claims a speedup reports its row, and adds one if none covers it.
