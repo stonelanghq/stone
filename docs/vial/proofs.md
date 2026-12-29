@@ -263,9 +263,9 @@ The decisions for a shard's functions, and for each inlined copy of a function f
 ## Counting
 
 ```text
-proof: 269 of 347 promises proven (77.5%), 78 left in 20 functions
-       268 of 345 in the code you named, 1 of 2 in what it calls
-       269 by Blood's prover, 0 by Vial's checker
+proof: 210 of 288 promises proven (72.9%), 78 left in 20 functions
+       209 of 286 in the code you named, 1 of 2 in what it calls
+       210 by Blood's prover, 0 by Vial's checker
 ```
 
 (QOI, before the checker exists.)
@@ -337,9 +337,9 @@ New operations from upstream will break `sites`, `steps` and `slots` at merge ti
 
 The other rows still include wrapping additions, so read them as slightly high.
 
-QOI is a real decoder: SIMD kernels, six modes picked by sampling the input, and bytes from anyone. It has no recursion, C code or decoding tables built from the input, and one allocation. It needs every kind of fact in this design, at a size one person can check by hand. I read all 69 open checks and expect each to hold. PNG is next, since it adds tables whose contents matter.
+QOI is a real decoder: SIMD kernels, six modes picked by sampling the input, and bytes from anyone. It has no recursion, C code or decoding tables built from the input, and one allocation. It needs every kind of fact in this design, at a size one person can check by hand. I read all 69 checks this table leaves open and expect each to hold. PNG is next, since it adds tables whose contents matter.
 
-The table counts what `blood profile --prove` does. `blood check --proof` adds the length checks of QOI's 8 array fills, such as `[0; 64]`, and 2 promises in `std.bytes.load_u32_be`. It leaves out 29 that nobody wrote: 27 arrays passed as slices, and the counters of 2 loops. That makes 269 of 347 (77.5%).
+The table counts what `blood profile --prove` does. `blood check --proof` counts what a person wrote, in QOI and in what it calls, plus anything still open, such as the length checks of QOI's 8 array fills. By that count 210 of 288 are proven (72.9%).
 
 The claim, exactly: *for every byte slice, `Header` and `Caps`, `image.qoi_header` and `image.qoi_decode` return a value or fail with `image.Error`. They never reach a trap, assuming memory and stack don't run out.* It covers the 29 functions and what they call: `new_header`, `be32`, `std.bytes.load_u32_be`, `Vec.filled` and `Vec.slice_mut`.
 
