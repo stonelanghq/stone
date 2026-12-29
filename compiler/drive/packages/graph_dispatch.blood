@@ -63,13 +63,14 @@ priv fn pkg_resolve_graph(root: blood.drive_core.PackageManifest, cache: str, pr
                 (origin.url.clone(), "", origin.rev.clone(), sib_commit, "", "", sib_path)
             }
             blood.drive_core.DepSource.Blood => {
-                let official_url = PKG_OFFICIAL_REPO_URL
-                let want_tag = "v${blood.BLOOD_VERSION}"
-                let want_ref = "refs/tags/$want_tag"
+                let pin = pass.source.for_lock(prior)
+                if pin.is_unknown() { fail PkgFault { why: "this Vial doesn't know which commit its packages are at; build it as docs/vial/install.md says, or use `blood pkg`" } }
+                let official_url = pin.source.url()
+                let want_ref = pin.source.git_ref()
                 let sticky_or_offline = prior_policy is PkgPriorPolicy.Sticky || pass.offline
                 let (prior_commit, prior_path): (str, str) = provide { std.sys.SystemFs } {
                     for pd in prior.deps {
-                        if pd.name != edge.name || !pkg_is_official_url(pd.url) || pd.ref != want_ref || pd.path == "" { continue }
+                        if pd.name != edge.name || pd.url != official_url || !pin.has(pd) || pd.path == "" { continue }
                         if !blood.drive_core.pkg_commit_sha_ok(pd.rev) { continue }
                         if pd.commit != "" && pd.commit != pd.rev { continue }
                         if sticky_or_offline {
@@ -87,6 +88,7 @@ priv fn pkg_resolve_graph(root: blood.drive_core.PackageManifest, cache: str, pr
                         }
                     } else { ("", "") }
                 }
+                let known_commit = if prior_commit != "" { prior_commit.clone() } else { pin.commit.clone() }
                 let origin_parent: str = match parent {
                     Option.Some(p) => p.name.clone()
                     Option.None => ""
@@ -94,25 +96,25 @@ priv fn pkg_resolve_graph(root: blood.drive_core.PackageManifest, cache: str, pr
                 let official_path: str = if prior_commit != "" && !sticky_or_offline {
                     prior_path
                 } else {
-                    let probe_rev = if prior_commit != "" { prior_commit.clone() } else { want_ref.clone() }
+                    let probe_rev = if known_commit != "" { known_commit.clone() } else { want_ref.clone() }
                     let origin = blood.drive_core.LockedDep {
                         name: origin_parent,
                         url: official_url.clone(),
                         ref: want_ref.clone(),
                         rev: probe_rev,
-                        commit: prior_commit.clone(),
+                        commit: known_commit.clone(),
                         hash: "",
                     }
-                    pkg_resolve_member_path(mut pass, cache, origin, edge.name, prior_commit, depth == 0, true)?
+                    pkg_resolve_member_path(mut pass, cache, origin, edge.name, known_commit, depth == 0, true)?
                 }
-                let pin_commit: str = if prior_commit != "" {
-                    prior_commit.clone()
+                let pin_commit: str = if known_commit != "" {
+                    known_commit.clone()
                 } else {
                     for c in pass.held {
-                        if pkg_is_official_url(c.url) && c.exact_ref && c.rev == want_ref { break c.commit.clone() }
+                        if c.url == official_url && c.exact_ref && c.rev == want_ref { break c.commit.clone() }
                     } else { "" }
                 }
-                let out_rev: str = if pass.offline && prior_commit != "" { prior_commit } else { want_ref.clone() }
+                let out_rev: str = if want_ref == "" || (pass.offline && prior_commit != "") { known_commit } else { want_ref.clone() }
                 (official_url, want_ref, out_rev, pin_commit, "", "", official_path)
             }
             blood.drive_core.DepSource.Path { .. } => continue
@@ -868,7 +870,7 @@ priv fn pkg_lock_authority_why(
     "$context_why\nauthority approval required (no files modified):\n$body"
 }
 
-priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat, source: PackagePin = PackagePin {}) -> blood.diag.Rendered needs { std.os.Libc } {
     let offline = pkg_offline_effective(offline_flag)
     if !(req is (PkgRequest.Lock | PkgRequest.Fetch)) {
         return exec_pkg_cli_from(root_dir, req, frozen, offline, fmt)
@@ -898,7 +900,7 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
         }
         let disk = blood.drive_core.system_disk()
         let (lock, found) = match req {
-            PkgRequest.Lock if !frozen => match pkg_resolve_for_lock(root, cache, prior_lock, offline)? {
+            PkgRequest.Lock if !frozen => match pkg_resolve_for_lock(root, cache, prior_lock, offline, source)? {
                 PkgLockResolve.Authority { res, why, context } => {
                     fail PkgFault { why: pkg_lock_authority_why(clean_root, cache, root, in_workspace, all_local, root_name, prior_lock, res, [], why, context)? }
                 }
@@ -983,15 +985,15 @@ priv fn exec_pkg_from_with(start_dir: str, req: PkgRequest, frozen: bool, fmt: b
     exec_pkg_from_with_opts(start_dir, req, frozen, false, fmt)
 }
 
-priv fn exec_pkg_from_with_opts(start_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
+priv fn exec_pkg_from_with_opts(start_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat, source: PackagePin = PackagePin {}) -> blood.diag.Rendered needs { std.os.Libc } {
     let offline = pkg_offline_effective(offline_flag)
     if !(req is (PkgRequest.Lock | PkgRequest.Fetch)) {
-        return exec_pkg_cli_from(start_dir, req, frozen, offline, fmt)
+        return exec_pkg_cli_from(start_dir, req, frozen, offline, fmt, source)
     }
     let disk = blood.drive_core.system_disk()
     match blood.drive_core.pkg_root_above(mut disk, start_dir) {
-        Option.Some { value } => exec_pkg_in_with_opts(value, req, frozen, offline, fmt)
-        Option.None => exec_pkg_in_with_opts(start_dir, req, frozen, offline, fmt)
+        Option.Some { value } => exec_pkg_in_with_opts(value, req, frozen, offline, fmt, source)
+        Option.None => exec_pkg_in_with_opts(start_dir, req, frozen, offline, fmt, source)
     }
 }
 
@@ -999,6 +1001,6 @@ priv fn exec_pkg_from(start_dir: str, req: PkgRequest) -> blood.diag.Rendered ne
     exec_pkg_from_with(start_dir, req, false, blood.diag.RenderFormat.Tty)
 }
 
-priv fn exec_pkg_with_opts(req: PkgRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
-    exec_pkg_from_with_opts(".", req, frozen, offline, fmt)
+priv fn exec_pkg_with_opts(req: PkgRequest, frozen: bool, offline: bool, fmt: blood.diag.RenderFormat, source: PackagePin = PackagePin {}) -> blood.diag.Rendered needs { std.os.Libc } {
+    exec_pkg_from_with_opts(".", req, frozen, offline, fmt, source)
 }
