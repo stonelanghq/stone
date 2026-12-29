@@ -799,6 +799,32 @@ priv fn live_test_slice_eq(a: Vec<u64>, ao: u64, b: Vec<u64>, bo: u64, w: u64) -
 
 /// Reference active-loan pass matching the original `2n + 2` `live_active_into` calls per block
 /// and full `0..nloans` `Point.BlockEntry` scan per reachable block.
+/// The active set at one point as `solve_live` built it before it read live holders off their
+/// bits: every touched slot whose holder bit is set, the reserved and read loans, the vacancies'
+/// guards, closed over parents. The reference `assert_live_active_parity` holds rows to.
+priv fn lt_active_ref(flow: FlowResult, read_loans: Vec<(u64, u64)>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
+    let w = out.len()
+    for k in 0u64..w { out[k] = pending[po + k] }
+    for ti in 0u64..cur.origins.touched.len() {
+        let si = blood.Ordinal.index(cur.origins.touched[ti])
+        if (holders[ho + (si >> 6)] & (1u64 << (si & 63))) != 0u64 {
+            let off = cur.origins.slot_off[si]
+            if off != std.u32.MAX {
+                for k in 0u64..w { out[k] = out[k] | cur.origins.words[off.to_u64() + k] }
+            }
+        }
+    }
+    for vi in 0u64..cur.vacancies.len() {
+        let b = blood.Ordinal.index(cur.vacancies[vi].guard_loan)
+        out[b >> 6] = out[b >> 6] | (1u64 << (b & 63))
+    }
+    for ri in 0u64..read_loans.len() {
+        let (vbit, lbit) = read_loans[ri]
+        if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0u64 { out[lbit >> 6] = out[lbit >> 6] | (1u64 << (lbit & 63)) }
+    }
+    live_expand(flow.loans, mut out)
+}
+
 priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flow: FlowResult, oracle: CalleeOracle) -> (LiveResult, u64) {
     let got = solve_live(g, domains, mode, flow, oracle)
     let bcount = g.blocks.rows.len()
@@ -897,7 +923,7 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
             live_save(mut rp, i * lw, pending.bits)
         }
         flow_load_cursor(mut cur, flow.slabs, bid)
-        live_active_into(flow, read_loans, cur, hp, 0u64, vp, 0u64, rp, 0u64, mut before)
+        lt_active_ref(flow, read_loans, cur, hp, 0u64, vp, 0u64, rp, 0u64, mut before)
         live_save(mut entry_active, b * lw, before)
         for li in 0u64..nloans {
             if flow.loans.metas[li].starts is blood.cfg.Point.BlockEntry { block: start } && start == bid && !own_bit(before, 0u64, li) {
@@ -907,10 +933,10 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
         for i in 0u64..n {
             let id = g.blocks.rows[b].ops[i]
             let oi = blood.Ordinal.index(id)
-            live_active_into(flow, read_loans, cur, hp, i * hw, vp, i * vw, rp, i * lw, mut before)
+            lt_active_ref(flow, read_loans, cur, hp, i * hw, vp, i * vw, rp, i * lw, mut before)
             live_save(mut ref_res.before_op_active, oi * lw, before)
             flow_step(g, domains, mode, oracle, flow.loans, mut cur, id)
-            live_active_into(flow, read_loans, cur, hp, (i + 1u64) * hw, vp, (i + 1u64) * vw, rp, (i + 1u64) * lw, mut after)
+            lt_active_ref(flow, read_loans, cur, hp, (i + 1u64) * hw, vp, (i + 1u64) * vw, rp, (i + 1u64) * lw, mut after)
             live_save(mut ref_res.after_op_active, oi * lw, after)
             if !live_test_slice_eq(before, 0u64, after, 0u64, lw) { changes += 1u64 }
             let pt = blood.cfg.Point.AfterOp { op: id }
@@ -920,7 +946,7 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
                 if !own_bit(after, 0u64, li) { live_note_end(mut ref_res, li, pt) }
             }
         }
-        live_active_into(flow, read_loans, cur, hp, n * hw, vp, n * vw, rp, n * lw, mut before)
+        lt_active_ref(flow, read_loans, cur, hp, n * hw, vp, n * vw, rp, n * lw, mut before)
         live_save(mut ref_res.term_active, b * lw, before)
     }
     for bid in mode.rpo.order {
@@ -1147,6 +1173,28 @@ test "own live active reuse parity: compiled bodies with view params and branche
     let (got, _) = assert_live_active_parity(g, d, m, f, o)
     assert got.loan_stride >= 1u32
 }
+test "own live active parity: a long block of lends, read off live holder bits, matches the touched-slot scan" {
+    // 6 lends fit one loan word; 200 need several. Both blocks touch more slots than their holder
+    // rows have words, so `solve_live` reads holders off their bits.
+    let strides: Vec<u32> = []
+    for n in [6u64, 200u64] {
+        let calls = "let t: u64 = 0u64"
+        for k in 0u64..n { calls.push(if k % 3u64 == 0u64 { "; t = t + weight(used.name)" } else if k % 3u64 == 1u64 { "; t = t + weight(other.name)" } else { "; let v: view str = used.name; t = t + weight(v)" }) }
+        let src = "namespace p;\nstruct Box { a: u64, name: str }\nfn weight(name: view str) -> u64 { name.len }\nfn f(used: view Box, other: view Box, flag: bool) -> u64 {\n    $calls\n    if flag { t + weight(used.name) } else { t }\n}\n"
+        let pb = compile_probe_closed_home(src, ".f")?
+        assert pb.verdict == "accepted"
+        let g = pb.cfg
+        let d = build_body_domains_with(g, pb.env, pb.callees)?
+        let o = build_callee_oracle(g, pb.env, mut d, pb.callees, Option<blood.FactsSig>.None, [])?
+        let m = build_mode_with(g, pb.env, d, o)?
+        let f = solve_flow(g, pb.env, d, m, o)?
+        let (got, changes) = assert_live_active_parity(g, d, m, f, o)
+        assert changes > n
+        strides.push(got.loan_stride)
+    }
+    assert strides.contains(1u32) && strides.any(|w| w > 1u32)
+}
+
 priv fn lv_find_text_leaf(d: BodyDomains, root: OwnPathId) -> u64 {
     for li in 0..d.leaves.len() {
         let lp = d.leaves[li].path
