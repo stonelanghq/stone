@@ -1,0 +1,195 @@
+/// Sorting text by one `u64` for each string.
+///
+/// Comparing two strings means following two pointers to memory that's rarely at hand. So this sorts
+/// numbers instead: a piece of the text in the high bits, the string's index in the low ones. A piece
+/// leaves out what every string has in common, first whole bytes and then bits, so it usually holds 9
+/// letters or 11 digits. Strings whose pieces are the same get another one, from further on.
+namespace std;
+
+/// Bytes of text a piece is made from.
+priv const TEXT_WINDOW: u64 = 16;
+
+/// This few strings with the same piece are compared directly.
+priv const TEXT_ALIKE_COMPARED: u64 = 8;
+
+/// How many pieces a string gets before the ones still alike are compared. Without a limit there'd be no
+/// end where one string stops and another goes on with zeros, because their pieces are always the same.
+priv const TEXT_ROUNDS: u64 = 16;
+
+/// The [[TEXT_WINDOW]] bytes of a string from some place on, the first of them highest, then zeros where
+/// it has ended.
+@derive(Copy)
+priv struct TextWindow { high: u64, low: u64 }
+
+/// How to make a piece from a window: `count` groups of bits, the first `from_high` of them out of
+/// `high`. A group is `bits` bits wide, and `right` bits from the end of its word. `whole` when every bit
+/// that differs fits.
+@derive(Copy)
+priv struct TextPiece { from_high: u64, count: u64, whole: bool, right: [u8; 16], bits: [u8; 16] }
+
+/// [[sort_texts]] for a list whose `T` is `str`. Allocates nothing up to [[SORT_STACK_MAX]] strings, and
+/// above it 8 bytes for each.
+@inline(never)
+priv fn sort_as_texts<T>(mut xs: [T]) requires xs.len > 1 && xs.len <= std.u32.MAX_U64 {
+    let n: u64 = xs.len;
+    let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
+    let texts: [str] = std.rt.rt_slice_mut_at<str>(sl_slot_addr<T>(slot));
+    if n <= SORT_STACK_MAX {
+        let keys: [u64; 256] = [0; 256];
+        sort_texts(mut texts, mut keys[0..n])
+    } else {
+        let keys: buf<u64> = std.buf.filled<u64>(n, 0);
+        sort_texts(mut texts, mut keys.slice_mut(0, n))
+    };
+    let _ = slot.slice.len
+}
+
+/// Sorts `texts`, keeping equal ones in order. `keys` is scratch.
+@overflow(wrap)
+priv fn sort_texts(mut texts: [str], mut keys: [u64]) requires keys.len == texts.len && texts.len > 1 && texts.len <= std.u32.MAX_U64 {
+    let index_bits: u64 = 64 - (texts.len - 1).leading_zeros();
+    for i in 0..keys.len { keys[i] = i };
+    sort_alike(texts, mut keys, index_bits, 0, TEXT_ROUNDS);
+    let index_mask: u64 = (1 << index_bits) - 1;
+    for i in 0..keys.len { keys[i] = keys[i] & index_mask };
+    place_by_index(mut texts, mut keys)
+}
+
+/// Sorts `keys`, whose low `index_bits` are indexes of `texts` in rising order, by those strings and then
+/// by index. The strings are alike up to byte `at`.
+@overflow(wrap)
+priv fn sort_alike(texts: [str], mut keys: [u64], index_bits: u64, at: u64, rounds: u64) requires keys.len > 1 && index_bits <= 32 {
+    let index_mask: u64 = (1 << index_bits) - 1;
+    let first: [u8] = texts[keys[0] & index_mask];
+    let alike: u64 = first.len;
+    let longest: u64 = first.len;
+    for key in keys {
+        let text: [u8] = texts[key & index_mask];
+        alike = shared_until(first, text, at, alike);
+        longest = if text.len > longest { text.len } else { longest }
+    };
+    // Equal strings, and in order already.
+    if alike == longest { return };
+    if rounds == 0 { return compare_alike(texts, mut keys, index_mask) };
+    let piece: TextPiece = plan_piece(differing_bits(texts, keys, index_mask, alike), 64 - index_bits);
+    for i in 0..keys.len {
+        let index: u64 = keys[i] & index_mask;
+        keys[i] = take_piece(piece, text_window(texts[index], alike)) << index_bits | index
+    };
+    keys.sort_unstable();
+    let ends_inside: bool = piece.whole && longest - alike <= TEXT_WINDOW;
+    let from: u64 = 0;
+    while from < keys.len {
+        let to: u64 = from + 1;
+        while to < keys.len && (keys[to] ^ keys[from]) >> index_bits == 0 { to = to + 1 };
+        if ends_inside && same_length(texts, keys[from..to], index_mask) {
+            // Nothing is left that could tell these apart, so they're equal.
+        } else if to - from > TEXT_ALIKE_COMPARED {
+            sort_alike(texts, mut keys[from..to], index_bits, alike, rounds - 1)
+        } else if to - from > 1 {
+            compare_alike(texts, mut keys[from..to], index_mask)
+        };
+        from = to
+    }
+}
+
+priv fn same_length(texts: [str], keys: [u64], index_mask: u64) -> bool requires keys.len > 0 {
+    let length: u64 = texts[keys[0] & index_mask].len;
+    for key in keys { if texts[key & index_mask].len != length { return false } };
+    true
+}
+
+/// [[sort_alike]] by comparing whole strings.
+priv fn compare_alike(texts: [str], mut keys: [u64], index_mask: u64) {
+    keys.sort_unstable_by { a, b =>
+        match std.text.cmp(texts[a & index_mask], texts[b & index_mask]) { .Equal => std.Ord.cmp(a & index_mask, b & index_mask), other => other }
+    }
+}
+
+/// Up to which byte `a` and `b` are alike, but no further than `limit`. They're known to be up to `at`.
+@inline(always)
+priv fn shared_until(a: [u8], b: [u8], at: u64, limit: u64) -> u64 requires at <= limit && limit <= a.len {
+    let end: u64 = if b.len < limit { b.len } else { limit };
+    if end <= at { return end };
+    at + std.bytes.common_prefix_len(a[at..end], b[at..end])
+}
+
+/// The bits of the windows at `at` that aren't the same in all strings of `keys`.
+priv fn differing_bits(texts: [str], keys: [u64], index_mask: u64, at: u64) -> TextWindow {
+    let first: TextWindow = text_window(texts[keys[0] & index_mask], at);
+    let high: u64 = 0;
+    let low: u64 = 0;
+    for key in keys {
+        let window: TextWindow = text_window(texts[key & index_mask], at);
+        high = high | (window.high ^ first.high);
+        low = low | (window.low ^ first.low)
+    };
+    TextWindow { high, low }
+}
+
+@inline(always)
+priv fn text_window(text: [u8], at: u64) -> TextWindow requires at <= text.len {
+    TextWindow { high: text_word(text, at), low: if text.len - at > 8 { text_word(text, at + 8) } else { 0 } }
+}
+
+/// The up to 8 bytes of `text` from `at`, the first of them highest.
+@inline(always)
+@overflow(wrap)
+priv fn text_word(text: [u8], at: u64) -> u64 requires at <= text.len {
+    let left: u64 = text.len - at;
+    if left >= 8 { return std.bytes.load_u64_le(text, at).swap_bytes() };
+    if left == 0 { return 0 };
+    if text.len >= 8 { return (std.bytes.load_u64_le(text, text.len - 8) >> (64 - 8 * left)).swap_bytes() };
+    let word: u64 = 0;
+    for i in at..text.len { word = word << 8 | text[i].to_u64() };
+    word << (64 - 8 * left)
+}
+
+/// Fits the first bytes that differ into `room` bits. Of each byte it takes the highest bit that differs
+/// and all below it, which leaves out the half of a digit that says it is one.
+@overflow(wrap)
+priv fn plan_piece(differ: TextWindow, room: u64) -> TextPiece {
+    let piece: TextPiece = TextPiece { from_high: 0, count: 0, whole: true, right: [0; 16], bits: [0; 16] };
+    let left: u64 = room;
+    for byte in 0..TEXT_WINDOW {
+        let word: u64 = if byte < 8 { differ.high } else { differ.low };
+        let place: u64 = 56 - 8 * (byte & 7);
+        let wide: u64 = 64 - ((word >> place) & 0xFF).leading_zeros();
+        let taken: u64 = if wide < left { wide } else { left };
+        if taken < wide { piece.whole = false };
+        if taken == 0 { continue };
+        piece.right[piece.count] = (place + wide - taken).to_u8();
+        piece.bits[piece.count] = taken.to_u8();
+        piece.count = piece.count + 1;
+        if byte < 8 { piece.from_high = piece.count };
+        left = left - taken
+    };
+    piece
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn take_piece(piece: TextPiece, window: TextWindow) -> u64 {
+    let bits: u64 = 0;
+    for i in 0..piece.count {
+        let word: u64 = if i < piece.from_high { window.high } else { window.low };
+        let wide: u64 = piece.bits[i].to_u64();
+        bits = bits << wide | (word >> piece.right[i].to_u64()) & ((1 << wide) - 1)
+    };
+    bits
+}
+
+/// Moves string number `order[i]` to place `i`, for every `i`.
+@overflow(wrap)
+priv fn place_by_index(mut texts: [str], mut order: [u64]) requires order.len == texts.len {
+    for i in 0..order.len {
+        let hole: u64 = i;
+        loop {
+            let from: u64 = order[hole];
+            order[hole] = hole;
+            if from == i { break };
+            texts.swap(hole, from);
+            hole = from
+        }
+    }
+}
