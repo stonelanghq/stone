@@ -8,21 +8,22 @@ It's a mode of the [benchmark gate](benchmarks.md), which answers a different qu
 
 To say that Vial is faster than Blood, compare it with the exact Anomaly commit it's based on. A release won't do. Vial's main has about 1,600 Anomaly commits that 0.0.25 doesn't, and against 0.0.25 it came out ahead on 17 of 84 rows. The biggest leads, `blake3` at 0.71 and `map_read` at 0.79, were Anomaly's work: against the commit Vial is based on, both are level.
 
-`build-toolchains.sh` finds that commit and builds both sides the same way. The table names the commits, and starts with a warning when Blood's isn't the one Vial is based on.
+`--build-toolchains` finds that commit and builds both sides the same way. The table names the commits, and starts with a warning when Blood's isn't the one Vial is based on.
 
 ## Run it
 
 It needs macOS on Apple silicon, because it reads cycles from `/usr/bin/time -l`, and a `blood` on `PATH` to build with. From the repository root:
 
 ```sh
-# Blood and Vial, from the commit you're on
-sh tools/vial/bench-vs-blood/build-toolchains.sh target/toolchains
-
 (cd tools/vial/bench && blood build vial_bench.main -o ../../../target/vial-bench)
+
+# Blood and Vial, from the commit you're on
+target/vial-bench --build-toolchains target/toolchains
+
 target/vial-bench --versus target/toolchains/blood --vial target/toolchains/vial --markdown-out target/scoreboard.md
 ```
 
-Uncommitted changes aren't in the build. To build another commit, add it after the folder name, and use a new folder.
+Uncommitted changes aren't in the build. To build another commit, add `--commit REV` and use a new folder.
 
 - `--rows fib,sort_u64` runs only those rows.
 - `--runs N` changes the number of rounds. Ten is the default and the fewest allowed.

@@ -1,0 +1,85 @@
+/// The compilers the scoreboard compares: opening them, and building both sides from the right commits.
+namespace vial_bench
+
+priv const ANOMALY: str = "https://github.com/anomalyco/blood.git"
+
+/// The commits a toolchain was built from, as [[build_toolchain]] writes them to `source.json`.
+@derive(Eq, std.Json)
+priv struct Source {
+    priv commit: str,
+    /// The newest commit it shares with Anomaly's Blood: `commit` itself, for Blood.
+    priv anomaly_commit: str,
+}
+
+/// A compiler folder laid out as a release is: `blood` beside its `std-store`.
+priv struct Toolchain {
+    priv name: str,
+    priv folder: str,
+    priv version: str,
+    /// `None` for a folder [[build_toolchain]] didn't make, such as a release.
+    priv source: Option<Source>,
+}
+
+priv fn open_toolchain(name: str, path: str) -> Toolchain needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let folder = resolved(path)
+    let version = run_checked(command_of([std.path.join(folder, "blood"), "--version"]))?.stdout
+    let source = std.path.join(folder, "source.json")
+    Toolchain {
+        name: name.clone(),
+        version: version.trim().clone(),
+        source: if file_id(source) is .Some(_) { .Some(read_json<Source>(source)?) } else { .None },
+        folder,
+    }
+}
+
+/// Runs git in `repo` and answers the line it prints.
+priv fn git(repo: str, args: [str]) -> str needs { std.sys.Process } fails { Error } {
+    let command = command_of(["git", "-C", repo.clone()])
+    for argument in args { std.sys.arg(mut command, argument) }
+    run_checked(command)?.stdout.trim().clone()
+}
+
+/// Builds `folder/blood` from the newest commit `revision` shares with Anomaly's Blood, and
+/// `folder/vial` from `revision` itself. Only committed files count, so the commits say exactly what
+/// was compared.
+priv fn build_toolchains(repo: str, folder: str, revision: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let vial = git(repo, ["rev-parse", "--verify", "${revision}^{commit}"])?
+    let _ = git(repo, ["fetch", "--quiet", ANOMALY, "dev"])?
+    let anomaly = git(repo, ["merge-base", vial.clone(), "FETCH_HEAD"])?
+    make_folder(folder)?
+    build_toolchain(repo, std.path.join(resolved(folder), "blood"), Source { commit: anomaly.clone(), anomaly_commit: anomaly.clone() })?
+    build_toolchain(repo, std.path.join(resolved(folder), "vial"), Source { commit: vial, anomaly_commit: anomaly })?
+}
+
+/// Builds the compiler and std of `source` into `folder` with the `blood` on `PATH`, unless they're
+/// there already. `source.json` comes last, so a build that stopped halfway doesn't pass for one.
+priv fn build_toolchain(repo: str, folder: str, source: Source) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let record = std.path.join(folder, "source.json")
+    if file_id(record) is .Some(_) {
+        if read_json<Source>(record)? == source { return }
+        fail Error { code: 2, message: "${folder} was built from another commit: remove it, or use another folder" }
+    }
+    std.sys.Stdio.eprintln("building ${folder} from ${source.commit}")
+    let work = "$folder.work"
+    let _ = run_checked(command_of(["rm", "-rf", work.clone(), folder.clone()]))?
+    let checkout = std.path.join(work, "checkout")
+    make_folder(checkout)?
+    let archive = std.path.join(work, "checkout.tar")
+    let _ = git(repo, ["archive", "--output", archive.clone(), source.commit.clone()])?
+    let _ = run_checked(command_of(["tar", "-x", "-f", archive, "-C", checkout.clone()]))?
+    // The compiler's own sources and what they need: the whole repository takes far longer to load.
+    let sources = std.path.join(work, "compiler")
+    let _ = run_checked(command_of(["sh", std.path.join(checkout, "tools/stage-bootstrap-ws.sh"), sources.clone(), checkout.clone()]))?
+    make_folder(folder)?
+    let compiler = std.path.join(folder, "blood")
+    run_in(sources, ["blood", "--db", std.path.join(work, "store"), "build", "--dev", "blood.drive.main", "-o", compiler.clone()])?
+    run_in(sources, [compiler, "build", "--std-store", std.path.join(folder, "std-store")])?
+    write_file(record, std.json.encode(source))?
+    let _ = run_checked(command_of(["rm", "-rf", work]))?
+}
+
+priv fn run_in(folder: str, argv: Vec<str>) needs { std.sys.Process } fails { Error } {
+    let command = command_of(argv)
+    command.cwd = folder.clone()
+    let _ = run_checked(command)?
+}
