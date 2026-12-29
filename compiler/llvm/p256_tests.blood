@@ -1,0 +1,90 @@
+/// LLVM lowering and Clang verification tests for `CryptoP256Point`.
+namespace compiler;
+
+priv fn p256_probe_wire(target: str) -> BirWire {
+    let m = empty_module()
+    // 0: bool, 1: u64, 2: [u64]
+    m.types = [
+        BirTypeNode.Bool,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Slice { elem: 1 },
+    ]
+    let params: Vec<BirParam> = [
+        BirParam { name: "out", slot: 0, ty: 2, convention: ParamConvention.Inout },
+        BirParam { name: "p", slot: 1, ty: 2, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "out", ty: 2, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "p", ty: 2, kind: BirSlotKind.ParamBorrow },
+    ]
+    let regs: Vec<u32> = [2, 0]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.CryptoP256Point { dst_ok: 1, kind: P256PointOp.Double, out: BirPlace { root: 0, projections: [] }, a: 0, b: 0, bounds: Bounds.Checked }),
+    ]
+    let proc = ir_probe_fn(0, params, slots, 0, regs, insts, 1)
+    m.refs = [tcallee(0xB256)]
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "CryptoP256Point lowers to a probed MULX/ADX doubling kernel on x86-64 only, and not where attributes turn it off" {
+    let u = ir_probe_unit(p256_probe_wire("x86_64-unknown-linux-gnu"), [])?
+    u.simd_isa = SimdIsa.X86Avx2
+    let ir = emit_fn_unit(u)?
+    assert ir.contains("movabsq $$$$-4294967295, %rbx") && ir.contains("shlq $$$$32, %rax") && ir.contains("~{rbx}")
+    assert ir.contains("@__blood_try_p256_dbl(") && ir.contains("mulxq") && ir.contains("adcxq") && ir.contains("adoxq") && ir.contains("cmovcq")
+    // The scratch area holds secret intermediates on signing paths: wiped with a volatile memset.
+    assert ir.contains("call void @llvm.memset.p0.i64(ptr align 16 %sc, i8 0, i64 320, i1 true)")
+    assert ir.contains("@__blood_probe_bmi2_adx() cold noinline") && ir.contains("@__blood_cpuid_bmi2_adx")
+    for features in ["-adx", "-bmi2"] {
+        let um = ir_probe_unit(p256_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        um.simd_isa = SimdIsa.X86Avx2
+        um.target_attrs = TargetCpuAttrs { cpu: "znver4", features: features.clone() }
+        let ir_m = emit_fn_unit(um)?
+        assert !ir_m.contains("mulxq") && !ir_m.contains("@__blood_cpuid_bmi2_adx")
+    }
+    for triple in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        let ir_o = emit_fn_unit(ir_probe_unit(p256_probe_wire(triple), [])?)?
+        assert !ir_o.contains("@__blood_try_p256_dbl") && !ir_o.contains("mulxq")
+    }
+}
+
+test "clang runs the P-256 doubling kernel against a reference doubling, edge points and aws-lc vectors" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        if !std.os.linux() { return }
+        let ucmd = std.sys.command("uname")
+        std.sys.arg(mut ucmd, "-m")
+        let ures = provide { std.sys.SystemProcess } { std.sys.Process.run_status(ucmd)? }
+        if ures.stdout.trim() != "x86_64" { return }
+        let u = ir_probe_unit(p256_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        u.simd_isa = SimdIsa.X86Avx2
+        let ir = std.text.replace(emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0")
+        ir.push("\ndefine zeroext i8 @test_dbl(ptr %o, ptr %p) {\n  %r = call fastcc i1 @__blood_try_p256_dbl(ptr %o, ptr %p)\n  %z = zext i1 %r to i8\n  ret i8 %z\n}\n")
+        let dir = std.os.temp_dir("/tmp", "blood-p256-run")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/p.ll", ir)?
+        shard_test_write("$dir/main.c", P256_DBL_C_DRIVER)?
+        let cmd = std.sys.command(cc)
+        for a in ["-O2", "-Wno-override-module", "$dir/p.ll", "$dir/main.c", "-o", "$dir/p_test"] { std.sys.arg(mut cmd, a) }
+        let build = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        if !(build.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("p256 link failed:\n${build.stderr}\n")?
+            fail std.sys.Nonzero { output: build }
+        }
+        let run = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/p_test"))? }
+        if !(run.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("p256 run failed:\n${run.stderr}\n")?
+            fail std.sys.Nonzero { output: run }
+        }
+        // Shown either way, so a log records whether this host ran the kernel.
+        std.os.print("${run.stdout.trim()}\n")?
+        assert run.stdout.contains("p256: ran") || run.stdout.contains("p256: skipped")
+    }
+}
+
+/// C driver for the P-256 kernel run: a reference doubling on generic CIOS arithmetic, aws-lc's
+/// 2G/4G/8G, edge points and 20000 random points, in place and out of place, with an end sentinel.
+priv const P256_DBL_C_DRIVER: str = "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\ntypedef unsigned __int128 u128;\nuint64_t __blood_buf_empty = 0;\nvoid __blood_trap_bounds_check(void) { __builtin_trap(); }\nextern uint8_t test_dbl(uint64_t *, const uint64_t *);\nstatic const uint64_t P[4] = {0xffffffffffffffffull, 0x00000000ffffffffull, 0, 0xffffffff00000001ull};\nstatic const uint64_t RR[4] = {0x0000000000000003ull, 0xfffffffbffffffffull, 0xfffffffffffffffeull, 0x00000004fffffffdull};\n/* Reference field arithmetic, written independently of the kernel: generic CIOS (n0 = 1). */\nstatic void mul(uint64_t r[4], const uint64_t a[4], const uint64_t b[4]) {\n  uint64_t t[6] = {0};\n  for (int i = 0; i < 4; i++) {\n    u128 c = 0; for (int j = 0; j < 4; j++) { c += (u128)a[i] * b[j] + t[j]; t[j] = (uint64_t)c; c >>= 64; }\n    c += t[4]; t[4] = (uint64_t)c; t[5] = (uint64_t)(c >> 64);\n    uint64_t m = t[0]; c = (u128)m * P[0] + t[0]; c >>= 64;\n    for (int j = 1; j < 4; j++) { c += (u128)m * P[j] + t[j]; t[j - 1] = (uint64_t)c; c >>= 64; }\n    c += t[4]; t[3] = (uint64_t)c; t[4] = t[5] + (uint64_t)(c >> 64);\n  }\n  uint64_t u[4]; u128 bw = 0; for (int j = 0; j < 4; j++) { u128 d = (u128)t[j] - P[j] - bw; u[j] = (uint64_t)d; bw = (d >> 64) & 1; }\n  int keep = t[4] < bw; for (int j = 0; j < 4; j++) r[j] = keep ? t[j] : u[j];\n}\nstatic void add(uint64_t r[4], const uint64_t a[4], const uint64_t b[4]) {\n  uint64_t t[4]; u128 c = 0; for (int j = 0; j < 4; j++) { c += (u128)a[j] + b[j]; t[j] = (uint64_t)c; c >>= 64; }\n  uint64_t u[4]; u128 bw = 0; for (int j = 0; j < 4; j++) { u128 d = (u128)t[j] - P[j] - bw; u[j] = (uint64_t)d; bw = (d >> 64) & 1; }\n  int keep = (uint64_t)c < bw; for (int j = 0; j < 4; j++) r[j] = keep ? t[j] : u[j];\n}\nstatic void sub(uint64_t r[4], const uint64_t a[4], const uint64_t b[4]) {\n  uint64_t t[4]; u128 bw = 0; for (int j = 0; j < 4; j++) { u128 d = (u128)a[j] - b[j] - bw; t[j] = (uint64_t)d; bw = (d >> 64) & 1; }\n  u128 c = 0; for (int j = 0; j < 4; j++) { c += (u128)t[j] + (bw ? P[j] : 0); r[j] = (uint64_t)c; c >>= 64; }\n}\n/* Reference dbl-2001-b, coordinate by coordinate. */\nstatic void dbl_ref(uint64_t o[12], const uint64_t q[12]) {\n  const uint64_t *X = q, *Y = q + 4, *Z = q + 8; uint64_t a[4], b[4], c[4], d[4], e[4], f[4], g[4], h[4], t[4], u[4];\n  mul(a, Z, Z); mul(b, Y, Y); mul(c, X, b); sub(t, X, a); add(u, X, a); mul(d, t, u); add(t, d, d); add(d, t, d);\n  add(e, c, c); add(e, e, e); mul(f, d, d); add(t, e, e); sub(f, f, t); add(t, Y, Z); mul(g, t, t); sub(g, g, b); sub(g, g, a);\n  mul(h, b, b); sub(t, e, f); mul(u, d, t); add(h, h, h); add(h, h, h); add(h, h, h); sub(u, u, h);\n  memcpy(o, f, 32); memcpy(o + 4, u, 32); memcpy(o + 8, g, 32);\n}\nstatic void inv(uint64_t r[4], const uint64_t a[4]) {\n  uint64_t e[4]; memcpy(e, P, 32); e[0] -= 2; uint64_t one[4] = {1, 0, 0, 0}, acc[4]; mul(acc, one, RR);\n  for (int i = 255; i >= 0; i--) { mul(acc, acc, acc); if ((e[i / 64] >> (i % 64)) & 1) mul(acc, acc, a); }\n  memcpy(r, acc, 32);\n}\nstatic void hex(uint64_t v[4], const char *s) { for (int i = 0; i < 4; i++) { char b[17]; memcpy(b, s + 16 * (3 - i), 16); b[16] = 0; sscanf(b, \"%llx\", (unsigned long long *)&v[i]); } }\nstatic uint64_t rs = 0x9e3779b97f4a7c15ull;\nstatic uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }\nstatic void below(uint64_t x[4]) { for (;;) { for (int j = 0; j < 4; j++) x[j] = rnd(); int lt = 0; for (int j = 3; j >= 0; j--) { if (x[j] != P[j]) { lt = x[j] < P[j]; break; } } if (lt) return; } }\nstatic int same(const uint64_t q[12]) {\n  uint64_t got[13], want[12]; got[12] = 0x5a5a5a5a5a5a5a5aull;\n  if (!test_dbl(got, q)) return 0;\n  dbl_ref(want, q);\n  uint64_t in_place[12]; memcpy(in_place, q, 96); test_dbl(in_place, in_place);\n  return !memcmp(got, want, 96) && !memcmp(in_place, want, 96) && got[12] == 0x5a5a5a5a5a5a5a5aull;\n}\nint main(void) {\n  if (!(__builtin_cpu_supports(\"bmi2\") && __builtin_cpu_supports(\"adx\"))) {\n    uint64_t z[12] = {0}, o[12]; memset(o, 0x5a, sizeof o); if (test_dbl(o, z)) return 1; puts(\"p256: skipped, no BMI2 and ADX\"); return 0;\n  }\n  uint64_t one[4] = {1, 0, 0, 0}, gx[4], gy[4], q[12];\n  hex(gx, \"6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296\");\n  hex(gy, \"4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5\");\n  mul(q, gx, RR); mul(q + 4, gy, RR); mul(q + 8, one, RR);\n  /* aws-lc's EC_POINT_dbl gives these affine 2G, 4G and 8G. */\n  const char *want[3][2] = {\n    {\"7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978\", \"07775510DB8ED040293D9AC69F7430DBBA7DADE63CE982299E04B79D227873D1\"},\n    {\"E2534A3532D08FBBA02DDE659EE62BD0031FE2DB785596EF509302446B030852\", \"E0F1575A4C633CC719DFEE5FDA862D764EFC96C3F30EE0055C42C23F184ED8C6\"},\n    {\"62D9779DBEE9B0534042742D3AB54CADC1D238980FCE97DBB4DD9DC1DB6FB393\", \"AD5ACCBD91E9D8244FF15D771167CEE0A2ED51F6BBE76A78DA540A6A0F09957E\"}};\n  for (int k = 0; k < 3; k++) {\n    if (!same(q)) { fprintf(stderr, \"vector step %d\\n\", k); return 2; }\n    test_dbl(q, q);\n    uint64_t zi[4], z2[4], z3[4], x[4], y[4], wx[4], wy[4];\n    inv(zi, q + 8); mul(z2, zi, zi); mul(z3, z2, zi); mul(x, q, z2); mul(y, q + 4, z3); mul(x, x, one); mul(y, y, one);\n    hex(wx, want[k][0]); hex(wy, want[k][1]);\n    if (memcmp(x, wx, 32) || memcmp(y, wy, 32)) { fprintf(stderr, \"aws-lc vector %dG\\n\", 2 << k); return 3; }\n  }\n  /* Edges: infinity (Z = 0), Y = 0, X = 0, every coordinate p - 1, and (n - 1)G = -G. */\n  uint64_t pm1[4]; memcpy(pm1, P, 32); pm1[0] -= 1;\n  uint64_t e[5][12]; memset(e, 0, sizeof e);\n  memcpy(e[0], q, 64);                                   /* infinity: Z = 0 */\n  memcpy(e[1], q, 96); memset(e[1] + 4, 0, 32);           /* Y = 0 */\n  memcpy(e[2], q, 96); memset(e[2], 0, 32);               /* X = 0 */\n  for (int c = 0; c < 3; c++) memcpy(e[3] + 4 * c, pm1, 32);\n  mul(e[4], gx, RR); { uint64_t y[4], z[4] = {0}; mul(y, gy, RR); sub(e[4] + 4, z, y); } mul(e[4] + 8, one, RR);\n  for (int i = 0; i < 5; i++) if (!same(e[i])) { fprintf(stderr, \"edge %d\\n\", i); return 4; }\n  { uint64_t o[12]; test_dbl(o, e[0]); if (o[8] | o[9] | o[10] | o[11]) { fprintf(stderr, \"infinity did not stay at infinity\\n\"); return 5; } }\n  for (int k = 0; k < 20000; k++) { uint64_t r[12]; below(r); below(r + 4); below(r + 8); if (!same(r)) { fprintf(stderr, \"random %d\\n\", k); return 6; } }\n  puts(\"p256: ran\");\n  return 0;\n}\n"

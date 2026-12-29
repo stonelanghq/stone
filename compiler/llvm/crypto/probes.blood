@@ -13,6 +13,12 @@ priv fn vpclmul_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
     !target_crypto_state(target, attrs).vpclmulqdq
 }
 
+/// Whether `attrs` turn off `BMI2` or `ADX` on x86-64 (`-bmi2`, `-adx`), which the carry-chain
+/// kernels need.
+priv fn mulx_adx_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    !target_crypto_state(target, attrs).mulx_adx
+}
+
 /// Whether `attrs` effectively disables hardware AES on `target` (`AES-NI` on x86-64, `FEAT_AES`
 /// on AArch64) or its required SSE/SSE2, NEON, or `crypto` prerequisites.
 priv fn aes_hw_disabled(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
@@ -166,6 +172,8 @@ priv const CPUID1_ECX_OSXSAVE: u64 = 1u64 << 27
 priv const XCR0_ZMM_STATE: u64 = 0xe6
 /// `CPUID.7.0:EBX` bits 16 and 30: `AVX512F` and `AVX512BW`.
 priv const CPUID7_EBX_AVX512F_BW: u64 = (1u64 << 16) | (1u64 << 30)
+/// `CPUID.7.0:EBX` bits 8 and 19: `BMI2` (`mulx`) and `ADX` (`adcx`, `adox`).
+priv const CPUID7_EBX_BMI2_ADX: u64 = (1u64 << 8) | (1u64 << 19)
 /// `CPUID.7.0:ECX` bit 9: `VAES`.
 priv const CPUID7_ECX_VAES: u64 = 1u64 << 9
 /// `CPUID.7.0:ECX` bit 10: `VPCLMULQDQ`.
@@ -190,8 +198,9 @@ priv fn x86_probe_zmm_ir(probe_sym: str, global_sym: str, ecx7_mask: u64) -> str
     out
 }
 
-/// Cached check in front of [[x86_probe_zmm_ir]], shaped like [[x86_has_pclmul_ir]].
-priv fn x86_has_zmm_ir(has_sym: str, probe_sym: str, global_sym: str) -> str {
+/// Cached check in front of an out-of-line CPUID probe such as [[x86_probe_zmm_ir]], shaped like
+/// [[x86_has_pclmul_ir]].
+priv fn x86_has_cached_ir(has_sym: str, probe_sym: str, global_sym: str) -> str {
     let out = "define internal fastcc i1 ${has_sym}() #0 {\nentry:\n"
     out.push("  %flag = load atomic i8, ptr ${global_sym} monotonic, align 1\n  %uninit = icmp eq i8 %flag, 0\n")
     out.push("  br i1 %uninit, label %probe, label %check, !prof ${COLD_PROF_WEIGHTS}\nprobe:\n")
@@ -205,7 +214,29 @@ priv fn push_x86_has_vpclmul512(mut traps: TrapSiteTable) {
     let glob = "@__blood_cpuid_vpclmul512"
     traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
     traps.allocs.push(text_def_row("@__blood_probe_vpclmul512", x86_probe_zmm_ir("@__blood_probe_vpclmul512", glob, CPUID7_ECX_VPCLMULQDQ), true))
-    traps.allocs.push(text_def_row("@__blood_has_vpclmul512", x86_has_zmm_ir("@__blood_has_vpclmul512", "@__blood_probe_vpclmul512", glob), true))
+    traps.allocs.push(text_def_row("@__blood_has_vpclmul512", x86_has_cached_ir("@__blood_has_vpclmul512", "@__blood_probe_vpclmul512", glob), true))
+}
+
+/// Cold out-of-line CPUID probe for the BMI2 + ADX carry-chain kernels, cached in
+/// `@__blood_cpuid_bmi2_adx`: leaf-7 subleaf-0 EBX bits [[CPUID7_EBX_BMI2_ADX]]. Both work on
+/// general-purpose registers, so no OS state check (`xgetbv`) is needed.
+priv fn x86_probe_bmi2_adx_ir() -> str {
+    let out = "define internal fastcc i1 @__blood_probe_bmi2_adx() cold noinline #0 {\nentry:\n"
+    out.push(x86_cpuid_leaf1_body_ir("%has7", 7, "%store_no"))
+    out.push(x86_cpuid_asm("%c7", 7u64))
+    out.push("  %ebx7 = extractvalue { i32, i32, i32, i32 } %c7, 1\n  %bits = and i32 %ebx7, $CPUID7_EBX_BMI2_ADX\n  %has_bmi2_adx = icmp eq i32 %bits, $CPUID7_EBX_BMI2_ADX\n")
+    out.push(x86_cpuid_store_tail_ir("@__blood_cpuid_bmi2_adx", "%has_bmi2_adx", .ReturnBool))
+    out.push("}\n")
+    out
+}
+
+/// Registers `@__blood_cpuid_bmi2_adx`, its cold `@__blood_probe_bmi2_adx` and
+/// `@__blood_has_bmi2_adx`, shared by the BMI2 + ADX kernels.
+priv fn push_x86_has_bmi2_adx(mut traps: TrapSiteTable) {
+    let glob = "@__blood_cpuid_bmi2_adx"
+    traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
+    traps.allocs.push(text_def_row("@__blood_probe_bmi2_adx", x86_probe_bmi2_adx_ir(), true))
+    traps.allocs.push(text_def_row("@__blood_has_bmi2_adx", x86_has_cached_ir("@__blood_has_bmi2_adx", "@__blood_probe_bmi2_adx", glob), true))
 }
 
 /// Registers `@__blood_cpuid_vaes512`, its cold `@__blood_probe_vaes512` and
@@ -214,7 +245,7 @@ priv fn push_x86_has_vaes512(mut traps: TrapSiteTable) {
     let glob = "@__blood_cpuid_vaes512"
     traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
     traps.allocs.push(text_def_row("@__blood_probe_vaes512", x86_probe_zmm_ir("@__blood_probe_vaes512", glob, CPUID7_ECX_VAES), true))
-    traps.allocs.push(text_def_row("@__blood_has_vaes512", x86_has_zmm_ir("@__blood_has_vaes512", "@__blood_probe_vaes512", glob), true))
+    traps.allocs.push(text_def_row("@__blood_has_vaes512", x86_has_cached_ir("@__blood_has_vaes512", "@__blood_probe_vaes512", glob), true))
 }
 
 /// Registers `@__blood_cpuid_pclmul`, its cold `@__blood_probe_pclmul` slow path, and
