@@ -42,7 +42,8 @@ Build and try it from the repository root:
 
 2. Once `vial-ci ok` passes, the pull request can join the merge queue. The queue merges it with main and
    whatever is ahead of it, then runs all tests and the compiler's self-build on that commit. This is
-   where a std change that breaks the compiler's tests shows up.
+   where a std change that breaks the compiler's tests shows up. When the queue builds a pull request
+   again, because one ahead of it left, the new build cancels the old one.
 3. If everything passes, that commit becomes main, and the push builds the compiler from nothing and has it
    build itself. If something fails, the pull request leaves the queue.
 4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens. A run
