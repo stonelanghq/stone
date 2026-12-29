@@ -49,7 +49,10 @@ vial-ci gate origin/main --on "ssh bench"
 
 `--on` names the machine that measures, as a command that takes a shell line as its last word. For a boat VM that's `boat ssh ID`; `boat exec` wraps what it prints in JSON. It compares the sync with `main` on 84 programs and fails a row that takes more than 3% more instructions. When every row is level, that exact commit may merge. A sync that waits over three hours turns the hourly run red.
 
-The hourly run asks GitHub to queue a sync only if nobody has. We haven't tested what GitHub answers when auto-merge is already on, so if somebody turns it on between the look and the request, that run may fail. The next one is fine.
+The hourly run turns on auto-merge for a level sync, unless it's on already. You can also queue a sync by hand:
+
+- **With auto-merge,** the run leaves it alone. We haven't tested what GitHub answers when somebody turns it on between the run's look and its request, so that run may fail. The next one is fine.
+- **Straight into the queue, without auto-merge,** the run sees that it's in there and leaves it alone too. If the queue drops it, nothing puts it back by itself. The next run reports the failed job and adds Anomaly's new commits, and the sync then needs a new benchmark.
 
 If a row is slower, find the commit to blame and [hold it back](#failed-checks), or fix it on the sync's branch.
 
