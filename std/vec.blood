@@ -574,41 +574,80 @@ pub fn std.Vec.contains<T: std.Eq + ?Discard>(v: std.Vec<T>, x: T) -> bool {
     false
 }
 
-/// Inserts `x` into `b` at `i`, at most its length, and moves the tail up one place. Each item of the
-/// tail, first one first, trades places with the last slot, for the reason [[remove_in_bounds]] gives.
+/// The longest tail that [[insert_in_bounds]] and [[remove_in_bounds]] move in line, by trading
+/// neighbours. Each of those swaps waits for the one before it. [[shift_up]] and [[shift_down]] don't
+/// wait, so they win as soon as they've made up for the call. These lengths are where that happens.
+@inline(always)
+priv fn short_tail<T: ?Discard>(inserting: bool) -> u64 {
+    let size = std.mem.size_of<T>()
+    if inserting { if size <= 8 { 4 } else { 16 } } else if size <= 8 { 0 } else if size <= 16 { 3 } else { 8 }
+}
+
+/// Moves the last item to the front and the others up one place. Trading neighbours is the faster way
+/// for items of 1 and 2 bytes and for short runs of 4, trading each with the last slot for the rest.
+///
+/// This and [[shift_down]] are out of line because LLVM only makes vector moves of them when they
+/// can't write to the list's own header, and because short lists compile worse with them inside.
+@inline(never)
+@overflow(wrap)
+priv fn shift_up<T: ?Discard>(mut s: [T]) {
+    let last = s.len() - 1
+    // Never so, but without it LLVM has to allow for `last` wrapping, and moves one item at a time.
+    if last >= s.len() { return }
+    let size = std.mem.size_of<T>()
+    if size <= 2 || size == 4 && last < 128 {
+        let k = last
+        while k > 0 {
+            s.swap(k - 1, k)
+            k -= 1
+        }
+    } else {
+        for k in 0..last { s.swap(k, last) }
+    }
+}
+
+/// Moves the first item to the end and the others down one place. Trading neighbours is the faster way
+/// for items of up to 8 bytes, trading each with the first slot, last one first, for larger ones.
+@inline(never)
+@overflow(wrap)
+priv fn shift_down<T: ?Discard>(mut s: [T]) {
+    if std.mem.size_of<T>() <= 8 {
+        // Not `swap(k, k + 1)`, which LLVM leaves one swap at a time.
+        for k in 1..s.len() { s.swap(k - 1, k) }
+    } else {
+        let k = s.len()
+        while k > 1 {
+            k -= 1
+            s.swap(0, k)
+        }
+    }
+}
+
+/// Inserts `x` into `b` at `i` and moves the tail up one place.
 @inline
 @overflow(wrap)
-priv fn insert_in_bounds<T>(mut b: buf<T>, i: u64, move x: T) {
-    let last = b.len()
+priv fn insert_in_bounds<T>(mut b: buf<T>, i: u64, move x: T) requires i <= b.len() {
+    let n = b.len()
     b.push(move x)
-    let s = std.buf.slice_mut<T>(mut b, 0, last + 1)
-    for k in i..last { s.swap(k, last) }
+    if i < n {
+        let s = std.buf.slice_mut<T>(mut b, i, n + 1)
+        if n - i > short_tail<T>(true) {
+            shift_up<T>(mut s)
+        } else {
+            loop (k = n - i) {
+                if k == 0 { break }
+                s.swap(k - 1, k)
+                continue(k - 1)
+            }
+        }
+    }
 }
 
 /// Inserts `x` before item `i` (at the end when `i` is the length) and moves the tail up in place, or
 /// `NotFound` past the end.
 pub fn std.Vec.insert<T>(mut v: std.Vec<T>, i: u64, move x: T) fails { std.NotFound } {
-    let n: u64 = v.len();
-    if i > n {
-        fail std.NotFound {}
-    } else if std.mem.size_of<T>() > 16 {
-        insert_in_bounds<T>(mut v.items, i, move x)
-    } else {
-        v.items.push(move x);
-        if i < n {
-            let s: [T] = std.buf.slice_mut<T>(mut v.items, i, n + 1);
-            // Faster than `insert_in_bounds` for items that fit a register: LLVM turns these swaps
-            // into vector code for numbers, and 16-byte items win while the tail is short.
-            loop (k: u64 = n - i) {
-                if k > 0 {
-                    s.swap(k - 1, k);
-                    continue(k - 1)
-                } else {
-                    break
-                }
-            }
-        }
-    }
+    if i > v.len() { fail std.NotFound {} }
+    insert_in_bounds<T>(mut v.items, i, move x)
 }
 
 /// Inserts `x` before item `i` (at the end when `i` is the length) with one move of the tail and
@@ -627,26 +666,19 @@ pub fn std.Vec.insert_copy<T: std.Copy>(mut v: std.Vec<T>, i: u64, move x: T) fa
     }
 }
 
-/// Takes item `i`, which `b` must have, out of it and moves the tail down one place.
-///
-/// Each item of the tail, last one first, trades places with slot `i`. Trading neighbours would do
-/// too, but then every swap waits for the one before it, which costs up to 10 times as much.
+/// Takes item `i` out of `b` and moves the tail down one place.
 @inline
 @overflow(wrap)
-priv fn remove_in_bounds<T: ?Discard>(mut b: buf<T>, i: u64) -> T {
-    // Nothing to move, and skipping the loop's set-up keeps short lists as fast as a swap or two.
-    if i + 1 == b.len() { return b.pop() }
-    let s = vec_slice_mut_raw<T>(mut b, i, b.len())
-    // With two or three 16-byte items to move, slot `i` is read back while its last write is still
-    // under way. Neighbours are faster there, and slower from the fifth item on.
-    if std.mem.size_of<T>() == 16 && s.len() <= 4 {
-        for k in 1..s.len() { s.swap(k - 1, k) }
-    } else {
-        let k = s.len()
-        while k > 1 {
-            k -= 1
-            s.swap(0, k)
-        }
+priv fn remove_in_bounds<T: ?Discard>(mut b: buf<T>, i: u64) -> T requires i < b.len() {
+    let n = b.len()
+    let tail = n - 1 - i
+    if tail > short_tail<T>(false) {
+        shift_down<T>(mut vec_slice_mut_raw<T>(mut b, i, n))
+        tail = 0
+    }
+    if tail > 0 {
+        let s = vec_slice_mut_raw<T>(mut b, i, n)
+        for k in 0..tail { s.swap(k, k + 1) }
     }
     b.pop()
 }
