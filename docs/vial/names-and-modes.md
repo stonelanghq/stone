@@ -45,7 +45,7 @@ These differ from Anomaly's Blood in every mode:
 - **#11 is a breaking change.** `Fs.write` to a link now saves to the file it leads to, where it used to replace the link. `std.sim.SimOp` also gains a `Replace` case, so a `match` that listed every case stops compiling.
 - **Some programs are refused.** The ownership fixes refuse code that could use freed memory or never close a file. The JSON limit refuses an object once 2,048 of its keys hash alike.
 - **Some error text changed.** A program that compares the text of a JSON error will notice.
-- **Some refusals are worded differently**, in every mode. They no longer mention expression numbers such as `(moved at expr 5)`. A broken ownership rule now says what to change first, with the rule's name at the end. A few others use plainer words, and a wrong type in a signature now shows the line. Rule names, exit codes and the fields in `--json` haven't changed.
+- **Some refusals are worded differently**, in every mode. They no longer mention expression numbers such as `(moved at expr 5)`. A broken ownership rule now says what to change first. Blood's text still names the rule at the end. A few others use plainer words, and a type with the wrong number of type arguments is now named and pointed at. Rule names, exit codes and the fields in `--json` haven't changed.
 - **`std` has a few extra functions**, such as `Semaphore.acquire_cancel` in #16. Code that uses them won't build with Anomaly's Blood.
 
 `std` never depends on the mode. It ships prebuilt, so a second version would mean a second copy and a second run of every test that uses it.
@@ -172,7 +172,7 @@ error: expected `u64`, found `str` [type_mismatch]
 1 definition refused
 ```
 
-`blood` and `blood vial` print the same refusal as Blood does, starting with `[check] rejected type_mismatch:`, because tools and about 200 of Anomaly's own test lines read that. `--json` is the same in all three. In a color terminal all three draw the same frames. `vial` never puts an em dash in a refusal: it writes a colon, or a semicolon if the sentence already has a colon.
+`blood` and `blood vial` print the same refusal as Blood does, starting with `[check] rejected type_mismatch:`, because tools and about 200 of Anomaly's own test lines read that. `--json` is the same in all three. In a color terminal all three draw the same frames, with `vial`'s own words in them. `vial` leaves out the names of the compiler's ownership rules, and never puts an em dash in a refusal. It writes a colon, or a semicolon if the sentence already has a colon.
 
 The Vial flag line, the version text, the pin line and the `update` refusal are all that `blood` itself says differently, apart from the reworded messages in the [release notes](#for-the-release-notes). Hints inside other messages keep saying `blood check`, even in `vial`. They're on 101 lines in 40 of Anomaly's files, and the commands they name work.
 
