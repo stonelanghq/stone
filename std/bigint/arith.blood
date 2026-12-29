@@ -23,54 +23,85 @@ namespace std.bigint;
     true
 }
 
-/// `out[at..at + n] += src[from..from + n]`, returning the carry. With `flip` all ones it adds the
-/// complement and one, which subtracts, and then a carry of 1 means nothing was borrowed.
+/// Eight limbs of `x + y + carry` and the carry out, with `y`'s bits flipped by `mask`. LLVM keeps the carry
+/// in the CPU's flag from one limb to the next, but not from one round of a loop to the next.
+@inline(always) @overflow(wrap) priv fn add_eight(x: [u64], y: [u64], mask: u64, carry: u64) -> ((u64, u64, u64, u64, u64, u64, u64, u64), u64) {
+    let (s0, c0): (u64, u64) = std.u64.add_carry(x[0], y[0] ^ mask, carry)
+    let (s1, c1): (u64, u64) = std.u64.add_carry(x[1], y[1] ^ mask, c0)
+    let (s2, c2): (u64, u64) = std.u64.add_carry(x[2], y[2] ^ mask, c1)
+    let (s3, c3): (u64, u64) = std.u64.add_carry(x[3], y[3] ^ mask, c2)
+    let (s4, c4): (u64, u64) = std.u64.add_carry(x[4], y[4] ^ mask, c3)
+    let (s5, c5): (u64, u64) = std.u64.add_carry(x[5], y[5] ^ mask, c4)
+    let (s6, c6): (u64, u64) = std.u64.add_carry(x[6], y[6] ^ mask, c5)
+    let (s7, c7): (u64, u64) = std.u64.add_carry(x[7], y[7] ^ mask, c6)
+    ((s0, s1, s2, s3, s4, s5, s6, s7), c7)
+}
+
+@inline(always) @overflow(wrap) priv fn put_eight(mut out: [u64], at: u64, r: (u64, u64, u64, u64, u64, u64, u64, u64)) {
+    out[at] = r.0; out[at + 1u64] = r.1; out[at + 2u64] = r.2; out[at + 3u64] = r.3
+    out[at + 4u64] = r.4; out[at + 5u64] = r.5; out[at + 6u64] = r.6; out[at + 7u64] = r.7
+}
+
+/// `out[at..at + n] += src[from..from + n]` for an `n` that is a multiple of eight, with `src`'s bits flipped by
+/// `mask` and its lowest bit as the first carry. Returns the last one.
 ///
-/// Eight limbs at a time, because the carry stays in the CPU's flag between them and only has to be moved
-/// out and back once a round.
-@inline(always) @overflow(wrap) priv fn add_limbs(mut out: [u64], at: u64, src: [u64], from: u64, n: u64, flip: u64) -> u64 {
+/// Never inlined, or numbers of a few limbs would save and restore all these registers for nothing.
+@inline(never) @overflow(wrap) priv fn add_eights(mut out: [u64], at: u64, src: [u64], from: u64, n: u64, mask: u64) -> u64 {
     assert at <= out.len && out.len - at >= n && from <= src.len && src.len - from >= n
-    let carry: u64 = flip & 1u64
+    let carry: u64 = mask & 1u64
     let i: u64 = 0u64
     while i + 8u64 <= n {
-        let (r0, r1, r2, r3, r4, r5, r6, r7): (u64, u64, u64, u64, u64, u64, u64, u64) = {
-            let a: [u64] = out[at + i..at + i + 8u64]
-            let b: [u64] = src[from + i..from + i + 8u64]
-            let (s0, c0): (u64, u64) = std.u64.add_carry(a[0], b[0] ^ flip, carry)
-            let (s1, c1): (u64, u64) = std.u64.add_carry(a[1], b[1] ^ flip, c0)
-            let (s2, c2): (u64, u64) = std.u64.add_carry(a[2], b[2] ^ flip, c1)
-            let (s3, c3): (u64, u64) = std.u64.add_carry(a[3], b[3] ^ flip, c2)
-            let (s4, c4): (u64, u64) = std.u64.add_carry(a[4], b[4] ^ flip, c3)
-            let (s5, c5): (u64, u64) = std.u64.add_carry(a[5], b[5] ^ flip, c4)
-            let (s6, c6): (u64, u64) = std.u64.add_carry(a[6], b[6] ^ flip, c5)
-            let (s7, c7): (u64, u64) = std.u64.add_carry(a[7], b[7] ^ flip, c6)
-            carry = c7
-            (s0, s1, s2, s3, s4, s5, s6, s7)
-        }
-        let to: u64 = at + i
-        out[to] = r0; out[to + 1u64] = r1; out[to + 2u64] = r2; out[to + 3u64] = r3
-        out[to + 4u64] = r4; out[to + 5u64] = r5; out[to + 6u64] = r6; out[to + 7u64] = r7
+        let (sums, c): ((u64, u64, u64, u64, u64, u64, u64, u64), u64) = add_eight(out[at + i..at + i + 8u64], src[from + i..from + i + 8u64], mask, carry)
+        put_eight(mut out, at + i, sums)
+        carry = c
         i += 8u64
     }
+    carry
+}
+
+/// `out[at..at + n] += src[from..from + n]`, or `-=` with `subtract`. Returns the carry, or the borrow.
+@inline(always) @overflow(wrap) priv fn add_limbs(mut out: [u64], at: u64, src: [u64], from: u64, n: u64, subtract: bool) -> u64 {
+    assert at <= out.len && out.len - at >= n && from <= src.len && src.len - from >= n
+    let carry: u64 = 0u64
+    let i: u64 = 0u64
+    if n >= 8u64 {
+        i = n & ~7u64
+        // Subtracting adds the complement and one. Then a carry out means that nothing was borrowed.
+        carry = if subtract { 1u64 - add_eights(mut out, at, src, from, i, std.u64.MAX) } else { add_eights(mut out, at, src, from, i, 0u64) }
+    }
+    // For the few limbs left, compares are quicker than moving the flag in and out.
     while i < n {
-        let (sum, c): (u64, u64) = std.u64.add_carry(out[at + i], src[from + i] ^ flip, carry)
-        out[at + i] = sum
-        carry = c
+        let old: u64 = out[at + i]
+        let (change, over): (u64, u64) = std.u64.add_carry(src[from + i], carry, 0u64)
+        let new: u64 = if subtract { old - change } else { old + change }
+        out[at + i] = new
+        carry = over | if (if subtract { old < change } else { new < old }) { 1u64 } else { 0u64 }
         i += 1u64
     }
     carry
 }
 
-/// Adds `src[0..sn]` into `out[out_off..]` in place with carry propagation.
-@overflow(wrap) priv fn add_into_at(mut out: [u64], out_off: u64, src: [u64], sn: u64) {
-    let carry: u64 = add_limbs(mut out, out_off, src, 0u64, sn, 0u64)
-    let pos: u64 = out_off + sn
-    while carry != 0u64 {
-        let nv: u64 = out[pos] + 1u64
-        out[pos] = nv
-        if nv != 0u64 { break }
-        pos += 1u64
+/// Adds one to `out[at..]`. Returns the carry out of its last limb.
+@inline(always) @overflow(wrap) priv fn carry_into(mut out: [u64], at: u64) -> u64 {
+    for i in at..out.len {
+        out[i] += 1u64
+        if out[i] != 0u64 { return 0u64 }
     }
+    1u64
+}
+
+/// Takes one from `out[at..]`, which is at least one.
+@inline(always) @overflow(wrap) priv fn borrow_from(mut out: [u64], at: u64) {
+    for i in at..out.len {
+        out[i] -= 1u64
+        if out[i] != std.u64.MAX { return }
+    }
+    assert false
+}
+
+/// Adds `src[0..sn]` into `out[out_off..]` in place, which has room for the sum.
+@overflow(wrap) priv fn add_into_at(mut out: [u64], out_off: u64, src: [u64], sn: u64) {
+    if add_limbs(mut out, out_off, src, 0u64, sn, false) != 0u64 { assert carry_into(mut out, out_off + sn) == 0u64 }
 }
 
 /// Writes `x[x_off..x_off + xn] + y[y_off..y_off + yn]` (`yn <= xn`) into `dst[dst_off..]`
@@ -79,6 +110,12 @@ namespace std.bigint;
     assert yn <= xn && dst_off <= dst.len && dst.len - dst_off > xn && x_off <= x.len && x.len - x_off >= xn && y_off <= y.len && y.len - y_off >= yn
     let carry: u64 = 0u64
     let i: u64 = 0u64
+    while i + 8u64 <= yn {
+        let (sums, c): ((u64, u64, u64, u64, u64, u64, u64, u64), u64) = add_eight(x[x_off + i..x_off + i + 8u64], y[y_off + i..y_off + i + 8u64], 0u64, carry)
+        put_eight(mut dst, dst_off + i, sums)
+        carry = c
+        i += 8u64
+    }
     while i < yn {
         let xv: u64 = x[x_off + i]
         let s0: u64 = xv + y[y_off + i]
@@ -88,28 +125,15 @@ namespace std.bigint;
         carry = (if s0 < xv { 1u64 } else { 0u64 }) | (if sum < s0 { 1u64 } else { 0u64 })
         i += 1u64
     }
-    while i < xn && carry != 0u64 {
-        let s0: u64 = x[x_off + i] + 1u64
-        dst[dst_off + i] = s0
-        carry = if s0 == 0u64 { 1u64 } else { 0u64 }
-        i += 1u64
-    }
     while i < xn { dst[dst_off + i] = x[x_off + i]; i += 1u64 }
     let len: u64 = xn
-    if carry != 0u64 { dst[dst_off + len] = 1u64; len += 1u64 }
+    if carry != 0u64 && carry_into(mut dst[dst_off..dst_off + xn], yn) != 0u64 { dst[dst_off + xn] = 1u64; len += 1u64 }
     trim_len(dst, dst_off, len)
 }
 
 /// Subtracts `src[src_off..src_off + sn]` from `dst[0..]` in place (caller guarantees `dst >= src`).
 @overflow(wrap) priv fn sub_into(mut dst: [u64], src: [u64], src_off: u64, sn: u64) {
-    let borrow: u64 = 1u64 - add_limbs(mut dst, 0u64, src, src_off, sn, std.u64.MAX)
-    let pos: u64 = sn
-    while borrow != 0u64 {
-        let dv: u64 = dst[pos]
-        dst[pos] = dv - 1u64
-        if dv != 0u64 { break }
-        pos += 1u64
-    }
+    if add_limbs(mut dst, 0u64, src, src_off, sn, true) != 0u64 { borrow_from(mut dst, sn) }
 }
 
 @overflow(wrap) priv fn mul_schoolbook(a: [u64], a_off: u64, an: u64, b: [u64], b_off: u64, bn: u64, mut out: [u64], out_off: u64) {
@@ -420,8 +444,9 @@ pub fn BigInt.mul(a: BigInt, b: BigInt) -> BigInt {
         knuth_qhat_refine(qh, rh, false, u0, vn1, vn2)
     }
     if !want_r {
-        // What `qhat` times the top two limbs of `b` leaves of the top three of `a`. The limbs below can
-        // take less than `qhat` more, so with that much left the estimate is exact. It nearly always is.
+        // `left` is the top three limbs of `a` less `qhat` times the top two of `b`. `qhat` times the lower
+        // limbs of `b` is less than `qhat * 2^(64 * (n - 2))`, so if `left` is at least `qhat`, taking that away
+        // too can't go below zero, and `qhat` is the quotient. That's nearly always so.
         let p: std.u64.Wide = std.u64.mul_wide(qhat, vn2)
         let left_lo: u64 = u0 - p.lo
         let left_hi: u64 = u1 - qhat * vn1 - p.hi - (if u0 < p.lo { 1u64 } else { 0u64 })
