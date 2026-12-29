@@ -39,7 +39,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `sealed_field_write` | a write to a sealed field from outside the type's home | add a method in the type's namespace |
 | `move_from_index` | moving a value out of an index place | copy it, remove/swap it, or use std.mem.take/replace for owned values |
 | `invalid_inout_argument` | a `mut` argument that is not a place | pass a local, a field or `v[i]` |
-| `aliased_call_arguments` | two arguments of one call reach the same `mut` root | compute one into a local first |
+| `aliased_call_arguments` | two arguments of one call reach the same `mut` root | pass two disjoint places, or copy the one that only reads |
 | `aliased_loop_source` | a loop's source is also written in its body | iterate a copy, or index |
 | `use_after_move` | a value used after it was moved | move it once, or copy before the move |
 | `region_escape_return` | a slice or view returned out of the `Arena` block that supplies it | return an owned value, or keep the scan inside the block |
