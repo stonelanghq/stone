@@ -48,13 +48,17 @@ priv fn cr_ir_count(ir_dir: str, name: str, pattern: str) -> Option<u64> needs {
     .None
 }
 
-/// Loops that push into a Vec: two whose every iteration pushes once, and three that may push
-/// fewer times than they count.
+/// Loops that push into a Vec: two whose every iteration pushes once up to a bound that is safe to
+/// reserve (a source's length, a small constant), one whose bound is any number, and three that may
+/// push fewer times than they count.
 priv const CR_SHAPES: str = """
 namespace app
 
 @inline(never)
 pub fn squares(xs: Vec<u64>) -> Vec<u64> { [x * 3 for x in xs] }
+
+@inline(never)
+pub fn eight() -> Vec<u64> { [i * 2 for i in 0..8] }
 
 @inline(never)
 pub fn ranged(n: u64) -> Vec<u64> { [i * 2 for i in 0..n] }
@@ -81,7 +85,7 @@ pub fn early(n: u64) -> Vec<u64> {
 
 pub fn main() -> u8 {
     let xs: Vec<u64> = [1, 2, 3]
-    let t = squares(xs).len() + ranged(4).len() + evens(xs).len() + thirds(9).len() + early(9).len()
+    let t = squares(xs).len() + eight().len() + ranged(4).len() + evens(xs).len() + thirds(9).len() + early(9).len()
     if t == 99 { 1 } else { 0 }
 }
 """
@@ -193,10 +197,12 @@ test "a loop that pushes once on every iteration reserves its count before it, a
         // One grow before the loop, and no push asks whether the buffer is full.
         assert cr_ir_count("$dir/ir", "_app.squares$$", "@blood$$std.rt.buf_regrow_u8_val")? == .Some(1)
         assert cr_ir_count("$dir/ir", "_app.squares$$", "%bpfull_")? == .Some(0)
-        assert cr_ir_count("$dir/ir", "_app.ranged$$", "@blood$$std.rt.buf_regrow_u8_val")? == .Some(1)
-        assert cr_ir_count("$dir/ir", "_app.ranged$$", "%bpfull_")? == .Some(0)
-        // A filter, a skipped push and a `break` may push fewer times than the loop counts.
-        for name in ["_app.evens$$", "_app.thirds$$", "_app.early$$"] {
+        assert cr_ir_count("$dir/ir", "_app.eight$$", "@blood$$std.rt.buf_regrow_u8_val")? == .Some(1)
+        assert cr_ir_count("$dir/ir", "_app.eight$$", "%bpfull_")? == .Some(0)
+        // A bound that is any number could ask for far more room than the loop gets to fill before
+        // its own body traps. A filter, a skipped push and a `break` may push fewer times than it
+        // counts.
+        for name in ["_app.ranged$$", "_app.evens$$", "_app.thirds$$", "_app.early$$"] {
             assert cr_ir_count("$dir/ir", name, "@blood$$std.rt.buf_regrow_u8_val")? == .Some(0)
             assert cr_ir_count("$dir/ir", name, "%bpfull_")? != .Some(0)
         }
@@ -215,3 +221,34 @@ test "loops that reserve before pushing read back exactly in release and dev bui
         assert blood.drive_core.exit_code(dev.status) == 0
     }
 }
+
+/// `take(xs, n)` pushes `xs[0]`, `xs[1]`, .. for `n` passes: with three items and a huge `n`, the
+/// fourth pass must stop the program on its bounds check, before any room is made for `n` items.
+priv const CR_TRAP_ORDER: str = """
+namespace app
+
+@inline(never)
+priv fn take(xs: Vec<u64>, n: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..n { v.push(xs[i]) }
+    v
+}
+
+pub fn main() -> u8 {
+    let xs: Vec<u64> = [1, 2, 3]
+    if take(xs, 1u64 << 61).len() == 7 { 1 } else { 0 }
+}
+"""
+
+test "a loop bounded by any number traps on its own body before making room for the bound" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        cr_build(dir, CR_TRAP_ORDER, "$dir/trap.bin", false, false)?
+        let run = std.sys.Process.run_status(std.sys.argv_command(["$dir/trap.bin"]))?
+        let err = run.stderr
+        assert blood.drive_core.exit_code(run.status) != 0
+        assert err.contains("bounds_check") && !err.contains("out_of_memory")
+    }
+}
+
