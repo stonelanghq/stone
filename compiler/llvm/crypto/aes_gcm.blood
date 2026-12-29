@@ -64,7 +64,9 @@ priv fn aes_make_ctr_ir(fn_sym: str, attr_grp: str) -> str {
 /// Emits a 4-way (64 B/iter) AES-CTR loop with all `rounds + 1` round keys hoisted into SSA
 /// registers once before the loop and all rounds fully unrolled (keeping `aese` + `aesmc` paired
 /// back-to-back per lane on AArch64 for micro-op fusion). Caller ensures `%len >= 64`.
-/// Exits to `loop1_chk` with `%off_u{rounds}` and `%ctr_u{rounds}` from `u{rounds}_loop`.
+/// On AArch64, exits to `loop1_chk` with `%off_u{rounds}` and `%ctr_u{rounds}` from `u{rounds}_loop`;
+/// on x86-64, the blocks left after the last full group run in [[push_aes_ctr_one]] with the same
+/// round keys.
 priv fn push_aes_ctr_unroll4(mut out: str, is_arm: bool, rounds: u64, base_var: str, mk_sym: str) {
     let tag = "u$rounds"
     let vty = if is_arm { "<16 x i8>" } else { "<2 x i64>" }
@@ -125,7 +127,37 @@ priv fn push_aes_ctr_unroll4(mut out: str, is_arm: bool, rounds: u64, base_var: 
         out.push("  %${tag}_dp_$i = getelementptr inbounds i8, ptr %${tag}_dp0, i64 $boff\n  store $vty %${tag}_o_$i, ptr %${tag}_dp_$i, align 1\n")
     }
     out.push("  %off_${tag} = add i64 %${tag}_off, 64\n  %ctr_${tag} = add i32 %${tag}_ctr, 4\n")
-    out.push("  %${tag}_rem = sub i64 %len, %off_${tag}\n  %${tag}_more = icmp uge i64 %${tag}_rem, 64\n  br i1 %${tag}_more, label %${tag}_loop, label %loop1_chk\n")
+    let exit = if is_arm { "loop1_chk" } else { "${tag}_exit" }
+    out.push("  %${tag}_rem = sub i64 %len, %off_${tag}\n  %${tag}_more = icmp uge i64 %${tag}_rem, 64\n  br i1 %${tag}_more, label %${tag}_loop, label %$exit\n")
+    if !is_arm { push_aes_ctr_one(mut out, rounds, base_var, mk_sym) }
+}
+
+/// Emits the x86-64 per-block loop after a `u{rounds}` group: each block under 64 bytes from the end
+/// runs every round unrolled against the round keys already in `%u{rounds}_k_*`, instead of the
+/// generic `loop1` that reloads a key each round. Blocks have no dependence on each other, so
+/// out-of-order execution overlaps them. A partial last block is written a byte at a time.
+priv fn push_aes_ctr_one(mut out: str, rounds: u64, base_var: str, mk_sym: str) {
+    let t = "u$rounds"
+    out.push("${t}_exit:\n  %${t}_has = icmp ult i64 %off_${t}, %len\n  br i1 %${t}_has, label %${t}_one, label %ret_blk\n")
+    out.push("${t}_one:\n  %${t}_oo = phi i64 [ %off_${t}, %${t}_exit ], [ %${t}_oon, %${t}_onext ]\n")
+    out.push("  %${t}_oc = phi i32 [ %ctr_${t}, %${t}_exit ], [ %${t}_ocn, %${t}_onext ]\n")
+    out.push("  %${t}_ob = call fastcc <16 x i8> ${mk_sym}(<16 x i8> $base_var, i32 %${t}_oc)\n  %${t}_obv = bitcast <16 x i8> %${t}_ob to <2 x i64>\n")
+    out.push("  %${t}_os_1 = xor <2 x i64> %${t}_obv, %${t}_k_0\n")
+    for r in 1u64..rounds {
+        let rn = r + 1
+        out.push("  %${t}_os_$rn = call <2 x i64> @llvm.x86.aesni.aesenc(<2 x i64> %${t}_os_$r, <2 x i64> %${t}_k_$r)\n")
+    }
+    out.push("  %${t}_oks = call <2 x i64> @llvm.x86.aesni.aesenclast(<2 x i64> %${t}_os_$rounds, <2 x i64> %${t}_k_$rounds)\n")
+    out.push("  %${t}_ol = sub i64 %len, %${t}_oo\n  %${t}_ofull = icmp uge i64 %${t}_ol, 16\n  br i1 %${t}_ofull, label %${t}_ost, label %${t}_otail\n")
+    out.push("${t}_ost:\n  %${t}_osp = getelementptr inbounds i8, ptr %src, i64 %${t}_oo\n  %${t}_odp = getelementptr inbounds i8, ptr %dst, i64 %${t}_oo\n")
+    out.push("  %${t}_opv = load <2 x i64>, ptr %${t}_osp, align 1\n  %${t}_oov = xor <2 x i64> %${t}_oks, %${t}_opv\n  store <2 x i64> %${t}_oov, ptr %${t}_odp, align 1\n  br label %${t}_onext\n")
+    out.push("${t}_onext:\n  %${t}_oon = add i64 %${t}_oo, 16\n  %${t}_ocn = add i32 %${t}_oc, 1\n  %${t}_omore = icmp ult i64 %${t}_oon, %len\n  br i1 %${t}_omore, label %${t}_one, label %ret_blk\n")
+    out.push("${t}_otail:\n  %${t}_oksb = bitcast <2 x i64> %${t}_oks to <16 x i8>\n  br label %${t}_otl\n")
+    out.push("${t}_otl:\n  %${t}_oti = phi i64 [ 0, %${t}_otail ], [ %${t}_oti1, %${t}_otl ]\n  %${t}_oti32 = trunc i64 %${t}_oti to i32\n")
+    out.push("  %${t}_okb = extractelement <16 x i8> %${t}_oksb, i32 %${t}_oti32\n  %${t}_oi = add i64 %${t}_oo, %${t}_oti\n")
+    out.push("  %${t}_ospt = getelementptr inbounds i8, ptr %src, i64 %${t}_oi\n  %${t}_odpt = getelementptr inbounds i8, ptr %dst, i64 %${t}_oi\n")
+    out.push("  %${t}_opb = load i8, ptr %${t}_ospt, align 1\n  %${t}_oxb = xor i8 %${t}_okb, %${t}_opb\n  store i8 %${t}_oxb, ptr %${t}_odpt, align 1\n")
+    out.push("  %${t}_oti1 = add i64 %${t}_oti, 1\n  %${t}_otm = icmp ult i64 %${t}_oti1, %${t}_ol\n  br i1 %${t}_otm, label %${t}_otl, label %ret_blk\n")
 }
 
 priv fn push_aes_ctr_disp(mut out: str, is_arm: bool, base_var: str, mk_sym: str) {
@@ -135,7 +167,7 @@ priv fn push_aes_ctr_disp(mut out: str, is_arm: bool, base_var: str, mk_sym: str
     push_aes_ctr_unroll4(mut out, is_arm, 10, base_var, mk_sym)
     push_aes_ctr_unroll4(mut out, is_arm, 14, base_var, mk_sym)
 }
-priv fn push_aes_ctr_store4(mut out: str, vt: str) {
+priv fn push_aes_ctr_store4(mut out: str, vt: str, is_arm: bool) {
     out.push("  %sp0 = getelementptr inbounds i8, ptr %src, i64 %off\n  %dp0 = getelementptr inbounds i8, ptr %dst, i64 %off\n")
     out.push("  %sp1 = getelementptr inbounds i8, ptr %sp0, i64 16\n  %sp2 = getelementptr inbounds i8, ptr %sp0, i64 32\n  %sp3 = getelementptr inbounds i8, ptr %sp0, i64 48\n")
     out.push("  %dp1 = getelementptr inbounds i8, ptr %dp0, i64 16\n  %dp2 = getelementptr inbounds i8, ptr %dp0, i64 32\n  %dp3 = getelementptr inbounds i8, ptr %dp0, i64 48\n")
@@ -143,8 +175,11 @@ priv fn push_aes_ctr_store4(mut out: str, vt: str) {
     out.push("  %o0 = xor $vt %e0, %p0\n  %o1 = xor $vt %e1, %p1\n  %o2 = xor $vt %e2, %p2\n  %o3 = xor $vt %e3, %p3\n")
     out.push("  store $vt %o0, ptr %dp0, align 1\n  store $vt %o1, ptr %dp1, align 1\n  store $vt %o2, ptr %dp2, align 1\n  store $vt %o3, ptr %dp3, align 1\n")
     out.push("  %off4 = add i64 %off, 64\n  %ctr4 = add i32 %ctr, 4\n  br label %loop4_chk\n")
-    out.push("loop1_chk:\n  %o = phi i64 [ 0, %entry ], [ %off_u10, %u10_loop ], [ %off_u14, %u14_loop ], [ %off, %loop4_chk ], [ %on, %loop1_done ]\n")
-    out.push("  %tc = phi i32 [ %c0, %entry ], [ %ctr_u10, %u10_loop ], [ %ctr_u14, %u14_loop ], [ %ctr, %loop4_chk ], [ %tcn, %loop1_done ]\n")
+    let (uo, uc) = if is_arm {
+        (" [ %off_u10, %u10_loop ], [ %off_u14, %u14_loop ],", " [ %ctr_u10, %u10_loop ], [ %ctr_u14, %u14_loop ],")
+    } else { ("", "") }
+    out.push("loop1_chk:\n  %o = phi i64 [ 0, %entry ],$uo [ %off, %loop4_chk ], [ %on, %loop1_done ]\n")
+    out.push("  %tc = phi i32 [ %c0, %entry ],$uc [ %ctr, %loop4_chk ], [ %tcn, %loop1_done ]\n")
     out.push("  %more = icmp ult i64 %o, %len\n  br i1 %more, label %loop1, label %ret_blk\n")
 }
 
@@ -186,7 +221,7 @@ priv fn aes_ctr_x86_ir() -> str {
     out.push("loop4_done:\n  %klp = getelementptr inbounds <2 x i64>, ptr %rk, i64 %rounds\n  %kl = load <2 x i64>, ptr %klp, align 1\n")
     out.push("  %e0 = call <2 x i64> @llvm.x86.aesni.aesenclast(<2 x i64> %nx0, <2 x i64> %kl)\n  %e1 = call <2 x i64> @llvm.x86.aesni.aesenclast(<2 x i64> %nx1, <2 x i64> %kl)\n")
     out.push("  %e2 = call <2 x i64> @llvm.x86.aesni.aesenclast(<2 x i64> %nx2, <2 x i64> %kl)\n  %e3 = call <2 x i64> @llvm.x86.aesni.aesenclast(<2 x i64> %nx3, <2 x i64> %kl)\n")
-    push_aes_ctr_store4(mut out, "<2 x i64>")
+    push_aes_ctr_store4(mut out, "<2 x i64>", false)
     out.push("loop1:\n  %sbb = call fastcc <16 x i8> @__blood_aes_ctr_mk_x86(<16 x i8> %base16, i32 %tc)\n  %sb = bitcast <16 x i8> %sbb to <2 x i64>\n  %sa = xor <2 x i64> %sb, %k0\n  br label %r1\n")
     out.push("r1:\n  %rj = phi i64 [ 1, %loop1 ], [ %rj1, %r1 ]\n  %y = phi <2 x i64> [ %sa, %loop1 ], [ %ny, %r1 ]\n")
     out.push("  %kjp = getelementptr inbounds <2 x i64>, ptr %rk, i64 %rj\n  %kjr = load <2 x i64>, ptr %kjp, align 1\n")
@@ -223,7 +258,7 @@ priv fn aes_ctr_arm_ir() -> str {
     out.push("  %f0 = call <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8> %nx0, <16 x i8> %kn)\n  %f1 = call <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8> %nx1, <16 x i8> %kn)\n")
     out.push("  %f2 = call <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8> %nx2, <16 x i8> %kn)\n  %f3 = call <16 x i8> @llvm.aarch64.crypto.aese(<16 x i8> %nx3, <16 x i8> %kn)\n")
     out.push("  %e0 = xor <16 x i8> %f0, %kl\n  %e1 = xor <16 x i8> %f1, %kl\n  %e2 = xor <16 x i8> %f2, %kl\n  %e3 = xor <16 x i8> %f3, %kl\n")
-    push_aes_ctr_store4(mut out, "<16 x i8>")
+    push_aes_ctr_store4(mut out, "<16 x i8>", true)
     out.push("loop1:\n  %sb = call fastcc <16 x i8> @__blood_aes_ctr_mk_arm(<16 x i8> %base, i32 %tc)\n  br label %r1\n")
     out.push("r1:\n  %rj = phi i64 [ 0, %loop1 ], [ %rj1, %r1 ]\n  %y = phi <16 x i8> [ %sb, %loop1 ], [ %ny, %r1 ]\n")
     out.push("  %kjp = getelementptr inbounds <16 x i8>, ptr %rk, i64 %rj\n  %kjr = load <16 x i8>, ptr %kjp, align 1\n")
