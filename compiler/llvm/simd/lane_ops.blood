@@ -446,10 +446,12 @@ priv fn x86_pmadd_intr(isa: SimdIsa, out_w: u64) -> Option<(str, u64)> {
 /// Target intrinsic and native `i32` output lane count for `LaneOpKind.Madd` (`i16` pairwise
 /// multiply-add into wrapping `i32`). Emitting `pmadd.wd` directly on x86 keeps `vpmaddwd` when
 /// callers demand only a subset of output lanes, where LLVM otherwise breaks the
-/// `sext`/`mul`/`shufflevector`/`add` pattern match.
-priv fn lane_madd_intr(isa: SimdIsa, w: u64) -> Option<(str, u64)> {
+/// `sext`/`mul`/`shufflevector`/`add` pattern match. `Generic` x86-64 has it too when `sse2` is set
+/// ([[x86_attrs_have_sse2]]).
+priv fn lane_madd_intr(isa: SimdIsa, w: u64, sse2: bool) -> Option<(str, u64)> {
     if !(w == 4 || w == 8) { return .None }
     if isa is .WasmSimd128 { return .Some(("llvm.wasm.dot", 4)) }
+    if isa is .Generic && sse2 { return .Some(("llvm.x86.sse2.pmadd.wd", 4)) }
     x86_pmadd_intr(isa, w)
 }
 
@@ -520,7 +522,8 @@ priv fn emit_lane_madd(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Opt
     let av = load_lane_value(mut out, mut fe, ctx.c.f, args[0], in_vt, lane_align(ap.align))
     let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], in_vt, lane_align(bp.align))
     let n = fresh_tmp(mut fe)
-    if lane_madd_intr(fn_simd_isa(ctx.c.simd_isa, ctx.c.simd_features), w) is .Some(intr) {
+    let sse2 = x86_attrs_have_sse2(ctx.c.target, ctx.c.target_attrs)
+    if lane_madd_intr(fn_simd_isa(ctx.c.simd_isa, ctx.c.simd_features), w, sse2) is .Some(intr) {
         emit_lane_madd_chunks(mut out, fe, n, "lmadd", intr, w, (av, bv))
     } else {
         let wide_vt = "<${in_w} x i32>"
@@ -536,7 +539,8 @@ priv fn emit_lane_madd(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Opt
 }
 
 /// `emit_lane_madd` for `u8` times `i8` pairs. One product always fits in `i16`, so without x86's
-/// `pmaddubsw` only the add has to clamp.
+/// `pmaddubsw` only the add has to clamp. Each pair of bytes already shares an `i16` lane, the even
+/// one in its low half, so the bytes are split there and never widened to a second vector.
 priv fn emit_lane_sat_madd(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, d: u32, args: Vec<u32>) fails { BodyGap } {
     let w = ctx.w; let in_w = w * 2
     let Option.Some(ap) = lane_emit_parts(ctx.m, body_reg_ty(ctx.c, args[0])) else { fail BodyGap { reason: "lane madd operand type" } }
@@ -552,12 +556,17 @@ priv fn emit_lane_sat_madd(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, d: u
     if lane_sat_madd_intr(fn_simd_isa(ctx.c.simd_isa, ctx.c.simd_features), w) is .Some(intr) {
         emit_lane_madd_chunks(mut out, fe, n, "lsmadd", intr, w, (av, bv), "i8", "i16")
     } else {
-        let wide_vt = "<${in_w} x i16>"
-        emit_ir3(mut out, fe, "  %lsmadd_a_~n = zext ~0 ~1 to ~2\n", n, in_vt, av, wide_vt)
-        emit_ir3(mut out, fe, "  %lsmadd_b_~n = sext ~0 ~1 to ~2\n", n, in_vt, bv, wide_vt)
-        emit_ir1(mut out, fe, "  %lsmadd_m_~n = mul ~0 %lsmadd_a_~n, %lsmadd_b_~n\n", n, wide_vt)
-        emit_ir3(mut out, fe, "  %lsmadd_e_~n = shufflevector ~0 %lsmadd_m_~n, ~0 poison, ~1 ~2\n", n, wide_vt, "<$w x i32>", lane_stride_mask(0, 2, w))
-        emit_ir3(mut out, fe, "  %lsmadd_o_~n = shufflevector ~0 %lsmadd_m_~n, ~0 poison, ~1 ~2\n", n, wide_vt, "<$w x i32>", lane_stride_mask(1, 2, w))
+        let low = lane_splat_const("i16", w, "255")
+        let eight = lane_splat_const("i16", w, "8")
+        emit_ir3(mut out, fe, "  %lsmadd_a_~n = bitcast ~0 ~1 to ~2\n", n, in_vt, av, ctx.vt)
+        emit_ir3(mut out, fe, "  %lsmadd_b_~n = bitcast ~0 ~1 to ~2\n", n, in_vt, bv, ctx.vt)
+        emit_ir2(mut out, fe, "  %lsmadd_ae_~n = and ~0 %lsmadd_a_~n, ~1\n", n, ctx.vt, low)
+        emit_ir2(mut out, fe, "  %lsmadd_ao_~n = lshr ~0 %lsmadd_a_~n, ~1\n", n, ctx.vt, eight)
+        emit_ir2(mut out, fe, "  %lsmadd_bl_~n = shl ~0 %lsmadd_b_~n, ~1\n", n, ctx.vt, eight)
+        emit_ir2(mut out, fe, "  %lsmadd_be_~n = ashr ~0 %lsmadd_bl_~n, ~1\n", n, ctx.vt, eight)
+        emit_ir2(mut out, fe, "  %lsmadd_bo_~n = ashr ~0 %lsmadd_b_~n, ~1\n", n, ctx.vt, eight)
+        emit_ir1(mut out, fe, "  %lsmadd_e_~n = mul ~0 %lsmadd_ae_~n, %lsmadd_be_~n\n", n, ctx.vt)
+        emit_ir1(mut out, fe, "  %lsmadd_o_~n = mul ~0 %lsmadd_ao_~n, %lsmadd_bo_~n\n", n, ctx.vt)
         emit_ir2(mut out, fe, "  %lsmadd_r_~n = call ~0 @llvm.sadd.sat.v~1i16(~0 %lsmadd_e_~n, ~0 %lsmadd_o_~n)\n", n, ctx.vt, "$w")
     }
     bind_lane_vec(mut out, fe, d, ctx.vt, "%lsmadd_r_$n", ctx.al)
@@ -997,7 +1006,7 @@ priv fn push_lane_op_decls(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotpr
             let name = "llvm.sadd.sat.v${w}i16"
             set.push(c_decl(name, "declare $vt @$name($vt, $vt) nounwind readnone"))
         }
-        .Madd => if lane_madd_intr(isa, w) is .Some((intr, out_w)) {
+        .Madd => if lane_madd_intr(isa, w, x86_attrs_have_sse2(target, attrs)) is .Some((intr, out_w)) {
             push_madd_decl(mut set, intr, out_w)
         }
         .Alignr => if alignr_pshufb_intr(isa, parts) is .Some(intr) {
