@@ -377,7 +377,7 @@ priv fn collect_estimates_in(mut p: Pager, q: Query, t: TableRef, schema: Schema
             }
             ests.push(plan_src_access(mut p, q, t, schema, tidx, q.sources[s].hint, starts[s], widths[s], sexprs.view_of())?)
         } else {
-            let rows: u64 = env.tables[ids[s]].rows.len()
+            let rows: u64 = rel_len(env.tables[ids[s]])
             ests.push(SourceEstimate { access: .Materialized(rows), table_rows: rows, est_rows: rows, selective: rows <= 1 })
         }
     }
@@ -1127,6 +1127,7 @@ priv fn plan_and_run_once(
         } else {
             let scope: EstScope = if all_safe { .OuterOnly } else { .None }
             collect_estimates_in(mut p, q, t, schema, env, ids, starts, widths, wconj.view_of(), scope, mut ests)?
+            if spooled_source(env, ids) is .Some { fail Error.ResourceLimit }
             let (fsteps, fplan, empty) = plan_fixed(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, wconj.view_of(), all_safe, tail_where, base_plan, mut retained, mut tuple, mut acc.tmp)?
             if empty { return (fplan, .None) }
             steps = move fsteps
@@ -1279,13 +1280,21 @@ priv fn plan_and_run_once(
 
 priv fn scan_relations(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], mut acc: Acc, mut out: Output) -> Plan needs { std.sys.Fs } fails { Error } {
     let n: u64 = ids.len
-    // A spooled relation is read once, in order, by a lone source's walk. Every
-    // other plan indexes rows in memory, so it reads them back under the usual
-    // limit, as if they had never left.
+    // A spooled relation is read once, in order, by a lone source's walk. In a
+    // join it is read back into memory when it fits under the usual limit, as
+    // if it had never left. One that doesn't fit stays spooled for an inner
+    // join to stream as its first source (plan_inner_with); any other plan
+    // stops at the limit as before.
     let lone: bool = n == 1 && q.sources[0].tvf_kind is .None && q.sources[0].on is .None
     if !lone {
+        let streamed: u64 = 0
         for i in 0..n {
-            if env.tables[ids[i]].spooled is .Some { rel_unspool(mut p.work, mut env, ids[i])? }
+            if env.tables[ids[i]].spooled is .None { continue }
+            if n < 2 { rel_unspool(mut p.work, mut env, ids[i])?; continue }
+            if !rel_unspool_fits(mut p.work, mut env, ids[i])? {
+                streamed += 1
+                if streamed > 1 { fail Error.ResourceLimit }
+            }
         }
     }
     let starts: Vec<u64> = Vec.with_capacity(n)

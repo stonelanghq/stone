@@ -275,8 +275,9 @@ test "a derived table or CTE past 128 MiB is read back from the spill file" {
         // merged into the relation's spool.
         let o = db.query("SELECT id FROM (SELECT id, x FROM big ORDER BY x DESC) LIMIT 3")?
         assert o.rows.len() == 3 && o.rows[0].vals[0] is .Int(1) && o.rows[2].vals[0] is .Int(3)
-        // A join indexes its sources in memory, so this one still stops at the limit.
-        assert (try db.query("SELECT count(*) FROM (SELECT id, x FROM big) d JOIN big ON big.id = d.id")) is .Err(.ResourceLimit)
+        // A join streams the spooled table first and probes big by rowid.
+        let j = db.query("SELECT count(*) FROM (SELECT id, x FROM big) d JOIN big ON big.id = d.id")?
+        assert j.rows[0].vals[0] is .Int(3400)
         assert db.session.pager.work.spool_top == floor
     }
 }
@@ -669,6 +670,30 @@ test "GROUP BY past the memory cap rebuilds overflowing rows from the fields the
         }
         let .Text(got) = g.vals[2] else { fail Error.Mismatch }
         assert got.view_of() == want.view_of()
+        assert db.session.pager.work.spool_top == floor
+    }
+}
+
+test "a join streams a derived table too big for the memory cap from its spool" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join-stream.db", "/")?
+        defer Database.close(move db)
+        // 3,400 rows of 40 KiB: the derived table passes MAX_RETAINED and spools.
+        os_fill_blobs(mut db, 3400)?
+        let floor = db.session.pager.work.spool_top
+        let r = db.query("SELECT count(*), sum(length(d.x)), max(b.id) FROM big b JOIN (SELECT id, x FROM big) d ON d.id = b.id")?
+        assert r.rows[0].vals[0] is .Int(3400)
+        assert r.rows[0].vals[1] is .Int(s) && s == 3400 * 40_960
+        assert r.rows[0].vals[2] is .Int(3400)
+        // Its own filter runs as its rows stream past; the table is probed by rowid.
+        let f = db.query("SELECT count(*), min(d.id) FROM (SELECT id, x FROM big) d JOIN big b ON b.id = d.id + 1 WHERE d.id % 100 = 0")?
+        assert f.rows[0].vals[0] is .Int(33) && f.rows[0].vals[1] is .Int(100)
+        // Rows come in the derived table's order.
+        let o = db.query("SELECT d.id FROM big b JOIN (SELECT id, x FROM big ORDER BY id DESC) d ON d.id = b.id LIMIT 3")?
+        assert o.rows.len() == 3 && o.rows[0].vals[0] is .Int(3400) && o.rows[2].vals[0] is .Int(3398)
+        // A LEFT JOIN, or two such tables, still stop at the limit.
+        assert (try db.query("SELECT count(*) FROM big b LEFT JOIN (SELECT id, x FROM big) d ON d.id = b.id")) is .Err(.ResourceLimit)
+        assert (try db.query("SELECT count(*) FROM (SELECT id, x FROM big) d JOIN (SELECT id, x FROM big) e ON e.id = d.id")) is .Err(.ResourceLimit)
         assert db.session.pager.work.spool_top == floor
     }
 }
