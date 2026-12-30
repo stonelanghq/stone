@@ -1,0 +1,311 @@
+/// LLVM lowering for `BirOp.Crc32c` (`@intrinsic("crc32c_update")`): buffer-level CRC-32C
+/// (Castagnoli, reflected polynomial `0x82F63B78`), taking and returning a finished CRC.
+///
+/// The hardware helper runs three interleaved `crc32q` (x86-64 SSE4.2) or `crc32cx` (AArch64
+/// `crc`) streams, which covers the instruction's 3-cycle latency: 3x1024-byte blocks, then
+/// 3x64-byte blocks, joined with 4x256 zero-extension tables. One stream finishes the 8-byte words
+/// and the byte instruction the tail. It runs directly when the build's target has the
+/// instruction (`target_has_crc32c`, as on the default `x86-64-v3` and `armv8.2-a` builds), or
+/// behind a cached probe otherwise: the x86-64 feature word (`TARGET_FEATURE_CRC32`, CPUID leaf 1
+/// ECX bit 20), Linux `getauxval(AT_HWCAP)` `HWCAP_CRC32`, or Windows
+/// `IsProcessorFeaturePresent(31)`. Everything else, and every CPU the probe turns down, takes
+/// slicing-by-8 over 8 KiB of tables. The probed helper gets attribute group `#7` (`+crc32` or
+/// `+crc`), so the build's own functions stay on their baseline.
+namespace compiler;
+
+/// Reflected CRC-32C polynomial.
+priv const CRC32C_IR_POLY: u32 = 0x82f6_3b78u32
+
+/// Attribute group of the probed hardware helper, distinct from `#0`..`#6` and `#16 + mask`.
+priv const CRC32C_ATTR_GROUP: str = "#7"
+
+/// How a unit runs `Crc32c`. [[emit_crc32c_update]] and [[push_crc32c_update_decls]] both read
+/// [[crc32c_plan]], so a helper never calls an intrinsic its unit doesn't declare.
+@derive(Copy)
+priv enum Crc32cPlan { Software, StaticX86, StaticArm, ProbeX86, ProbeArmLinux, ProbeArmWindows }
+
+priv fn crc32c_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> Crc32cPlan {
+    if target_has_crc32c(target, attrs) {
+        if is_x86_64_target(target) { return .StaticX86 }
+        if target_is_arm64(target) { return .StaticArm }
+    }
+    match target {
+        .X86_64Linux | .X86_64Windows =>
+            if (x86_cpu_has_mask_allowed(target, attrs, isa) & TARGET_FEATURE_CRC32) != 0u16 { .ProbeX86 } else { .Software }
+        .Aarch64Linux | .Aarch64Android => if crc32c_arm_probe_ok(attrs) { .ProbeArmLinux } else { .Software }
+        .Aarch64Windows => if crc32c_arm_probe_ok(attrs) { .ProbeArmWindows } else { .Software }
+        _ => .Software
+    }
+}
+
+/// Whether an AArch64 build leaves `crc` to a runtime probe: no `cpu` modifiers, and features that
+/// parse strictly and never turn `crc` off (fail closed otherwise).
+priv fn crc32c_arm_probe_ok(attrs: TargetCpuAttrs) -> bool {
+    if arm_split_spec(attrs.cpu.trim()).1 is .Some(_) { return false }
+    let .Some(entries) = parse_strict_attr_features(attrs.features.trim()) else { return false }
+    for e in entries {
+        if e.feat == "crc" && e.toggle is .Disable { return false }
+    }
+    true
+}
+
+/// Emits `BirOp.Crc32c`: extracts `{ ptr, i64 }` from `data` and calls the plan's helper, storing
+/// the updated `u32` in `dst`.
+pub fn emit_crc32c_update(mut out: str, mut fe: FnEmitter, c: FnCtx, dst: u32, crc: u32, data: u32) {
+    let n = fresh_tmp(mut fe)
+    let dr = reg_ssa(fe, data)
+    let cr = reg_ssa(fe, crc)
+    let rr = reg_ssa(fe, dst)
+    let callee: str = push_crc32c_helpers(c.target, c.simd_isa, c.target_attrs, mut fe.traps)
+    emit_ir1(mut out, fe, "  %crcc_p_~n = extractvalue { ptr, i64 } ~0, 0\n  %crcc_l_~n = extractvalue { ptr, i64 } ~0, 1\n", n, dr)
+    if fe.monotonic_contracts && !(fe.steps is StepCount.Off) {
+        emit_ir0(mut out, fe, "  call fastcc void @__blood_step_n(i64 %crcc_l_~n)\n", n)
+    }
+    emit_ir3(mut out, fe, "  ~0 = call fastcc i32 ~1(i32 ~2, ptr %crcc_p_~n, i64 %crcc_l_~n)\n", n, rr, callee, cr)
+}
+
+/// Intrinsic and C probe declarations for `Crc32c`, from the same [[crc32c_plan]] as the helpers.
+pub fn push_crc32c_update_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut set: Vec<EmitRow>) {
+    let plan = crc32c_plan(target, isa, attrs)
+    if plan is .StaticX86 | .ProbeX86 {
+        set.push(c_decl("llvm.x86.sse42.crc32.64.64", "declare i64 @llvm.x86.sse42.crc32.64.64(i64, i64) nounwind readnone"))
+        set.push(c_decl("llvm.x86.sse42.crc32.32.8", "declare i32 @llvm.x86.sse42.crc32.32.8(i32, i8) nounwind readnone"))
+    }
+    if plan is .StaticArm | .ProbeArmLinux | .ProbeArmWindows {
+        set.push(c_decl("llvm.aarch64.crc32cx", "declare i32 @llvm.aarch64.crc32cx(i32, i64) nounwind readnone"))
+        set.push(c_decl("llvm.aarch64.crc32cb", "declare i32 @llvm.aarch64.crc32cb(i32, i32) nounwind readnone"))
+    }
+    if plan is .ProbeArmLinux { push_c_decls(mut set, ["getauxval"], target) }
+    if plan is .ProbeArmWindows { push_c_decls(mut set, ["IsProcessorFeaturePresent"], target) }
+}
+
+/// Registers the plan's helpers and tables in `traps` and returns the symbol to call.
+priv fn push_crc32c_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs, mut traps: TrapSiteTable) -> str {
+    let plan = crc32c_plan(target, isa, attrs)
+    if !(plan is .StaticX86 | .StaticArm) { push_crc32c_sw(mut traps) }
+    if plan is .Software { return "@__blood_crc32c_sw" }
+    let arm = plan is .StaticArm | .ProbeArmLinux | .ProbeArmWindows
+    let probed = !(plan is .StaticX86 | .StaticArm)
+    let group: str = if probed { CRC32C_ATTR_GROUP } else { "#0" }
+    if probed { traps.sites.push(target_feature_attr_row(CRC32C_ATTR_GROUP, if arm { "+crc" } else { "+crc32" }, attrs)) }
+    traps.sites.push(global_row("@__blood_crc32c_shift1024", crc32c_table_global("@__blood_crc32c_shift1024", crc32c_shift_table(13u64)), true))
+    traps.sites.push(global_row("@__blood_crc32c_shift64", crc32c_table_global("@__blood_crc32c_shift64", crc32c_shift_table(9u64)), true))
+    traps.allocs.push(text_def_row("@__blood_crc32c_join", crc32c_join_ir(), true))
+    traps.allocs.push(text_def_row("@__blood_crc32c_hw", crc32c_hw_ir(arm, group), true))
+    match plan {
+        .ProbeX86 => {
+            push_x86_cpu_features_probe(mut traps)
+            traps.allocs.push(text_def_row("@__blood_crc32c_dispatch", crc32c_x86_dispatch_ir(), true))
+            "@__blood_crc32c_dispatch"
+        }
+        .ProbeArmLinux => {
+            traps.sites.push(global_row("@__blood_hwcap_crc32", "@__blood_hwcap_crc32 = internal global i8 0, align 1\n", true))
+            let probe = arm64_auxval_probe_ir("@__blood_hwcap_crc32", 128u64, "%bit", "%has")
+            traps.allocs.push(text_def_row("@__blood_crc32c_dispatch", crc32c_arm_dispatch_ir(probe), true))
+            "@__blood_crc32c_dispatch"
+        }
+        .ProbeArmWindows => {
+            traps.sites.push(global_row("@__blood_win_crc32", "@__blood_win_crc32 = internal global i8 0, align 1\n", true))
+            let probe = arm64_cached_probe_ir("@__blood_win_crc32", "  %ok0 = call i32 @IsProcessorFeaturePresent(i32 31)\n  %has = icmp ne i32 %ok0, 0\n", "%has")
+            traps.allocs.push(text_def_row("@__blood_crc32c_dispatch", crc32c_arm_dispatch_ir(probe), true))
+            "@__blood_crc32c_dispatch"
+        }
+        _ => "@__blood_crc32c_hw"
+    }
+}
+
+priv fn push_crc32c_sw(mut traps: TrapSiteTable) {
+    traps.sites.push(global_row("@__blood_crc32c_t8", crc32c_table_global("@__blood_crc32c_t8", crc32c_slice8_tables()), true))
+    traps.allocs.push(text_def_row("@__blood_crc32c_sw", crc32c_sw_ir(), true))
+}
+
+/// The byte table and its seven slicing successors, `t8[k * 256 + n]`, as in `std/hash.blood`.
+@overflow(wrap)
+priv fn crc32c_slice8_tables() -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(2048u64)
+    for n in 0u64..256u64 {
+        let c: u32 = n.to_u32()
+        for _ in 0u64..8u64 { c = if (c & 1u32) != 0u32 { (c >> 1) ^ CRC32C_IR_POLY } else { c >> 1 } }
+        out.push(c)
+    }
+    for k in 1u64..8u64 {
+        for n in 0u64..256u64 {
+            let prev: u32 = out[(k - 1u64) * 256u64 + n]
+            out.push((prev >> 8) ^ out[(prev & 0xffu32).to_u64()])
+        }
+    }
+    out
+}
+
+priv fn crc32c_gf2_mul(mat: [u32], vec: u32) -> u32 {
+    let sum: u32 = 0u32
+    let v: u32 = vec
+    for i in 0u64..32u64 {
+        if v == 0u32 { break }
+        if (v & 1u32) != 0u32 { sum ^= mat[i] }
+        v >>= 1u32
+    }
+    sum
+}
+
+/// 4x256 table advancing a CRC-32C register by `2^sq_steps` zero bits (`t[k * 256 + b]` for byte
+/// `k`), as `crc32c_make_shift` in `std/hash.blood`: 9 is 64 bytes, 13 is 1,024.
+priv fn crc32c_shift_table(sq_steps: u64) -> Vec<u32> {
+    let m: Vec<u32> = [CRC32C_IR_POLY]
+    for i in 1u64..32u64 { m.push(1u32 << (i - 1u64).to_u32()) }
+    for _ in 0u64..sq_steps {
+        let sq: Vec<u32> = Vec.with_capacity(32u64)
+        for i in 0u64..32u64 { sq.push(crc32c_gf2_mul(m.view_of(), m[i])) }
+        m = sq
+    }
+    let out: Vec<u32> = Vec.with_capacity(1024u64)
+    for k in 0u64..4u64 {
+        let base = out.len()
+        out.push(0u32)
+        for b in 0u64..8u64 {
+            let bit: u64 = 1u64 << b
+            let col: u32 = m[k * 8u64 + b]
+            for v in 0u64..bit { out.push(out[base + v] ^ col) }
+        }
+    }
+    out
+}
+
+/// `@sym = internal unnamed_addr constant [N x i32] [...]`, each value as a signed `i32`.
+priv fn crc32c_table_global(sym: str, vals: Vec<u32>) -> str {
+    let out: str = "${sym} = internal unnamed_addr constant [${vals.len()} x i32] ["
+    for i in 0u64..vals.len() {
+        if i > 0u64 { out.push(", ") }
+        let v: u64 = vals[i].to_u64()
+        if v >= 0x8000_0000u64 { out.push("i32 -${0x1_0000_0000u64 - v}") } else { out.push("i32 ${v}") }
+    }
+    out.push("], align 64\n")
+    out
+}
+
+/// `t[c & 255] ^ t[256 + (c >> 8 & 255)] ^ t[512 + (c >> 16 & 255)] ^ t[768 + (c >> 24)]`: the
+/// register `c` advanced over the zero bytes table `t` stands for.
+priv fn crc32c_join_ir() -> str {
+    let out: str = "define internal fastcc i32 @__blood_crc32c_join(ptr %t, i32 %c) alwaysinline nofree nosync nounwind memory(read) #0 {\nentry:\n"
+    for k in 0u64..4u64 {
+        if k == 0u64 { out.push("  %s0 = and i32 %c, 255\n") } else { out.push("  %h${k} = lshr i32 %c, ${8u64 * k}\n  %s${k} = and i32 %h${k}, 255\n") }
+        out.push("  %z${k} = zext i32 %s${k} to i64\n  %x${k} = add i64 %z${k}, ${256u64 * k}\n")
+        out.push("  %q${k} = getelementptr inbounds i32, ptr %t, i64 %x${k}\n  %v${k} = load i32, ptr %q${k}, align 4\n")
+    }
+    out.push("  %a = xor i32 %v0, %v1\n  %b = xor i32 %v2, %v3\n  %r = xor i32 %a, %b\n  ret i32 %r\n}\n")
+    out
+}
+
+/// One 8-byte step `dst = crc(c, w)`; `t` names its temporaries.
+priv fn crc32c_word_ir(arm: bool, dst: str, c: str, w: str, t: str) -> str {
+    if arm { return "  ${dst} = call i32 @llvm.aarch64.crc32cx(i32 ${c}, i64 ${w})\n" }
+    "  %${t}_z = zext i32 ${c} to i64\n  %${t}_r = call i64 @llvm.x86.sse42.crc32.64.64(i64 %${t}_z, i64 ${w})\n  ${dst} = trunc i64 %${t}_r to i32\n"
+}
+
+/// One loaded word: `dst = load i64` at `%p + off`.
+priv fn crc32c_load_ir(dst: str, off: str, t: str) -> str {
+    "  %${t}_q = getelementptr inbounds i8, ptr %p, i64 ${off}\n  ${dst} = load i64, ptr %${t}_q, align 1\n"
+}
+
+/// A three-stream block loop: while at least `3 * lane` bytes remain, run `lane / 8` steps on each
+/// stream and join them with `table`. Enters at label `name` from `from` with `%i_in`/`%c_in`
+/// named by the caller and leaves to `next` with `%${name}_i`/`%${name}_c`.
+priv fn crc32c_block_ir(arm: bool, name: str, lane: u64, table: str, from: str, i_in: str, c_in: str, next: str) -> str {
+    let out: str = ""
+    out.push("${name}:\n  %${name}_i = phi i64 [ ${i_in}, %${from} ], [ %${name}_i1, %${name}_join ]\n")
+    out.push("  %${name}_c = phi i32 [ ${c_in}, %${from} ], [ %${name}_c1, %${name}_join ]\n")
+    out.push("  %${name}_rem = sub i64 %len, %${name}_i\n  %${name}_go = icmp uge i64 %${name}_rem, ${3u64 * lane}\n")
+    out.push("  br i1 %${name}_go, label %${name}_loop, label %${next}\n")
+    out.push("${name}_loop:\n  %${name}_k = phi i64 [ 0, %${name} ], [ %${name}_k1, %${name}_loop ]\n")
+    out.push("  %${name}_a = phi i32 [ %${name}_c, %${name} ], [ %${name}_a1, %${name}_loop ]\n")
+    out.push("  %${name}_b = phi i32 [ 0, %${name} ], [ %${name}_b1, %${name}_loop ]\n")
+    out.push("  %${name}_d = phi i32 [ 0, %${name} ], [ %${name}_d1, %${name}_loop ]\n")
+    out.push("  %${name}_o0 = add i64 %${name}_i, %${name}_k\n  %${name}_o1 = add i64 %${name}_o0, ${lane}\n  %${name}_o2 = add i64 %${name}_o0, ${2u64 * lane}\n")
+    out.push(crc32c_load_ir("%${name}_w0", "%${name}_o0", "${name}_l0"))
+    out.push(crc32c_load_ir("%${name}_w1", "%${name}_o1", "${name}_l1"))
+    out.push(crc32c_load_ir("%${name}_w2", "%${name}_o2", "${name}_l2"))
+    out.push(crc32c_word_ir(arm, "%${name}_a1", "%${name}_a", "%${name}_w0", "${name}_s0"))
+    out.push(crc32c_word_ir(arm, "%${name}_b1", "%${name}_b", "%${name}_w1", "${name}_s1"))
+    out.push(crc32c_word_ir(arm, "%${name}_d1", "%${name}_d", "%${name}_w2", "${name}_s2"))
+    out.push("  %${name}_k1 = add i64 %${name}_k, 8\n  %${name}_more = icmp ult i64 %${name}_k1, ${lane}\n")
+    out.push("  br i1 %${name}_more, label %${name}_loop, label %${name}_join\n")
+    out.push("${name}_join:\n  %${name}_ja = call fastcc i32 @__blood_crc32c_join(ptr ${table}, i32 %${name}_a1)\n")
+    out.push("  %${name}_r = xor i32 %${name}_b1, %${name}_ja\n  %${name}_jr = call fastcc i32 @__blood_crc32c_join(ptr ${table}, i32 %${name}_r)\n")
+    out.push("  %${name}_c1 = xor i32 %${name}_d1, %${name}_jr\n  %${name}_i1 = add i64 %${name}_i, ${3u64 * lane}\n  br label %${name}\n")
+    out
+}
+
+/// The hardware helper: three streams over 3x1024 and 3x64 blocks, one over the remaining 8-byte
+/// words, and the byte instruction over the last 0..7 bytes, under attribute group `group`.
+priv fn crc32c_hw_ir(arm: bool, group: str) -> str {
+    let out: str = "define internal fastcc i32 @__blood_crc32c_hw(i32 %crc, ptr %p, i64 %len) nofree nosync nounwind memory(read) ${group} {\n"
+    out.push("entry:\n  %c0 = xor i32 %crc, -1\n  br label %big\n")
+    out.push(crc32c_block_ir(arm, "big", 1024u64, "@__blood_crc32c_shift1024", "entry", "0", "%c0", "mid"))
+    out.push(crc32c_block_ir(arm, "mid", 64u64, "@__blood_crc32c_shift64", "big", "%big_i", "%big_c", "w8"))
+    out.push("w8:\n  %w8_i = phi i64 [ %mid_i, %mid ], [ %w8_i1, %w8_body ]\n  %w8_c = phi i32 [ %mid_c, %mid ], [ %w8_c1, %w8_body ]\n")
+    out.push("  %w8_rem = sub i64 %len, %w8_i\n  %w8_go = icmp uge i64 %w8_rem, 8\n  br i1 %w8_go, label %w8_body, label %tail\n")
+    out.push("w8_body:\n")
+    out.push(crc32c_load_ir("%w8_w", "%w8_i", "w8_l"))
+    out.push(crc32c_word_ir(arm, "%w8_c1", "%w8_c", "%w8_w", "w8_s"))
+    out.push("  %w8_i1 = add i64 %w8_i, 8\n  br label %w8\n")
+    out.push("tail:\n  %t_i = phi i64 [ %w8_i, %w8 ], [ %t_i1, %tail_body ]\n  %t_c = phi i32 [ %w8_c, %w8 ], [ %t_c1, %tail_body ]\n")
+    out.push("  %t_go = icmp ult i64 %t_i, %len\n  br i1 %t_go, label %tail_body, label %done\n")
+    out.push("tail_body:\n  %t_q = getelementptr inbounds i8, ptr %p, i64 %t_i\n  %t_b = load i8, ptr %t_q, align 1\n")
+    if arm {
+        out.push("  %t_bz = zext i8 %t_b to i32\n  %t_c1 = call i32 @llvm.aarch64.crc32cb(i32 %t_c, i32 %t_bz)\n")
+    } else {
+        out.push("  %t_c1 = call i32 @llvm.x86.sse42.crc32.32.8(i32 %t_c, i8 %t_b)\n")
+    }
+    out.push("  %t_i1 = add i64 %t_i, 1\n  br label %tail\n")
+    out.push("done:\n  %res = xor i32 %t_c, -1\n  ret i32 %res\n}\n")
+    out
+}
+
+/// Slicing-by-8 over `@__blood_crc32c_t8`, then one byte at a time: the fallback on targets and CPUs
+/// without the instruction.
+priv fn crc32c_sw_ir() -> str {
+    let out: str = "define internal fastcc i32 @__blood_crc32c_sw(i32 %crc, ptr %p, i64 %len) nofree nosync nounwind memory(read) #0 {\n"
+    out.push("entry:\n  %c0 = xor i32 %crc, -1\n  br label %w8\n")
+    out.push("w8:\n  %i = phi i64 [ 0, %entry ], [ %i1, %w8_body ]\n  %c = phi i32 [ %c0, %entry ], [ %c1, %w8_body ]\n")
+    out.push("  %rem = sub i64 %len, %i\n  %go = icmp uge i64 %rem, 8\n  br i1 %go, label %w8_body, label %tail\n")
+    out.push("w8_body:\n  %q = getelementptr inbounds i8, ptr %p, i64 %i\n  %w = load i64, ptr %q, align 1\n")
+    out.push("  %lo0 = trunc i64 %w to i32\n  %lo = xor i32 %lo0, %c\n  %hs = lshr i64 %w, 32\n  %hi = trunc i64 %hs to i32\n")
+    // Byte j of the word goes through table 7 - j.
+    for j in 0u64..8u64 {
+        let src: str = if j < 4u64 { "%lo" } else { "%hi" }
+        let sh: u64 = 8u64 * (j & 3u64)
+        if sh == 0u64 { out.push("  %b${j} = and i32 ${src}, 255\n") } else { out.push("  %h${j} = lshr i32 ${src}, ${sh}\n  %b${j} = and i32 %h${j}, 255\n") }
+        out.push("  %z${j} = zext i32 %b${j} to i64\n  %x${j} = add i64 %z${j}, ${256u64 * (7u64 - j)}\n")
+        out.push("  %g${j} = getelementptr inbounds i32, ptr @__blood_crc32c_t8, i64 %x${j}\n  %v${j} = load i32, ptr %g${j}, align 4\n")
+    }
+    out.push("  %e0 = xor i32 %v0, %v1\n  %e1 = xor i32 %v2, %v3\n  %e2 = xor i32 %v4, %v5\n  %e3 = xor i32 %v6, %v7\n")
+    out.push("  %f0 = xor i32 %e0, %e1\n  %f1 = xor i32 %e2, %e3\n  %c1 = xor i32 %f0, %f1\n  %i1 = add i64 %i, 8\n  br label %w8\n")
+    out.push("tail:\n  %t_i = phi i64 [ %i, %w8 ], [ %t_i1, %tail_body ]\n  %t_c = phi i32 [ %c, %w8 ], [ %t_c1, %tail_body ]\n")
+    out.push("  %t_go = icmp ult i64 %t_i, %len\n  br i1 %t_go, label %tail_body, label %done\n")
+    out.push("tail_body:\n  %t_q = getelementptr inbounds i8, ptr %p, i64 %t_i\n  %t_b = load i8, ptr %t_q, align 1\n  %t_bz = zext i8 %t_b to i32\n")
+    out.push("  %t_x = xor i32 %t_c, %t_bz\n  %t_n = and i32 %t_x, 255\n  %t_nz = zext i32 %t_n to i64\n")
+    out.push("  %t_g = getelementptr inbounds i32, ptr @__blood_crc32c_t8, i64 %t_nz\n  %t_v = load i32, ptr %t_g, align 4\n")
+    out.push("  %t_s = lshr i32 %t_c, 8\n  %t_c1 = xor i32 %t_v, %t_s\n  %t_i1 = add i64 %t_i, 1\n  br label %tail\n")
+    out.push("done:\n  %res = xor i32 %t_c, -1\n  ret i32 %res\n}\n")
+    out
+}
+
+priv fn crc32c_x86_dispatch_ir() -> str {
+    let out: str = ""
+    out.push("define internal fastcc i32 @__blood_crc32c_dispatch(i32 %crc, ptr %p, i64 %len) #0 {\n")
+    out.push("entry:\n  %f = call fastcc i32 @__blood_cpu_features()\n  %fb = and i32 %f, ${TARGET_FEATURE_CRC32.to_u64()}\n  %hw = icmp ne i32 %fb, 0\n")
+    out.push("  br i1 %hw, label %use_hw, label %use_sw\n")
+    out.push("use_hw:\n  %rh = tail call fastcc i32 @__blood_crc32c_hw(i32 %crc, ptr %p, i64 %len)\n  ret i32 %rh\n")
+    out.push("use_sw:\n  %rs = tail call fastcc i32 @__blood_crc32c_sw(i32 %crc, ptr %p, i64 %len)\n  ret i32 %rs\n}\n")
+    out
+}
+
+priv fn crc32c_arm_dispatch_ir(probe: str) -> str {
+    let out: str = ""
+    out.push("define internal fastcc i32 @__blood_crc32c_dispatch(i32 %crc, ptr %p, i64 %len) #0 {\n")
+    out.push(probe)
+    out.push("  %use_hw = icmp eq i8 %cur, 2\n  br i1 %use_hw, label %hw, label %sw\n")
+    out.push("hw:\n  %rh = tail call fastcc i32 @__blood_crc32c_hw(i32 %crc, ptr %p, i64 %len)\n  ret i32 %rh\n")
+    out.push("sw:\n  %rs = tail call fastcc i32 @__blood_crc32c_sw(i32 %crc, ptr %p, i64 %len)\n  ret i32 %rs\n}\n")
+    out
+}
