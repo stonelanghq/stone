@@ -2,10 +2,14 @@
 /// through a parameter listed in `@ct(secret: [..])` or is the result of a call to an
 /// `@ct(secret: [return])` function, or is computed from a secret. A secret may not decide a branch, index memory, take part in `/` or
 /// `%`, feed an operation that can trap, be a float, or reach code that isn't constant-time.
-/// Outside `@ct`, calling a function whose result is secret is refused.
+/// A listed `mut` parameter comes back from a call holding a secret. Outside `@ct`, calling a
+/// function whose result is secret, or that writes a secret into a `mut` argument, is refused, and
+/// so is taking either kind of function as a value.
 ///
-/// Lengths (`.len`) are public, even of a secret slice. The taint is flow-insensitive: a local that holds a secret anywhere in the body is secret
-/// everywhere in it, so the check over-approximates and never misses a flow.
+/// Lengths (`.len`) are public, even of a secret slice. The taint is flow-insensitive: a local that
+/// holds a secret anywhere in the body is secret everywhere in it. A secret written where the
+/// check can't follow it (an arena root or through a dereference) is refused rather than dropped.
+/// The check reads the CFG, not the machine code the backend emits.
 namespace blood.own;
 
 /// Which temps and which root locals of one body hold secrets.
@@ -13,23 +17,67 @@ priv struct CtTaint { temps: Vec<bool>, locals: Vec<bool> }
 
 /// The first constant-time refusal in `g`, or `None`.
 pub fn check_ct(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
+    // A closure body is never `@ct`: it gets the outside rules, which also catch a function that
+    // hands back a secret wrapped as a closure value.
+    for c in 0..g.closures.rows.len() {
+        if check_ct(g.closures.rows[c].body, env) is .Some(d) { return .Some(d) }
+    }
     let .Some(ct) = g.header.ct.clone() else { return ct_plain(g, env) }
     let t = ct_taint(g, env, ct)
     ct_sinks(g, env, ct, t)
 }
 
-/// Outside `@ct`: the first call whose callee returns a secret.
+/// Outside `@ct`: the first call that hands back a secret, through its result or a `mut`
+/// argument, or the first such function taken as a value.
 priv fn ct_plain(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
     for b in 0..g.blocks.rows.len() {
         for id in g.blocks.rows[b].ops {
-            if g.op(id) is blood.cfg.Op.Call { callee, .. } {
-                if ct_callee(g, env, callee) is .Some(row) && row.secret_return {
-                    return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this call returns a secret, which only an `@ct` function may hold"))
+            match g.op(id) {
+                blood.cfg.Op.Call { callee, args, conventions, .. } => {
+                    let .Some(row) = ct_callee(g, env, callee) else { continue }
+                    if row.secret_return {
+                        return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this call returns a secret, which only an `@ct` function may hold"))
+                    }
+                    for i in 0..args.len() {
+                        if ct_mut_listed(row, conventions, i) {
+                            return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this call writes a secret into a `mut` argument, which only an `@ct` function may hold"))
+                        }
+                    }
                 }
+                blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target }, .. } => if ct_value_refused(g, env, target) {
+                    return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this takes a function that hands back a secret as a value, and calls through it aren't checked"))
+                }
+                _ => {}
             }
         }
     }
     .None
+}
+
+/// Whether argument `i` of a call is `mut` and the callee lists it secret.
+priv fn ct_mut_listed(row: blood.SigCt, conventions: [blood.Binder], i: u64) -> bool {
+    i < conventions.len() && conventions[i] is blood.Binder.Mut && row.secret.contains(i.to_u32())
+}
+
+/// Whether `target` is an `@ct` function that hands back a secret (its result, or a listed `mut`
+/// parameter): a call through it as a value would carry no `@ct` row.
+priv fn ct_value_refused(g: blood.cfg.Cfg, env: blood.Sigs, target: blood.Callee) -> bool {
+    let .Some(row) = ct_callee(g, env, target) else { return false }
+    if row.secret_return { return true }
+    let .Some(params) = ct_callee_params(env, target) else { return true }
+    for i in row.secret { if i.to_u64() < params.len() && params[i.to_u64()].binder is blood.Binder.Mut { return true } }
+    false
+}
+
+/// The callee's parameters, when it is a named function.
+priv fn ct_callee_params(env: blood.Sigs, callee: blood.Callee) -> Option<Vec<blood.SigParam>> {
+    let blood.Callee.Slot { slot } = callee else { return .None }
+    let row = blood.row_at(env, blood.SlotPath { slots: [slot] }) ?? return .None
+    if row.to_u64() >= env.sig_count() { return .None }
+    match env.sig_view(row.to_u64()).node {
+        blood.SigNode.Fn { params, .. } => .Some(params.clone())
+        _ => .None
+    }
 }
 
 /// The `@ct` row of a call's callee, or `None` when it has none.
@@ -55,6 +103,23 @@ priv fn ct_float_type(g: blood.cfg.Cfg, ty: blood.TyId) -> bool {
         .Some(blood.TyNode.Simd { lane, .. }) => g.type_node(lane) is .Some(blood.TyNode.Float { .. })
         _ => false
     }
+}
+
+/// An operand's type.
+priv fn ct_arg_ty(g: blood.cfg.Cfg, a: blood.cfg.Arg) -> blood.TyId {
+    match a {
+        blood.cfg.Arg.Site { site } => g.place_view(g.use_site(site).place).ty
+        blood.cfg.Arg.Temp { temp } => g.temp_ty(temp)
+    }
+}
+
+/// Whether a write to the place leaves the body's locals and temps, where the taint can't follow:
+/// an arena root, or a step through a dereference.
+priv fn ct_untracked(g: blood.cfg.Cfg, p: blood.cfg.PlaceId) -> bool {
+    let v = g.place_view(p)
+    if v.root is blood.cfg.Root.Arena { return true }
+    for step in v.steps { if step is blood.cfg.Step.Deref { return true } }
+    false
 }
 
 /// Whether the place's root holds a secret.
@@ -131,10 +196,14 @@ priv fn ct_flow(g: blood.cfg.Cfg, env: blood.Sigs, op: blood.cfg.Op, mut t: CtTa
             for p in parts { if t.temps[blood.Ordinal.index(p)] { return ct_mark(mut t.temps, blood.Ordinal.index(dst)) } }
             false
         }
-        blood.cfg.Op.Call { dst, callee, args, .. } => {
+        blood.cfg.Op.Call { dst, callee, args, conventions, .. } => {
             let .Some(row) = ct_callee(g, env, callee) else { return false }
             let changed = row.secret_return && ct_mark(mut t.temps, blood.Ordinal.index(dst))
             if ct_any_secret(g, t, args) && ct_mark_sites(g, mut t, args) { changed = true }
+            // A listed `mut` parameter may come back holding a secret whatever went in.
+            for i in 0..args.len() {
+                if ct_mut_listed(row, conventions, i) && args[i] is blood.cfg.Arg.Site { site } && ct_mark_root(g, mut t, g.use_site(site).place) { changed = true }
+            }
             changed
         }
         blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
@@ -156,6 +225,14 @@ priv fn ct_sinks(g: blood.cfg.Cfg, env: blood.Sigs, ct: blood.SigCt, t: CtTaint)
             if t.locals[blood.Ordinal.index(l)] {
                 return .Some(ct_diag(blood.Code.SecretEscape, ct_closure_site(g, c), "this closure captures a secret, and its body is not checked constant-time"))
             }
+        }
+    }
+    // A `mut` parameter hands what it holds back to the caller, which only treats listed ones as
+    // secret.
+    let params: u64 = std.num.min<u64>(g.header.param_count.to_u64(), t.locals.len())
+    for i in 0..params {
+        if t.locals[i] && g.locals.rows[i].binder is blood.Binder.Mut && !ct.secret.contains(i.to_u32()) {
+            return .Some(ct_diag(blood.Code.SecretEscape, blood.Site.Whole, "`mut` parameter ${i + 1} ends up holding a secret: list it in `@ct(secret: [..])`"))
         }
     }
     for b in 0..g.blocks.rows.len() {
@@ -202,6 +279,9 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
     }
     match o {
         blood.cfg.Op.Pure { dst, scalar, args, traps } => {
+            if scalar is blood.cfg.Scalar.Const { target } && ct_value_refused(g, env, target) {
+                return .Some(ct_diag(blood.Code.SecretEscape, loc, "this takes a function that hands back a secret as a value, and calls through it aren't checked"))
+            }
             if !ct_any_secret(g, t, args) { return .None }
             if scalar is blood.cfg.Scalar.Binary { op } && (op is std.meta.BinOp.Div || op is std.meta.BinOp.Rem) {
                 return .Some(ct_diag(blood.Code.SecretDivide, loc, "this divides with a secret operand"))
@@ -210,14 +290,22 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
             if ct_float_type(g, g.temp_ty(dst)) { return .Some(ct_diag(blood.Code.SecretFloat, loc, "this float is computed from a secret")) }
             .None
         }
+        blood.cfg.Op.Fill { dst, src } => if t.temps[blood.Ordinal.index(src)] && ct_untracked(g, dst) {
+            .Some(ct_diag(blood.Code.SecretEscape, loc, "this writes a secret where the check can't follow it"))
+        } else { .None }
         blood.cfg.Op.Read { dst, .. } => if t.temps[blood.Ordinal.index(dst)] && ct_float_type(g, g.temp_ty(dst)) {
             .Some(ct_diag(blood.Code.SecretFloat, loc, "this float is read from a secret"))
         } else { .None }
-        blood.cfg.Op.Intrinsic { row, args, .. } => {
+        blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
             if !ct_any_secret(g, t, args) { return .None }
             if !blood.intrinsics.secret_safe_id(row) {
                 return .Some(ct_diag(blood.Code.SecretEscape, loc, "this intrinsic is not constant-time and gets a secret"))
             }
+            // Conversions to and from floats branch on some targets (u64 to f64 on x86-64 without
+            // AVX-512 tests the top bit); integer casts only truncate or extend.
+            let floats: bool = ct_float_type(g, g.temp_ty(dst)) || std.slice.any(args) { a => ct_float_type(g, ct_arg_ty(g, a)) }
+            if floats { return .Some(ct_diag(blood.Code.SecretFloat, loc, "this converts a secret to or from a float")) }
+            if ct_untracked_site(g, args) { return .Some(ct_diag(blood.Code.SecretEscape, loc, "this writes a secret where the check can't follow it")) }
             if blood.intrinsics.offset_operand_id(row) && args.len() > 1 && ct_arg_secret(g, t, args[1]) {
                 return .Some(ct_diag(blood.Code.SecretIndex, loc, "this load or store offset depends on a secret"))
             }
@@ -225,6 +313,9 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
         }
         blood.cfg.Op.Call { callee, args, .. } => {
             let row = ct_callee(g, env, callee)
+            if row is .Some(_) && ct_any_secret(g, t, args) && ct_untracked_site(g, args) {
+                return .Some(ct_diag(blood.Code.SecretEscape, loc, "this writes a secret where the check can't follow it"))
+            }
             for i in 0..args.len() {
                 if !ct_arg_secret(g, t, args[i]) { continue }
                 let listed: bool = match row { .Some(r) => r.secret.contains(i.to_u32()), .None => false }
@@ -245,6 +336,12 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
         } else { .None }
         _ => .None
     }
+}
+
+/// Whether a place operand is one a write would leave untracked.
+priv fn ct_untracked_site(g: blood.cfg.Cfg, args: [blood.cfg.Arg]) -> bool {
+    for a in args { if a is blood.cfg.Arg.Site { site } && ct_untracked(g, g.use_site(site).place) { return true } }
+    false
 }
 
 /// Where closure row `c` is made, or the whole body when no op names it.
