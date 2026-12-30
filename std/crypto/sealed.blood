@@ -1,0 +1,285 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Sealed boxes: authenticated encryption with no nonces or algorithms to pick.
+///
+/// ```blood
+/// let key = std.crypto.SealKey.generate()?
+/// let boxed = std.bytes.Bytes.new()
+/// key.seal(aad, plain, mut boxed)?            // version 1: one AES-256-GCM-SIV layer
+/// key.seal_long_term(aad, plain, mut boxed)?  // version 2: AES-256-GCM-SIV inside ChaCha20-Poly1305
+/// key.open(aad, boxed.view_of(), mut plain)?  // reads the version byte; fails SealError.Rejected
+/// key.wipe()
+/// ```
+///
+/// Every box starts with a version byte, a 32-byte random salt and a 32-byte key commitment. HKDF
+/// over the master key and the salt gives the message's own keys, nonces and commitment, so no key
+/// is used for more than one message and the AEADs' per-key limits never apply, unless two boxes
+/// draw the same salt: for `q` boxes under one master key, about `q^2 / 2^257`. The commitment
+/// means a box opens under one key only, which matters for keys derived from passphrases
+/// (`SealKey.derive`): without it, one ciphertext can be built to open under many candidate keys.
+///
+/// | Version | Layout | Keys | Overhead |
+/// |---|---|---|---|
+/// | 1 | `0x01, salt, commit, AES-256-GCM-SIV(k, n, h ‖ aad, plain)` | HKDF-SHA-256, info `vial sealed v1`: `k`, `n`, `commit` | 81 bytes |
+/// | 2 | `0x02, salt, commit, ChaCha20-Poly1305(k2, n2, h ‖ aad, AES-256-GCM-SIV(k1, n1, h ‖ aad, plain))` | HKDF-SHA-512, info `vial sealed v2`: `k1`, `n1`, `k2`, `n2`, `commit` | 97 bytes |
+///
+/// `h` is the box's first 65 bytes (version, salt, commitment), so all three are authenticated.
+/// Version 2 rests on two primitives and two authenticators: AES and POLYVAL inside, ChaCha20 and
+/// Poly1305 outside, with `k1` and `k2` independent as long as HKDF-SHA-512 is a PRF.
+/// `open` compares the commitment in constant time and decrypts either way, so a
+/// rejection's timing depends on public lengths and the version byte only.
+namespace std.crypto;
+
+/// Box overhead of [[SealKey.seal]]: version byte, salt, commitment and one tag.
+pub const SEALED_V1_OVERHEAD: u64 = 81
+
+/// Box overhead of [[SealKey.seal_long_term]]: version byte, salt, commitment and two tags.
+pub const SEALED_V2_OVERHEAD: u64 = 97
+
+/// The bytes ahead of every box's body: version, salt and commitment.
+priv const SEALED_HEADER: u64 = 65
+
+/// Largest associated data a box takes: AES-GCM-SIV's limit less the header bound into it.
+pub const SEALED_MAX_AAD: u64 = AES_GCM_SIV_MAX_AAD - 65
+
+/// Largest message a box takes: AES-GCM-SIV's limit.
+pub const SEALED_MAX_LEN: u64 = AES_GCM_SIV_MAX_LEN
+
+/// What sealing or opening a box can fail with. Opening only ever fails `Rejected`, whatever was
+/// wrong: an unknown version, a short box, the wrong key, or a changed byte.
+@derive(std.Eq, std.Show, Copy)
+pub enum SealError {
+    /// The box isn't one this key opens.
+    Rejected,
+    /// The message or associated data is over [[SEALED_MAX_LEN]] or [[SEALED_MAX_AAD]].
+    TooLong,
+    /// `std.sys.Random` couldn't supply a salt or a key.
+    NoRandom,
+}
+
+/// A 32-byte master key for sealed boxes. Not `Copy`; [[SealKey.wipe]] overwrites it, and `Show`
+/// prints `<REDACTED>`. The master key is only ever HKDF input, never an AEAD key itself.
+pub struct SealKey {
+    priv k: [u8; 32]
+}
+
+/// A new random key from `std.sys.Random`.
+pub fn SealKey.generate() -> SealKey needs { std.sys.Random } fails { SealError } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail SealError.NoRandom }
+    defer Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { fail SealError.NoRandom }
+    let key = SealKey { k: [0u8; 32] }
+    let _ = std.slice.copy_bytes(mut key.k, raw.view_of())
+    key
+}
+
+/// A key derived from other key material, such as a passphrase KDF's output or a shared secret:
+/// `HKDF-SHA-256(salt = "vial sealkey", ikm, info = context)`. Different contexts give unrelated
+/// keys from the same material.
+pub fn SealKey.derive(ikm: [u8], context: [u8]) -> SealKey {
+    let prk: [u8; 32] = [0; 32]
+    hkdf_sha256_extract_into(b"vial sealkey", ikm, mut prk)
+    let key = SealKey { k: [0u8; 32] }
+    // HKDF-Expand for one 32-byte block is T(1) = HMAC(prk, info || 0x01), which can't fail.
+    let one: [u8; 1] = [1]
+    let m = HmacSha256.new(prk)
+    m.update(context)
+    m.update(one)
+    m.finish_into_wipe(mut key.k)
+    std.mem.volatile_zero(mut prk)
+    key
+}
+
+/// A key from 32 bytes the caller already holds, which are wiped once copied.
+pub fn SealKey.from_bytes(mut bytes: [u8; 32]) -> SealKey {
+    let key = SealKey { k: bytes }
+    std.mem.volatile_zero(mut bytes)
+    key
+}
+
+/// Overwrites the key with `std.mem.volatile_zero`.
+pub fn SealKey.wipe(mut key: SealKey) { std.mem.volatile_zero(mut key.k) }
+
+/// Appends a version 1 box of `plain`, bound to `aad`, to `out`: [[SEALED_V1_OVERHEAD]] bytes
+/// more than `plain`. Fails [[SealError.TooLong]] or [[SealError.NoRandom]] with `out` untouched.
+pub fn SealKey.seal(key: SealKey, aad: [u8], plain: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } fails { SealError } {
+    let salt = sealed_salt()?
+    defer std.mem.volatile_zero(mut salt)
+    sealed_seal_with(key, 1, salt, aad, plain, mut out)?
+}
+
+/// Appends a version 2 box of `plain`, bound to `aad`, to `out`: [[SEALED_V2_OVERHEAD]] bytes
+/// more than `plain`. For data kept for years: it stays sealed if either AES-256-GCM-SIV or
+/// ChaCha20-Poly1305 holds, given that HKDF-SHA-512 makes their keys independent. Fails
+/// [[SealError.TooLong]] or [[SealError.NoRandom]] with `out` untouched.
+pub fn SealKey.seal_long_term(key: SealKey, aad: [u8], plain: [u8], mut out: std.bytes.Bytes) needs { std.sys.Random } fails { SealError } {
+    let salt = sealed_salt()?
+    defer std.mem.volatile_zero(mut salt)
+    sealed_seal_with(key, 2, salt, aad, plain, mut out)?
+}
+
+/// Opens a box of either version bound to `aad`, appending its plaintext to `out`. Fails
+/// [[SealError.Rejected]] for anything that isn't a box this key sealed with this `aad`, with
+/// `out`'s length unchanged and nothing it held past that length left behind.
+pub fn SealKey.open(key: SealKey, aad: [u8], boxed: [u8], mut out: std.bytes.Bytes) fails { SealError } {
+    if boxed.len == 0 || aad.len > SEALED_MAX_AAD { fail SealError.Rejected }
+    let overhead: u64 = match boxed[0] {
+        1u8 => SEALED_V1_OVERHEAD
+        2u8 => SEALED_V2_OVERHEAD
+        _ => fail SealError.Rejected
+    }
+    if boxed.len < overhead { fail SealError.Rejected }
+    let n: u64 = boxed.len - overhead
+    if n > SEALED_MAX_LEN { fail SealError.Rejected }
+    let start: u64 = out.len()
+    out.resize(start + n, 0u8)
+    let ok = sealed_open_into(key, boxed[0], aad, boxed, mut out.slice_mut(start, start + n))
+    if !ok {
+        out.truncate_zeroize(start)
+        fail SealError.Rejected
+    }
+}
+
+impl Wipe for SealKey {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self { SealKey { k: [0u8; 32] } }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        let _ = std.slice.copy_bytes(mut dst.k, src.k)
+        src.wipe()
+    }
+}
+
+/// Always appends `"<REDACTED>"`, never inspecting the key.
+impl std.Show for SealKey {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// 32 random bytes for a box's salt.
+priv fn sealed_salt() -> [u8; 32] needs { std.sys.Random } fails { SealError } {
+    let raw = std.sys.Random.bytes(32) catch { _ => fail SealError.NoRandom }
+    defer Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { fail SealError.NoRandom }
+    let salt: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut salt, raw.view_of())
+    salt
+}
+
+/// The message's keys, nonces and commitment for `version` and `salt`, into `okm`: 76 bytes
+/// (`k`, `n`, `commit`) for version 1 and 120 (`k1`, `n1`, `k2`, `n2`, `commit`) for version 2.
+/// 76 and 120 bytes are well within HKDF's limits (8,160 and 16,320), so the failure never happens.
+priv fn sealed_derive(key: SealKey, version: u8, salt: [u8], mut okm: [u8; 120]) fails { HkdfError } requires salt.len == 32 && (version == 1u8 || version == 2u8) {
+    if version == 1u8 {
+        let prk: [u8; 32] = [0; 32]
+        defer std.mem.volatile_zero(mut prk)
+        hkdf_sha256_extract_into(salt, key.k, mut prk)
+        hkdf_sha256_expand_into(prk, b"vial sealed v1", mut okm[0..76])?
+    } else {
+        let prk: [u8; 64] = [0; 64]
+        defer std.mem.volatile_zero(mut prk)
+        hkdf_sha512_extract_into(salt, key.k, mut prk)
+        hkdf_sha512_expand_into(prk, b"vial sealed v2", mut okm)?
+    }
+}
+
+/// Where the commitment sits in `sealed_derive`'s output.
+@inline
+priv fn sealed_commit_at(version: u8) -> u64 { if version == 1u8 { 44 } else { 88 } }
+
+/// `h ‖ aad`: the box's first 65 bytes, then the caller's associated data.
+priv fn sealed_aad(version: u8, salt: [u8], commit: [u8], aad: [u8]) -> std.bytes.Bytes requires salt.len == 32 && commit.len == 32 {
+    let out = std.bytes.Bytes.with_capacity(SEALED_HEADER + aad.len)
+    out.push_byte(version)
+    out.push_bytes(salt)
+    out.push_bytes(commit)
+    out.push_bytes(aad)
+    out
+}
+
+/// One AES-256-GCM-SIV seal under a derived 32-byte key and 12-byte nonce into `out`
+/// (`plain.len + 16` bytes).
+priv fn sealed_siv_seal(k: [u8], n: [u8], aad: [u8], plain: [u8], mut out: [u8]) requires k.len == 32 && n.len == 12 && out.len == plain.len + 16 {
+    let rk: [u8; 240] = [0; 240]
+    let rounds = gcm_expand_rk(k, mut rk)
+    let n12: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut n12, n)
+    siv_seal(rk, rounds, n12, aad, plain, true, mut out)
+    std.mem.volatile_zero(mut rk)
+}
+
+/// One AES-256-GCM-SIV open into `out`, which is zeroed unless the tag matches.
+priv fn sealed_siv_open(k: [u8], n: [u8], aad: [u8], body: [u8], mut out: [u8]) -> bool requires k.len == 32 && n.len == 12 && body.len >= 16 && out.len == body.len - 16 {
+    let rk: [u8; 240] = [0; 240]
+    let rounds = gcm_expand_rk(k, mut rk)
+    let n12: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut n12, n)
+    let m = body.len - 16
+    let ok = siv_open(rk, rounds, n12, aad, body[0..m], body[m..body.len], true, mut out)
+    std.mem.volatile_zero(mut rk)
+    ok
+}
+
+/// Seals with a given salt: what `seal` and `seal_long_term` do after drawing it, and what the
+/// known-answer tests call.
+priv fn sealed_seal_with(key: SealKey, version: u8, salt: [u8; 32], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { SealError } requires version == 1u8 || version == 2u8 {
+    if aad.len > SEALED_MAX_AAD || plain.len > SEALED_MAX_LEN { fail SealError.TooLong }
+    let okm: [u8; 120] = [0; 120]
+    defer std.mem.volatile_zero(mut okm)
+    sealed_derive(key, version, salt, mut okm) catch { HkdfError.OutputTooLong => fail SealError.TooLong }
+    let c = sealed_commit_at(version)
+    let full = sealed_aad(version, salt, okm[c..c + 32], aad)
+    defer full.zeroize()
+    let overhead = if version == 1u8 { SEALED_V1_OVERHEAD } else { SEALED_V2_OVERHEAD }
+    let start: u64 = out.len()
+    let end: u64 = start + plain.len + overhead
+    out.resize(end, 0u8)
+    let _ = std.slice.copy_bytes(mut out.slice_mut(start, start + SEALED_HEADER), full.view_of()[0..SEALED_HEADER])
+    if version == 1u8 {
+        sealed_siv_seal(okm[0..32], okm[32..44], full.view_of(), plain, mut out.slice_mut(start + SEALED_HEADER, end))
+        return
+    }
+    let inner = std.bytes.Bytes.zeroed(plain.len + 16)
+    defer inner.zeroize()
+    sealed_siv_seal(okm[0..32], okm[32..44], full.view_of(), plain, mut inner.slice_mut(0, plain.len + 16))
+    let k2: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut k2)
+    let n2: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut k2, okm[44..76])
+    let _ = std.slice.copy_bytes(mut n2, okm[76..88])
+    chacha20_poly1305_seal_into(k2, n2, full.view_of(), inner.view_of(), mut out.slice_mut(start + SEALED_HEADER, end)) catch { _ => {
+        out.truncate_zeroize(start)
+        fail SealError.TooLong
+    } }
+}
+
+/// Opens `boxed` (version `version`, at least its overhead long) into `out`, the body's plaintext
+/// length. The commitment is compared in constant time and the layers are opened whatever it says,
+/// so the time doesn't show which check failed. `out` is zeroed unless every check passed.
+priv fn sealed_open_into(key: SealKey, version: u8, aad: [u8], boxed: [u8], mut out: [u8]) -> bool requires version == 1u8 || version == 2u8 {
+    let okm: [u8; 120] = [0; 120]
+    defer std.mem.volatile_zero(mut okm)
+    sealed_derive(key, version, boxed[1..33], mut okm) catch { HkdfError.OutputTooLong => return false }
+    let c = sealed_commit_at(version)
+    let committed = ct_eq(okm[c..c + 32], boxed[33..65])
+    let full = sealed_aad(version, boxed[1..33], boxed[33..65], aad)
+    defer full.zeroize()
+    let body = boxed[SEALED_HEADER..boxed.len]
+    let opened: bool = if version == 1u8 {
+        sealed_siv_open(okm[0..32], okm[32..44], full.view_of(), body, mut out)
+    } else {
+        let inner = std.bytes.Bytes.zeroed(body.len - 16)
+        defer inner.zeroize()
+        let k2: [u8; 32] = [0; 32]
+        defer std.mem.volatile_zero(mut k2)
+        let n2: [u8; 12] = [0; 12]
+        let _ = std.slice.copy_bytes(mut k2, okm[44..76])
+        let _ = std.slice.copy_bytes(mut n2, okm[76..88])
+        let outer: bool = try { chacha20_poly1305_open_into(k2, n2, full.view_of(), body, mut inner.slice_mut(0, body.len - 16))?; true } catch { AeadOpenError.BadTag | AeadOpenError.InputTooLong => false }
+        // The inner layer opens whatever the outer one said, on zeros if it failed.
+        let in_ok = sealed_siv_open(okm[0..32], okm[32..44], full.view_of(), inner.view_of(), mut out)
+        outer.black_box() && in_ok.black_box()
+    }
+    let ok = committed.black_box() && opened.black_box()
+    if !ok { std.mem.volatile_zero(mut out) }
+    ok
+}
