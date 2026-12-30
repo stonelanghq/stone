@@ -82,9 +82,9 @@ test "a struct places each field at its alignment, not at its rank" {
     assert field_slot(m, mut memo, 2, 1) == 1
 }
 
-test "b2513: BirRepr.Default structs reorder fields by align, size, niche, source index" {
+test "b2513: BirRepr.Default structs reorder fields by align, niche, source index" {
     let m: BirModule = empty_module()
-    for i in 0..11u64 { m.refs.push(cg_layout_ref(i + 1u64)) }
+    for i in 0..12u64 { m.refs.push(cg_layout_ref(i + 1u64)) }
     m.types = [
         BirTypeNode.Scalar { scalar: BirScalar.U8 },   // 0
         BirTypeNode.Scalar { scalar: BirScalar.U32 },  // 1
@@ -103,6 +103,8 @@ test "b2513: BirRepr.Default structs reorder fields by align, size, niche, sourc
         BirTypeNode.Struct { def: 8 },                 // 14
         BirTypeNode.Struct { def: 9 },                 // 15
         BirTypeNode.Struct { def: 10 },                // 16
+        BirTypeNode.Array { elem: 2u32, len: 15 },     // 17: [u64; 15]
+        BirTypeNode.Struct { def: 11 },                // 18
     ]
     let u8_a = BirField { name: "a", ty: 0u32, align: 0u32 }
     let u8_b = BirField { name: "b", ty: 0u32, align: 0u32 }
@@ -121,8 +123,9 @@ test "b2513: BirRepr.Default structs reorder fields by align, size, niche, sourc
         BirStructDef { def: 8, fields: [BirField { name: "a", ty: 2u32 }, BirField { name: "b", ty: 1u32 }, u8_c.clone()], field_ranges: nr3.clone(), repr: BirRepr.Default },
         BirStructDef { def: 9, fields: [], field_ranges: [], repr: BirRepr.Default },
         BirStructDef { def: 10, fields: [u8_b], field_ranges: [Option.None], repr: BirRepr.Default },
+        BirStructDef { def: 11, fields: [BirField { name: "id", ty: 2u32 }, BirField { name: "xs", ty: 17u32 }], field_ranges: [Option.None, Option.None], repr: BirRepr.Default },
     ]
-    m.struct_order = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    m.struct_order = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     let memo: AbiMemo = abi_memo(m)
 
     let d0 = struct_plan(m, mut memo, 0) ?? fail std.Malformed { at: 0 }
@@ -147,8 +150,10 @@ test "b2513: BirRepr.Default structs reorder fields by align, size, niche, sourc
     assert d3.offsets == [8u64, 0] && d3.aligner
     assert field_slot(m, mut memo, 9u32, 0) == 1 && field_slot(m, mut memo, 9u32, 1) == 0
 
+    // Fields of one alignment keep their written order whatever their sizes, so a small field read
+    // beside a big one stays at the front instead of moving past it.
     let d4 = struct_plan(m, mut memo, 4) ?? fail std.Malformed { at: 0 }
-    assert d4.offsets == [3u64, 0]
+    assert d4.offsets == [0u64, 1] && d4.order.len() == 0
     let d5 = struct_plan(m, mut memo, 5) ?? fail std.Malformed { at: 0 }
     assert d5.offsets == [1u64, 0]
     let d6 = struct_plan(m, mut memo, 6) ?? fail std.Malformed { at: 0 }
@@ -164,6 +169,8 @@ test "b2513: BirRepr.Default structs reorder fields by align, size, niche, sourc
     assert d9.order.len() == 0
     let d10 = struct_plan(m, mut memo, 10) ?? fail std.Malformed { at: 0 }
     assert d10.order.len() == 0
+    let d11 = struct_plan(m, mut memo, 11) ?? fail std.Malformed { at: 0 }
+    assert d11.offsets == [0u64, 8] && d11.total.size == 128 && d11.order.len() == 0
 }
 
 test "b2513: aligned ZST reordering, refined field_ranges niche tie-break, and non-Default preservation" {
@@ -2699,5 +2706,56 @@ test "staged_const_slot_use and staged_const_slot_eligible classify bounds, call
         let callfn = cg_inst(BirOp.CallFn { dst: 0, callee: 1, args: args.clone() })
         assert staged_const_slot_use(f, m, call, 0) is SlotUse.Other
         assert staged_const_slot_use(f, m, callfn, 0) is SlotUse.Other
+    }
+}
+
+/// One field drawn by [[cg_random_fields]]: its type, its `@align` (0 for none) and its size.
+@derive(Copy) priv struct CgDrawn { priv ty: u32, priv align: u32, priv size: u64, priv want: u64 }
+
+/// Up to 8 fields over `u8`, `u16`, `u32`, `u64`, `[u8; 3]` and `[u64; 3]`, one in four raised to
+/// `@align(8)` or `@align(16)`, from xorshift starting at `seed`.
+priv fn cg_random_fields(seed: u64) -> Vec<CgDrawn> {
+    let state = seed
+    let sizes: [u64; 6] = [1, 2, 4, 8, 3, 24]
+    let aligns: [u64; 6] = [1, 2, 4, 8, 1, 8]
+    let out: Vec<CgDrawn> = []
+    state = state ^ (state << 13); state = state ^ (state >> 7); state = state ^ (state << 17)
+    for _ in 0..(1 + state % 8) {
+        state = state ^ (state << 13); state = state ^ (state >> 7); state = state ^ (state << 17)
+        let k = state % 6
+        let raise: u64 = if (state >> 8) % 4 != 0 { 0 } else if (state >> 10) % 2 == 0 { 8 } else { 16 }
+        let want = if raise > aligns[k] { raise } else { aligns[k] }
+        out.push(CgDrawn { ty: k.to_u32(), align: raise.to_u32(), size: sizes[k], want })
+    }
+    out
+}
+
+test "Default structs are never bigger in written order than with the largest fields first" (seed: u64) {
+    for round in 0..64u64 {
+        let drawn = cg_random_fields((seed + 1) * 1000003 + round)
+        let sorted = drawn.clone()
+        sorted.sort_by { a, b => b.want.cmp(a.want).then(b.size.cmp(a.size)) }
+        let m: BirModule = empty_module()
+        m.refs = [cg_layout_ref(1), cg_layout_ref(2)]
+        m.types = [
+            BirTypeNode.Scalar { scalar: BirScalar.U8 }, BirTypeNode.Scalar { scalar: BirScalar.U16 },
+            BirTypeNode.Scalar { scalar: BirScalar.U32 }, BirTypeNode.Scalar { scalar: BirScalar.U64 },
+            BirTypeNode.Array { elem: 0u32, len: 3 }, BirTypeNode.Array { elem: 3u32, len: 3 },
+        ]
+        let gaps = drawn.any({ f => f.size % f.want != 0 })
+        let as_written: Vec<BirField> = [BirField { name: "f", ty: f.ty, align: f.align } for f in drawn]
+        let largest_first: Vec<BirField> = [BirField { name: "f", ty: f.ty, align: f.align } for f in sorted]
+        let none: Vec<Option<WrappingRange>> = [Option.None for _ in drawn]
+        m.structs = [
+            BirStructDef { def: 0, fields: as_written, field_ranges: none.clone(), repr: BirRepr.Default },
+            BirStructDef { def: 1, fields: largest_first, field_ranges: none, repr: BirRepr.Default },
+        ]
+        m.struct_order = [0u32, 1]
+        let memo: AbiMemo = abi_memo(m)
+        let written = struct_plan(m, mut memo, 0) ?? fail std.Malformed { at: round }
+        let old = struct_plan(m, mut memo, 1) ?? fail std.Malformed { at: round }
+        assert written.total.size <= old.total.size && written.total.align == old.total.align
+        // Without a field `@align` leaves a gap in, the size and the padding are exactly the same.
+        if !gaps { assert written.total.size == old.total.size && written.holes == old.holes }
     }
 }
