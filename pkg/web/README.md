@@ -20,6 +20,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 | Fast reconciler | 56 B flat-arena `Tree`, boxed live state (`std.hot`), `BWOP` v4 single-decode UTF-16 string arena, prefix/suffix scan, `O(M log M)` LIS, automatic template cloning, and opt-in `View.memo` |
 | VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `TplBuilder`, `SlotTpl`, `SlotList`, `SlotBranch`, and `web.slots.serve` (zero dependency on `View`/`Reconciler`) |
 | Events | Delegated at the island root: `View.on` with `CLICK`, pointer, key, input, focus, `CONTEXT_MENU`, `WHEEL`, `SCROLL`, `PASTE`, drag and drop, and touch; `View.on_dom` for any other event by name, such as a custom element's `CustomEvent` |
+| Page JS and npm widgets | Named ports: `Cmds.port` hands bytes and an element to `window.__bw_ports[name]`, and `View.on_port` turns what it sends back into messages; `examples/chart` draws with uPlot |
 | Motion, net, and SSE | Dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `Num`), `v.load` / `v.on_fetch` / `c.fetch`, `v.on_route`, `web.net.events` |
 | Dev server + HMR | `pkg/web/dev` + `js/blood-dev.js`: state-preserving WASM, CSS, and server hot reload |
 | Graphics, audio, and edge | `Canvas2d`, `GpuBuf`, `AudioBuf` (`Cmds.{canvas2d,gpu,audio}`), and Cloudflare Worker adapter (`WorkerReq` / `WorkerAction`) |

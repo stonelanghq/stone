@@ -755,4 +755,159 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (8/8 groups passed)");
+// 9. blood-core: named ports. CMD_PORT reaches window.__bw_ports[name] after the patch's DOM
+//    ops, with the keyed element; messages wait in the registry for a function set later (64 per
+//    name, shared by every copy of the runtime); send() copies and comes back as IN_PORT on a
+//    microtask; reserved names are refused; unmount stops send and drops its waiting messages.
+{
+  class El {
+    constructor(tag) { this.tagName = tag.toUpperCase(); this.nodeType = 1; this.childNodes = []; this.attrs = new Map(); }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() { return null; }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    setAttribute(k, v) { this.attrs.set(k, v); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener() {}
+    removeEventListener() {}
+    set textContent(_v) { this.childNodes = []; }
+  }
+  const origDoc = globalThis.document, origWin = globalThis.window, origErr = console.error, origWarn = console.warn;
+  globalThis.document = { createElement: (t) => new El(t), createTextNode: () => new El("#text") };
+  const calls = [];
+  const rec = (name, ret) => (el, data, send) => { calls.push({ name, el, data: [...data], send }); if (ret) throw ret; };
+  globalThis.window = { dispatchEvent() {}, addEventListener() {}, removeEventListener() {}, __bw_ports: { chart: rec("chart"), bad: rec("bad", new Error("boom")) } };
+  const errs = [], warns = [];
+  console.error = (...a) => errs.push(a);
+  console.warn = (...a) => warns.push(a);
+  const enc = new TextEncoder();
+  let bytes = [], arena = "", bins = [];
+  const u8 = (v) => bytes.push(v & 255);
+  const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+  const u64 = (v) => { u32(v); u32(0); };
+  const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+  const str = (t) => { v32(arena.length); arena += t; v32(t.length); };
+  const bin = (b) => { v32(b.length ? bins.length : 0); v32(b.length); bins.push(...b); };
+  const port = (name, key, data) => { u8(40); str(name); u64(key); bin(data); };
+  const take = (epoch, count) => {
+    const body = new Uint8Array(bytes), sb = enc.encode(arena), bb = new Uint8Array(bins);
+    const out = new Uint8Array(24 + body.length + sb.length + bb.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true); dv.setUint16(4, 4, true); dv.setUint16(6, bb.length ? 5 : 1, true);
+    dv.setUint32(8, epoch, true); dv.setUint32(12, count, true);
+    dv.setUint32(16, body.length, true); dv.setUint32(20, sb.length, true);
+    out.set(body, 24); out.set(sb, 24 + body.length); out.set(bb, 24 + body.length + sb.length);
+    bytes = []; arena = ""; bins = [];
+    return out;
+  };
+
+  // A div keyed 77, then messages for: a set port, a port that throws, one set later, and a
+  // name only Object.prototype has. 70 more for "cap" overflow its queue of 64.
+  u8(1); u32(1); str("div"); u64(77);
+  u8(4); u32(0); u32(1);
+  port("bad", 77, [0]);
+  port("chart", 77, [1, 2]);
+  port("late", 77, [9]);
+  port("constructor", 99, []);
+  port("__bwq", 77, [1]);
+  port("", 77, [1]);
+  for (let i = 0; i < 70; i++) port("cap", 77, [i]);
+  const mountPatch = take(1, 78);
+
+  const sent = [];
+  let reply = new Uint8Array(0);
+  const rt = {
+    wasmBytes: 0,
+    call(op, _id, input) {
+      if (op === 3) return mountPatch;
+      if (op !== 2) return new Uint8Array(0);
+      const dv = new DataView(input.buffer, input.byteOffset, input.byteLength);
+      const n = dv.getUint32(1, true), name = new TextDecoder().decode(input.subarray(5, 5 + n));
+      const m = dv.getUint32(5 + n, true);
+      sent.push({ kind: input[0], name, data: [...input.subarray(9 + n, 9 + n + m)] });
+      const r = reply;
+      reply = new Uint8Array(0);
+      return r;
+    },
+  };
+  try {
+    const root = new El("div");
+    const inst = mountIsland(root, rt, 1, "ports");
+    const div = root.childNodes[0];
+    // The throwing port is reported and doesn't stop the next one. The reserved and empty names
+    // are refused, and "cap" warns once that it dropped its oldest messages.
+    assert.deepEqual(calls.map((c) => [c.name, c.el === div, c.data]), [["bad", true, [0]], ["chart", true, [1, 2]]]);
+    assert.equal(errs.length, 3);
+    assert.equal(warns.length, 1);
+    assert.equal(window.__bw_ports.__bwq.has("__bwq"), false);
+    calls.length = 0;
+
+    window.__bw_ports.late = rec("late");
+    assert.deepEqual(calls.map((c) => [c.name, c.el === div, c.data]), [["late", true, [9]]]);
+    window.__bw_ports.constructor = rec("constructor");
+    assert.deepEqual(calls.slice(1).map((c) => [c.name, c.el, c.data]), [["constructor", null, []]]);
+    calls.length = 0;
+    window.__bw_ports.cap = rec("cap");
+    assert.equal(calls.length, 64);
+    assert.deepEqual(calls[0].data, [6]);
+    assert.deepEqual(calls[63].data, [69]);
+    const send = calls[0].send;
+    calls.length = 0;
+
+    // send copies now and delivers on a microtask: a string, a typed array's own bytes, and an
+    // ArrayBuffer changed right after the call.
+    send("hi");
+    send(new Uint32Array([5]));
+    const ab = new Uint8Array([7, 8]).buffer;
+    send(ab);
+    new Uint8Array(ab)[0] = 99;
+    assert.equal(sent.length, 0);
+    await Promise.resolve();
+    assert.deepEqual(sent, [
+      { kind: 9, name: "cap", data: [104, 105] },
+      { kind: 9, name: "cap", data: [5, 0, 0, 0] },
+      { kind: 9, name: "cap", data: [7, 8] },
+    ]);
+
+    // A port registered later also works for messages that came after it was set.
+    port("late", 77, [3]);
+    reply = take(2, 1);
+    send("x");
+    await Promise.resolve();
+    assert.deepEqual(calls.map((c) => [c.name, c.data]), [["late", [3]]]);
+
+    // A second copy of the runtime, as two bundles on one page would load, queues into the same
+    // registry, and setting the function delivers both copies' messages.
+    const copy = await import("./blood-core.js?copy");
+    port("shared", 77, [2]);
+    const copyRoot = new El("div");
+    const copyInst = copy.mountIsland(copyRoot, { wasmBytes: 0, call: (op) => (op === 3 ? take(1, 1) : new Uint8Array(0)) }, 2, "copy");
+    port("shared", 77, [1]);
+    reply = take(3, 1);
+    send("y");
+    await Promise.resolve();
+    calls.length = 0;
+    window.__bw_ports.shared = rec("shared");
+    assert.deepEqual(calls.map((c) => c.data).sort(), [[1], [2]]);
+    copyInst.unmount();
+
+    // Unmount stops send and drops this island's waiting messages.
+    port("never", 77, [4]);
+    reply = take(4, 1);
+    send("z");
+    await Promise.resolve();
+    assert.equal(window.__bw_ports.__bwq.has("never"), true);
+    inst.unmount();
+    assert.equal(window.__bw_ports.__bwq.has("never"), false);
+    sent.length = 0;
+    send("after");
+    await Promise.resolve();
+    assert.equal(sent.length, 0);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    console.error = origErr;
+    console.warn = origWarn;
+  }
+}
+
+console.log("ok: test-v4.mjs (9/9 groups passed)");
