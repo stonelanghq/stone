@@ -24,6 +24,7 @@
 | `vial-ci release --now SECONDS` | Opens an issue when Anomaly's newest release is over 12 hours old and doesn't build Vial yet. |
 | `vial-ci release-plan MAIN COMMIT` | Prints the tag for a [seed release](releases.md) of `COMMIT`. Fails unless it's on `MAIN` and passed the merge queue. |
 | `vial-ci release-notes COMMIT UPSTREAM --adds TEXT --run URL` | Prints the notes for that release. |
+| `vial-ci release-publish TAG --macos FOLDER` | Adds the macOS file to that release, publishes it and prints the `seed.json` that uses it. |
 | `vial-ci pace MAIN UPSTREAM --now SECONDS --day DAY [--header]` | Prints the week's commits on both sides and how long theirs took to reach `main`, as a Markdown table row. |
 
 Build and try it from the repository root:

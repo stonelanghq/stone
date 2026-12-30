@@ -1,0 +1,84 @@
+/// Turns a draft that `vial-release` made into a public seed release, on a Mac that's signed in as signpost.
+namespace vial_ci;
+
+priv const RELEASE_WORKFLOW: str = "vial-lang/vial/.github/workflows/vial-release.yml"
+
+/// A release as `gh release view` describes it.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Draft {
+    priv is_draft: bool,
+    priv is_prerelease: bool,
+    priv target_commitish: str,
+    priv assets: Vec<Asset>,
+}
+
+@derive(std.Json)
+priv struct Asset { priv name: str }
+
+/// The Blood version in a seed release's tag: `0.0.28` in `seed-v0.0.28-1`.
+priv fn tag_version(tag: str) -> str fails { Error } {
+    let parts = tag.replace("seed-v", "").split("-")
+    if !tag.starts_with(SEED_TAG_START) || parts.len() != 2 { fail Error { message: "expected a tag such as seed-v0.0.28-1, not `$tag`" } }
+    parts[0].clone()
+}
+
+priv fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?))
+}
+
+/// Adds the macOS file in the folder `macos`, which `tools/vial/release/macos.sh` made, to the draft `tag` and publishes
+/// it. The Linux files have to be the ones that our workflow attested for the draft's commit. Returns the `seed.json`
+/// that uses the release.
+priv fn publish_seed(repo: str, tag: str, macos: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Error }
+{
+    let version = tag_version(tag)?
+    let described = gh(repo, ["release", "view", tag.clone(), "--json", "isDraft,isPrerelease,targetCommitish,assets"])?
+    let draft = std.json.decode<Draft>(described) ?? fail Error { message: "GitHub described the release in an unexpected shape" }
+    if !draft.is_draft { fail Error { message: "$tag is public already" } }
+    if !draft.is_prerelease { fail Error { message: "$tag isn't marked as a pre-release" } }
+
+    let mac_file = "blood-$version-macos-arm64.tar.gz"
+    let linux_files: Vec<str> = ["blood-$version-linux-arm64.tar.gz", "blood-$version-linux-x86_64.tar.gz"]
+    for asset in draft.assets {
+        // The macOS file is there already if publishing stopped half-way.
+        if asset.name != "SHA256SUMS.txt" && asset.name != mac_file && !linux_files.contains(asset.name) {
+            fail Error { message: "$tag has a file that no build of ours makes: ${asset.name}" }
+        }
+    }
+    let built = std.sys.Fs.read_text(std.path.join(macos, "commit"))?
+    if built.trim() != draft.target_commitish { fail Error { message: "the macOS file was built from ${built.trim()}, but $tag is ${draft.target_commitish}" } }
+
+    let dir = std.r#test.TempDir.with_prefix("vial-release")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let sums: Vec<str> = []
+    for name in linux_files {
+        let _ = gh(repo, ["release", "download", tag.clone(), "--pattern", name.clone(), "--dir", dir.path().clone()])?
+        let path = std.path.join(dir.path(), name)
+        let _ = gh(repo, [
+            "attestation", "verify", path.clone(), "--repo", "vial-lang/vial", "--signer-workflow", RELEASE_WORKFLOW,
+            "--source-ref", "refs/heads/main", "--source-digest", draft.target_commitish.clone(), "--deny-self-hosted-runners",
+        ])?
+        sums.push(file_sha256(path)?)
+    }
+    let mac_path = std.path.join(macos, mac_file)
+    sums.push(file_sha256(mac_path)?)
+
+    let list = std.path.join(dir.path(), "SHA256SUMS.txt")
+    std.sys.write_text(list, "${sums[0]}  ${linux_files[0]}\n${sums[1]}  ${linux_files[1]}\n${sums[2]}  $mac_file\n")?
+    let _ = gh(repo, ["release", "upload", tag.clone(), mac_path, list, "--clobber"])?
+    let _ = gh(repo, ["release", "edit", tag.clone(), "--draft=false", "--prerelease", "--latest=false"])?
+    """
+    {
+      "repo": "vial-lang/vial",
+      "tag": "$tag",
+      "sha256": {
+        "linux-arm64": "${sums[0]}",
+        "linux-x86_64": "${sums[1]}",
+        "macos-arm64": "${sums[2]}"
+      }
+    }
+
+    """
+}
