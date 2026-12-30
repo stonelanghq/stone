@@ -33,15 +33,16 @@ test "adding and removing @gpu.kernel on a warm store refuses, then passes, the 
     }
 }
 
-/// A suite whose test passes a `P` into the kernel `k`; `P`'s one field has type `field`. `k` holds
-/// only the `P`, so whether it fits the subset turns on `P`'s layout.
+/// A suite whose test passes a `P` into the kernel `k`. Only `P`'s first field changes between
+/// versions: its type is `field` and its default `value`, so the kernel and the test stay the same
+/// bytes and only `P`'s layout can change the answer.
 priv fn gks_src(field: str, value: str) -> str {
-    "namespace app;\nstruct P { x: ${field} }\n@gpu.kernel\n@inline(never)\nfn k(p: P, n: u64) -> u64 { n }\ntest \"ks\" { assert k(P { x: ${value} }, 2u64) == 2u64 }\n"
+    "namespace app;\nstruct P { x: ${field} = ${value}, n: u64 }\n@gpu.kernel\n@inline(never)\nfn k(p: P) -> u64 { p.n }\ntest \"ks\" { assert k(P { n: 2u64 }) == 2u64 }\n"
 }
 
 test "editing a struct a kernel reaches reruns the link and changes its answer" {
-    // The link rechecks `k` with P's layout, read through the store: a stale read would keep the
-    // old answer after the field's type changes.
+    // The link rechecks `k` with P's layout, read through the store. Neither the kernel nor the
+    // test changes between runs, so a stale layout read would keep the old answer.
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let saved = bp_save_env(["BLOOD_TEST_COHORT", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD"])
         defer { bp_restore_env(saved) }
@@ -53,22 +54,50 @@ test "editing a struct a kernel reaches reruns the link and changes its answer" 
         let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(94), "")?
         let targets: Vec<str> = ["src/suite_tests.blood"]
         let path = "$dir/app/src/suite_tests.blood"
-        let root = kdc_write_suite(dir, gks_src("u64", "1u64"))?
+        let root = kdc_write_suite(dir, gks_src("u64", "0u64"))?
         let (plain, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
         assert plain.passed == 1u64 && plain.refused == 0u64
 
-        std.sys.Fs.write(path, std.bytes.of_str(gks_src("f64", "1.5f64")))?
+        std.sys.Fs.write(path, std.bytes.of_str(gks_src("f64", "0.0f64")))?
         let (wide, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
         assert wide.refused == 1u64 && wide.choices.len() == 1
         assert (wide.choices[0].refusal ?? "").contains("kernel `app.k` holds an `f64`")
 
-        std.sys.Fs.write(path, std.bytes.of_str(gks_src("str", "\"ab\"")))?
+        std.sys.Fs.write(path, std.bytes.of_str(gks_src("str", "\"\"")))?
         let (owned, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
         assert owned.refused == 1u64 && owned.choices.len() == 1
         assert (owned.choices[0].refusal ?? "").contains("kernel `app.k` may allocate or free heap memory")
 
-        std.sys.Fs.write(path, std.bytes.of_str(gks_src("u64", "1u64")))?
+        std.sys.Fs.write(path, std.bytes.of_str(gks_src("u64", "0u64")))?
         let (back, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
         assert back.passed == 1u64 && back.refused == 0u64
+    }
+}
+
+/// The refusal `src`'s one test gets, run through `blood test` with the standard library.
+priv fn gkc_refusal(tag: str, src: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, std.sys.IoError, NotFound, blood.drive_core.IoFailed, blood.drive_core.Corrupt, blood.drive_core.BackingRefused, blood.Unsupported, HostRefusal, blood.emit.EmitFault } {
+    let dir = std.os.temp_dir(sse_tmp(), tag)?
+    defer { std.os.remove_all(dir) ?? () }
+    let disk = blood.drive_core.system_disk()
+    let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(95), "")?
+    let root = kdc_write_suite(dir, src)?
+    let (r, _) = kdc_run(mut disk, dir, root, "db", id, ["src/suite_tests.blood"], "", "")?
+    if r.choices.len() != 1 { return "${r.choices.len()} choices" }
+    if r.choices[0].refusal is .Some(t) { return t.clone() }
+    "passed"
+}
+
+test "a struct or enum can't own a capturing closure, so none reaches a kernel" {
+    // The layout recheck refuses a named type that owns a closure anyway (its unit tests build
+    // such layouts by hand); today the language stops one before the link.
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved = bp_save_env(["BLOOD_TEST_COHORT", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        let held = "namespace app;\nstruct H { f: |u64| -> u64, n: u64 }\n@gpu.kernel\n@inline(never)\nfn k(move h: H) -> u64 { h.n }\ntest \"kc\" {\n    let s = \"ab\"\n    assert k(H { f: |x| x + s.len(), n: 2u64 }) == 2u64\n}\n"
+        assert gkc_refusal("k2-gpu-closure", held)?.contains("unsupported closure")
+        let payload = "namespace app;\nenum E { F { f: |u64| -> u64 }, N { n: u64 } }\n@gpu.kernel\n@inline(never)\nfn k(move e: E) -> u64 { 2u64 }\ntest \"ke\" {\n    let s = \"ab\"\n    assert k(E.F { f: |x| x + s.len() }) == 2u64\n}\n"
+        assert gkc_refusal("k2-gpu-closure-enum", payload)?.contains("unsupported closure")
     }
 }
