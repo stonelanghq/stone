@@ -13,10 +13,42 @@ priv fn round_trip_schema() -> str {
     ])
 }
 
+/// A tool with two `properties` keys: only the last is the schema's.
+priv fn dup_properties_schema() -> str {
+    cat_strs([
+        r#"{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"A"}},"#,
+        r#""properties":{"b":{"type":"string"}}}"#,
+    ])
+}
+
+/// A schema whose only annotated property sits at path length `levels`, and arguments filling it.
+priv fn deep_schema(levels: u64) -> (str, str) {
+    let schema = ""
+    let args = ""
+    for i in 0..levels - 1 {
+        schema.push("{\"type\":\"object\",\"properties\":{\"p$i\":")
+        args.push("{\"p$i\":")
+    }
+    schema.push(r#"{"type":"object","properties":{"leaf":{"type":"string","x-mcp-header":"Deep"}}}"#)
+    args.push(r#"{"leaf":"v"}"#)
+    for _ in 0..levels - 1 {
+        schema.push("}}")
+        args.push("}")
+    }
+    (schema, args)
+}
+
 priv fn round_trip_server() -> Server fails { mcp.Error, Error } {
     let schema = mcp.Schema.parse(round_trip_schema())?
+    let (deep32, _) = deep_schema(32)
+    let (deep33, _) = deep_schema(33)
     let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
-        tools: [mcp.Tool.new("route", "Routes by its headers.", move schema)],
+        tools: [
+            mcp.Tool.new("route", "Routes by its headers.", move schema),
+            mcp.Tool.new("dupprops", "Two properties keys.", mcp.Schema.parse(dup_properties_schema())?),
+            mcp.Tool.new("deep32", "Annotated at path length 32.", mcp.Schema.parse(deep32)?),
+            mcp.Tool.new("deep33", "Annotated at path length 33.", mcp.Schema.parse(deep33)?),
+        ],
         resources: .Static { items: [mcp.Resource { uri: "mem://hello", name: "hello" }] },
     })?
     Server.new(Server.Config { session: mcp.Session.Config.new("rt", "1.0") }, move catalog)?
@@ -29,10 +61,23 @@ priv fn cat_strs(parts: [str]) -> str {
 }
 
 priv fn round_trip_call(mut srv: Server, args_json: str, tamper: bool) -> Response fails { mcp.Error, mcp.client.Error, Error } {
-    let schema = mcp.JsonObject.parse(round_trip_schema())?
+    round_trip_tool(mut srv, "route", round_trip_schema(), args_json, tamper, "route")?
+}
+
+/// Calls `tool` with headers `mcp.client` builds from `schema_text`, naming it `name_in_header`
+/// in `Mcp-Name`, and with the first `Mcp-Param-*` value changed when `tamper`.
+priv fn round_trip_tool(
+    mut srv: Server,
+    tool: str,
+    schema_text: str,
+    args_json: str,
+    tamper: bool,
+    name_in_header: str,
+) -> Response fails { mcp.Error, mcp.client.Error, Error } {
+    let schema = mcp.JsonObject.parse(schema_text)?
     let args = mcp.JsonObject.parse(args_json)?
     let headers = modern_headers("tools/call")
-    let .Some((name_h, name_v)) = mcp.client.mcp_name_header("route") else { fail Error { kind: .InvalidHeader, message: "no Mcp-Name" } }
+    let .Some((name_h, name_v)) = mcp.client.mcp_name_header(name_in_header) else { fail Error { kind: .InvalidHeader, message: "no Mcp-Name" } }
     headers.push(Header { name: name_h, value: name_v })
     let params = mcp.client.extract_mcp_headers(schema, args)?
     for i in 0..params.len() {
@@ -40,7 +85,7 @@ priv fn round_trip_call(mut srv: Server, args_json: str, tamper: bool) -> Respon
         headers.push(Header { name: params[i].0.clone(), value })
     }
     let body = std.bytes.Bytes.new()
-    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"route\",\"arguments\":$args_json,")
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args_json,")
     body.push_str(modern_meta())
     body.push_str("}}")
     srv.handle(Request { method: .Post, headers, body: std.bytes.Bytes.into_vec(move body) })?.response
@@ -70,9 +115,23 @@ test "mcp.client's Mcp-Param and Mcp-Name headers pass Server.handle's SEP-2243 
         let resp = round_trip_call(mut srv, cases[i], false)?
         if resp.status != 200 { std.test.fail_msg("case $i (${cases[i]}): status ${resp.status}: ${body_str(resp)}") }
     }
-    // The check is live: a value that doesn't match its argument is refused.
+    // The check is live: a value that doesn't match its argument is refused, and so is an
+    // Mcp-Name that doesn't match the tool.
     let tampered = round_trip_call(mut srv, r#"{"opts":{"tenant":"acme"}}"#, true)?
     assert tampered.status == 400
+    let wrong_name = round_trip_tool(mut srv, "route", round_trip_schema(), r#"{"region":"eu"}"#, false, "routf")?
+    assert wrong_name.status == 400
+
+    // The server reads only the last properties key; the client must too.
+    let dup = round_trip_tool(mut srv, "dupprops", dup_properties_schema(), r#"{"a":"x","b":"y"}"#, false, "dupprops")?
+    if dup.status != 200 { std.test.fail_msg("dupprops: status ${dup.status}: ${body_str(dup)}") }
+    // Both stop at path length 32.
+    let (s32, a32) = deep_schema(32)
+    let d32 = round_trip_tool(mut srv, "deep32", s32, a32, false, "deep32")?
+    if d32.status != 200 { std.test.fail_msg("deep32: status ${d32.status}: ${body_str(d32)}") }
+    let (s33, a33) = deep_schema(33)
+    let d33 = round_trip_tool(mut srv, "deep33", s33, a33, false, "deep33")?
+    if d33.status != 200 { std.test.fail_msg("deep33: status ${d33.status}: ${body_str(d33)}") }
 
     // Mcp-Name on resources/read carries the URI, encoded when it can't be a plain header value.
     let uris: [str; 7] = [
