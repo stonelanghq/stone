@@ -93,6 +93,43 @@ class Writer {
 const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
 const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
 
+// Named ports (Cmds.port / View.on_port): the page sets window.__bw_ports[name] =
+// (el, data, send) => {}. Messages for a name with no function yet wait, 64 per name at most.
+const portQ = new Map();
+
+function ports() {
+  if (typeof window === "undefined") return null;
+  const cur = window.__bw_ports;
+  if (cur?.__bwPorts) return cur;
+  const fns = Object.assign(Object.create(null), cur);
+  const reg = new Proxy(fns, {
+    get: (t, k) => (k === "__bwPorts" ? true : t[k]),
+    set: (t, k, fn) => { t[k] = fn; flushPort(k); return true; },
+  });
+  window.__bw_ports = reg;
+  for (const k of Object.keys(fns)) flushPort(k);
+  return reg;
+}
+
+function callPort(name, args) {
+  try { window.__bw_ports[name](...args); } catch (err) { console.error(`blood: port "${name}" threw`, err); }
+}
+
+function flushPort(name) {
+  const q = portQ.get(name);
+  if (!q || typeof window.__bw_ports[name] !== "function") return;
+  portQ.delete(name);
+  for (const args of q) callPort(name, args);
+}
+
+function toPort(name, args) {
+  if (typeof ports()?.[name] === "function") return callPort(name, args);
+  let q = portQ.get(name);
+  if (!q) portQ.set(name, (q = []));
+  if (q.length === 64) q.shift();
+  q.push(args);
+}
+
 class Reader {
   constructor(u8, strs = null, bins = null) {
     this.u8a = u8;
@@ -448,6 +485,29 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       waiting.delete(code);
       ensureDelegated(code, flags);
     }
+  }
+
+  // The `send` a port function gets: a string, typed array, ArrayBuffer or byte array back into
+  // View.on_port(name), copied now and delivered on a microtask, so a port can send while the
+  // island is applying a patch. Dropped after unmount.
+  const portSends = new Map();
+  function portSend(name) {
+    let send = portSends.get(name);
+    if (send) return send;
+    const g = gen;
+    send = (d) => {
+      const b = typeof d === "string" ? te.encode(d)
+        : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength))
+        : new Uint8Array(d);
+      queueMicrotask(() => {
+        if (g !== gen) return;
+        const msg = new Writer(16 + name.length * 3 + b.byteLength).u8(9).str(name).bytes(b).done();
+        const patch = rt.call(ABI.EVENT, islandId, msg, `PORT:${name}`);
+        if (patch.byteLength) applyPatch(patch, `port:${name}`);
+      });
+    };
+    portSends.set(name, send);
+    return send;
   }
 
   function ensureDelegated(evCode, flags) {
@@ -985,6 +1045,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
               if (el) fn(el, data);
             }
           });
+          break;
+        }
+        case 40: { // CMD_PORT (Cmds.port: name, element key, bytes)
+          const name = r.str(), keyId = r.u64(), data = r.bytes().slice();
+          pushCmd(() => toPort(name, [keys.get(keyId) ?? null, data, portSend(name)]));
           break;
         }
         case 39: { // DEF_EVENTS (View.on_dom names for codes c0..c0+n)
