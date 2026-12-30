@@ -364,3 +364,102 @@ test "a derived table between 64 and 128 MiB stays in memory without a PRAGMA" {
         assert ws_slot(db.session.pager.work, .Spool) is .None
     }
 }
+
+/// `n` rows of 40 KiB BLOBs whose first two bytes count down from `n`, so
+/// ORDER BY x DESC returns them by id.
+priv fn os_fill_blobs(mut db: Database, n: u64) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB); BEGIN;")?
+    let st = db.prepare("INSERT INTO big VALUES (?1, ?2)")?
+    let filled = try {
+        for i in 0..n {
+            let b: Vec<u8> = Vec.filled(40_960, 0x41u8)
+            let v: u64 = n - i
+            b[0] = (v >> 8).to_u8()
+            b[1] = (v & 0xff).to_u8()
+            st.reset(mut db)?
+            st.bind(1, .Int(i.to_i64() + 1))?
+            st.bind(2, .Blob(move b))?
+            let _ = st.step(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if filled is .Err(e) { fail e }
+    let _ = db.exec("COMMIT;")?
+}
+
+test "UNION ALL of arms past the spill point keeps every spooled chunk" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/union-all.db", "/")?
+        defer Database.close(move db)
+        // Two arms of 1,700 x 40 KiB: each fits, but together they pass MAX_RETAINED.
+        os_fill_blobs(mut db, 3400)?
+        let floor = db.session.pager.work.spool_top
+        let r = db.query("SELECT count(*), sum(length(x)), min(id), max(id) FROM (SELECT id, x FROM big WHERE id <= 1700 UNION ALL SELECT id, x FROM big WHERE id > 1700)")?
+        assert r.rows[0].vals[0] is .Int(3400) && r.rows[0].vals[1] is .Int(139_264_000)
+        assert r.rows[0].vals[2] is .Int(1) && r.rows[0].vals[3] is .Int(3400)
+        // Arms keep their order: the first arm's rows, then the second's.
+        let o = db.query("SELECT id FROM (SELECT id, x FROM big WHERE id > 1700 UNION ALL SELECT id, x FROM big WHERE id <= 1700) LIMIT 2 OFFSET 1699")?
+        assert o.rows.len() == 2 && o.rows[0].vals[0] is .Int(3400) && o.rows[1].vals[0] is .Int(1)
+        assert db.session.pager.work.spool_top == floor
+    }
+}
+
+test "a spooled UNION ALL merges column types like the in-memory one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-union-all")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/ua.db", "")?
+        defer Database.close(move db)
+        os_fill(mut db, 7000)?
+        let _ = db.exec("CREATE TABLE r(x REAL, y TEXT); INSERT INTO r VALUES (1, 'a'), (2.5, 'b');")?
+        let qs: [str] = [
+            "SELECT id, name FROM t UNION ALL SELECT x, y FROM r UNION ALL SELECT id, pad FROM t WHERE id < 3",
+            "SELECT x, typeof(x) FROM (SELECT x FROM r UNION ALL SELECT g FROM t)",
+            "SELECT name FROM t UNION ALL SELECT name FROM t ORDER BY 1 DESC LIMIT -1 OFFSET 13990",
+            "SELECT count(*) FROM t WHERE id IN (SELECT id FROM t WHERE g = 1 UNION ALL SELECT id FROM t WHERE g = 2)",
+            "SELECT * FROM (SELECT id, pad FROM t UNION ALL SELECT id, name FROM t)",
+        ]
+        for sql in qs {
+            let _ = db.exec("PRAGMA cache_size = -2000000;")?
+            let (whole, _) = os_tsv(mut db, sql)?
+            let _ = db.exec("PRAGMA cache_size = -1024;")?
+            let (spilled, _) = os_tsv(mut db, sql)?
+            assert spilled == whole
+        }
+    }
+}
+
+test "UNION ALL arms in writes and correlated subqueries stay in memory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-union-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/uw.db", "")?
+        defer Database.close(move db)
+        // 10,000 small rows with their own g, then 4 rows of 300 KB sharing
+        // g = 0, whose arms pass a 1 MiB spill point.
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, pad TEXT); CREATE INDEX tg ON t(g); CREATE TABLE dst(id, n); BEGIN;")?
+        let st = db.prepare("INSERT INTO t VALUES (?1, CASE WHEN ?1 > 10000 THEN 0 ELSE ?1 END, printf('%.*c', CASE WHEN ?1 > 10000 THEN 300000 ELSE 8 END, 'p'))")?
+        let filled = try {
+            for i in 1i64..10005 {
+                st.reset(mut db)?
+                st.bind(1, .Int(i))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT; PRAGMA cache_size = -1024;")?
+        let _ = db.exec("INSERT INTO dst SELECT id, (SELECT count(*) FROM (SELECT pad FROM t u WHERE u.g = t.g UNION ALL SELECT pad FROM t v WHERE v.g = t.g)) FROM t;")?
+        let i = db.query("SELECT count(*), sum(n) FROM dst")?
+        assert i.rows[0].vals[0] is .Int(10004) && i.rows[0].vals[1] is .Int(20032)
+        // Three arms where only the middle one passes the spill point.
+        let _ = db.exec("DELETE FROM dst; INSERT INTO dst SELECT id, 1 FROM (SELECT id, pad FROM t WHERE g > 0 UNION ALL SELECT id, pad FROM t WHERE g = 0 UNION ALL SELECT id, pad FROM t WHERE g < 0);")?
+        let m = db.query("SELECT count(*), sum(n) FROM dst")?
+        assert m.rows[0].vals[0] is .Int(10004) && m.rows[0].vals[1] is .Int(10004)
+        let (mid, _) = os_tsv(mut db, "SELECT id FROM (SELECT id, pad FROM t WHERE g > 9998 UNION ALL SELECT id, pad FROM t WHERE g = 0 UNION ALL SELECT id, pad FROM t WHERE g = 1)")?
+        assert mid == "9999\n10000\n10001\n10002\n10003\n10004\n1\n"
+        let _ = db.exec("UPDATE t SET g = g + (SELECT count(*) FROM (SELECT pad FROM t u WHERE u.g = t.g UNION ALL SELECT pad FROM t v WHERE v.g = t.g));")?
+        let u = db.query("SELECT count(*), sum(g) FROM t")?
+        assert u.rows[0].vals[0] is .Int(10004) && u.rows[0].vals[1] is .Int(50_045_012)
+    }
+}
