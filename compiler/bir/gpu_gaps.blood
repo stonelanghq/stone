@@ -3,8 +3,10 @@
 /// classified here. Whether a function allocates is not decided here: it's the shared heap
 /// classifier's answer (`compiler/codegen/heap_alloc.blood`), read through [[gpu_heap_gap]].
 ///
-/// Structs and enums aren't allowed in kernels yet: a unit's staging can't see a named type's
-/// fields, so it can't tell whether one owns heap memory or holds an `f64`.
+/// A unit's staging can't see a named type's fields, so it can't tell whether a struct or enum owns
+/// heap memory, owns a closure or holds an `f64`. It stages such a function as `Named`, and the
+/// link rechecks it with its named layouts when a kernel reaches it (`blood.query.gpu_named_recheck`),
+/// through the same [[gpu_type_reaches]] traversal.
 ///
 /// On a CPU some allowed ops call runtime helpers: `CheckBounds` and `RtTrap` reach the trap
 /// path, and `StrEq`, `BufCopyBytes` and `MathUnary` call their runtime routines. The kernel walk
@@ -43,8 +45,8 @@ pub enum GpuGap {
     F64
     /// Calls itself, directly or through other functions.
     Recursion
-    /// Holds a struct or enum. A unit's staging can't see a named type's fields, so it can't tell
-    /// whether one owns heap memory or holds an `f64`; until it can, kernels refuse them.
+    /// Holds a struct or enum. Staging can't see a named type's fields; the link rechecks the
+    /// function with its layouts, and this stays only when those layouts can't be read.
     Named
 }
 
@@ -62,7 +64,7 @@ pub fn GpuGap.reason(g: GpuGap) -> str {
         .Fails => "declares `fails`"
         .F64 => "holds an `f64`"
         .Recursion => "calls itself"
-        .Named => "holds a struct or enum, and structs and enums aren't allowed in kernels yet"
+        .Named => "holds a struct or enum whose layout the kernel check couldn't read"
     }
 }
 
@@ -112,42 +114,54 @@ pub fn gpu_op_gap(op: BirOp) -> Option<GpuGap> {
     }
 }
 
-/// Whether type `t` of `types` is or holds an `f64` directly: through arrays, slices, tuples,
-/// vectors and views. Named structs and enums are refused on their own ([[gpu_type_has_named]]).
+/// Whether type `t` of `types` is or holds a node `leaf` accepts. Arrays, buffers, tuples and
+/// cells are always looked through; slices, views and `mut` references only when `views`, since a
+/// borrow holds data but owns none of it. A struct or enum counts when `named_hit[def]` is set
+/// (a `def` past its end counts as not set). A type index past the table counts, so a bad table
+/// fails closed. Staging passes no `named_hit`; the link passes one built from named layouts.
+pub fn gpu_type_reaches(types: [BirTypeNode], t: u32, leaf: fn(BirTypeNode) -> bool, views: bool, named_hit: [bool]) -> bool {
+    if t.to_u64() >= types.len() { return true }
+    let node = types[t.to_u64()]
+    if leaf(node) { return true }
+    match node {
+        .Struct { def } | .Enum { def } => def.to_u64() < named_hit.len() && named_hit[def.to_u64()]
+        .Array { elem, .. } | .Buf { elem } | .RuntimeCell { elem, .. } => gpu_type_reaches(types, elem, leaf, views, named_hit)
+        .Slice { elem } | .View { elem } | .Mut { elem } => views && gpu_type_reaches(types, elem, leaf, views, named_hit)
+        .Tuple { items } => for i in items { if gpu_type_reaches(types, i, leaf, views, named_hit) { break true } } else { false }
+        _ => false
+    }
+}
+
+/// An `f64`, as a scalar or a vector lane: Metal GPUs have none.
+pub fn gpu_leaf_f64(n: BirTypeNode) -> bool {
+    match n { .Scalar { scalar } => scalar is .F64, .Simd { lane, .. } => lane is .F64, _ => false }
+}
+
+/// A closure value, which carries captures the shared ownership table doesn't count as owned.
+pub fn gpu_leaf_closure(n: BirTypeNode) -> bool { n is .Closure { .. } }
+
+/// A struct or enum, whose fields staging can't see.
+pub fn gpu_leaf_named(n: BirTypeNode) -> bool { n is .Struct { .. } || n is .Enum { .. } }
+
+/// No node: with a `named_hit`, whether a type reaches a named type that's hit.
+pub fn gpu_leaf_none(n: BirTypeNode) -> bool { false }
+
+/// Whether type `t` is or holds an `f64`, through views too, but not through named types.
 pub fn gpu_type_has_f64(types: [BirTypeNode], t: u32) -> bool {
-    if t.to_u64() >= types.len() { return false }
-    match types[t.to_u64()] {
-        .Scalar { scalar } => scalar is .F64
-        .Simd { lane, .. } => lane is .F64
-        .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } => gpu_type_has_f64(types, elem)
-        .Tuple { items } => for i in items { if gpu_type_has_f64(types, i) { break true } } else { false }
-        _ => false
-    }
+    let none: Vec<bool> = []
+    gpu_type_reaches(types, t, gpu_leaf_f64, true, none.view_of())
 }
 
-/// Whether type `t` of `types` is or holds a struct or enum: through arrays, slices, tuples,
-/// buffers, views and cells. A type index past the table counts, so a bad table fails closed.
+/// Whether type `t` is or holds a struct or enum, through views too.
 pub fn gpu_type_has_named(types: [BirTypeNode], t: u32) -> bool {
-    if t.to_u64() >= types.len() { return true }
-    match types[t.to_u64()] {
-        .Struct { .. } | .Enum { .. } => true
-        .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem }
-        | .RuntimeCell { elem, .. } => gpu_type_has_named(types, elem)
-        .Tuple { items } => for i in items { if gpu_type_has_named(types, i) { break true } } else { false }
-        _ => false
-    }
+    let none: Vec<bool> = []
+    gpu_type_reaches(types, t, gpu_leaf_named, true, none.view_of())
 }
 
-/// Whether type `t` of `types` is or holds a closure: through arrays, tuples and buffers. A closure
-/// value carries its captures, which the shared ownership table doesn't count as owned storage.
+/// Whether type `t` is or holds a closure it owns: not through views, which own nothing.
 pub fn gpu_type_has_closure(types: [BirTypeNode], t: u32) -> bool {
-    if t.to_u64() >= types.len() { return true }
-    match types[t.to_u64()] {
-        .Closure { .. } => true
-        .Array { elem, .. } | .Buf { elem } => gpu_type_has_closure(types, elem)
-        .Tuple { items } => for i in items { if gpu_type_has_closure(types, i) { break true } } else { false }
-        _ => false
-    }
+    let none: Vec<bool> = []
+    gpu_type_reaches(types, t, gpu_leaf_closure, false, none.view_of())
 }
 
 /// Whether any register in `reg_flags` or slot in `slot_flags` is set; if so, the origin of the

@@ -26,7 +26,9 @@ priv fn gpu_edge_node(e: CalleeEdge) -> Option<CloseNode> {
 /// order (the link's unit order), so the kernel named doesn't depend on map order. Walks depth
 /// first, so the path named is a real chain of calls, and visits each function once however many
 /// kernels or host functions reach it. A callee with no summary is an inconsistent link.
-pub fn gpu_kernel_gap(summaries: Map<CloseNode, UnitSummary>, roots: [CloseNode]) -> Option<GpuKernelGap> fails { blood_core.ReadFault } {
+/// `overrides` replaces a node's staged gap code (0 for none) once the link has rechecked it with
+/// its named layouts ([[gpu_kernel_check]]).
+pub fn gpu_kernel_gap(summaries: Map<CloseNode, UnitSummary>, roots: [CloseNode], overrides: Map<CloseNode, u8>) -> Option<GpuKernelGap> fails { blood_core.ReadFault } {
     let done = Set.new<CloseNode>()
     for root in roots {
         let .Some(root_summary) = summaries.get_view(root) else { continue }
@@ -39,7 +41,8 @@ pub fn gpu_kernel_gap(summaries: Map<CloseNode, UnitSummary>, roots: [CloseNode]
             let top = stack.len() - 1
             let (node, next) = stack[top]
             let summary = summaries.get_view(node) ?? fail blood_core.ReadFault.Inconsistent
-            if next == 0 && compiler.GpuGap.from_code(summary.gpu.gap) is .Some(gap) {
+            let code = overrides.get_cloned(node) ?? summary.gpu.gap
+            if next == 0 && compiler.GpuGap.from_code(code) is .Some(gap) {
                 return .Some(GpuKernelGap { path: [n for (n, _) in stack], gap })
             }
             if next >= summary.callees.len() {
@@ -63,15 +66,211 @@ pub fn gpu_kernel_gap(summaries: Map<CloseNode, UnitSummary>, roots: [CloseNode]
     .None
 }
 
+/// The kernel check for one link: `.None` when every function a kernel reaches fits the subset,
+/// else the refusal. Functions staged as holding a struct or enum are rechecked together with
+/// their named layouts ([[gpu_named_recheck]]) before the one walk that decides.
+fn gpu_kernel_check<R: blood_core.Reads + FrontReads>(mut ctx: R, summaries: Map<CloseNode, UnitSummary>, units: [DevRow]) -> Option<Vec<blood_core.Output>> fails { blood_core.ReadFault } {
+    let roots: Vec<CloseNode> = [close_node(u.key) for u in units]
+    let named = gpu_kernel_named(summaries, roots.view_of())?
+    let rows = Map.with_capacity<CloseNode, u64>(if named.len() == 0 { 0u64 } else { units.len() })
+    if named.len() != 0 { for i in 0..units.len() { rows.insert(roots[i], i) } }
+    let overrides = if named.len() == 0 { Map.new<CloseNode, u8>() } else { gpu_named_recheck(mut ctx, named, units, rows)? }
+    let .Some(g) = gpu_kernel_gap(summaries, roots.view_of(), overrides)? else { return .None }
+    .Some(gpu_kernel_refused(g, units))
+}
+
+/// Every function a kernel in `summaries` reaches whose staged gap is `Named`, in visit order. It
+/// doesn't look past a function with any other gap, which the walk refuses anyway.
+pub fn gpu_kernel_named(summaries: Map<CloseNode, UnitSummary>, roots: [CloseNode]) -> Vec<CloseNode> fails { blood_core.ReadFault } {
+    let named = compiler.GpuGap.Named.code()
+    let out: Vec<CloseNode> = []
+    let seen = Set.new<CloseNode>()
+    let stack: Vec<CloseNode> = []
+    for root in roots {
+        let .Some(rs) = summaries.get_view(root) else { continue }
+        if !rs.gpu.kernel || seen.contains(root) { continue }
+        let _ = seen.insert(root)
+        stack.push(root)
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let node = stack[top]
+            stack.truncate(top)
+            let summary = summaries.get_view(node) ?? fail blood_core.ReadFault.Inconsistent
+            if summary.gpu.gap == named { out.push(node) } else if summary.gpu.gap != 0u8 { continue }
+            for e in summary.callees {
+                let .Some(callee) = gpu_edge_node(e) else { continue }
+                if seen.insert(callee) { stack.push(callee) }
+            }
+        }
+    }
+    out
+}
+
+/// The gap code of each of `nodes` with their named layouts in hand, read in one pass: each unit's
+/// `Body` and `CheckedUnit`, then one closure over every layout they name. Every read goes through
+/// `ctx`, so a change to a struct one of them holds reruns the link. A node with no unit row, or a
+/// body or layout that won't decode, keeps `Named`.
+fn gpu_named_recheck<R: blood_core.Reads + FrontReads>(mut ctx: R, nodes: Vec<CloseNode>, units: [DevRow], rows: Map<CloseNode, u64>) -> Map<CloseNode, u8> fails { blood_core.ReadFault } {
+    let named = compiler.GpuGap.Named.code()
+    let out = Map.with_capacity<CloseNode, u8>(nodes.len())
+    // Ask for every unit's reads before failing, so a cold link settles in one retry instead of
+    // rerunning once per missing read.
+    let waiting: Option<blood_core.ReadFault> = .None
+    let raws: Vec<(CloseNode, u64, Vec<UnitCall>, Vec<u8>, Vec<u8>)> = []
+    for node in nodes {
+        let .Some(i) = rows.get_cloned(node) else { out.insert(node, named); continue }
+        let inst = units[i].key.instance()
+        let calls: Vec<UnitCall> = []
+        let body_raw: Vec<u8> = []
+        let checked: Vec<u8> = []
+        let ok = true
+        try { calls = instance_calls(mut ctx, inst)? } catch { fault => { record_need(mut ctx, mut waiting, fault)?; ok = false } }
+        try { body_raw = required(mut ctx, .Output(output_key(inst, .Body)))? } catch { fault => { record_need(mut ctx, mut waiting, fault)?; ok = false } }
+        try { checked = required(mut ctx, .Output(output_key(inst, .CheckedUnit)))? } catch { fault => { record_need(mut ctx, mut waiting, fault)?; ok = false } }
+        if ok { raws.push((node, i, move calls, move body_raw, move checked)) }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let parts: Vec<(CloseNode, compiler.BirFunction, Vec<compiler.BirTypeNode>, Vec<Option<blood.link.DefRef>>)> = []
+    let keys: Vec<blood.link.CanonInstKey> = []
+    let key_ids = Set.new<blood.Hash>()
+    for r in raws {
+        let body = decode_answer<UnitBody>(r.3.view_of())?
+        let (lu, refs) = unit_linked(r.4.view_of(), r.2, units[r.1].memo)?
+        let f = try { blood.link.decode_unit_body(lu)? } catch {
+            blood.Unsupported { .. } | std.Malformed { .. } => { out.insert(r.0, named); continue }
+        }
+        for k in body.layouts { if key_ids.insert(blood.link.inst_hash_canonical(k)) { keys.push(k.clone()) } }
+        parts.push((r.0, move f, move lu.unit.types, move refs))
+    }
+    if parts.len() == 0 { return out }
+    let noms = try { nominal_layouts_of(mut ctx, keys)? } catch {
+        blood.Unsupported { .. } => {
+            for p in parts { out.insert(p.0, named) }
+            return out
+        }
+        _ => ?
+    }
+    let by_id = Map.with_capacity<blood.link.LayoutId, blood.link.NominalLayout>(noms.len())
+    for n in move noms { by_id.insert(blood.link.nominal_layout_id(n), move n) }
+    let sets = gpu_layout_sets(by_id)
+    for p in parts {
+        out.insert(p.0, gpu_unit_code(p.1, p.2.view_of(), p.3.view_of(), by_id, sets))
+    }
+    out
+}
+
+/// What the named layouts a recheck read say, per layout: whether it reaches a layout that
+/// couldn't be read, holds an `f64`, or owns a closure (all by [[gpu_nominal_set]]), plus emit's
+/// ownership and interior-mutability tables.
+priv struct GpuLayoutSets {
+    missing: Set<blood.link.LayoutId>
+    f64: Set<blood.link.LayoutId>
+    closure: Set<blood.link.LayoutId>
+    reach: Map<blood.link.LayoutId, compiler.ValueReach>
+    im: Set<blood.link.LayoutId>
+}
+
+/// The per-layout answers a recheck needs, from the layouts it read.
+priv fn gpu_layout_sets(by_id: Map<blood.link.LayoutId, blood.link.NominalLayout>) -> GpuLayoutSets {
+    GpuLayoutSets {
+        missing: gpu_nominal_set(by_id, compiler.gpu_leaf_none, true),
+        f64: gpu_nominal_set(by_id, compiler.gpu_leaf_f64, true),
+        closure: gpu_nominal_set(by_id, compiler.gpu_leaf_closure, false),
+        reach: blood.link.nominal_owns_buf_map(by_id),
+        im: blood.link.nominal_interior_mut_set(by_id),
+    }
+}
+
+/// One function's gap code given the named layouts it can see, in `compiler.gpu_gap_of`'s order: a
+/// named type whose layout couldn't be read keeps `Named`; then `f64`; then a closure it owns, or
+/// heap memory, both `HeapAlloc`; 0 when it fits. Each property uses
+/// `compiler.gpu_type_reaches`, the traversal staging uses, with the layouts' answers per def.
+priv fn gpu_unit_code(
+    f: compiler.BirFunction,
+    types: [compiler.BirTypeNode],
+    refs: [Option<blood.link.DefRef>],
+    by_id: Map<blood.link.LayoutId, blood.link.NominalLayout>,
+    sets: GpuLayoutSets,
+) -> u8 {
+    let missing = gpu_unit_hits(by_id, sets.missing, refs)
+    if gpu_holds(f, types, compiler.gpu_leaf_none, true, missing.view_of()) { return compiler.GpuGap.Named.code() }
+    let f64 = gpu_unit_hits(by_id, sets.f64, refs)
+    if gpu_holds(f, types, compiler.gpu_leaf_f64, true, f64.view_of()) { return compiler.GpuGap.F64.code() }
+    let closure = gpu_unit_hits(by_id, sets.closure, refs)
+    if gpu_holds(f, types, compiler.gpu_leaf_closure, false, closure.view_of()) { return compiler.GpuGap.HeapAlloc.code() }
+    let tags = blood.link.unit_refs_alloc_tags(refs, sets.reach, sets.im, Set.new())
+    let (owns, unk) = blood.link.types_owns_buf_tables(types, refs, tags.view_of())
+    for t in f.reg_types { if gpu_owns(owns.view_of(), unk.view_of(), t) { return compiler.GpuGap.HeapAlloc.code() } }
+    for s in f.slots { if gpu_owns(owns.view_of(), unk.view_of(), s.ty) { return compiler.GpuGap.HeapAlloc.code() } }
+    if blood.link.unit_local_alloc_cause(f, types, refs, tags.view_of()) is .Some(_) { return compiler.GpuGap.HeapAlloc.code() }
+    0u8
+}
+
+/// Whether any register or slot of `f` reaches a node `leaf` accepts (see `compiler.gpu_type_reaches`).
+priv fn gpu_holds(f: compiler.BirFunction, types: [compiler.BirTypeNode], leaf: fn(compiler.BirTypeNode) -> bool, views: bool, named_hit: [bool]) -> bool {
+    for t in f.reg_types { if compiler.gpu_type_reaches(types, t, leaf, views, named_hit) { return true } }
+    for s in f.slots { if compiler.gpu_type_reaches(types, s.ty, leaf, views, named_hit) { return true } }
+    false
+}
+
+/// Whether a value of type `t` owns heap memory, or might, by emit's table.
+priv fn gpu_owns(owns: [bool], unk: [bool], t: u32) -> bool {
+    t.to_u64() >= owns.len() || owns[t.to_u64()] || unk[t.to_u64()]
+}
+
+/// Per unit ref, whether the named type it names is in `set`. A ref that names no layout, or one
+/// the recheck couldn't read, counts, so a gap fails closed.
+priv fn gpu_unit_hits(noms: Map<blood.link.LayoutId, blood.link.NominalLayout>, set: Set<blood.link.LayoutId>, refs: [Option<blood.link.DefRef>]) -> Vec<bool> {
+    [if r is .Some(.Layout { id }) { noms.get_view(id) is .None || set.contains(id) } else { true } for r in refs]
+}
+
+/// Per layout def, whether the layout it names is in `set` or wasn't read.
+priv fn gpu_layout_hits(noms: Map<blood.link.LayoutId, blood.link.NominalLayout>, set: Set<blood.link.LayoutId>, defs: [blood.link.LayoutId]) -> Vec<bool> {
+    [noms.get_view(d) is .None || set.contains(d) for d in defs]
+}
+
+/// The layouts in `noms` that are or hold a node `leaf` accepts, directly or through other
+/// layouts, by fixed point. A layout that names one `noms` lacks counts. With `gpu_leaf_none`
+/// this is the set of layouts that reach one that couldn't be read.
+priv fn gpu_nominal_set(noms: Map<blood.link.LayoutId, blood.link.NominalLayout>, leaf: fn(compiler.BirTypeNode) -> bool, views: bool) -> Set<blood.link.LayoutId> {
+    let out = Set.new<blood.link.LayoutId>()
+    let changed = true
+    while changed {
+        changed = false
+        for id in noms.keys_view() {
+            if out.contains(id) { continue }
+            let .Some(n) = noms.get_view(id) else { continue }
+            let hit = match n {
+                .Struct { fields, types, defs, .. } => {
+                    let nh = gpu_layout_hits(noms, out, defs.view_of())
+                    gpu_fields_reach(types.view_of(), [f.ty for f in fields], leaf, views, nh.view_of())
+                },
+                .Enum { variants, types, defs, .. } => {
+                    let nh = gpu_layout_hits(noms, out, defs.view_of())
+                    let tys: Vec<u32> = []
+                    for v in variants { for f in v.fields { tys.push(f.ty) } }
+                    gpu_fields_reach(types.view_of(), tys, leaf, views, nh.view_of())
+                },
+            }
+            if hit { let _ = out.insert(id); changed = true }
+        }
+    }
+    out
+}
+
+priv fn gpu_fields_reach(types: [compiler.BirTypeNode], tys: Vec<u32>, leaf: fn(compiler.BirTypeNode) -> bool, views: bool, named_hit: [bool]) -> bool {
+    for t in tys { if compiler.gpu_type_reaches(types, t, leaf, views, named_hit) { return true } }
+    false
+}
+
 /// The link's refusal for `g`: the offending function, the gap's words and the call chain, with
 /// names from the link's `units`. It names no line: a link refusal renders its site in the
 /// refused test's or entry's source, not the offending function's.
 priv fn gpu_kernel_refused(g: GpuKernelGap, units: [DevRow]) -> Vec<blood_core.Output> {
+    let rows = Map.with_capacity<CloseNode, u64>(units.len())
+    for i in 0..units.len() { rows.insert(close_node(units[i].key), i) }
     let names: Vec<str> = []
-    for n in g.path {
-        let at: Option<u64> = for i in 0..units.len() { if close_node(units[i].key) == n { break .Some(i) } } else { .None }
-        names.push(if at is .Some(i) { display_name(units[i].name) } else { "?" })
-    }
+    for n in g.path { names.push(if rows.get_cloned(n) is .Some(i) { display_name(units[i].name) } else { "?" }) }
     let culprit = names[names.len() - 1]
     let text = if names.len() == 1 {
         "kernel `$culprit` ${g.gap.reason()}"

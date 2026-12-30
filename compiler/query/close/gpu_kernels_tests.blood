@@ -14,7 +14,7 @@ priv fn gk_summary(n: u64, kernel: bool, gap: u8, callees: Vec<CalleeEdge>) -> U
 
 /// The first gap, trying nodes 1 to 9 as roots in that order.
 priv fn gk_gap(m: Map<CloseNode, UnitSummary>) -> Option<GpuKernelGap> fails { blood_core.ReadFault } {
-    gpu_kernel_gap(m, [gk_node(n) for n in 1u64..10u64])?
+    gpu_kernel_gap(m, [gk_node(n) for n in 1u64..10u64], Map.new())?
 }
 
 /// Names of the nodes on `g`'s path, as their lineage numbers.
@@ -97,9 +97,9 @@ test "kernels are tried in the link's unit order, not map order" {
     let m = Map.new<CloseNode, UnitSummary>()
     m.insert(gk_node(1), gk_summary(1, true, compiler.GpuGap.Host.code(), []))
     m.insert(gk_node(2), gk_summary(2, true, compiler.GpuGap.Ffi.code(), []))
-    let .Some(a) = gpu_kernel_gap(m, [gk_node(2), gk_node(1)])? else { assert false; return }
+    let .Some(a) = gpu_kernel_gap(m, [gk_node(2), gk_node(1)], Map.new())? else { assert false; return }
     assert gk_path(a) == [2u64] && a.gap == .Ffi
-    let .Some(b) = gpu_kernel_gap(m, [gk_node(1), gk_node(2)])? else { assert false; return }
+    let .Some(b) = gpu_kernel_gap(m, [gk_node(1), gk_node(2)], Map.new())? else { assert false; return }
     assert gk_path(b) == [1u64] && b.gap == .Host
 }
 
@@ -108,4 +108,89 @@ test "a callee with no summary is an inconsistent link, not a clean one" {
     m.insert(gk_node(1), gk_summary(1, true, 0u8, [gk_edge(2)]))
     let missing = try { let _ = gk_gap(m)?; false } catch { blood_core.ReadFault.Inconsistent => true, _ => ? }
     assert missing
+}
+
+test "an override replaces a node's staged gap, clearing it or naming another" {
+    let m = Map.new<CloseNode, UnitSummary>()
+    m.insert(gk_node(1), gk_summary(1, true, 0u8, [gk_edge(2), gk_edge(3)]))
+    m.insert(gk_node(2), gk_summary(2, false, compiler.GpuGap.Named.code(), []))
+    m.insert(gk_node(3), gk_summary(3, false, compiler.GpuGap.Named.code(), []))
+    let roots: Vec<CloseNode> = [gk_node(1)]
+    let over = Map.new<CloseNode, u8>()
+    over.insert(gk_node(2), 0u8)
+    let .Some(g) = gpu_kernel_gap(m, roots.view_of(), over)? else { assert false; return }
+    assert gk_path(g) == [1u64, 3u64] && g.gap == .Named
+    over.insert(gk_node(3), compiler.GpuGap.F64.code())
+    let .Some(h) = gpu_kernel_gap(m, roots.view_of(), over)? else { assert false; return }
+    assert gk_path(h) == [1u64, 3u64] && h.gap == .F64
+    over.insert(gk_node(3), 0u8)
+    assert gpu_kernel_gap(m, roots.view_of(), over)? is .None
+}
+
+test "gpu_kernel_named lists the Named functions kernels reach, not host-only ones or past another gap" {
+    let nm = compiler.GpuGap.Named.code()
+    let m = Map.new<CloseNode, UnitSummary>()
+    m.insert(gk_node(1), gk_summary(1, true, nm, [gk_edge(2), gk_edge(3)]))
+    m.insert(gk_node(2), gk_summary(2, false, nm, [gk_edge(2)]))
+    m.insert(gk_node(3), gk_summary(3, false, compiler.GpuGap.Host.code(), [gk_edge(4)]))
+    m.insert(gk_node(4), gk_summary(4, false, nm, []))
+    m.insert(gk_node(5), gk_summary(5, false, nm, []))
+    let got = gpu_kernel_named(m, [gk_node(n) for n in 1u64..6u64])?
+    let lins: Vec<u64> = [if x is .Member { def } { def.lo } else { 0u64 } for x in got]
+    assert lins.len() == 2 && lins.contains(1u64) && lins.contains(2u64)
+}
+
+priv fn gkl_id(n: u64) -> blood.link.LayoutId { blood.link.layout_id_content(blood.Hash { a: 0x6B1u64, b: n, c: 0u64, d: 0u64 }) }
+
+priv fn gkl_field(name: str, ty: u32) -> compiler.BirField { compiler.BirField { name: name.clone(), ty } }
+
+/// A struct layout `n` with `fields` over its own `types`, naming the layouts in `defs`.
+priv fn gkl_struct(n: u64, fields: Vec<compiler.BirField>, types: Vec<compiler.BirTypeNode>, defs: Vec<blood.link.LayoutId>) -> blood.link.NominalLayout {
+    .Struct { id: gkl_id(n), field_ranges: [.None for _ in fields], fields: fields.clone(), types: types.clone(), defs: defs.clone() }
+}
+
+/// A function whose registers have `regs` (indices into its unit types), with no instructions.
+priv fn gkl_fn(regs: Vec<u32>) -> compiler.BirFunction {
+    let block = compiler.BirBlock { id: 0, label: "entry", insts: [], term: .Return { value: 0, origin: .None }, loop_origin: .None }
+    compiler.BirFunction { def: 0, always_inline: false, budget: .None, overflow: .None, params: [], return_type: regs[0], slots: [], reg_types: regs.clone(), blocks: [move block], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [] }
+}
+
+/// The recheck's answer for a function with `regs` over unit `types` and `refs`, given `layouts`.
+priv fn gkl_code(regs: Vec<u32>, types: Vec<compiler.BirTypeNode>, refs: Vec<Option<blood.link.DefRef>>, layouts: Vec<blood.link.NominalLayout>) -> u8 {
+    let by_id = Map.new<blood.link.LayoutId, blood.link.NominalLayout>()
+    for l in layouts { by_id.insert(blood.link.nominal_layout_id(l), l.clone()) }
+    gpu_unit_code(gkl_fn(regs), types.view_of(), refs.view_of(), by_id, gpu_layout_sets(by_id))
+}
+
+test "the recheck refuses a struct, enum, tuple or array that owns a closure, and allows plain fields" {
+    let heap = compiler.GpuGap.HeapAlloc.code()
+    // Unit types: 0 u64, 1 the named type, 2 a tuple holding it, 3 an array of it.
+    let unit: Vec<compiler.BirTypeNode> = [.Scalar { scalar: .U64 }, .Struct { def: 0 }, .Tuple { items: [0, 1] }, .Array { elem: 1, len: 2 }]
+    let refs: Vec<Option<blood.link.DefRef>> = [.Some(.Layout { id: gkl_id(1) })]
+    let closure_fields: Vec<compiler.BirTypeNode> = [.Closure { params: [], ret: 1 }, .Scalar { scalar: .U64 }]
+    let holds_closure = gkl_struct(1, [gkl_field("f", 0), gkl_field("n", 1)], closure_fields, [])
+    assert gkl_code([0, 1], unit, refs, [holds_closure.clone()]) == heap
+    assert gkl_code([0, 2], unit, refs, [holds_closure.clone()]) == heap
+    assert gkl_code([0, 3], unit, refs, [holds_closure]) == heap
+    let payload = blood.link.NominalLayout.Enum {
+        id: gkl_id(1), group: [gkl_id(1)], defs: [], types: [.Closure { params: [], ret: 1 }, .Scalar { scalar: .U64 }],
+        variants: [compiler.BirVariantDef { name: "F", fields: [gkl_field("f", 0)], field_ranges: [.None] }, compiler.BirVariantDef { name: "N", fields: [gkl_field("n", 1)], field_ranges: [.None] }],
+    }
+    let enum_unit: Vec<compiler.BirTypeNode> = [.Scalar { scalar: .U64 }, .Enum { def: 0 }, .Array { elem: 1, len: 2 }]
+    assert gkl_code([0, 1], enum_unit, refs, [payload.clone()]) == heap
+    assert gkl_code([0, 2], enum_unit, refs, [payload]) == heap
+    let plain = gkl_struct(1, [gkl_field("n", 0), gkl_field("x", 1)], [.Scalar { scalar: .U64 }, .Scalar { scalar: .F32 }], [])
+    assert gkl_code([0, 1], unit, refs, [plain]) == 0u8
+}
+
+test "the recheck finds an f64 through nested layouts, and keeps Named for a layout it couldn't read" {
+    let unit: Vec<compiler.BirTypeNode> = [.Scalar { scalar: .U64 }, .Struct { def: 0 }]
+    let refs: Vec<Option<blood.link.DefRef>> = [.Some(.Layout { id: gkl_id(1) })]
+    // Outer (1) holds Inner (2), which holds an f64.
+    let outer = gkl_struct(1, [gkl_field("i", 0)], [.Struct { def: 0 }], [gkl_id(2)])
+    let inner = gkl_struct(2, [gkl_field("x", 0)], [.Scalar { scalar: .F64 }], [])
+    assert gkl_code([0, 1], unit, refs, [outer.clone(), inner]) == compiler.GpuGap.F64.code()
+    // Without Inner's layout the answer is that it couldn't be read, not an f64.
+    assert gkl_code([0, 1], unit, refs, [outer]) == compiler.GpuGap.Named.code()
+    assert gkl_code([0, 1], unit, refs, []) == compiler.GpuGap.Named.code()
 }
