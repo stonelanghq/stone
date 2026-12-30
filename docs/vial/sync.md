@@ -94,7 +94,7 @@ Vial is built with the Blood release in [`seed.json`](../../.github/release/seed
 
 `vial-sync.yml` has a pin of its own, `SEED_VERSION` and `SEED_SHA256`, because that compiler builds the tool that holds our token. Move it in a pull request of its own when `vial-ci` needs a newer Blood.
 
-`compiler/vial/pins.blood` says whether Vial is built on exactly a release. `vial-ci names` fails when that's wrong.
+`compiler/vial/pins.blood` says whether Vial is built on exactly a release. `vial-ci names` fails when that's wrong, but it only asks Anomaly for a pull request that brings their commits or edits the version or that file. If they tag a commit we already have, nothing notices until the next one of those.
 
 ## Numbers
 
