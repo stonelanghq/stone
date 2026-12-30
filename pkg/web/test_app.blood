@@ -1,0 +1,686 @@
+/// `TestApp<S, M>`: a headless test driver that uses a `Part` the way a person would.
+/// It renders `draw` into a DOM model, finds elements by role, label or text, and fires
+/// clicks, typing, checkbox changes and form submits through the same Route pass and
+/// `on` reducer the browser host uses. Unused, it adds nothing to release Wasm.
+namespace web
+
+/// One element or text node in `TestApp`'s DOM model.
+priv struct DomNode {
+    pub tag: str
+    pub text: str
+    pub key: u64
+    pub attrs: Vec<(str, str)>
+    pub value: Option<str>
+    pub checked: Option<bool>
+    pub handlers: Vec<HandlerSpec>
+    pub parent: u32
+    pub children: Vec<u32>
+}
+
+/// A handle to an element in the current render. Handles go stale after an action
+/// re-renders; find the element again instead of keeping one across actions.
+@derive(Copy, Eq, Show)
+pub struct El {
+    priv idx: u32
+}
+
+pub struct TestApp<S, M> {
+    priv state: S
+    priv store: Store
+    priv rec: Reconciler
+    priv draw_fn: fn(S, mut View<M>) -> ()
+    priv on_fn: fn(mut S, move M, mut Cmds<M>) -> ()
+    priv dom: Vec<DomNode>
+    priv roots: Vec<u32>
+    priv host: Vec<HostCmd>
+}
+
+// ── Building the DOM model ───────────────────────────────────────────────────
+
+priv fn dom_push(mut dom: Vec<DomNode>, mut roots: Vec<u32>, parent: u32, move n: DomNode) -> u32 {
+    let idx = dom.len().to_u32()
+    dom.push(move n)
+    if parent == NO_NODE { roots.push(idx) } else { dom[parent.to_u64()].children.push(idx) }
+    idx
+}
+
+priv fn dom_add_children(t: Tree, memos: MemoStore, first: u32, parent: u32, mut dom: Vec<DomNode>, mut roots: Vec<u32>) {
+    let c = first
+    while c != NO_NODE {
+        dom_add(t, memos, c, parent, mut dom, mut roots)
+        c = t.nodes[c.to_u64()].next_sib
+    }
+}
+
+priv fn dom_add(t: Tree, memos: MemoStore, ni: u32, parent: u32, mut dom: Vec<DomNode>, mut roots: Vec<u32>) {
+    let n = t.nodes[ni.to_u64()]
+    match n.kind {
+        .Text | .RawHtml => {
+            let _ = dom_push(mut dom, mut roots, parent, DomNode {
+                tag: "", text: t.span_str(n.text), key: 0u64, attrs: [], value: .None, checked: .None,
+                handlers: [], parent, children: [],
+            })
+        },
+        .Memo => {
+            // After a commit every memo subtree, fresh or retained, lives in the reconciler's
+            // memo store under its key.
+            if memos.by_key.lookup(n.key_id) is .Some(si) {
+                if memos.entries[si] is .Some(e) {
+                    dom_add_children(e.tree, memos, e.tree.first_root, parent, mut dom, mut roots)
+                }
+            }
+        },
+        .Elem => {
+            let attrs: Vec<(str, str)> = []
+            for i in 0..n.attr_len.to_u64() {
+                let a = t.attrs[n.attr_off.to_u64() + i]
+                attrs.push((t.span_str(a.name), t.span_str(a.val)))
+            }
+            let handlers: Vec<HandlerSpec> = []
+            for i in 0..n.handler_len.to_u64() {
+                handlers.push(t.handlers[n.handler_off.to_u64() + i])
+            }
+            let value: Option<str> = .None
+            let checked: Option<bool> = .None
+            if n.extra_idx != NO_NODE {
+                let ex = t.extras[n.extra_idx.to_u64()]
+                for i in 0..ex.str_props.len() {
+                    if t.span_eq_str(ex.str_props[i].name, "value") { value = .Some(t.span_str(ex.str_props[i].val)) }
+                }
+                for i in 0..ex.bool_props.len() {
+                    if t.span_eq_str(ex.bool_props[i].name, "checked") { checked = .Some(ex.bool_props[i].val) }
+                }
+            }
+            let me = dom_push(mut dom, mut roots, parent, DomNode {
+                tag: t.span_str(n.text), text: "", key: n.key_id, attrs: move attrs, value, checked,
+                handlers: move handlers, parent, children: [],
+            })
+            dom_add_children(t, memos, n.first_child, me, mut dom, mut roots)
+        },
+    }
+}
+
+/// Renders and commits like the host does, memos included, then rebuilds the DOM model
+/// from the reconciler's current tree.
+priv fn test_app_render<S: Storable, M: Storable>(mut t: TestApp<S, M>) {
+    let store = std.mem.replace(mut t.store, Store.new())
+    let spare = t.rec.take_spare()
+    let memos = std.mem.replace(mut t.rec.memos, MemoStore.new())
+    let memo_ok = t.rec.mounted && !t.rec.force_clear
+    let v = View.from_core<M>(ViewCore.new_render_with(move store, move spare, move memos, memo_ok))
+    let draw_fn = t.draw_fn
+    draw_fn(t.state, mut v)
+    let View { core, routed: _ } = v
+    let ViewCore { tree, store: next_store, memos: next_memos, memo_subs, .. } = core
+    t.rec.memos = move next_memos
+    next_store.sweep()
+    next_store.hydrated = true
+    t.store = move next_store
+    let ops = OpBuf.new()
+    t.rec.commit_with_memos(move tree, move memo_subs, mut ops)
+    let dom: Vec<DomNode> = []
+    let roots: Vec<u32> = []
+    dom_add_children(t.rec.current, t.rec.memos, t.rec.current.first_root, NO_NODE, mut dom, mut roots)
+    t.dom = move dom
+    t.roots = move roots
+}
+
+// ── Running messages ─────────────────────────────────────────────────────────
+
+priv fn test_app_drain<S: Storable, M: Storable>(mut t: TestApp<S, M>, move first: Vec<M>) {
+    let queue = move first
+    let on_fn = t.on_fn
+    let rounds: u32 = 0u32
+    while !queue.is_empty() && rounds < 16u32 {
+        rounds += 1u32
+        let batch = move queue
+        queue = []
+        for msg in move batch {
+            let cmds = Cmds.new<M>()
+            on_fn(mut t.state, move msg, mut cmds)
+            let Cmds { queued, host, refreshes, skip: _ } = cmds
+            for i in 0..refreshes.len() { t.store.mark_refresh(refreshes[i]) }
+            for hc in move host { t.host.push(move hc) }
+            for qm in move queued { queue.push(move qm) }
+        }
+    }
+}
+
+/// Routes one handler the way the host does, with the reconciler's memo store, so a click
+/// inside a memo skips the other memos.
+priv fn test_app_route<S: Storable, M: Storable>(mut t: TestApp<S, M>, handler_id: u64, ev_code: u8, move payload: Vec<u8>) {
+    let store = std.mem.replace(mut t.store, Store.new())
+    let memos = std.mem.replace(mut t.rec.memos, MemoStore.new())
+    let v = View.from_core<M>(ViewCore.new_route_with(move store, move memos, .Dom { handler_id, ev_code }, move payload))
+    let draw_fn = t.draw_fn
+    draw_fn(t.state, mut v)
+    let View { core, routed } = v
+    let ViewCore { store: rs, memos: rm, .. } = core
+    t.store = move rs
+    t.rec.memos = move rm
+    if !routed.is_empty() { test_app_drain(mut t, move routed) }
+}
+
+/// Fires `ev_code` at `el` and bubbles it to the island root, as blood-core.js does: every
+/// matching handler on an element runs, then its parent's, until an element with a `stop`
+/// handler. Each handler is its own dispatch, followed by a render.
+priv fn test_app_fire<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El, ev_code: u8, payload: [u8]) -> bool {
+    let chain: Vec<HandlerSpec> = []
+    let cur = el.idx
+    let stopped = false
+    while cur != NO_NODE && !stopped {
+        let n = t.dom[cur.to_u64()]
+        for i in 0..n.handlers.len() {
+            if n.handlers[i].ev_code == ev_code {
+                chain.push(n.handlers[i])
+                if (n.handlers[i].flags & 2u8) != 0u8 { stopped = true }
+            }
+        }
+        cur = n.parent
+    }
+    for i in 0..chain.len() {
+        test_app_route(mut t, chain[i].id, ev_code, payload.to_vec())
+        test_app_render(mut t)
+    }
+    !chain.is_empty()
+}
+
+// Re-finding an element after a render: by its key id when it has one, otherwise by tag,
+// role and name when exactly one element matches.
+
+priv struct Ident {
+    pub key: u64
+    pub tag: str
+    pub role: str
+    pub name: str
+}
+
+priv fn ident_of<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> Ident {
+    Ident { key: t.dom[idx.to_u64()].key, tag: t.dom[idx.to_u64()].tag.clone(), role: role_of(t, idx), name: name_of(t, idx) }
+}
+
+priv fn refind<S: Storable, M: Storable>(t: TestApp<S, M>, id: Ident) -> Option<El> {
+    let found: Option<El> = .None
+    for i in 0..t.dom.len() {
+        let idx = i.to_u32()
+        let hit = if id.key != 0u64 {
+            t.dom[i].key == id.key
+        } else {
+            t.dom[i].tag == id.tag && role_of(t, idx) == id.role && name_of(t, idx) == id.name
+        }
+        if hit {
+            if found is .Some(_) { return .None }
+            found = .Some(El { idx })
+        }
+    }
+    found
+}
+
+// ── Public API ───────────────────────────────────────────────────────────────
+
+/// Initializes `part` with `props`, runs `on_mount` if registered, and renders. Like the
+/// host, it runs the messages `on_mount` sends through `on` and keeps its host commands.
+pub fn TestApp.new<S: Storable, M: Storable, P: Default>(part: Part<S, M, P>, move props: P, env: Env = Env {}) -> TestApp<S, M> fails { NotFound } {
+    let state = make_initial(part, move props).get()?
+    let t = TestApp<S, M> {
+        state: move state,
+        store: Store.new(),
+        rec: Reconciler.new(),
+        draw_fn: part.draw,
+        on_fn: part.on,
+        dom: [],
+        roots: [],
+        host: [],
+    }
+    if part.mount_fn is .Some(mf) {
+        let cmds = Cmds.new<M>()
+        mf(mut t.state, env, mut cmds)
+        let Cmds { queued, host, refreshes, skip: _ } = cmds
+        for hc in move host { t.host.push(move hc) }
+        for i in 0..refreshes.len() { t.store.mark_refresh(refreshes[i]) }
+        if !queued.is_empty() { test_app_drain(mut t, move queued) }
+    }
+    test_app_render(mut t)
+    t
+}
+
+pub fn TestApp.state<S: Storable, M: Storable>(t: TestApp<S, M>) -> view S from { t } { t.state }
+
+/// Dispatches `msg` (and any messages it sends) through `on`, then re-renders.
+pub fn TestApp.send<S: Storable, M: Storable>(mut t: TestApp<S, M>, move msg: M) {
+    test_app_drain(mut t, [move msg])
+    test_app_render(mut t)
+}
+
+/// Host commands (fetches, navigation, focus) the app has issued, oldest first.
+pub fn TestApp.host_cmds<S: Storable, M: Storable>(t: TestApp<S, M>) -> [HostCmd] { t.host.view_of() }
+
+/// The current state rendered to SSR HTML.
+pub fn TestApp.html<S: Storable, M: Storable>(t: TestApp<S, M>) -> str {
+    let v = View.from_core<M>(ViewCore.new_ssr(1024u64))
+    let draw_fn = t.draw_fn
+    draw_fn(t.state, mut v)
+    let View { core, routed: _ } = v
+    core.into_ssr_html()
+}
+
+// Element facts.
+
+priv fn dom_attr(n: DomNode, name: str) -> Option<str> {
+    for i in 0..n.attrs.len() {
+        let (k, val) = n.attrs[i]
+        if k == name { return .Some(val.clone()) }
+    }
+    .None
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 10u8 || b == 9u8 || b == 13u8 {
+            pending = out.len() > 0u64
+        } else {
+            if pending { out.push_byte(32u8); pending = false }
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn text_into<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32, mut out: std.bytes.Bytes) {
+    let n = t.dom[idx.to_u64()]
+    if n.tag.is_empty() { out.push_str(n.text); return }
+    for i in 0..n.children.len() { text_into(t, n.children[i], mut out) }
+}
+
+/// The element's text content with runs of whitespace collapsed, like `textContent`.
+pub fn TestApp.text<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> str {
+    let out = std.bytes.Bytes.new()
+    text_into(t, el.idx, mut out)
+    collapse_ws(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn own_text<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> str {
+    let n = t.dom[idx.to_u64()]
+    let out = std.bytes.Bytes.new()
+    for i in 0..n.children.len() {
+        let c = t.dom[n.children[i].to_u64()]
+        if c.tag.is_empty() { out.push_str(c.text) }
+    }
+    collapse_ws(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn TestApp.attr<S: Storable, M: Storable>(t: TestApp<S, M>, el: El, name: str) -> Option<str> { dom_attr(t.dom[el.idx.to_u64()], name) }
+pub fn TestApp.tag<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> str { t.dom[el.idx.to_u64()].tag.clone() }
+pub fn TestApp.value<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> str {
+    if t.dom[el.idx.to_u64()].value is .Some(v) { v.clone() } else { "" }
+}
+pub fn TestApp.is_checked<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> bool { t.dom[el.idx.to_u64()].checked ?? false }
+pub fn TestApp.is_disabled<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> bool {
+    let n = t.dom[el.idx.to_u64()]
+    if dom_attr(n, "disabled") is .Some(_) { return true }
+    // Only a disabled <fieldset> passes it down to the controls inside.
+    let cur = n.parent
+    while cur != NO_NODE {
+        let p = t.dom[cur.to_u64()]
+        if p.tag == "fieldset" && dom_attr(p, "disabled") is .Some(_) { return true }
+        cur = p.parent
+    }
+    false
+}
+
+// Roles and names, after the HTML-AAM implicit roles and the accessible-name rules.
+
+priv fn input_type(n: DomNode) -> str { dom_attr(n, "type") ?? "text" }
+
+priv fn implicit_role<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> str {
+    let n = t.dom[idx.to_u64()]
+    match n.tag {
+        "button" => "button",
+        "a" => if dom_attr(n, "href") is .Some(_) { "link" } else { "" },
+        "input" => match input_type(n) {
+            "button" | "submit" | "reset" | "image" => "button",
+            "checkbox" => "checkbox",
+            "radio" => "radio",
+            "search" => "searchbox",
+            "number" => "spinbutton",
+            "range" => "slider",
+            "hidden" => "",
+            _ => "textbox",
+        },
+        "textarea" => "textbox",
+        "select" => if dom_attr(n, "multiple") is .Some(_) { "listbox" } else { "combobox" },
+        "option" => "option",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading",
+        "ul" | "ol" => "list",
+        "li" => "listitem",
+        "nav" => "navigation",
+        "main" => "main",
+        "aside" => "complementary",
+        "header" => "banner",
+        "footer" => "contentinfo",
+        "article" => "article",
+        "dialog" => "dialog",
+        "table" => "table",
+        "tr" => "row",
+        "td" => "cell",
+        "th" => "columnheader",
+        "img" => "img",
+        "hr" => "separator",
+        "progress" => "progressbar",
+        "form" => if dom_attr(n, "aria-label") is .Some(_) { "form" } else { "" },
+        "section" => if dom_attr(n, "aria-label") is .Some(_) { "region" } else { "" },
+        _ => "",
+    }
+}
+
+priv fn role_of<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> str {
+    let n = t.dom[idx.to_u64()]
+    if n.tag.is_empty() { return "" }
+    if dom_attr(n, "role") is .Some(r) {
+        if !r.is_empty() { return r }
+    }
+    implicit_role(t, idx)
+}
+
+priv fn find_id<S: Storable, M: Storable>(t: TestApp<S, M>, id: str) -> Option<u32> {
+    for i in 0..t.dom.len() {
+        if dom_attr(t.dom[i], "id") is .Some(v) {
+            if v == id { return .Some(i.to_u32()) }
+        }
+    }
+    .None
+}
+
+priv fn split_spaces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..s.len() + 1u64 {
+        if i == s.len() || s.byte(i) == 32u8 {
+            if i > start { out.push(s[start..i].clone()) }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn label_text<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> str {
+    let n = t.dom[idx.to_u64()]
+    if dom_attr(n, "aria-labelledby") is .Some(ids) {
+        let parts = std.bytes.Bytes.new()
+        let words = split_spaces(ids)
+        for i in 0..words.len() {
+            if words[i].is_empty() { continue }
+            if find_id(t, words[i]) is .Some(li) {
+                if parts.len() > 0u64 { parts.push_byte(32u8) }
+                parts.push_str(t.text(El { idx: li }))
+            }
+        }
+        if parts.len() > 0u64 { return std.text.from_utf8_lossy(parts.view_of()) }
+    }
+    if dom_attr(n, "aria-label") is .Some(l) {
+        if !l.is_empty() { return collapse_ws(l) }
+    }
+    if dom_attr(n, "id") is .Some(my_id) {
+        for i in 0..t.dom.len() {
+            if t.dom[i].tag == "label" && (dom_attr(t.dom[i], "for") ?? "") == my_id {
+                return t.text(El { idx: i.to_u32() })
+            }
+        }
+    }
+    let cur = n.parent
+    while cur != NO_NODE {
+        if t.dom[cur.to_u64()].tag == "label" { return own_text(t, cur) }
+        cur = t.dom[cur.to_u64()].parent
+    }
+    ""
+}
+
+priv fn name_from_content(role: str) -> bool {
+    match role {
+        "button" | "link" | "heading" | "checkbox" | "radio" | "option" | "listitem" | "cell"
+            | "columnheader" | "row" | "tab" | "menuitem" | "switch" | "tooltip" => true,
+        _ => false,
+    }
+}
+
+priv fn name_of<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> str {
+    let l = label_text(t, idx)
+    if !l.is_empty() { return l }
+    let n = t.dom[idx.to_u64()]
+    if n.tag == "img" { return dom_attr(n, "alt") ?? "" }
+    if name_from_content(role_of(t, idx)) {
+        let s = t.text(El { idx })
+        if !s.is_empty() { return s }
+    }
+    if dom_attr(n, "title") is .Some(ti) { return ti }
+    dom_attr(n, "placeholder") ?? ""
+}
+
+/// The element's accessible name (aria-labelledby, aria-label, its `<label>`, then content).
+pub fn TestApp.name<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> str { name_of(t, el.idx) }
+/// The element's ARIA role, explicit or implicit; "" when it has none.
+pub fn TestApp.role<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> str { role_of(t, el.idx) }
+
+priv fn hidden<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> bool {
+    let cur = idx
+    while cur != NO_NODE {
+        let n = t.dom[cur.to_u64()]
+        if dom_attr(n, "hidden") is .Some(_) { return true }
+        if (dom_attr(n, "aria-hidden") ?? "") == "true" { return true }
+        cur = n.parent
+    }
+    false
+}
+
+// Queries. `all_by_*` returns every match in document order, `query_by_*` the only match
+// or `.None`, and `find_by_*` fails with `NotFound` unless exactly one element matches.
+
+/// Elements with `role` whose accessible name is `name` ("" matches any name). Skips hidden ones.
+pub fn TestApp.all_by_role<S: Storable, M: Storable>(t: TestApp<S, M>, role: str, name: str = "") -> Vec<El> {
+    let out: Vec<El> = []
+    for i in 0..t.dom.len() {
+        let idx = i.to_u32()
+        if role_of(t, idx) != role || hidden(t, idx) { continue }
+        if !name.is_empty() && name_of(t, idx) != collapse_ws(name) { continue }
+        out.push(El { idx })
+    }
+    out
+}
+
+/// Form controls whose label (aria-labelledby, aria-label or `<label>`) is `label`.
+pub fn TestApp.all_by_label<S: Storable, M: Storable>(t: TestApp<S, M>, label: str) -> Vec<El> {
+    let out: Vec<El> = []
+    let want = collapse_ws(label)
+    for i in 0..t.dom.len() {
+        let idx = i.to_u32()
+        if t.dom[i].tag.is_empty() || t.dom[i].tag == "label" { continue }
+        if label_text(t, idx) == want { out.push(El { idx }) }
+    }
+    out
+}
+
+/// Elements whose own text (their direct text children, whitespace collapsed) is `text`.
+pub fn TestApp.all_by_text<S: Storable, M: Storable>(t: TestApp<S, M>, text: str) -> Vec<El> {
+    let out: Vec<El> = []
+    let want = collapse_ws(text)
+    for i in 0..t.dom.len() {
+        if t.dom[i].tag.is_empty() { continue }
+        if own_text(t, i.to_u32()) == want { out.push(El { idx: i.to_u32() }) }
+    }
+    out
+}
+
+priv fn only(move found: Vec<El>) -> Option<El> {
+    if found.len() == 1u64 { .Some(found[0u64]) } else { .None }
+}
+
+pub fn TestApp.query_by_role<S: Storable, M: Storable>(t: TestApp<S, M>, role: str, name: str = "") -> Option<El> { only(t.all_by_role(role, name)) }
+pub fn TestApp.query_by_label<S: Storable, M: Storable>(t: TestApp<S, M>, label: str) -> Option<El> { only(t.all_by_label(label)) }
+pub fn TestApp.query_by_text<S: Storable, M: Storable>(t: TestApp<S, M>, text: str) -> Option<El> { only(t.all_by_text(text)) }
+
+pub fn TestApp.find_by_role<S: Storable, M: Storable>(t: TestApp<S, M>, role: str, name: str = "") -> El fails { NotFound } {
+    t.query_by_role(role, name).get()?
+}
+pub fn TestApp.find_by_label<S: Storable, M: Storable>(t: TestApp<S, M>, label: str) -> El fails { NotFound } {
+    t.query_by_label(label).get()?
+}
+pub fn TestApp.find_by_text<S: Storable, M: Storable>(t: TestApp<S, M>, text: str) -> El fails { NotFound } {
+    t.query_by_text(text).get()?
+}
+
+// Actions. Each runs the event through the app and re-renders. Disabled controls ignore
+// them, as browsers do. Each returns whether any handler ran.
+
+priv fn form_of<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> u32 {
+    let cur = idx
+    while cur != NO_NODE {
+        if t.dom[cur.to_u64()].tag == "form" { return cur }
+        cur = t.dom[cur.to_u64()].parent
+    }
+    NO_NODE
+}
+
+priv fn pct_encode(s: str, mut out: std.bytes.Bytes) {
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 42u8
+        if plain {
+            out.push_byte(b)
+        } else if b == 32u8 {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+}
+
+priv fn fields_into<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32, mut out: std.bytes.Bytes) {
+    let n = t.dom[idx.to_u64()]
+    if n.tag == "input" || n.tag == "textarea" || n.tag == "select" {
+        let name = dom_attr(n, "name") ?? ""
+        let ty = input_type(n)
+        let skip = name.is_empty() || dom_attr(n, "disabled") is .Some(_)
+            || ((ty == "checkbox" || ty == "radio") && !(n.checked ?? false))
+            || ty == "submit" || ty == "button"
+        if !skip {
+            if out.len() > 0u64 { out.push_byte(38u8) }
+            pct_encode(name, mut out)
+            out.push_byte(61u8)
+            let val = if ty == "checkbox" || ty == "radio" { dom_attr(n, "value") ?? "on" } else { n.value ?? (dom_attr(n, "value") ?? "") }
+            pct_encode(val, mut out)
+        }
+    }
+    for i in 0..n.children.len() { fields_into(t, n.children[i], mut out) }
+}
+
+/// Clicks `el`. A click on a submit button also submits its form.
+pub fn TestApp.click<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El) -> bool {
+    if t.is_disabled(el) { return false }
+    let pw = WireOut.new()
+    pw.u8(0u8)
+    pw.f32(0.0)
+    pw.f32(0.0)
+    let n = t.dom[el.idx.to_u64()]
+    let is_submit = (n.tag == "button" && (dom_attr(n, "type") ?? "submit") == "submit")
+        || (n.tag == "input" && input_type(n) == "submit")
+    let form = if is_submit { form_of(t, el.idx) } else { NO_NODE }
+    let form_id: Option<Ident> = if form != NO_NODE { .Some(ident_of(t, form)) } else { .None }
+    let ran = test_app_fire(mut t, el, EV_CLICK, pw.into_vec())
+    if form_id is .Some(fid) {
+        // The click may have re-rendered: find the form again, and skip the submit if it's gone.
+        if refind(t, fid) is .Some(f) { return t.submit(f) || ran }
+    }
+    ran
+}
+
+/// Submits the form `el` (or the form `el` sits in) with its current field values.
+pub fn TestApp.submit<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El) -> bool {
+    let f = form_of(t, el.idx)
+    if f == NO_NODE { return false }
+    let out = std.bytes.Bytes.new()
+    fields_into(t, f, mut out)
+    test_app_fire(mut t, El { idx: f }, EV_SUBMIT, out.view_of())
+}
+
+priv fn input_payload(value: str, checked: bool) -> Vec<u8> {
+    encode_raw(InputEv { value: value.clone(), checked, composing: false })
+}
+
+/// Types `text` into a text field one character at a time, sending an input event after
+/// each, like a person typing. Typing appends to the current value.
+pub fn TestApp.type_text<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El, text: str) -> bool {
+    if t.is_disabled(el) { return false }
+    let id = ident_of(t, el.idx)
+    let target = el
+    let ran = false
+    let cur = t.value(el)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let step: u64 = if b < 0xc0u8 { 1u64 } else if b < 0xe0u8 { 2u64 } else if b < 0xf0u8 { 3u64 } else { 4u64 }
+        cur = "${cur}${text[i..i + step]}"
+        i += step
+        if test_app_fire(mut t, target, EV_INPUT, input_payload(cur, false)) { ran = true }
+        if i < text.len() {
+            // Each character re-renders, which can move the field: find it again.
+            let .Some(next) = refind(t, id) else { return false }
+            target = next
+        }
+    }
+    ran
+}
+
+/// Replaces the field's value with "" in one input event.
+pub fn TestApp.clear<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El) -> bool {
+    if t.is_disabled(el) { return false }
+    test_app_fire(mut t, el, EV_INPUT, input_payload("", false))
+}
+
+/// Toggles a checkbox or picks a radio button, sending a change event.
+pub fn TestApp.check<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El) -> bool {
+    if t.is_disabled(el) { return false }
+    let next = if input_type(t.dom[el.idx.to_u64()]) == "radio" { true } else { !t.is_checked(el) }
+    test_app_fire(mut t, el, EV_CHANGE, input_payload("", next))
+}
+
+// The accessibility tree.
+
+priv fn a11y_into<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32, depth: u64, mut out: std.bytes.Bytes) {
+    if hidden(t, idx) { return }
+    let n = t.dom[idx.to_u64()]
+    if n.tag.is_empty() { return }
+    let role = role_of(t, idx)
+    let next = if role.is_empty() { depth } else { depth + 1u64 }
+    if !role.is_empty() {
+        for _i in 0..depth { out.push_str("  ") }
+        out.push_str(role)
+        let name = name_of(t, idx)
+        if !name.is_empty() { out.push_str(" \"${name}\"") }
+        if role == "heading" && n.tag.len() == 2u64 { out.push_str(" level=${n.tag[1u64..2u64]}") }
+        if role == "textbox" || role == "searchbox" || role == "spinbutton" || role == "combobox" {
+            if n.value is .Some(v) { out.push_str(" value=\"${v}\"") }
+        }
+        if n.checked is .Some(c) { out.push_str(if c { " checked" } else { " unchecked" }) }
+        if dom_attr(n, "disabled") is .Some(_) { out.push_str(" disabled") }
+        if dom_attr(n, "aria-expanded") is .Some(e) { out.push_str(" expanded=${e}") }
+        if dom_attr(n, "aria-pressed") is .Some(p) { out.push_str(" pressed=${p}") }
+        if dom_attr(n, "aria-selected") is .Some(s) { out.push_str(" selected=${s}") }
+        out.push_str("\n")
+    }
+    for i in 0..n.children.len() { a11y_into(t, n.children[i], next, mut out) }
+}
+
+/// One line per element with a role, indented by nesting: role, "name", then states.
+/// Hidden subtrees are left out. Stable enough to compare against a literal.
+pub fn TestApp.a11y_tree<S: Storable, M: Storable>(t: TestApp<S, M>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.roots.len() { a11y_into(t, t.roots[i], 0u64, mut out) }
+    std.text.from_utf8_lossy(out.view_of())
+}
