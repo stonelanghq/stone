@@ -486,3 +486,148 @@ b895fcf4a980d447cb858de207fe542ca75d2965399c7b4ec94dfdc37d449197
 """
 
 priv const MLKEMT_DEC87_K: str = "41560743cde4c33804bc96a9ffb50b03fc52c5fc86240e975951496234733037"
+
+priv fn mlkemt_ref_bitrev7(i: u64) -> u64 {
+    let r: u64 = 0
+    for b in 0..7 { r = r | (((i >> b) & 1) << (6 - b)) }
+    r
+}
+
+priv fn mlkemt_ref_pow17(e: u64) -> u64 {
+    let z: u64 = 1
+    for _ in 0..e { z = z * 17 % 3329 }
+    z
+}
+
+/// FIPS 203 Algorithm 9 in plain arithmetic mod q.
+priv fn mlkemt_ref_ntt(mut f: [u64; 256]) {
+    let i: u64 = 1
+    let len: u64 = 128
+    while len >= 2 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta: u64 = mlkemt_ref_pow17(mlkemt_ref_bitrev7(i))
+            i += 1
+            for j in start..start + len {
+                let t: u64 = zeta * f[j + len] % 3329
+                f[j + len] = (f[j] + 3329 - t) % 3329
+                f[j] = (f[j] + t) % 3329
+            }
+            start += 2 * len
+        }
+        len = len / 2
+    }
+}
+
+/// FIPS 203 Algorithm 10 in plain arithmetic mod q (3303 is 128^-1 mod q).
+priv fn mlkemt_ref_invntt(mut f: [u64; 256]) {
+    let i: u64 = 127
+    let len: u64 = 2
+    while len <= 128 {
+        let start: u64 = 0
+        while start < 256 {
+            let zeta: u64 = mlkemt_ref_pow17(mlkemt_ref_bitrev7(i))
+            i -= 1
+            for j in start..start + len {
+                let t: u64 = f[j]
+                f[j] = (t + f[j + len]) % 3329
+                f[j + len] = zeta * ((f[j + len] + 3329 - t) % 3329) % 3329
+            }
+            start += 2 * len
+        }
+        len = len * 2
+    }
+    for j in 0..256 { f[j] = f[j] * 3303 % 3329 }
+}
+
+/// K-PKE.Decrypt (FIPS 203 Algorithm 15) with Algorithms 9-12 written out in plain arithmetic.
+priv fn mlkemt_ref_decrypt(dk_pke: [u8], ct: [u8]) -> [u8; 32] {
+    let acc: [u64; 256] = [0u64; 256]
+    for p in 0..3 {
+        let u: [u64; 256] = [0u64; 256]
+        for i in 0..64 {
+            let o: u64 = 320 * p + 5 * i
+            let bits: u64 = ct[o].to_u64() | (ct[o + 1].to_u64() << 8) | (ct[o + 2].to_u64() << 16) | (ct[o + 3].to_u64() << 24) | (ct[o + 4].to_u64() << 32)
+            for k in 0..4 { u[4 * i + k] = (((bits >> (10 * k)) & 0x3ff) * 3329 + 512) >> 10 }
+        }
+        mlkemt_ref_ntt(mut u)
+        let s: [u64; 256] = [0u64; 256]
+        for i in 0..128 {
+            let o: u64 = 384 * p + 3 * i
+            s[2 * i] = (dk_pke[o].to_u64() | (dk_pke[o + 1].to_u64() << 8)) & 0xfff
+            s[2 * i + 1] = (dk_pke[o + 1].to_u64() >> 4) | (dk_pke[o + 2].to_u64() << 4)
+        }
+        // Algorithms 11 and 12: base-case products with gamma = zeta^(2 BitRev7(i) + 1).
+        for i in 0..128 {
+            let gamma: u64 = mlkemt_ref_pow17(2 * mlkemt_ref_bitrev7(i) + 1)
+            let a0: u64 = s[2 * i] % 3329
+            let a1: u64 = s[2 * i + 1] % 3329
+            let b0: u64 = u[2 * i]
+            let b1: u64 = u[2 * i + 1]
+            acc[2 * i] = (acc[2 * i] + a0 * b0 + a1 * b1 % 3329 * gamma) % 3329
+            acc[2 * i + 1] = (acc[2 * i + 1] + a0 * b1 + a1 * b0) % 3329
+        }
+    }
+    mlkemt_ref_invntt(mut acc)
+    let m: [u8; 32] = [0u8; 32]
+    for i in 0..128 {
+        let b: u64 = ct[960 + i].to_u64()
+        for h in 0..2 {
+            let v: u64 = ((((b >> (4 * h)) & 15) * 3329) + 8) >> 4
+            let w: u64 = (v + 3329 - acc[2 * i + h]) % 3329
+            let bit: u64 = ((2 * w + 1664) / 3329) & 1
+            let k: u64 = 2 * i + h
+            m[k >> 3] = m[k >> 3] | (bit << (k & 7)).to_u8()
+        }
+    }
+    m
+}
+
+test "ML-KEM-768 decryption with every dk_pke coefficient at 4095 matches plain-arithmetic FIPS 203" {
+    // FIPS 203 doesn't range-check dk_pke, so 12-bit values up to 4095 reach the NTT-domain
+    // multiplication and the inverse NTT; this is their largest input.
+    let dk_pke: [u8; 1152] = [0xffu8; 1152]
+    let src: Shake128 = Shake128.new()
+    src.update("mlkem extreme")
+    let ct: [u8; 1088] = [0u8; 1088]
+    for _ in 0..8 {
+        src.squeeze(mut ct)
+        let got: [u8; 32] = [0u8; 32]
+        mlkem_pke_decrypt(dk_pke, ct, mut got)
+        assert std.enc.hex_str(got) == std.enc.hex_str(mlkemt_ref_decrypt(dk_pke, ct))
+    }
+    // An honest key too, so the reference itself is checked against the real decryption.
+    let ek: [u8; 1184] = [0u8; 1184]
+    let dk: [u8; 2400] = [0u8; 2400]
+    mlkem768_keygen_from_seed([21u8; 32], [22u8; 32], mut ek, mut dk)
+    let c: [u8; 1088] = [0u8; 1088]
+    let k: [u8; 32] = [0u8; 32]
+    mlkem768_encaps_from_seed(ek, [23u8; 32], mut c, mut k)?
+    assert std.enc.hex_str(mlkemt_ref_decrypt(dk[0..1152], c)) == std.enc.hex_str([23u8; 32])
+}
+
+test "ML-KEM-768 inverse NTT matches FIPS 203 Algorithm 10 at the edge of its input bound" {
+    // Sums double from layer to layer when every input has the same sign, so inputs of q - 1 and
+    // -(q - 1) reach the largest values the lazy reductions have to keep inside i16.
+    let src: Shake128 = Shake128.new()
+    src.update("mlkem invntt edge")
+    let raw: [u8; 512] = [0u8; 512]
+    for case in 0..4 {
+        let r: [i16; 256] = [0i16; 256]
+        src.squeeze(mut raw)
+        for i in 0..256 {
+            let random: i64 = (raw[2 * i].to_i64() | (raw[2 * i + 1].to_i64() << 8)) % 6657 - 3328
+            r[i] = if case == 0 { 3328i16 } else if case == 1 { -3328i16 } else if case == 2 { if i % 2 == 0 { 3328i16 } else { -3328i16 } } else { random.to_i16() }
+        }
+        let want: [u64; 256] = [0u64; 256]
+        for i in 0..256 { want[i] = ((r[i].to_i64() + 3329) % 3329).to_u64() }
+        mlkemt_ref_invntt(mut want)
+        mlkem_invntt(mut r)
+        for i in 0..256 {
+            // mlkem_invntt also multiplies by 2^16 (2285 mod q), undoing base multiplication's 2^-16.
+            let got: u64 = ((r[i].to_i64() % 3329 + 3329) % 3329).to_u64()
+            assert got == want[i] * 2285 % 3329
+            assert r[i] > -3329i16 && r[i] < 3329i16
+        }
+    }
+}
