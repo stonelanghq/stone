@@ -157,6 +157,8 @@ priv fn tf_caller_wire(target: str, caller_id: u64, callee_id: u64) -> BirWire {
     BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
 }
 
+/// A `(u64, u64) -> u64` unit running one `Crc32cRawU64`, built for `-march=<cpu>` with the SIMD ISA
+/// the driver derives from that flag.
 priv fn tf_crc32c_unit(target: str, attrs: TargetCpuAttrs, features: u16, sym_id: u64) -> UnitInput fails { Malformed, BodyGap } {
     let m = empty_module()
     m.types = [ty_scalar(BirScalar.U64)]
@@ -178,7 +180,7 @@ priv fn tf_crc32c_unit(target: str, attrs: TargetCpuAttrs, features: u16, sym_id
     let w = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: .None }
     let u = ir_probe_unit(w, [])?
     u.target_attrs = attrs.clone()
-    u.simd_isa = SimdIsa.X86Avx2
+    u.simd_isa = simd_isa_for(LlvmTarget.X86_64Linux, ["-march=${attrs.cpu}"])
     u.function.target_features = features
     u
 }
@@ -498,6 +500,7 @@ test "target_feature crc32 lowers Crc32cRawU64 to crc32q in that function only, 
 
         // `@target_feature(x86: "crc32")` on an `x86-64` build: group #144 (16 + 128) adds only
         // `+crc32`, and the op calls the intrinsic, declared once.
+        assert simd_isa_for(LlvmTarget.X86_64Linux, ["-march=x86-64"]) is SimdIsa.Generic
         let ir_tf = emit_fn_unit(tf_crc32c_unit(x64, base, TARGET_FEATURE_CRC32, 0xA301u64)?)?
         assert tf_define_line(ir_tf).ends_with("#144 {")
         let a144 = tf_attr_line(ir_tf, 144u16)
@@ -519,11 +522,26 @@ test "target_feature crc32 lowers Crc32cRawU64 to crc32q in that function only, 
         assert tf_define_line(ir_off).ends_with("#0 {")
         assert !ir_off.contains(intr) && !ir_off.contains("attributes #144") && ir_off.contains(sw)
 
-        // Words combine: `aes` + `crc32` is group #176 with both features.
-        let ir_both = emit_fn_unit(tf_crc32c_unit(x64, base, TARGET_FEATURE_AES | TARGET_FEATURE_CRC32, 0xA304u64)?)?
+        // Words combine where all of them are allowed: `aes` + `crc32` on `x86-64-v3` is #176.
+        // On `x86-64` `aes` isn't, so the whole mask folds, as for any word mix.
+        let v3 = TargetCpuAttrs { cpu: "x86-64-v3", features: "" }
+        let ir_both = emit_fn_unit(tf_crc32c_unit(x64, v3, TARGET_FEATURE_AES | TARGET_FEATURE_CRC32, 0xA304u64)?)?
         assert tf_define_line(ir_both).ends_with("#176 {")
         assert tf_attr_line(ir_both, 176u16).contains("\"target-features\"=\"+aes,+crc32\"")
         assert ir_both.contains("call i64 ${intr}(") && !ir_both.contains(sw)
+        let ir_both_base = emit_fn_unit(tf_crc32c_unit(x64, base, TARGET_FEATURE_AES | TARGET_FEATURE_CRC32, 0xA307u64)?)?
+        assert tf_define_line(ir_both_base).ends_with("#0 {") && ir_both_base.contains(sw)
+
+        // `x86-64-v2` (SSSE3 ISA) takes the word too.
+        let v2 = TargetCpuAttrs { cpu: "x86-64-v2", features: "" }
+        assert simd_isa_for(LlvmTarget.X86_64Linux, ["-march=x86-64-v2"]) is SimdIsa.X86Ssse3
+        let ir_v2 = emit_fn_unit(tf_crc32c_unit(x64, v2, TARGET_FEATURE_CRC32, 0xA305u64)?)?
+        assert tf_define_line(ir_v2).ends_with("#144 {") && ir_v2.contains("call i64 ${intr}(") && !ir_v2.contains(sw)
+
+        // The default `x86-64-v3` build already has `crc32`: the op lowers to the intrinsic
+        // without the word, and the word adds `+crc32` to a target that has it.
+        let ir_v3 = emit_fn_unit(tf_crc32c_unit(x64, v3, 0u16, 0xA306u64)?)?
+        assert tf_define_line(ir_v3).ends_with("#0 {") && ir_v3.contains("call i64 ${intr}(") && !ir_v3.contains(sw)
 
         let cc = ir_judge_cc()
         assert cc != ""
