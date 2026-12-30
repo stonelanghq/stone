@@ -1,5 +1,6 @@
 /// Builds a library with this checkout's compiler and calls it from C, to see that a call that traps
-/// gives back the memory it held. `catch_trap_e2e_tests.blood` checks the same for a program.
+/// gives back the memory it held, and a program that hosts libraries from the same source.
+/// `catch_trap_e2e_tests.blood` checks the first for a program that catches its own traps.
 namespace blood.drive;
 
 priv const HELD_LIB_SRC: str = """
@@ -7,13 +8,17 @@ namespace held
 
 fn item(items: Vec<u64>, at: u64) -> u64 { items[at] }
 
-/// Holds about 128 KB, half of it in a list, while it reads item `at` of a list of three.
+/// Holds about 128 KB, half of it in a list, while it fills a list in a loop and reads item `at` of a
+/// list of three.
 @export("held_read")
 pub fn read(at: u64) -> u64 {
     let text = std.text.repeat("0123456789abcdef", 4096)
     let parts: Vec<str> = [std.text.repeat("fedcba9876543210", 1024) for _ in 0..4]
-    item([1, 2, 3], at) + text.len() + parts.len()
+    let sevens: Vec<u32> = Vec.filled(at + 1, 7)
+    item([1, 2, 3], at) + text.len() + parts.len() + sevens[at].to_u64()
 }
+
+pub fn main() { assert read(1) == 65549 }
 """
 
 /// Exits 0 if 2,000 trapped calls, which held 250 MB between them, raise the peak by less than 20 MB.
@@ -35,32 +40,39 @@ static long peak_kb(void) {
 }
 
 int main(void) {
-    if (held_read(1) != 65542) return 2;
+    if (held_read(1) != 65549) return 2;
     for (int i = 0; i < 50; i++) if (held_read(9) != 0 || blood_last_trap_code() == 0) return 3;
     long before = peak_kb();
     for (int i = 0; i < 2000; i++) held_read(9);
-    if (held_read(2) != 65543) return 4;
+    if (held_read(2) != 65550) return 4;
     return peak_kb() - before < 20 * 1024 ? 0 : 1;
 }
 """
+
+/// Builds [[HELD_LIB_SRC]] in `dir` as `flags` say, into `out`.
+priv fn build_held(dir: str, move flags: Vec<str>, out: str) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { CliError, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault, std.sys.IoError, std.os.Errno } {
+    blood.dev_x64.enable_test_host_override()
+    std.os.mkdir_all("$dir/src")?
+    let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+    ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+    ro_write("$dir/package.blood", "Package {\n    name: \"held\"\n    src: \"src\"\n    ffi: Ffi { symbols: [\"held_read\"] }\n}\n")?
+    ro_write("$dir/src/held.blood", HELD_LIB_SRC)?
+    let args: Vec<str> = ["build"]
+    args.append_move(flags)
+    args.append_move(["-o", out.clone()])
+    let built = tgt_run_with_std(parse_args(args, "$dir/db", .Compact)?, dir, mut std_lib, std_id)?
+    if built.code != 0 { std.os.eprint(built.text)? }
+    assert built.code == 0
+}
 
 @timeout(ms: 600000)
 test "drive e2e: a library call that traps frees the memory it held" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        blood.dev_x64.enable_test_host_override()
         let dir = ro_scratch()?
         defer { std.os.remove_all(dir) ?? () }
-        std.os.mkdir_all("$dir/src")?
-        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
-        ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
-        ro_write("$dir/package.blood", "Package {\n    name: \"held\"\n    src: \"src\"\n    ffi: Ffi { symbols: [\"held_read\"] }\n}\n")?
-        ro_write("$dir/src/held.blood", HELD_LIB_SRC)?
         let lib = if std.os.target() is .MacOs { "$dir/libheld.dylib" } else { "$dir/libheld.so" }
-        let inv = parse_args(["build", "--cdylib", "held", "-o", lib.clone()], "$dir/db", .Compact)?
-        let built = tgt_run_with_std(inv, dir, mut std_lib, std_id)?
-        if built.code != 0 { std.os.eprint(built.text)? }
-        assert built.code == 0
+        build_held(dir, ["--cdylib", "held"], lib)?
         ro_write("$dir/host.c", HELD_HOST_SRC)?
         let cc = std.sys.command(blood.drive_core.cc_program())
         for arg in ["-std=c11", "-O2", "$dir/host.c", lib, "-Wl,-rpath,$dir", "-o", "$dir/host"] { std.sys.arg(mut cc, arg) }
@@ -68,6 +80,19 @@ test "drive e2e: a library call that traps frees the memory it held" {
         if blood.drive_core.exit_code(linked.status) != 0 { std.os.eprint(linked.stderr)? }
         assert blood.drive_core.exit_code(linked.status) == 0
         let run = std.sys.command("$dir/host")
+        std.sys.timeout(mut run, 60_000_000_000)
+        assert blood.drive_core.exit_code(std.sys.Process.run_status(run)?.status) == 0
+    }
+}
+
+@timeout(ms: 600000)
+test "drive e2e: a release build of a program that hosts libraries fills a list while it holds others" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        build_held(dir, ["--export-rt", "--release", "held.main"], "$dir/app")?
+        let run = std.sys.command("$dir/app")
         std.sys.timeout(mut run, 60_000_000_000)
         assert blood.drive_core.exit_code(std.sys.Process.run_status(run)?.status) == 0
     }
