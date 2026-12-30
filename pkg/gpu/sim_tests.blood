@@ -702,3 +702,91 @@ test "Gpu.Sim frees a buffer destroyed while pending only when its last submissi
         assert SimGpuTape.live_buffers() == 0u64
     }
 }
+
+priv fn run_pending_draw() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    SimGpuTape.set_auto_complete(false)
+    let vb = Gpu.create_buffer(BufferDesc { size: 64u64, usage: BufferUsage.from_bits(BUF_VERTEX | BUF_COPY_DST) })?
+    defer Gpu.destroy_buffer(move vb)
+    let ib = Gpu.create_buffer(BufferDesc { size: 32u64, usage: BufferUsage.from_bits(BUF_INDEX | BUF_COPY_DST) })?
+    defer Gpu.destroy_buffer(move ib)
+    let sh = Gpu.compile_shader(.Msl, b"vertex void vs() {} fragment void fs() {}")?
+    defer Gpu.destroy_shader(move sh)
+    let pipe = Gpu.create_render_pipeline(sh, "vs", "fs", RenderPipelineDesc { color_format: .Bgra8UnormSrgb, vertex_stride: 16u32 })?
+    defer Gpu.destroy_render_pipeline(move pipe)
+    let rt = Gpu.create_texture(TextureDesc { width: 16u32, height: 16u32, format: .Bgra8UnormSrgb, usage: TextureUsage.from_bits(TEX_RENDER_ATTACHMENT) })?
+
+    let enc_r: Result<Encoder, Error> = try { Result.Ok(Gpu.begin_encoder()?) } catch { e => Result.Err(e) }
+    let .Ok(enc) = enc_r else { Gpu.destroy_texture(move rt); return 2u32 }
+    let rp_r: Result<RenderPass, Error> = try { Result.Ok(Gpu.begin_render(move enc, rt, .Clear, .Store, ClearColor {})?) } catch { e => Result.Err(e) }
+    let .Ok(rp) = rp_r else { Gpu.destroy_texture(move rt); return 3u32 }
+    let drew = try {
+        Gpu.set_render_pipeline(mut rp, pipe)?
+        Gpu.set_vertex_buffer(mut rp, 0u32, vb, 0u64, 64u64)?
+        Gpu.set_index_buffer(mut rp, ib, .U32, 0u64, 32u64)?
+        Gpu.draw_indexed(mut rp, 6u32, 1u32, 0u32, 0i32, 0u32)?
+        Option<Error>.None
+    } catch { e => Option.Some(e) }
+    let submitted: Result<Fence, Error> = try {
+        let enc2 = Gpu.end_render(move rp)?
+        let cmd = Gpu.finish(move enc2)?
+        Result.Ok(Gpu.submit(move cmd)?)
+    } catch { e => Result.Err(e) }
+    // The render target goes only once the draw that targets it completes.
+    Gpu.destroy_texture(move rt)
+    let fence = submitted?
+    if drew is .Some(e) { fail e }
+    if SimGpuTape.live_textures() != 1u64 { return 4u32 }
+    if !refused_write(mut vb) { return 5u32 }
+    if !refused_write(mut ib) { return 6u32 }
+    if !SimGpuTape.complete_fence(fence) { return 7u32 }
+    if SimGpuTape.live_textures() != 0u64 { return 8u32 }
+    if refused_write(mut vb) || refused_write(mut ib) { return 9u32 }
+    0u32
+}
+
+test "Gpu.Sim holds a pending draw's vertex and index buffers and its render target until its fence" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_pending_draw()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64 && SimGpuTape.live_textures() == 0u64
+    }
+}
+
+priv fn run_pending_out_of_order() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    SimGpuTape.set_auto_complete(false)
+    let rw = BufferUsage.from_bits(BUF_COPY_DST | BUF_COPY_SRC)
+    let a = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    defer Gpu.destroy_buffer(move a)
+    let b = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    defer Gpu.destroy_buffer(move b)
+    let c = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    defer Gpu.destroy_buffer(move c)
+
+    // One submission uses b twice: as the first copy's target and the second's source.
+    let enc = Gpu.begin_encoder()?
+    let copied = try {
+        Gpu.copy_buffer(mut enc, a, 0u64, b, 0u64, 16u64)?
+        Gpu.copy_buffer(mut enc, b, 0u64, c, 0u64, 16u64)?
+        Option<Error>.None
+    } catch { e => Option.Some(e) }
+    if copied is .Some(e) { Gpu.discard_encoder(move enc); fail e }
+    let cmd = Gpu.finish(move enc)?
+    let first = Gpu.submit(move cmd)?
+    let second = submit_copy16(a, c)?
+
+    // The later submission completes first: a and c stay held by the earlier one, and so does b.
+    if !SimGpuTape.complete_fence(second) { return 1u32 }
+    if !refused_write(mut a) || !refused_write(mut b) || !refused_write(mut c) { return 2u32 }
+    // One completion releases b, though the submission used it twice.
+    if !SimGpuTape.complete_fence(first) { return 3u32 }
+    if refused_write(mut a) || refused_write(mut b) || refused_write(mut c) { return 4u32 }
+    0u32
+}
+
+test "Gpu.Sim releases holds per submission when fences complete out of order" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_pending_out_of_order()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}

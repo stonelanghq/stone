@@ -88,10 +88,6 @@ priv struct SimBuf {
     priv device_gen: u64
     priv desc: BufferDesc
     priv data: Vec<u8>
-    /// Pending submissions that use this buffer. The host may not read, write or free it until 0.
-    priv busy: u64 = 0u64
-    /// Destroyed by the host while busy: freed when the last pending submission completes.
-    priv doomed: bool = false
 }
 
 priv struct SimTex {
@@ -198,8 +194,13 @@ priv struct SimState {
     priv fences: Vec<SimFence>
     priv pending_fences: Vec<u64>
     priv pending_fence_count: u64
-    /// Buffer IDs each pending submission uses, keyed by fence serial.
-    priv fence_bufs: Map<u64, Vec<u64>>
+    /// Pending submissions using each buffer or texture, by resource ID (IDs are unique across
+    /// kinds). The host may not read or write a held buffer, and frees it only once unheld.
+    priv held: Map<u64, u64>
+    /// Held resources the host already destroyed: freed when their last hold ends.
+    priv freed_held: std.Set<u64>
+    /// Resource IDs each pending submission holds, keyed by fence serial.
+    priv fence_holds: Map<u64, Vec<u64>>
     priv faults: Vec<SimFault>
     priv ops: Vec<SimOp>
 }
@@ -242,7 +243,9 @@ priv fn sim_state_new() -> SimState {
         fences: []
         pending_fences: []
         pending_fence_count: 0u64
-        fence_bufs: Map.new()
+        held: Map.new()
+        freed_held: std.Set.new()
+        fence_holds: Map.new()
         faults: []
         ops: []
     }
@@ -362,11 +365,16 @@ priv fn sim_remove_indexed<T: SimIndexed>(mut xs: Vec<T>, mut index: Map<u64, u6
 
 priv fn sim_store_buf(mut st: SimState, move buf: SimBuf) { sim_store_indexed(mut st.buffers, mut st.buf_index, move buf) }
 priv fn sim_store_tex(mut st: SimState, move tex: SimTex) { sim_store_indexed(mut st.textures, mut st.tex_index, move tex) }
+/// Whether the host destroyed `id` while a pending submission held it.
+@inline priv fn sim_freed(st: SimState, id: u64) -> bool { !st.freed_held.is_empty() && st.freed_held.contains(id) }
 priv fn sim_find_buf(st: SimState, id: u64) -> Option<u64> {
-    let .Some(i) = sim_find_indexed(st.buffers.view_of(), st.buf_index, id, st.device_gen) else { return .None }
-    if st.buffers[i].doomed { .None } else { .Some(i) }
+    if sim_freed(st, id) { return .None }
+    sim_find_indexed(st.buffers.view_of(), st.buf_index, id, st.device_gen)
 }
-priv fn sim_find_tex(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.textures.view_of(), st.tex_index, id, st.device_gen) }
+priv fn sim_find_tex(st: SimState, id: u64) -> Option<u64> {
+    if sim_freed(st, id) { return .None }
+    sim_find_indexed(st.textures.view_of(), st.tex_index, id, st.device_gen)
+}
 priv fn sim_has_obj_idx(st: SimState, xs: [SimObj], index: Map<u64, u64>, id: u64) -> bool { sim_find_indexed(xs, index, id, st.device_gen) is .Some(_) }
 priv fn sim_remove_obj_idx(mut xs: Vec<SimObj>, mut index: Map<u64, u64>, id: u64) -> bool { sim_remove_indexed(mut xs, mut index, id) }
 priv fn sim_find_rpipe(st: SimState, id: u64) -> Option<u64> { sim_find_indexed(st.render_pipes.view_of(), st.rpipe_index, id, st.device_gen) }
@@ -383,32 +391,38 @@ priv fn sim_remove_buf(mut st: SimState, id: u64) -> bool { sim_remove_indexed(m
 priv fn sim_remove_tex(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.textures, mut st.tex_index, id) }
 priv fn sim_remove_rpipe(mut st: SimState, id: u64) -> bool { sim_remove_indexed(mut st.render_pipes, mut st.rpipe_index, id) }
 
-/// Frees buffer `id` now, or marks it for release once no pending submission uses it.
-priv fn sim_destroy_buf(mut st: SimState, id: u64) {
-    if st.buf_index.get_cloned(id) is .Some(i) && st.buffers[i].busy > 0u64 {
-        st.buffers[i].doomed = true
-        return
-    }
+/// Whether a pending submission holds resource `id`.
+@inline priv fn sim_held(st: SimState, id: u64) -> bool { st.held.contains(id) }
+
+/// Frees buffer or texture `id` now, recording which it was.
+priv fn sim_free_now(mut st: SimState, id: u64) {
     if sim_remove_buf(mut st, id) { st.ops.push(.DestroyBuffer { id }) }
+    else if sim_remove_tex(mut st, id) { st.ops.push(.DestroyTexture { id }) }
 }
 
-/// Marks every buffer the submission `serial` uses as busy until `sim_release_fence_bufs`.
-/// The encoder's dependencies were validated just before, so every ID is live.
-priv fn sim_hold_fence_bufs(mut st: SimState, serial: u64, move ids: Vec<u64>) {
-    for k in 0..ids.len() {
-        if sim_find_buf(st, ids[k]) is .Some(i) { st.buffers[i].busy += 1u64 }
-    }
-    st.fence_bufs.insert(serial, move ids)
+/// Frees resource `id` now, or once no pending submission holds it.
+priv fn sim_destroy_res(mut st: SimState, id: u64) {
+    if sim_held(st, id) { let _ = st.freed_held.insert(id) } else { sim_free_now(mut st, id) }
 }
 
-/// Ends submission `serial`'s hold on its buffers, freeing any the host destroyed meanwhile.
-priv fn sim_release_fence_bufs(mut st: SimState, serial: u64) {
-    let .Some(ids) = st.fence_bufs.remove(serial) else { return }
+/// Holds every resource in `ids` until `sim_release_holds(serial)`.
+priv fn sim_hold(mut st: SimState, serial: u64, move ids: Vec<u64>) {
     for k in 0..ids.len() {
         let id = ids[k]
-        let .Some(i) = st.buf_index.get_cloned(id) else { continue }
-        st.buffers[i].busy -= 1u64
-        if st.buffers[i].busy == 0u64 && st.buffers[i].doomed { sim_destroy_buf(mut st, id) }
+        st.held.insert(id, (st.held.get_cloned(id) ?? 0u64) + 1u64)
+    }
+    st.fence_holds.insert(serial, move ids)
+}
+
+/// Ends submission `serial`'s holds, freeing any resource the host destroyed meanwhile.
+priv fn sim_release_holds(mut st: SimState, serial: u64) {
+    let .Some(ids) = st.fence_holds.remove(serial) else { return }
+    for k in 0..ids.len() {
+        let id = ids[k]
+        let left = (st.held.get_cloned(id) ?? 0u64) - 1u64
+        if left > 0u64 { st.held.insert(id, left); continue }
+        let _ = st.held.remove(id)
+        if st.freed_held.remove(id) { sim_free_now(mut st, id) }
     }
 }
 
