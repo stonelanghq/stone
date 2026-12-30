@@ -1,4 +1,4 @@
-/// LLVM lowering & Clang verification tests for `CryptoAesCtrXor` and `CryptoGhashBlocks`.
+/// LLVM lowering & Clang verification tests for `CryptoAesCtrXor`, `CryptoAesBlocks` and `CryptoGhashBlocks`.
 namespace compiler;
 
 priv fn aes_gcm_probe_wire(target: str) -> BirWire {
@@ -590,5 +590,77 @@ test "aes_gcm honours disabled CPU crypto and SIMD features" {
         u_sve.simd_isa = .NeonCrypto
         u_sve.target_attrs = TargetCpuAttrs { cpu: "", features: "+v9a,+aes,+sve2-aes" }
         let _ = simd_compile_asm(cc, "aesgcm_arm_sve2aes", "aarch64-unknown-linux-gnu", ["-O2"], emit_fn_unit(u_sve)?)?
+    }
+}
+
+priv fn aes_blocks_probe_wire(target: str) -> BirWire {
+    let m = empty_module()
+    // 0: bool, 1: u8, 2: [u8]
+    m.types = [BirTypeNode.Bool, ty_scalar(BirScalar.U8), BirTypeNode.Slice { elem: 1 }]
+    let params: Vec<BirParam> = [
+        BirParam { name: "dst", slot: 0, ty: 2, convention: ParamConvention.Inout },
+        BirParam { name: "rk", slot: 1, ty: 2, convention: ParamConvention.Read },
+        BirParam { name: "src", slot: 2, ty: 2, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "dst", ty: 2, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "rk", ty: 2, kind: BirSlotKind.ParamBorrow },
+        BirSlot { id: 2, name: "src", ty: 2, kind: BirSlotKind.ParamBorrow },
+    ]
+    let regs: Vec<u32> = [2, 2, 0]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 1, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 2, projections: [] }),
+        ir_probe_inst(BirOp.CryptoAesBlocks { dst_ok: 2, dst: BirPlace { root: 0, projections: [] }, rk: 0, src: 1, bounds: Bounds.Checked }),
+    ]
+    let proc = ir_probe_fn(0, params, slots, 0, regs, insts, 2)
+    m.refs = [tcallee(0xAE51)]
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "clang lowers CryptoAesBlocks across x86-64, aarch64, windows, and wasm32" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        // x86-64 Linux: CPUID-guarded AES-NI in #4, unrolled four-block loops for AES-128 and AES-256.
+        let u_x64 = ir_probe_unit(aes_blocks_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        u_x64.simd_isa = SimdIsa.X86Avx2
+        let ir_x64 = emit_fn_unit(u_x64)?
+        assert ir_x64.contains("attributes #4 = { nounwind \"target-features\"=\"+aes\" }")
+        assert ir_x64.contains("e10_loop:") && ir_x64.contains("e14_loop:") && ir_x64.contains("@__blood_try_aes_blocks")
+        assert ir_x64.contains("%ab_bad_")
+        let asm_x64 = simd_compile_asm(cc, "aesblk_x64", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir_x64.clone())?
+        assert asm_x64.contains("aesenc") && asm_x64.contains("aesenclast") && asm_x64.contains("cpuid")
+        let _ = simd_compile_asm(cc, "aesblk_x64_o0", "x86_64-unknown-linux-gnu", ["-O0", "-march=x86-64-v3"], ir_x64)?
+        // Generic x86-64 and Windows compile with the AES instructions isolated in #4.
+        let u_gen = ir_probe_unit(aes_blocks_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        u_gen.simd_isa = SimdIsa.Generic
+        let _ = simd_compile_asm(cc, "aesblk_gen", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64"], emit_fn_unit(u_gen)?)?
+        let u_xw = ir_probe_unit(aes_blocks_probe_wire("x86_64-pc-windows-msvc"), [])?
+        let _ = simd_compile_asm(cc, "aesblk_xw", "x86_64-pc-windows-msvc", ["-O3"], emit_fn_unit(u_xw)?)?
+        // Apple Silicon (NeonCrypto): a direct call, no probe.
+        let u_mac = ir_probe_unit(aes_blocks_probe_wire("aarch64-apple-darwin"), [])?
+        u_mac.simd_isa = SimdIsa.NeonCrypto
+        let ir_mac = emit_fn_unit(u_mac)?
+        assert !ir_mac.contains("getauxval") && ir_mac.contains("e10_loop:") && ir_mac.contains("@__blood_aes_blocks_arm")
+        let asm_mac = simd_compile_asm(cc, "aesblk_mac", "aarch64-apple-darwin", ["-O3"], ir_mac.clone())?
+        assert asm_mac.contains("aese") && asm_mac.contains("aesmc")
+        // AArch64 Linux and Windows without NeonCrypto probe for AES at run time.
+        let u_al = ir_probe_unit(aes_blocks_probe_wire("aarch64-unknown-linux-gnu"), [])?
+        u_al.simd_isa = SimdIsa.Neon
+        let ir_al = emit_fn_unit(u_al)?
+        assert ir_al.contains("@__blood_hwcap_aes")
+        let _ = simd_compile_asm(cc, "aesblk_al", "aarch64-unknown-linux-gnu", ["-O3"], ir_al)?
+        let u_aw = ir_probe_unit(aes_blocks_probe_wire("aarch64-pc-windows-msvc"), [])?
+        u_aw.simd_isa = SimdIsa.Neon
+        let ir_aw = emit_fn_unit(u_aw)?
+        assert ir_aw.contains("@IsProcessorFeaturePresent")
+        let _ = simd_compile_asm(cc, "aesblk_aw", "aarch64-pc-windows-msvc", ["-O3"], ir_aw)?
+        // Wasm32 answers false: the bounds are still checked, and no AES helper is emitted.
+        let u_w = ir_probe_unit(aes_blocks_probe_wire("wasm32-unknown-unknown"), [])?
+        let ir_w = emit_fn_unit(u_w)?
+        assert ir_w.contains("%ab_bad_") && !ir_w.contains("%ab_nr_") && !ir_w.contains("@__blood_aes_")
+        let _ = simd_compile_asm(cc, "aesblk_w", "wasm32-unknown-unknown", ["-O3"], ir_w)?
     }
 }
