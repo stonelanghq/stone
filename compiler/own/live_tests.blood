@@ -1182,6 +1182,31 @@ test "own live active reuse parity: compiled bodies with view params and branche
     let (got, _) = assert_live_active_parity(g, d, m, f, o)
     assert got.loan_stride >= 1u32
 }
+test "own live active parity: a loop that re-lends across its back edge and a try whose catch edge keeps a view" {
+    let box = "namespace p;\nstruct Box { a: u64, name: str }\nfn weight(name: view str) -> u64 { name.len }\n"
+    // `v` is lent from `used` on entry, then from `other` or `used` on each trip: the loan dies
+    // before the back edge and is lent again after it. The early return leaves mid-loop.
+    let looped = "${box}fn f(used: view Box, other: view Box, n: u64) -> u64 {\n    let t = 0u64\n    let i = 0u64\n    let v: view str = used.name\n    while i < n {\n        t = t + weight(v)\n        if t > 1000u64 { return t }\n        v = if i % 2u64 == 0u64 { other.name } else { used.name }\n        i = i + 1u64\n    }\n    t + weight(v)\n}\n"
+    // `v` stays live into the catch arm, so the loan crosses the error edge as well as the ok one.
+    let caught = "${box}struct ErrE {}\nfn check(name: view str) -> u64 fails { ErrE } {\n    if name.len == 0u64 { fail ErrE {} }\n    name.len\n}\nfn f(used: view Box, other: view Box) -> u64 {\n    let v: view str = used.name\n    let t = try { check(v)? + check(other.name)? } catch { ErrE => weight(v) }\n    t + weight(used.name)\n}\n"
+    for (src, is_loop) in [(looped, true), (caught, false)] {
+        let pb = compile_probe_closed_home(src, ".f")?
+        assert pb.verdict == "accepted"
+        let g = pb.cfg
+        let d = build_body_domains_with(g, pb.env, pb.callees)?
+        let o = build_callee_oracle(g, pb.env, mut d, pb.callees, Option<blood.FactsSig>.None, [])?
+        let m = build_mode_with(g, pb.env, d, o)?
+        let f = solve_flow(g, pb.env, d, m, o)?
+        if is_loop {
+            assert m.cyclic.any(|c| c)
+            assert g.blocks.rows.filter(|b| b.term is blood.cfg.Term.Return).len() >= 2u64
+        } else {
+            assert g.blocks.rows.any(|b| b.term is blood.cfg.Term.Fallible)
+        }
+        let (got, changes) = assert_live_active_parity(g, d, m, f, o)
+        assert got.loan_stride >= 1u32 && changes > 0u64
+    }
+}
 test "own live active parity: a long block of lends, read off live holder bits, matches the touched-slot scan" {
     // 6 lends fit one loan word; 200 need several. Both blocks touch more slots than their holder
     // rows have words, so `solve_live` reads holders off their bits.
@@ -2157,7 +2182,7 @@ priv fn lt_lending_calls(n: u64) -> str {
 // Live rows are loan ids and each op's changes are recorded as it makes them, so doubling the
 // calls costs 3.61x in `solve_live`; with one dense row word per 64 loans at every op it cost
 // 3.93x. What is left above 2x is `flow`'s dense slot words, which `solve_live` replays. Skipped
-// where the machine has no instruction counter.
+// (not passed) where the machine has no instruction counter.
 test "own live scaling: solve_live on 2,000 lending calls costs at most 3.75x what 1,000 cost" {
     let p1 = compile_probe_closed(lt_lending_calls(1000u64), ".f")?
     let c1 = check_body_full(p1.cfg.clone(), p1.env, p1.callees, Option<u32>.None)?
@@ -2172,5 +2197,9 @@ test "own live scaling: solve_live on 2,000 lending calls costs at most 3.75x wh
     std.perf.HwCounters.close(move hw)
     let small = std.perf.HwSample.diff(t1, t0).instructions
     let large = std.perf.HwSample.diff(t2, t1).instructions
-    if small is .Some(a) && large is .Some(b) { assert a > 0u64 && b * 100u64 <= a * 375u64 }
+    if small is .Some(a) && large is .Some(b) {
+        assert a > 0u64 && b * 100u64 <= a * 375u64
+    } else {
+        std.test.skip("no hardware instruction counter on this machine")
+    }
 }
