@@ -1,0 +1,505 @@
+/// Server-side showcase shell: reads the actual `.blood` and `.css` source files,
+/// highlights them in pure Blood via `pkg/syntax`, measures real bundle sizes
+/// (raw / gzip / brotli), and renders the side-by-side app + source + inspector.
+namespace todo.server
+
+pub struct SourceTab {
+    pub id: str
+    pub label: str
+    pub path_label: str
+    pub lang: str
+    pub raw: str
+    pub html: str
+    pub lines: u64
+}
+
+priv fn tone_class(t: syntax.Tone) -> str {
+    match t {
+        .Keyword => "tk-kw",
+        .StringLit => "tk-str",
+        .Comment => "tk-com",
+        .Number => "tk-num",
+        .Type => "tk-ty",
+        .Function => "tk-fn",
+        .Property => "tk-prop",
+        .Parameter => "tk-param",
+        .Constant => "tk-const",
+        .Operator => "tk-op",
+        .Punctuation => "tk-punc",
+        _ => "",
+    }
+}
+
+/// Highlights `src` line-by-line with `pkg/syntax` into escaped HTML spans (0 B JS).
+pub fn highlight_source(lang: str, src: str) -> (str, u64) {
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let out = std.bytes.Bytes.with_capacity(src.len().saturating_mul(2u64))
+    let lines = src.lines()
+    let count = lines.len()
+    for i in 0..count {
+        let line = lines[i]
+        out.push_str("<span class=\"cl\"><span class=\"ln\">")
+        out.push_u64(i + 1u64)
+        out.push_str("</span><span class=\"lc\">")
+        syntax.lex_line(mut lexer, line, mut spans)
+        if spans.is_empty() {
+            web.push_escaped(mut out, line)
+        } else {
+            let cursor: u64 = 0u64
+            for j in 0..spans.len() {
+                let sp = spans[j]
+                if sp.start > cursor && sp.start <= line.len() {
+                    web.push_escaped(mut out, line[cursor..sp.start])
+                }
+                let end = if sp.end <= line.len() { sp.end } else { line.len() }
+                if end > sp.start {
+                    let cls = tone_class(sp.tone)
+                    let seg = line[sp.start..end]
+                    if cls.is_empty() {
+                        web.push_escaped(mut out, seg)
+                    } else {
+                        out.push_str("<span class=\"")
+                        out.push_str(cls)
+                        out.push_str("\">")
+                        web.push_escaped(mut out, seg)
+                        out.push_str("</span>")
+                    }
+                    cursor = end
+                }
+            }
+            if cursor < line.len() {
+                web.push_escaped(mut out, line[cursor..line.len()])
+            }
+        }
+        out.push_str("</span></span>")
+    }
+    (std.text.from_utf8_lossy(out.view_of()), count)
+}
+
+priv fn load_tab(id: str, label: str, path_label: str, lang: str, full_path: str) -> SourceTab needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(full_path) ?? "// file unavailable"
+    let (html, lines) = highlight_source(lang, raw)
+    SourceTab {
+        id: id.clone(),
+        label: label.clone(),
+        path_label: path_label.clone(),
+        lang: lang.clone(),
+        raw,
+        html,
+        lines,
+    }
+}
+
+pub fn load_source_tabs(root_dir: str) -> Vec<SourceTab> needs { std.sys.Fs } {
+    let base = "${root_dir}/examples/fullstack-todo"
+    [
+        load_tab("ui", "ui/todo_app.blood", "examples/fullstack-todo/ui/todo_app.blood", "blood", "${base}/ui/todo_app.blood"),
+        load_tab("contract", "contract/todos.blood", "examples/fullstack-todo/contract/todos.blood", "blood", "${base}/contract/todos.blood"),
+        load_tab("api", "contract/api.blood", "examples/fullstack-todo/contract/api.blood", "blood", "${base}/contract/api.blood"),
+        load_tab("server", "server/todos.blood", "examples/fullstack-todo/server/todos.blood", "blood", "${base}/server/todos.blood"),
+        load_tab("main", "server/main.blood", "examples/fullstack-todo/server/main.blood", "blood", "${base}/server/main.blood"),
+    ]
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CachedAsset {
+    pub path: str
+    pub len: u64
+    pub mtime_ns: i64
+    pub size: web.http.AssetSize
+}
+
+priv fn measure_cached(
+    name: str,
+    kind: str,
+    path: str,
+    prev: [CachedAsset],
+    mut next: Vec<CachedAsset>,
+    mut dirty: bool,
+) -> Option<web.http.AssetSize> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let mtime_ns = st.modified.ns
+    for i in 0..prev.len() {
+        let c = prev[i]
+        if c.path == path && c.len == st.len && c.mtime_ns == mtime_ns {
+            let s = web.http.AssetSize {
+                name: name.clone(),
+                kind: kind.clone(),
+                raw: c.size.raw,
+                gzip: c.size.gzip,
+                brotli: c.size.brotli,
+            }
+            next.push(CachedAsset { path: path.clone(), len: st.len, mtime_ns, size: s.clone() })
+            return .Some(move s)
+        }
+    }
+    let .Some(measured) = web.http.measure_asset(name, kind, path) else { return .None }
+    dirty = true
+    next.push(CachedAsset { path: path.clone(), len: st.len, mtime_ns, size: measured.clone() })
+    .Some(move measured)
+}
+
+/// Lazily computes raw/gzip/brotli bundle sizes, cached in `target/bundle-sizes.json`
+/// keyed by `(path, len, mtime_ns)` so server child boot stays ~20 ms.
+pub fn collect_bundle_sizes_cached(
+    root_dir: str,
+    wasm: str,
+    rel_wasm: str,
+    js: str,
+    pub_dir: str,
+    dev_mode: bool,
+) -> Vec<web.http.AssetSize> needs { std.sys.Fs } {
+    let cache_path = "${root_dir}/target/bundle-sizes.json"
+    let cached_txt = std.sys.Fs.read_text(cache_path) ?? ""
+    let prev: Vec<CachedAsset> = if cached_txt.is_empty() {
+        []
+    } else {
+        std.json.decode<Vec<CachedAsset>>(cached_txt) ?? []
+    }
+    let next: Vec<CachedAsset> = []
+    let dirty = false
+    let out: Vec<web.http.AssetSize> = []
+    let mode_label = if dev_mode { "wasm · dev" } else { "wasm · release" }
+    if measure_cached("todo.wasm (active)", mode_label, wasm, prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if !rel_wasm.is_empty() && rel_wasm != wasm {
+        if measure_cached("todo.wasm (release -Oz)", "wasm · release", rel_wasm, prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    }
+    if measure_cached("blood-tap.js", "js · tier 1", "${js}/blood-tap.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-boot.js", "js · tier 2", "${js}/blood-boot.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-core.js", "js · tier 2", "${js}/blood-core.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-motion.js", "js · lazy", "${js}/blood-motion.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("blood-net.js", "js · lazy", "${js}/blood-net.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if dev_mode {
+        if measure_cached("blood-dev.js", "js · dev-only", "${js}/blood-dev.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    }
+    if measure_cached("inspector.js", "js · showcase", "${pub_dir}/inspector.js", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if measure_cached("app.css", "css", "${pub_dir}/app.css", prev, mut next, mut dirty) is .Some(a) { out.push(move a) }
+    if dirty {
+        std.sys.write_text(cache_path, std.json.encode(next)) catch { std.sys.IoError { .. } => return out }
+    }
+    out
+}
+
+pub fn fmt_bytes(n: u64) -> str {
+    if n < 1024u64 { return "${n} B" }
+    let whole = n / 1024u64
+    let rem = n % 1024u64
+    let frac = (rem * 10u64 + 512u64) / 1024u64
+    if frac >= 10u64 { "${whole.saturating_add(1u64)}.0 KB" } else { "${whole}.${frac} KB" }
+}
+
+/// Renders just the highlighted source panels HTML (used on SSR and after HMR refresh).
+pub fn render_source_panels_html(tabs: [SourceTab], active_id: str) -> str {
+    web.render_html { v => draw_source_panels(mut v, tabs, active_id) }
+}
+
+priv fn draw_source_panels(mut v: web.View<web.Empty>, tabs: [SourceTab], active_id: str) {
+    for i in 0..tabs.len() {
+        let t = tabs[i]
+        let is_sel = t.id == active_id
+        v.div(class: "code-panel", role: "tabpanel", hidden: !is_sel) { v =>
+            v.attr("data-bw-panel-group", "src")
+            v.attr("data-bw-panel-id", t.id)
+            v.div(class: "code-meta") { v =>
+                v.span(class: "code-path") { v => v.text(t.path_label) }
+                v.span(class: "code-lines") { v => v.text("${t.lines} lines · pkg/syntax") }
+                v.el("button", class: "btn-copy") { v =>
+                    v.attr("type", "button")
+                    v.tap(.Copy { text: t.raw.clone(), done: "Copied" })
+                    v.text("Copy")
+                }
+            }
+            v.pre(class: "code-pre") { v =>
+                v.code(class: "code-block") { v =>
+                    v.html(web.Html.trusted(t.html))
+                }
+            }
+        }
+    }
+}
+
+/// Renders the full showcase document (or pure 0-JS HTML when `nojs` is true).
+pub struct ShowcaseOptions {
+    pub nojs: bool = false
+    pub active_src: str = "ui"
+    pub gzip: bool = false
+}
+
+pub fn render_showcase(
+    todos: Vec<todo.Todo>,
+    filter: todo.Filter,
+    options: ShowcaseOptions = .{},
+) -> http.Response needs { std.sys.Fs, AppCfg } {
+    let nojs = options.nojs
+    let active_src = options.active_src
+    let gzip = options.gzip
+    let root_dir = AppCfg.root_dir()
+    let dev_mode = AppCfg.dev_mode()
+    let demo_edits = AppCfg.demo_edits()
+    let contract_hash = AppCfg.contract_hash()
+    let tabs = load_source_tabs(root_dir)
+    let sizes = collect_bundle_sizes_cached(
+        root_dir,
+        AppCfg.wasm_path(),
+        AppCfg.release_wasm_path(),
+        AppCfg.js_dir(),
+        AppCfg.public_dir(),
+        dev_mode,
+    )
+
+    let props = todo.InitialProps {
+        todos: todos.clone(),
+        filter,
+        greeting: SERVER_GREETING,
+        nojs,
+    }
+
+    // Also capture the exact SSR island HTML snippet for the "SSR HTML" inspector tab.
+    let ssr_snippet = web.render_html { v =>
+        v.island(
+            todo.ui.part().with(props.clone()),
+            src: "/assets/todo.wasm",
+            build_id: contract_hash,
+            class: "island-host",
+        )
+    }
+    let ssr_bytes = ssr_snippet.len()
+
+    let more: Vec<web.Tag> = []
+    if !nojs {
+        more.push(web.Tag.script(if dev_mode { "/assets/blood-tap.js" } else { "/assets/blood-tap.min.js" }, true))
+        more.push(web.Tag.script("/assets/inspector.js", true))
+        more.push(web.Tag.script(if dev_mode { "/assets/blood-boot.js" } else { "/assets/blood-boot.min.js" }, true))
+        if dev_mode {
+            more.push(web.Tag.script("/__bw_dev/blood-dev.js", true))
+        }
+    }
+
+    let head = web.Head {
+        title: "blood-web v4 · Full-Stack To-Do",
+        description: "Pure-Blood SSR, zero-import WASM island, SQLite WAL, two-tab SSE, and state-preserving hot reload.",
+        theme_color: "#0c0d0f",
+        styles: "/assets/app.css",
+        preload: if nojs { "" } else { "/assets/todo.wasm" },
+        noindex: true,
+        more: move more,
+    }
+
+    let tier: web.http.Tier = if nojs { .Static } else { .Island }
+    let base_href = web.Route.href(filter)
+    let toggle_href = if nojs { base_href.clone() } else { "${base_href}?nojs=1" }
+    let chosen_src = if active_src.is_empty() { "ui" } else { active_src.clone() }
+
+    let resp = web.http.page_encoded(head, tier, gzip) { v =>
+        v.div(class: "shell") { v =>
+            // Top bar
+            v.header(class: "topbar") { v =>
+                v.div(class: "brand") { v =>
+                    v.span(class: "brand-dot", decorative: true) { _v => () }
+                    v.h1(class: "brand-name") { v => v.text("blood-web") }
+                    v.span(class: "brand-ver") { v => v.text("v4") }
+                }
+                v.div(class: "topbar-actions") { v =>
+                    if dev_mode && !nojs {
+                        v.span(id: "hmr-badge", class: "status-pill") { v =>
+                            v.text("HMR connecting")
+                        }
+                    }
+                    v.link("/api/openapi.json", class: "top-link") { v =>
+                        v.attr("data-native", "1")
+                        v.text("OpenAPI")
+                    }
+                    v.link(toggle_href, class: "top-link") { v =>
+                        v.attr("data-native", "1")
+                        if nojs {
+                            v.class("is-active")
+                            v.text("Enable JS/WASM")
+                        } else {
+                            v.text("Test 0-JS (?nojs=1)")
+                        }
+                    }
+                }
+            }
+
+            // Main side-by-side layout
+            v.main_el(class: "split") { v =>
+                // Left pane: live To-Do app + optional --demo-edits bar
+                v.section(class: "pane pane-app", label: "Live application") { v =>
+                    v.island(
+                        todo.ui.part().with(props.clone()),
+                        src: "/assets/todo.wasm",
+                        build_id: contract_hash,
+                        class: "island-host",
+                    )
+
+                    if demo_edits && !nojs {
+                        v.div(class: "demo-bar", label: "Live hot-reload demo edits") { v =>
+                            v.div(class: "demo-bar-head") { v =>
+                                v.span(class: "demo-bar-title") { v => v.text("Live hot reload") }
+                                v.span(id: "demo-status", class: "demo-bar-note") { v =>
+                                    v.text("Type a draft above, then tap an edit")
+                                }
+                            }
+                            v.div(class: "demo-btns") { v =>
+                                v.el("button", class: "btn-demo") { v =>
+                                    v.attr("type", "button")
+                                    v.attr("data-demo-edit", "client")
+                                    v.text("Toggle client Part")
+                                }
+                                v.el("button", class: "btn-demo") { v =>
+                                    v.attr("type", "button")
+                                    v.attr("data-demo-edit", "server")
+                                    v.text("Toggle server greeting")
+                                }
+                                v.el("button", class: "btn-demo") { v =>
+                                    v.attr("type", "button")
+                                    v.attr("data-demo-edit", "css")
+                                    v.text("Toggle CSS accent")
+                                }
+                                v.el("button", class: "btn-demo btn-demo-reset") { v =>
+                                    v.attr("type", "button")
+                                    v.attr("data-demo-edit", "reset")
+                                    v.text("Reset")
+                                }
+                            }
+                        }
+                    }
+
+                    v.p(class: "app-hint") { v =>
+                        if nojs {
+                            v.text("Zero <script> tags loaded. Every add, toggle, delete, and clear submits a real CSRF-checked HTML form POST to SQLite.")
+                        } else {
+                            v.text("Press / to add a task. Double-click or press Enter to edit inline (stored in v.local). Open a second tab for live SSE sync.")
+                        }
+                    }
+                }
+
+                // Right pane: real highlighted Blood source + compact inspector
+                v.section(class: "pane pane-code", label: "Source and inspector") { v =>
+                    v.div(class: "code-card") { v =>
+                        v.div(class: "tab-strip", role: "tablist", label: "Source files") { v =>
+                            for i in 0..tabs.len() {
+                                let t = tabs[i]
+                                let is_sel = t.id == chosen_src
+                                if nojs {
+                                    let href = "${base_href}?nojs=1&src=${t.id}"
+                                    v.link(href, class: "tab-btn") { v =>
+                                        if is_sel { v.class("is-active") }
+                                        v.text(t.label)
+                                    }
+                                } else {
+                                    v.el("button", class: "tab-btn") { v =>
+                                        v.attr("type", "button")
+                                        v.tap(.Tab { group: "src", panel: t.id.clone(), selected: is_sel })
+                                        v.text(t.label)
+                                    }
+                                }
+                            }
+                        }
+                        v.div(id: "source-panels", class: "code-panels") { v =>
+                            draw_source_panels(mut v, tabs, chosen_src)
+                        }
+                    }
+
+                    // Compact inspector
+                    v.div(class: "inspector-card") { v =>
+                        v.div(class: "tab-strip", role: "tablist", label: "Inspector") { v =>
+                            v.el("button", class: "tab-btn") { v =>
+                                v.attr("type", "button")
+                                v.tap(.Tab { group: "insp", panel: "wire", selected: !nojs })
+                                v.text("Wire & SSE")
+                            }
+                            v.el("button", class: "tab-btn") { v =>
+                                v.attr("type", "button")
+                                v.tap(.Tab { group: "insp", panel: "hmr", selected: false })
+                                v.text("Hot reload")
+                            }
+                            v.el("button", class: "tab-btn") { v =>
+                                v.attr("type", "button")
+                                v.tap(.Tab { group: "insp", panel: "bundle", selected: nojs })
+                                v.text("Bundle")
+                            }
+                            v.el("button", class: "tab-btn") { v =>
+                                v.attr("type", "button")
+                                v.tap(.Tab { group: "insp", panel: "ssr", selected: false })
+                                v.text("SSR HTML")
+                            }
+                            v.span(id: "adopt-stat", class: "insp-stat") { v =>
+                                if nojs {
+                                    v.text("0 B JS")
+                                } else {
+                                    v.text("SSR ${fmt_bytes(ssr_bytes)}")
+                                }
+                            }
+                        }
+
+                        // Wire & SSE panel
+                        v.div(class: "insp-panel", role: "tabpanel", hidden: nojs) { v =>
+                            v.attr("data-bw-panel-group", "insp")
+                            v.attr("data-bw-panel-id", "wire")
+                            v.div(id: "wire-log", class: "log-list") { v =>
+                                v.div(class: "log-empty") { v => v.text("Waiting for hydration and events…") }
+                            }
+                        }
+
+                        // HMR panel
+                        v.div(class: "insp-panel", role: "tabpanel", hidden: true) { v =>
+                            v.attr("data-bw-panel-group", "insp")
+                            v.attr("data-bw-panel-id", "hmr")
+                            v.div(id: "hmr-log", class: "log-list") { v =>
+                                v.div(class: "log-empty") { v =>
+                                    v.text("Contract ${contract_hash} · waiting for edits…")
+                                }
+                            }
+                        }
+
+                        // Bundle sizes panel
+                        v.div(class: "insp-panel", role: "tabpanel", hidden: !nojs) { v =>
+                            v.attr("data-bw-panel-group", "insp")
+                            v.attr("data-bw-panel-id", "bundle")
+                            v.el("table", class: "size-table") { v =>
+                                v.el("thead") { v =>
+                                    v.el("tr") { v =>
+                                        v.el("th") { v => v.text("Asset") }
+                                        v.el("th") { v => v.text("Tier") }
+                                        v.el("th", class: "num") { v => v.text("Raw") }
+                                        v.el("th", class: "num") { v => v.text("Gzip") }
+                                        v.el("th", class: "num") { v => v.text("Brotli") }
+                                    }
+                                }
+                                v.el("tbody") { v =>
+                                    for i in 0..sizes.len() {
+                                        let a = sizes[i]
+                                        v.el("tr") { v =>
+                                            v.el("td", class: "mono") { v => v.text(a.name) }
+                                            v.el("td", class: "muted") { v => v.text(a.kind) }
+                                            v.el("td", class: "num mono") { v => v.text(fmt_bytes(a.raw)) }
+                                            v.el("td", class: "num mono") { v => v.text(fmt_bytes(a.gzip)) }
+                                            v.el("td", class: "num mono") { v => v.text(fmt_bytes(a.brotli)) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Raw SSR HTML panel
+                        v.div(class: "insp-panel", role: "tabpanel", hidden: true) { v =>
+                            v.attr("data-bw-panel-group", "insp")
+                            v.attr("data-bw-panel-id", "ssr")
+                            v.div(class: "ssr-meta") { v =>
+                                v.text("Exact island markup (${ssr_bytes} B, zero comment markers):")
+                            }
+                            v.pre(class: "ssr-pre") { v =>
+                                v.code { v => v.text(ssr_snippet) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resp.with_header("X-Blood-Contract", contract_hash)
+}

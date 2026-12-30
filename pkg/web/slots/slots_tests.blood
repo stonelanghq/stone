@@ -1,0 +1,716 @@
+/// Unit and BWOP v4 DOM-replay fuzz tests for `web.slots`.
+namespace web.slots
+
+@derive(Copy, Eq, Show)
+priv enum Msg {
+    Dec
+    Inc
+    Pick(u64)
+    Drop(u64)
+}
+
+@derive(Copy)
+priv struct RowSlots {
+    priv id: TextSlot
+    priv a: ElSlot
+    priv lbl: TextSlot
+}
+
+@derive(Copy)
+priv struct RowSrc {
+    priv id: u64
+    priv rev: u64
+}
+
+@derive(Copy)
+priv struct RowItem {
+    priv rev: u64
+    priv slot: u32
+}
+
+priv fn make_row_tpl() -> (SlotTpl, RowSlots) {
+    let b = TplBuilder.new(7u32)
+    b.open("tr")
+    b.open("td"); b.class("col-md-1"); let id = b.text_slot(); b.close()
+    b.open("td"); b.open("a"); let a = b.el_slot(); let lbl = b.text_slot(); b.close(); b.close()
+    b.close()
+    (b.finish(), RowSlots { id, a, lbl })
+}
+
+priv fn read_u32_le(buf: [u8], at: u64) -> u32 {
+    buf[at].to_u32() | (buf[at + 1u64].to_u32() << 8u32)
+        | (buf[at + 2u64].to_u32() << 16u32) | (buf[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn read_uleb(buf: [u8], mut p: u64) -> u32 {
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    while p < buf.len() {
+        let byte = buf[p]
+        p += 1u64
+        val = val | ((byte & 127u8).to_u32() << shift)
+        if (byte & 128u8) == 0u8 { break }
+        shift += 7u32
+    }
+    val
+}
+
+priv fn skip_sref(buf: [u8], mut p: u64) {
+    let _ = read_uleb(buf, mut p)
+    let _ = read_uleb(buf, mut p)
+}
+
+priv fn skip_op_payload(body: [u8], op: u8, mut p: u64) {
+    if op == web.OP_CLEAR_ROOT {
+        return
+    } else if op == web.OP_REMOVE || op == web.OP_CLEAR_CHILDREN {
+        p += 4u64
+    } else if op == web.OP_APPEND {
+        p += 8u64
+    } else if op == web.OP_INSERT_BEFORE {
+        p += 12u64
+    } else if op == web.OP_SET_TEXT || op == web.OP_DEL_ATTR || op == web.OP_DEF_TEMPLATE {
+        p += 4u64; skip_sref(body, mut p)
+    } else if op == web.OP_SET_ATTR || op == web.OP_SET_PROP_STR || op == web.OP_SET_STYLE {
+        p += 4u64; skip_sref(body, mut p); skip_sref(body, mut p)
+    } else if op == web.OP_SET_PROP_BOOL {
+        p += 4u64; skip_sref(body, mut p); p += 1u64
+    } else if op == web.OP_BIND_EVENT {
+        p += 10u64
+    } else if op == web.OP_DEF_SLOTS {
+        let n = read_u32_le(body, p + 5u64).to_u64()
+        p += 9u64
+        for _ in 0..n {
+            let d = body[p].to_u64()
+            p += 1u64
+            for _ in 0..d { let _ = read_uleb(body, mut p) }
+        }
+    } else if op == web.OP_SPAWN_SLOTS {
+        let nt = body[p + 12u64].to_u64()
+        p += 13u64
+        for _ in 0..nt { p += 1u64; skip_sref(body, mut p) }
+        let nb = body[p].to_u64()
+        p += 1u64 + nb * 6u64
+    } else {
+        assert false
+    }
+}
+
+priv fn count_opcode(ops: web.OpBuf, target: u8) -> u32 {
+    let body = ops.body.view_of()
+    let p: u64 = 0u64
+    let hits: u32 = 0u32
+    while p < body.len() {
+        let op = body[p]
+        p += 1u64
+        if op == target { hits += 1u32 }
+        skip_op_payload(body, op, mut p)
+    }
+    assert p == body.len()
+    hits
+}
+
+test "OP_DEF_SLOTS BWOP v4 wire encoding" {
+    assert web.OP_DEF_SLOTS == 35u8
+    let ops = web.OpBuf.new()
+    let paths: Vec<Vec<u32>> = [[0u32, 0u32], [1u32, 0u32], [1u32, 0u32, 0u32]]
+    ops.def_slots(5u32, true, paths.view_of())
+    ops.set_text(11u32, "hi")
+    assert count_opcode(ops, web.OP_DEF_SLOTS) == 1u32 && count_opcode(ops, web.OP_SET_TEXT) == 1u32
+    let buf = ops.encode()
+    let want: [u8; 20] = [
+        35u8, 5u8, 0u8, 0u8, 0u8, 1u8, 3u8, 0u8, 0u8, 0u8,
+        2u8, 0u8, 0u8, 2u8, 1u8, 0u8, 3u8, 1u8, 0u8, 0u8,
+    ]
+    for i in 0..20u64 { assert buf[web.BWOP_HEADER_LEN + i] == want[i] }
+}
+
+test "OP_SPAWN_SLOTS BWOP v4 wire encoding and SlotTpl.spawn" {
+    assert web.OP_SPAWN_SLOTS == 36u8
+    let (tpl, rs) = make_row_tpl()
+    let arena = SlotArena.new<Msg>()
+    arena.ensure_tpl(tpl)
+    arena.begin()
+
+    // 1) Attached to parent_did = 9 -> attach_code = 10, 2 texts (one non-ASCII), 1 bind.
+    let b0 = arena.bind_init(rs.a, web.EV_CLICK, .Pick(42u64))
+    let ts: [TextSlot; 2] = [rs.id, rs.lbl]
+    let tv: [str; 2] = ["42", "a—b"]
+    let bs: [BindInit; 1] = [b0]
+    let i0 = tpl.spawn(9u32, ts, tv, bs, mut arena)
+    assert i0.root() == 1u32 && i0.span() == 4u32
+
+    // 2) Attached to ROOT_ID (0) -> attach_code = 1; 3) Detached (SLOT_NONE) -> attach_code = 0.
+    let no_ts: [TextSlot; 0] = []
+    let no_tv: [str; 0] = []
+    let no_bs: [BindInit; 0] = []
+    let i1 = tpl.spawn(web.ROOT_ID, no_ts, no_tv, no_bs, mut arena)
+    let i2 = tpl.spawn(SLOT_NONE, no_ts, no_tv, no_bs, mut arena)
+    assert i1.root() == 5u32 && i2.root() == 9u32
+    i2.set_text(rs.lbl, "ok", mut arena.ops)
+
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 3u32
+    assert count_opcode(arena.ops, web.OP_BIND_EVENT) == 0u32
+    assert count_opcode(arena.ops, web.OP_APPEND) == 0u32
+    assert count_opcode(arena.ops, web.OP_SET_TEXT) == 1u32
+
+    let buf = arena.ops.encode()
+    let flags = buf[6u64].to_u16() | (buf[7u64].to_u16() << 8u16)
+    assert (flags & web.FLAG_NON_ASCII) != 0u16 && (flags & web.FLAG_UTF16_OFFSETS) != 0u16
+
+    let want: [u8; 58] = [
+        36u8, 7u8, 0u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8,
+        2u8, 1u8, 0u8, 2u8, 3u8, 2u8, 3u8,
+        1u8, 2u8, web.EV_CLICK, 0u8, 0u8, 0u8, 0u8,
+        36u8, 7u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        36u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        web.OP_SET_TEXT,
+    ]
+    for i in 0..58u64 { assert buf[web.BWOP_HEADER_LEN + i] == want[i] }
+}
+
+test "TplBuilder tracks typed handles, escaping, void tags, leaf flag, and render_html" {
+    let b = TplBuilder.new(1u32)
+    b.open("div")
+    assert b.el_slot() == ElSlot.root() && b.el_slot().offset() == 0u32
+    b.id("box"); b.class("a\"b")
+    b.attr("onclick", "alert(1)"); b.attr("href", "javascript:evil()")
+    b.bool_attr("hidden")
+    b.open("button"); let s_btn = b.el_slot(); assert b.el_slot() == s_btn; b.text("<->"); b.close()
+    b.open("input"); b.attr("type", "text"); b.close()
+    b.open("span"); let s_txt = b.text_slot(); b.close()
+    b.close()
+    let tpl = b.finish()
+
+    assert s_btn.offset() == 1u32 && s_txt.offset() == 2u32
+    assert tpl.slot_count == 2u32 && tpl.span() == 3u32 && tpl.leaf
+    assert tpl.html == "<div id=\"box\" class=\"a&quot;b\" hidden><button>&lt;-&gt;</button><input type=\"text\"><span> </span></div>"
+    let texts: [str; 1] = ["<b>42</b>"]
+    assert tpl.render_html(texts) == "<div id=\"box\" class=\"a&quot;b\" hidden><button>&lt;-&gt;</button><input type=\"text\"><span>&lt;b&gt;42&lt;/b&gt;</span></div>"
+
+    let arena = SlotArena.new<Msg>()
+    let m1 = tpl.mount(mut arena)
+    let m2 = tpl.mount(mut arena)
+    assert m1.root() == 1u32 && m1.el(s_btn) == 2u32 && m1.text_id(s_txt) == 3u32 && m2.root() == 4u32
+    assert count_opcode(arena.ops, web.OP_DEF_TEMPLATE) == 1u32
+    assert count_opcode(arena.ops, web.OP_DEF_SLOTS) == 1u32
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 2u32
+    arena.reset()
+    let _m3 = tpl.mount(mut arena)
+    assert count_opcode(arena.ops, web.OP_DEF_TEMPLATE) == 1u32
+    assert count_opcode(arena.ops, web.OP_DEF_SLOTS) == 1u32
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 1u32
+
+    let cb = TplBuilder.new(2u32)
+    cb.open("table"); cb.open("tbody"); let s_body = cb.child_slot(); cb.close(); cb.close()
+    let ctpl = cb.finish()
+    assert s_body.offset() == 1u32 && ctpl.inst(20u32).child(s_body) == 21u32 && !ctpl.leaf
+}
+
+test "sync_* helpers, style/event mapping, and SlotInst safety gates" {
+    let (tpl, rs) = make_row_tpl()
+    let inst = tpl.inst(10u32)
+    let ops = web.OpBuf.new()
+
+    let pt = "a"
+    sync_text(mut pt, "a", inst, rs.lbl, mut ops); assert ops.is_empty()
+    sync_text(mut pt, "b", inst, rs.lbl, mut ops)
+    assert pt == "b" && count_opcode(ops, web.OP_SET_TEXT) == 1u32
+    ops.clear(2u32)
+
+    let pi: i64 = 5i64
+    sync_text_i64(mut pi, 5i64, inst, rs.id, mut ops); assert ops.is_empty()
+    sync_text_i64(mut pi, -3i64, inst, rs.id, mut ops)
+    assert pi == -3i64 && count_opcode(ops, web.OP_SET_TEXT) == 1u32
+    assert std.text.from_utf8_lossy(ops.strs.view_of()) == "-3"
+    ops.clear(3u32)
+
+    let pu: u64 = 7u64
+    sync_text_u64(mut pu, 7u64, inst, rs.id, mut ops); assert ops.is_empty()
+    sync_text_u64(mut pu, 9u64, inst, rs.id, mut ops)
+    assert pu == 9u64 && count_opcode(ops, web.OP_SET_TEXT) == 1u32
+    assert std.text.from_utf8_lossy(ops.strs.view_of()) == "9"
+    ops.clear(4u32)
+
+    let pa = ""
+    sync_attr(mut pa, "", inst, rs.a, "title", mut ops); assert ops.is_empty()
+    sync_attr(mut pa, "hi", inst, rs.a, "title", mut ops)
+    assert pa == "hi" && count_opcode(ops, web.OP_SET_ATTR) == 1u32
+    sync_attr(mut pa, "", inst, rs.a, "title", mut ops)
+    assert pa == "" && count_opcode(ops, web.OP_DEL_ATTR) == 1u32
+    ops.clear(5u32)
+
+    inst.set_attr(rs.a, "onclick", "x()", mut ops)
+    inst.set_attr(rs.a, "href", "javascript:1", mut ops)
+    inst.set_bool_attr(rs.a, "onload", true, mut ops)
+    assert ops.is_empty()
+
+    let pc = ""
+    sync_class(mut pc, "on", inst, rs.a, mut ops)
+    sync_class(mut pc, "on", inst, rs.a, mut ops)
+    assert count_opcode(ops, web.OP_SET_ATTR) == 1u32
+    sync_class(mut pc, "", inst, rs.a, mut ops)
+    assert count_opcode(ops, web.OP_DEL_ATTR) == 1u32
+    ops.clear(6u32)
+
+    let pf = false
+    sync_class_flag(mut pf, false, inst, ElSlot.root(), "danger", mut ops); assert ops.is_empty()
+    sync_class_flag(mut pf, true, inst, ElSlot.root(), "danger", mut ops)
+    assert pf && count_opcode(ops, web.OP_SET_ATTR) == 1u32
+    sync_class_flag(mut pf, false, inst, ElSlot.root(), "danger", mut ops)
+    assert !pf && count_opcode(ops, web.OP_DEL_ATTR) == 1u32
+    ops.clear(7u32)
+
+    let pba = false
+    sync_bool_attr(mut pba, true, inst, rs.a, "disabled", mut ops)
+    sync_bool_attr(mut pba, true, inst, rs.a, "disabled", mut ops)
+    assert count_opcode(ops, web.OP_SET_ATTR) == 1u32
+    sync_bool_attr(mut pba, false, inst, rs.a, "disabled", mut ops)
+    assert count_opcode(ops, web.OP_DEL_ATTR) == 1u32
+    ops.clear(8u32)
+
+    let ppb = false
+    sync_prop_bool(mut ppb, false, inst, rs.a, "checked", mut ops); assert ops.is_empty()
+    sync_prop_bool(mut ppb, true, inst, rs.a, "checked", mut ops)
+    assert ppb && count_opcode(ops, web.OP_SET_PROP_BOOL) == 1u32
+    ops.clear(9u32)
+
+    let pps = "x"
+    sync_prop_str(mut pps, "x", inst, rs.a, "value", mut ops); assert ops.is_empty()
+    sync_prop_str(mut pps, "y", inst, rs.a, "value", mut ops)
+    assert pps == "y" && count_opcode(ops, web.OP_SET_PROP_STR) == 1u32
+    ops.clear(10u32)
+
+    inst.set_style(rs.a, "color", "red", mut ops)
+    inst.remove_style(rs.a, "color", mut ops)
+    assert count_opcode(ops, web.OP_SET_STYLE) == 2u32
+
+    let arena = SlotArena.new<Msg>()
+    let _ = inst.on_submit(rs.a, Msg.Inc, mut arena)
+    let _ = inst.on_click(rs.a, Msg.Dec, mut arena)
+    let body = arena.ops.body.view_of()
+    assert body[0u64] == web.OP_BIND_EVENT && body[5u64] == web.EV_SUBMIT && body[6u64] == 1u8
+    assert body[11u64] == web.OP_BIND_EVENT && body[16u64] == web.EV_CLICK && body[17u64] == 0u8
+}
+
+test "SlotHost defers released event-slot reuse until finish, increments epoch, rebinds, and settles" {
+    let h = SlotHost.new<i32, Msg>(0i32)
+    let e0 = h.arena.epoch
+    h.begin()
+    assert h.arena.epoch == e0 + 1u32 && h.arena.ops.epoch == h.arena.epoch
+
+    assert h.alloc_dids(3u32) == 1u32
+    let s0 = h.bind(1u32, web.EV_CLICK, .Dec)
+    let s1 = h.bind(2u32, web.EV_CLICK, .Inc)
+    assert s0 == 0u32 && s1 == 1u32 && h.binding_at(s0) == .Some((.Dec, web.EV_CLICK))
+
+    let before_ops = h.arena.ops.count
+    h.arena.rebind(s1, web.EV_CLICK, .Pick(77u64))
+    assert h.arena.ops.count == before_ops && h.binding_at(s1) == .Some((.Pick(77u64), web.EV_CLICK))
+
+    h.release_slot(s0)
+    assert h.binding_at(s0) is .None
+    assert h.bind(3u32, web.EV_CLICK, .Pick(9u64)) == 2u32
+
+    let tiny = Vec.filled<u8>(4u64, 0u8)
+    let need = h.finish(mut tiny)
+    assert need > web.BWOP_HEADER_LEN
+    let big = Vec.filled<u8>(128u64, 0u8)
+    assert h.flush(mut big) == need && big[0u64] == 0x42u8
+
+    h.begin()
+    assert h.bind(1u32, web.EV_CLICK, .Drop(1u64)) == 0u32
+    assert h.binding_at(0u32) == .Some((.Drop(1u64), web.EV_CLICK))
+
+    h.set_next_did(100u32)
+    assert h.alloc_dids(2u32) == 100u32 && h.alloc_dids(1u32) == 102u32
+    assert h.alloc_tpl_id() == 1u32 && h.alloc_tpl_id() == 2u32
+
+    h.send(.Inc)
+    let dirty = h.settle(false, { st, move msg, q =>
+        match msg {
+            .Inc => { st += 1i32; q.push(.Dec); true }
+            .Dec => { st += 10i32; false }
+            _ => false,
+        }
+    })
+    assert dirty && h.state == 11i32 && h.queued.is_empty()
+}
+
+priv fn sync_rows_spawn(
+    mut list: SlotList<RowItem>,
+    src: [RowSrc],
+    tpl: SlotTpl,
+    rs: RowSlots,
+    mut arena: SlotArena<Msg>,
+) {
+    list.sync_spawn<RowItem, RowSrc, Msg>(
+        src,
+        tpl,
+        { r => r.id },
+        { r, attach, t, a =>
+            let bi = a.bind_init(rs.a, web.EV_CLICK, .Pick(r.id))
+            let ts: [TextSlot; 2] = [rs.id, rs.lbl]
+            let tv: [str; 2] = ["${r.id}", "v${r.rev}"]
+            let bs: [BindInit; 1] = [bi]
+            let inst = t.spawn(attach, ts, tv, bs, mut a)
+            (inst, RowItem { rev: r.rev, slot: bi.handler })
+        },
+        { r, inst, item, a =>
+            if item.rev != r.rev {
+                item.rev = r.rev
+                inst.set_text(rs.lbl, "v${r.rev}", mut a.ops)
+            }
+        },
+        { move item, a => a.release_slot(item.slot) },
+        mut arena,
+    )
+}
+
+test "SlotList fast paths: create, patch, append, insert, remove, swap LIS, replace, clear" {
+    let (tpl, rs) = make_row_tpl()
+    let arena = SlotArena.new<Msg>()
+    let list = SlotList.new<RowItem>(10u32)
+    let empty: Vec<RowSrc> = []
+    sync_rows_spawn(mut list, empty.view_of(), tpl, rs, mut arena)
+    assert arena.ops.is_empty()
+
+    // Create 3 -> 3 fused OP_SPAWN_SLOTS, 0 OP_APPEND.
+    let rows: Vec<RowSrc> = [
+        RowSrc { id: 1u64, rev: 1u64 }, RowSrc { id: 2u64, rev: 1u64 }, RowSrc { id: 3u64, rev: 1u64 },
+    ]
+    sync_rows_spawn(mut list, rows.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 3u64
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 3u32 && count_opcode(arena.ops, web.OP_APPEND) == 0u32
+    arena.begin()
+
+    // In-place patch (only row 2 changes).
+    rows[1u64].rev = 2u64
+    sync_rows_spawn(mut list, rows.view_of(), tpl, rs, mut arena)
+    assert count_opcode(arena.ops, web.OP_SET_TEXT) == 1u32
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 0u32 && count_opcode(arena.ops, web.OP_INSERT_BEFORE) == 0u32
+    arena.begin()
+
+    // Pure append -> 1 fused OP_SPAWN_SLOTS, 0 OP_APPEND.
+    rows.push(RowSrc { id: 4u64, rev: 1u64 })
+    sync_rows_spawn(mut list, rows.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 4u64
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 1u32 && count_opcode(arena.ops, web.OP_APPEND) == 0u32
+    arena.begin()
+
+    // Pure insert in middle -> detached OP_SPAWN_SLOTS + OP_INSERT_BEFORE.
+    let with_mid: Vec<RowSrc> = [
+        RowSrc { id: 1u64, rev: 1u64 }, RowSrc { id: 9u64, rev: 1u64 },
+        RowSrc { id: 2u64, rev: 2u64 }, RowSrc { id: 3u64, rev: 1u64 }, RowSrc { id: 4u64, rev: 1u64 },
+    ]
+    sync_rows_spawn(mut list, with_mid.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 5u64 && list.entries[1u64].key == 9u64
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 1u32 && count_opcode(arena.ops, web.OP_INSERT_BEFORE) == 1u32
+    arena.begin()
+
+    // Pure single remove.
+    let removed_slot = list.entries[1u64].item.slot
+    sync_rows_spawn(mut list, rows.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 4u64 && count_opcode(arena.ops, web.OP_REMOVE) == 1u32
+    assert arena.binding_at(removed_slot) is .None
+    arena.drain_pending(); arena.begin()
+
+    // Full disjoint replacement -> OP_CLEAR_CHILDREN + 12 fused OP_SPAWN_SLOTS, 0 OP_APPEND.
+    let big: Vec<RowSrc> = []
+    for i in 0..12u64 { big.push(RowSrc { id: 100u64 + i, rev: 1u64 }) }
+    sync_rows_spawn(mut list, big.view_of(), tpl, rs, mut arena)
+    assert list.entries.len() == 12u64 && count_opcode(arena.ops, web.OP_CLEAR_CHILDREN) == 1u32
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 12u32 && count_opcode(arena.ops, web.OP_APPEND) == 0u32
+    arena.drain_pending(); arena.begin()
+
+    // Swap indices 1 and 10 (> 8 middle slice exercises std.Map + in-place permute + LIS: 2 moves).
+    big.swap(1u64, 10u64)
+    sync_rows_spawn(mut list, big.view_of(), tpl, rs, mut arena)
+    assert list.entries[1u64].key == 110u64 && list.entries[10u64].key == 101u64
+    assert count_opcode(arena.ops, web.OP_SPAWN_SLOTS) == 0u32 && count_opcode(arena.ops, web.OP_REMOVE) == 0u32
+    assert count_opcode(arena.ops, web.OP_INSERT_BEFORE) == 2u32
+    arena.begin()
+
+    // Clear all -> OP_CLEAR_CHILDREN.
+    sync_rows_spawn(mut list, empty.view_of(), tpl, rs, mut arena)
+    assert list.entries.is_empty() && count_opcode(arena.ops, web.OP_CLEAR_CHILDREN) == 1u32
+
+    // release_all drops items and frees slots with 0 DOM ops.
+    sync_rows_spawn(mut list, rows.view_of(), tpl, rs, mut arena)
+    let rel_slot = list.entries[0u64].item.slot
+    arena.begin()
+    list.release_all({ move item, a => a.release_slot(item.slot) }, mut arena)
+    assert list.entries.is_empty() && arena.ops.is_empty() && (arena.binding_at(rel_slot) is .None)
+}
+
+test "SlotBranch set, set_inst, set_before, and clear" {
+    let ops = web.OpBuf.new()
+    let br = SlotBranch.new(5u32)
+    assert br.is_empty()
+    br.clear(mut ops); assert ops.is_empty()
+
+    br.set(1u32, 20u32, mut ops)
+    assert !br.is_empty() && br.tag == 1u32 && br.root_did == 20u32
+    assert count_opcode(ops, web.OP_APPEND) == 1u32 && count_opcode(ops, web.OP_REMOVE) == 0u32
+
+    br.set_inst(2u32, SlotInst.from_raw(30u32, 4u32), mut ops)
+    assert br.tag == 2u32 && br.root_did == 30u32
+    assert count_opcode(ops, web.OP_REMOVE) == 1u32 && count_opcode(ops, web.OP_APPEND) == 2u32
+
+    br.set_before(3u32, 40u32, 99u32, mut ops)
+    assert br.tag == 3u32 && br.root_did == 40u32
+    assert count_opcode(ops, web.OP_REMOVE) == 2u32 && count_opcode(ops, web.OP_INSERT_BEFORE) == 1u32
+    br.set_before(4u32, 50u32, 0u32, mut ops)
+    br.set_before(5u32, 60u32, SLOT_NONE, mut ops)
+    assert count_opcode(ops, web.OP_APPEND) == 4u32 && count_opcode(ops, web.OP_INSERT_BEFORE) == 1u32
+
+    br.clear(mut ops)
+    assert br.is_empty() && br.tag == SLOT_NONE && count_opcode(ops, web.OP_REMOVE) == 5u32
+}
+
+// ── serve() ABI adapter test ────────────────────────────────────────────────
+
+priv struct CounterState {
+    priv count: i64
+    priv text_did: u32
+}
+
+priv fn counter_init(props: [u8]) -> CounterState {
+    let start: i64 = if props.is_empty() { 0i64 } else { props[0u64].to_i64() }
+    CounterState { count: start, text_did: 0u32 }
+}
+
+priv fn counter_mount(mut s: CounterState, mut arena: SlotArena<Msg>) {
+    let b = TplBuilder.new(1u32)
+    b.open("button"); let txt = b.text_slot(); b.close()
+    let tpl = b.finish()
+    let bi = arena.bind_init(ElSlot.root(), web.EV_CLICK, .Inc)
+    let ts: [TextSlot; 1] = [txt]
+    let tv: [str; 1] = ["${s.count}"]
+    let bs: [BindInit; 1] = [bi]
+    let inst = tpl.spawn(web.ROOT_ID, ts, tv, bs, mut arena)
+    s.text_did = inst.text_id(txt)
+}
+
+priv fn counter_event(mut s: CounterState, move msg: Msg, _ev: u8, _pl: [u8], mut arena: SlotArena<Msg>) {
+    if msg is .Inc { s.count += 1i64; arena.ops.set_text(s.text_did, "${s.count}") }
+}
+
+test "serve handles INIT, OPEN, ADOPT, READ, EVENT, and CLOSE" {
+    let empty: [u8; 0] = []
+    let out = Vec.filled<u8>(256u64, 0u8)
+    let h = serve<CounterState, Msg>(counter_init, counter_mount, counter_event, web.ABI_INIT, 0u64, 0u32, empty, mut out)
+    assert h != 0u64
+
+    let wo = web.WireOut.new()
+    wo.str("counter"); wo.u8(0u8); wo.bytes([5u8])
+    let open_in = wo.into_vec()
+    assert serve<CounterState, Msg>(counter_init, counter_mount, counter_event, web.ABI_OPEN, h, 1u32, open_in.view_of(), mut out) == 1u64
+    assert out[0u64] == 1u8
+
+    let tiny = Vec.filled<u8>(4u64, 0u8)
+    let need = serve<CounterState, Msg>(counter_init, counter_mount, counter_event, web.ABI_ADOPT, h, 1u32, empty, mut tiny)
+    assert need > web.BWOP_HEADER_LEN
+    assert serve<CounterState, Msg>(counter_init, counter_mount, counter_event, web.ABI_READ, h, 1u32, empty, mut out) == need
+    assert out[web.BWOP_HEADER_LEN] == web.OP_CLEAR_ROOT
+
+    let ev = web.WireOut.new()
+    ev.u8(web.IN_DOM); ev.u32(1u32); ev.u8(web.EV_CLICK); ev.u64(0u64); ev.bytes(empty)
+    let ev_in = ev.into_vec()
+    let en = serve<CounterState, Msg>(counter_init, counter_mount, counter_event, web.ABI_EVENT, h, 1u32, ev_in.view_of(), mut out)
+    assert en > web.BWOP_HEADER_LEN && out[web.BWOP_HEADER_LEN] == web.OP_SET_TEXT
+    let olen = read_u32_le(out.view_of(), 16u64).to_u64()
+    assert out[web.BWOP_HEADER_LEN + olen] == '6'
+
+    assert serve<CounterState, Msg>(counter_init, counter_mount, counter_event, web.ABI_CLOSE, h, 1u32, empty, mut out) == 0u64
+    assert serve<CounterState, Msg>(counter_init, counter_mount, counter_event, web.ABI_READ, h, 1u32, empty, mut out) == 0u64
+}
+
+// ── Deterministic BWOP v4 DOM-Replay Fuzz Test ──────────────────────────────
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64); x = x ^ (x >> 7u64); x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn rng_bound(mut state: u64, bound: u64) -> u64 {
+    if bound == 0u64 { 0u64 } else { rng_next(mut state) % bound }
+}
+
+priv fn vec_insert<T>(mut v: Vec<T>, at: u64, move val: T) {
+    v.push(move val)
+    let i = v.len() - 1u64
+    while i > at { v.swap(i - 1u64, i); i -= 1u64 }
+}
+
+priv fn dom_remove(mut dom: Vec<u32>, did: u32) {
+    for i in 0..dom.len() {
+        if dom[i] == did {
+            let _ = try { dom.remove(i)? }
+            return
+        }
+    }
+}
+
+priv fn dom_insert_before(mut dom: Vec<u32>, child: u32, before: u32) {
+    dom_remove(mut dom, child)
+    for i in 0..dom.len() {
+        if dom[i] == before { vec_insert(mut dom, i, child); return }
+    }
+    assert false
+}
+
+priv fn replay_bwop(frame: [u8], parent_did: u32, mut dom: Vec<u32>) {
+    assert frame.len() >= web.BWOP_HEADER_LEN
+    let end = web.BWOP_HEADER_LEN + read_u32_le(frame, 16u64).to_u64()
+    let p: u64 = web.BWOP_HEADER_LEN
+    while p < end {
+        let op = frame[p]
+        p += 1u64
+        if op == web.OP_SPAWN_SLOTS {
+            let attach = read_u32_le(frame, p + 4u64)
+            let base = read_u32_le(frame, p + 8u64)
+            if attach != 0u32 {
+                assert attach - 1u32 == parent_did
+                dom_remove(mut dom, base); dom.push(base)
+            }
+        } else if op == web.OP_APPEND {
+            assert read_u32_le(frame, p) == parent_did
+            let child = read_u32_le(frame, p + 4u64)
+            dom_remove(mut dom, child); dom.push(child)
+        } else if op == web.OP_INSERT_BEFORE {
+            assert read_u32_le(frame, p) == parent_did
+            dom_insert_before(mut dom, read_u32_le(frame, p + 4u64), read_u32_le(frame, p + 8u64))
+        } else if op == web.OP_REMOVE {
+            dom_remove(mut dom, read_u32_le(frame, p))
+        } else if op == web.OP_CLEAR_CHILDREN {
+            assert read_u32_le(frame, p) == parent_did
+            dom.clear()
+        }
+        skip_op_payload(frame, op, mut p)
+    }
+    assert p == end
+}
+
+priv fn mutate_rows(mut src: Vec<RowSrc>, mut rng: u64, mut next_id: u64) {
+    let kind = rng_bound(mut rng, 11u64)
+    let max_len: u64 = 60u64
+    if kind == 0u64 {
+        let i = src.len()
+        while i > 1u64 { i -= 1u64; let j = rng_bound(mut rng, i + 1u64); src.swap(i, j) }
+    } else if kind == 1u64 || kind == 2u64 {
+        let n = 1u64 + rng_bound(mut rng, if kind == 1u64 { 5u64 } else { 4u64 })
+        for _ in 0..n {
+            if src.len() >= max_len { break }
+            let at = if kind == 1u64 { rng_bound(mut rng, src.len() + 1u64) } else { 0u64 }
+            vec_insert(mut src, at, RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
+        }
+    } else if kind == 3u64 {
+        let n = 1u64 + rng_bound(mut rng, 6u64)
+        for _ in 0..n {
+            if src.len() >= max_len { break }
+            src.push(RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
+        }
+    } else if kind == 4u64 || kind == 5u64 {
+        if !src.is_empty() {
+            let raw = if kind == 4u64 { 1u64 + rng_bound(mut rng, src.len()) } else { 1u64 }
+            let cap = if raw > 8u64 { 8u64 } else { raw }
+            for _ in 0..cap {
+                if src.is_empty() { break }
+                let at = rng_bound(mut rng, src.len())
+                let _ = try { src.remove(at)? }
+            }
+        }
+    } else if kind == 6u64 {
+        if src.len() >= 2u64 {
+            let a = rng_bound(mut rng, src.len())
+            let b = rng_bound(mut rng, src.len())
+            src.swap(a, b)
+        }
+    } else if kind == 7u64 {
+        let keep: Vec<RowSrc> = []
+        for i in 0..src.len() { if rng_bound(mut rng, 2u64) == 0u64 { keep.push(src[i]) } }
+        let add = 1u64 + rng_bound(mut rng, 15u64)
+        for _ in 0..add {
+            if keep.len() >= max_len { break }
+            let at = rng_bound(mut rng, keep.len() + 1u64)
+            vec_insert(mut keep, at, RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64
+        }
+        src = move keep
+    } else if kind == 8u64 {
+        src.clear()
+        let n = 1u64 + rng_bound(mut rng, 25u64)
+        for _ in 0..n { src.push(RowSrc { id: next_id, rev: 1u64 }); next_id += 1u64 }
+    } else if kind == 9u64 {
+        if !src.is_empty() {
+            let n = 1u64 + rng_bound(mut rng, 5u64)
+            for _ in 0..n { let at = rng_bound(mut rng, src.len()); src[at].rev += 1u64 }
+        }
+    } else {
+        src.clear()
+    }
+}
+
+priv fn run_fuzz_seed(seed: u64, steps: u64) {
+    let parent_did: u32 = 1u32
+    let (tpl, rs) = make_row_tpl()
+    let arena = SlotArena.new<Msg>()
+    arena.set_next_did(2u32)
+    let list = SlotList.new<RowItem>(parent_did)
+    let src: Vec<RowSrc> = []
+    let dom: Vec<u32> = []
+    let rng: u64 = seed
+    let next_id: u64 = 1u64
+
+    for _ in 0..steps {
+        let prev_keys = Vec.with_capacity<u64>(list.entries.len())
+        let prev_slots = Vec.with_capacity<u32>(list.entries.len())
+        let prev_dids = Vec.with_capacity<u32>(list.entries.len())
+        for i in 0..list.entries.len() {
+            prev_keys.push(list.entries[i].key)
+            prev_slots.push(list.entries[i].item.slot)
+            prev_dids.push(list.entries[i].base_did)
+        }
+
+        mutate_rows(mut src, mut rng, mut next_id)
+        arena.begin()
+        sync_rows_spawn(mut list, src.view_of(), tpl, rs, mut arena)
+
+        let frame = arena.ops.encode()
+        replay_bwop(frame.view_of(), parent_did, mut dom)
+
+        assert dom.len() == src.len() && list.entries.len() == src.len()
+        for i in 0..src.len() {
+            let k = src[i].id
+            assert list.entries[i].key == k && list.entries[i].item.rev == src[i].rev
+            assert dom[i] == list.entries[i].base_did
+            assert arena.binding_at(list.entries[i].item.slot) == .Some((.Pick(k), web.EV_CLICK))
+            for pi in 0..prev_keys.len() {
+                if prev_keys[pi] == k { assert list.entries[i].base_did == prev_dids[pi]; break }
+            }
+        }
+
+        let dropped: Vec<u32> = []
+        for pi in 0..prev_keys.len() {
+            let pk = prev_keys[pi]
+            let alive = false
+            for i in 0..src.len() { if src[i].id == pk { alive = true; break } }
+            if !alive {
+                let ds = prev_slots[pi]
+                assert arena.binding_at(ds) is .None
+                for i in 0..list.entries.len() { assert list.entries[i].item.slot != ds }
+                dropped.push(ds)
+            }
+        }
+        arena.drain_pending()
+        for di in 0..dropped.len() { assert arena.binding_at(dropped[di]) is .None }
+    }
+}
+
+test "SlotList randomized BWOP v4 DOM-replay fuzz (500 steps across 2 seeds)" {
+    run_fuzz_seed(0x9e37_79b9_7f4a_7c15u64, 250u64)
+    run_fuzz_seed(0x243f_6a88_85a3_08d3u64, 250u64)
+}

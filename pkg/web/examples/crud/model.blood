@@ -1,0 +1,385 @@
+/// State, props, routes, validation, and list queries. Pure data shared by the browser and `handle_post`.
+namespace crud
+
+pub const TITLE_MAX: u64 = 80u64
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct Props {
+    pub path: str = "/"
+    pub user: str = ""
+    pub seed: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum Route {
+    @std.Default(default)
+    List
+    Detail(u64)
+    New
+    Login
+    NotFound
+}
+
+impl web.Route for Route {
+    fn parse(path: str) -> Option<Self> {
+        .Some(route_of(path))
+    }
+    fn href(r: Self) -> str {
+        route_path(r)
+    }
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum Status {
+    @std.Default(default)
+    Open
+    Doing
+    Done
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum StatusFilter {
+    @std.Default(default)
+    All
+    Only(Status)
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum Sort {
+    @std.Default(default)
+    Newest
+    Oldest
+    Priority
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub enum LoadState {
+    @std.Default(default)
+    Pending
+    Ready(u64)
+    Failed(str)
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct Item {
+    pub id: u64
+    /// Bumped on every change.
+    pub rev: u64
+    pub title: str
+    pub priority: u32
+    pub status: Status
+}
+
+/// Form text exactly as typed; only `check_item` turns it into values.
+@derive(Eq, Show, Default, web.Wire)
+pub struct Draft {
+    pub title: str = ""
+    pub priority: str = "3"
+}
+
+/// The one inline edit in progress. `id` is 0 when nothing is being edited.
+@derive(Eq, Show, Default, web.Wire)
+pub struct Edit {
+    pub id: u64 = 0u64
+    pub title: str = ""
+    pub error: str = ""
+}
+
+/// One message per field; an empty string means the field is fine.
+@derive(Eq, Show, Default, web.Wire)
+pub struct FormErrors {
+    pub title: str = ""
+    pub priority: str = ""
+    pub user: str = ""
+}
+
+pub struct Checked {
+    pub title: str
+    pub priority: u32
+    pub errors: FormErrors
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct State {
+    pub route: Route = .List
+    /// Signed-in user name, or empty.
+    pub user: str = ""
+    /// Where to go after signing in.
+    pub return_to: Route = .List
+    /// Row count of the last successful load.
+    pub load: LoadState = .Pending
+    /// Latest load attempt. Replies to older ones are ignored.
+    pub load_req: u32 = 0u32
+    /// Oldest first, so creating a task is a push.
+    pub items: Vec<Item> = []
+    pub next_id: u64 = 1u64
+    pub query: str = ""
+    pub filter: StatusFilter = .All
+    pub sort: Sort = .Newest
+    pub draft: Draft = Draft {}
+    pub errors: FormErrors = FormErrors {}
+    pub edit: Edit = Edit {}
+    pub notice: str = ""
+}
+
+pub fn Draft.blank() -> Draft { Draft { title: "", priority: "3" } }
+
+pub fn Edit.none() -> Edit { Edit { id: 0u64, title: "", error: "" } }
+
+pub fn FormErrors.none() -> FormErrors { FormErrors { title: "", priority: "", user: "" } }
+
+pub fn FormErrors.is_empty(e: FormErrors) -> bool {
+    e.title.is_empty() && e.priority.is_empty() && e.user.is_empty()
+}
+
+pub fn Status.label(s: Status) -> str {
+    match s {
+        .Open => "Open",
+        .Doing => "In progress",
+        .Done => "Done",
+    }
+}
+
+pub fn Status.next(s: Status) -> Status {
+    match s {
+        .Open => Status.Doing,
+        .Doing => Status.Done,
+        .Done => Status.Open,
+    }
+}
+
+priv fn Status.parse(raw: str) -> Status {
+    if raw == "done" { return .Done }
+    if raw == "doing" { return .Doing }
+    .Open
+}
+
+pub fn Sort.name(s: Sort) -> str {
+    match s {
+        .Newest => "newest",
+        .Oldest => "oldest",
+        .Priority => "priority",
+    }
+}
+
+pub fn Sort.parse(raw: str) -> Sort {
+    if raw == "oldest" { return .Oldest }
+    if raw == "priority" { return .Priority }
+    .Newest
+}
+
+pub fn load_key(req: u32) -> str { "load-${req}" }
+
+/// Builds the initial state from typed island `Props`.
+/// Without `seed`, `on_mount` loads the tasks over HTTP.
+pub fn State.from_props(move p: Props) -> State {
+    let wanted = route_of(p.path)
+    let route = gate(wanted, !p.user.is_empty())
+    let seed = p.seed
+    let load: LoadState = if seed > 0u64 { .Ready(seed) } else { .Pending }
+    State {
+        route,
+        user: move p.user,
+        return_to: if route == Route.Login && wanted != Route.Login { wanted } else { Route.List },
+        load: move load,
+        load_req: 0u32,
+        items: seed_items(seed),
+        next_id: seed + 1u64,
+        query: "",
+        filter: .All,
+        sort: .Newest,
+        draft: Draft.blank(),
+        errors: FormErrors.none(),
+        edit: Edit.none(),
+        notice: "",
+    }
+}
+
+/// Builds the initial state from a query string: `path=/items/3&user=dax&seed=1000`.
+pub fn State.open(init_state: str) -> State {
+    let form = web.Form.from_urlencoded(init_state)
+    let user = form.get("user") ?? ""
+    let seed_raw = form.get("seed") ?? ""
+    let seed = std.num.parse_u64(seed_raw) ?? 0u64
+    let path = form.get("path") ?? "/"
+    State.from_props(Props { path, user, seed })
+}
+
+pub fn State.signed_in(s: State) -> bool { !s.user.is_empty() }
+
+priv fn seed_items(count: u64) -> Vec<Item> {
+    let out: Vec<Item> = Vec.with_capacity<Item>(count)
+    for i in 0u64..count {
+        let id = i + 1u64
+        let status = if id % 3u64 == 0u64 {
+            Status.Done
+        } else if id % 3u64 == 1u64 {
+            Status.Open
+        } else {
+            Status.Doing
+        }
+        out.push(Item {
+            id,
+            rev: 1u64,
+            title: "Task ${id}",
+            priority: (i % 5u64 + 1u64).to_u32(),
+            status,
+        })
+    }
+    out
+}
+
+// ── Routes ───────────────────────────────────────────────────────────────────
+
+/// Parses a URL path (ignoring query and fragment). An `/items/:id` whose id is not
+/// a positive integer is `NotFound`.
+pub fn route_of(target: str) -> Route {
+    let q = target.find("?") ?? target.len()
+    let h = target.find("#") ?? target.len()
+    let end = if q < h { q } else { h }
+    let path = target[0u64..end].clone()
+    if path == "/" || path.is_empty() { return .List }
+    if path == "/new" { return .New }
+    if path == "/login" { return .Login }
+    let prefix = "/items/"
+    if path.len() <= prefix.len() { return .NotFound }
+    for i in 0..prefix.len() {
+        if path.byte(i) != prefix.byte(i) { return .NotFound }
+    }
+    let raw = path[prefix.len()..path.len()].clone()
+    if raw.is_empty() || !is_digits(raw) { return .NotFound }
+    let id = std.num.parse_u64(raw) ?? 0u64
+    if id == 0u64 { .NotFound } else { .Detail(id) }
+}
+
+pub fn route_path(r: Route) -> str {
+    match r {
+        .List => "/",
+        .Detail(id) => "/items/${id}",
+        .New => "/new",
+        .Login => "/login",
+        .NotFound => "/404",
+    }
+}
+
+pub fn route_title(r: Route) -> str {
+    match r {
+        .List => "Tasks",
+        .Detail(id) => "Task ${id}",
+        .New => "New task",
+        .Login => "Sign in",
+        .NotFound => "Page not found",
+    }
+}
+
+/// Where a visitor actually lands: `/new` needs a user, and `/login` is pointless with one.
+pub fn gate(to: Route, signed_in: bool) -> Route {
+    if to == Route.New && !signed_in { return .Login }
+    if to == Route.Login && signed_in { return .List }
+    to
+}
+
+// ── Validation and wire format ───────────────────────────────────────────────
+
+/// Counts characters, not bytes, so the limit is the same in every language.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 { n += 1u64 }
+    }
+    n
+}
+
+pub fn is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(web.to_lower_ascii(s.byte(i)))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What is wrong with a title, or `""`.
+pub fn title_error(title: str) -> str {
+    if title.trim().is_empty() { return "Enter a title." }
+    if char_count(title) > TITLE_MAX { return "Keep the title to 80 characters or fewer." }
+    ""
+}
+
+/// Validates a create form. The browser and the server run this same function.
+pub fn check_item(form: web.Form) -> Checked {
+    let title_raw = form.get("title") ?? ""
+    let priority_raw = form.get("priority") ?? ""
+    let priority = std.num.parse_u64(priority_raw) ?? 0u64
+    let in_range = priority >= 1u64 && priority <= 5u64
+    Checked {
+        title: title_raw.trim(),
+        priority: if in_range { priority.to_u32() } else { 0u32 },
+        errors: FormErrors {
+            title: title_error(title_raw),
+            priority: if in_range { "" } else { "Pick a priority from 1 to 5." },
+            user: "",
+        },
+    }
+}
+
+/// Parses `GET /api/items`: one form-encoded record per line, oldest first.
+/// One bad record rejects the whole reply rather than silently dropping a task.
+pub fn parse_items(body: str) -> Option<Vec<Item>> {
+    let out: Vec<Item> = []
+    let lines = body.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let form = web.Form.from_urlencoded(line)
+        let id_raw = form.get("id") ?? ""
+        let id = std.num.parse_u64(id_raw) ?? 0u64
+        let status_raw = form.get("status") ?? ""
+        let checked = check_item(form)
+        let Checked { title, priority, errors } = checked
+        if id == 0u64 || !errors.is_empty() { return .None }
+        out.push(Item { id, rev: 1u64, title, priority, status: Status.parse(status_raw) })
+    }
+    .Some(move out)
+}
+
+// ── List queries ─────────────────────────────────────────────────────────────
+
+pub fn find_item(s: State, id: u64) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if s.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Indices into `s.items` after search, status filter, and sort. Equal priorities stay newest first.
+pub fn visible(s: State) -> Vec<u64> {
+    let needle = ascii_lower(s.query.trim())
+    let hits: Vec<u64> = []
+    let n = s.items.len()
+    for k in 0..n {
+        let i = if s.sort == Sort.Oldest { k } else { n - 1u64 - k }
+        let status = s.items[i].status
+        let kept = match s.filter {
+            .All => true,
+            .Only(want) => status == want,
+        }
+        if !kept { continue }
+        if needle.is_empty() || ascii_lower(s.items[i].title).contains(needle) { hits.push(i) }
+    }
+    if s.sort != Sort.Priority { return hits }
+    let sorted: Vec<u64> = Vec.with_capacity<u64>(hits.len())
+    for p in 1u32..6u32 {
+        for k in 0..hits.len() {
+            if s.items[hits[k]].priority == p { sorted.push(hits[k]) }
+        }
+    }
+    sorted
+}

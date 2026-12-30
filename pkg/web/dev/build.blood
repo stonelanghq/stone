@@ -1,0 +1,474 @@
+/// Build runner, child supervisor, and `pkg/watch` loop for `web.dev`.
+namespace web.dev
+
+priv fn emit_dev(event: str, data: str) needs { http.SseHub } {
+    let _ = http.SseHub.publish(DEV_TOPIC, http.SseFrame {
+        event: event.clone(),
+        id: "",
+        data: data.clone(),
+    })
+}
+
+priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
+    let a = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/todos.blood") ?? ""
+    let b = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/api.blood") ?? ""
+    let h = web.wire_hash(web.wire_hash(web.FNV_OFFSET, a), b)
+    let out = web.WireOut.new()
+    out.u64(h)
+    let hex = web.hex_encode(out.view_of())
+    if hex.len() >= 12u64 { hex[0u64..12u64].clone() } else { hex }
+}
+
+priv fn make_build_env(cfg: DevConfig, x64: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let keep: [str; 13] = [
+        "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP",
+        "SystemRoot", "USERPROFILE", "PATHEXT",
+        "BLOOD_CC", "BLOOD_WASM_LD", "BLOOD_CACHE_DIR", "BLOOD_PKG_CACHE",
+    ]
+    for i in 0..13u64 {
+        let k = keep[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            out.push("${k}=${v}")
+        }
+    }
+    out.push("BLOOD_TOOLCHAIN=local")
+    if !cfg.obj_cache.is_empty() {
+        out.push("BLOOD_OBJ_CACHE=${cfg.obj_cache}")
+    }
+    if x64 {
+        out.push("BLOOD_DEV_BACKEND=x64")
+    }
+    out
+}
+
+priv fn build_wasm(cfg: DevConfig) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let tmp = "${cfg.wasm_out}.tmp"
+    let cmd = std.sys.command(cfg.blood_bin)
+    std.sys.in_dir(mut cmd, cfg.root_dir)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, cfg.client_db)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, cfg.wasm_entry)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, tmp)
+    std.sys.arg(mut cmd, "--dev")
+    std.sys.arg(mut cmd, "--emit")
+    std.sys.arg(mut cmd, "cdylib")
+    std.sys.arg(mut cmd, "--target")
+    std.sys.arg(mut cmd, "wasm32-unknown-unknown")
+    std.sys.arg(mut cmd, "--no-color")
+    cmd.env = .Some(make_build_env(cfg, false))
+    let t0 = std.perf.now_ns()
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err("failed to spawn blood compiler for wasm32"),
+    }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.clone() } else { out.stdout.clone() }
+        return .Err(msg)
+    }
+    std.sys.Fs.rename(tmp, cfg.wasm_out) catch {
+        _ => return .Err("failed to install rebuilt wasm"),
+    }
+    .Ok(ms)
+}
+
+priv fn build_server(cfg: DevConfig, seq: u64) -> Result<(str, u64), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    // Keep a single stable output path for `dev_x64` in-place patching, then copy to versioned bin
+    // so Linux never hits ETXTBSY while the previous child is running.
+    let stage = "${cfg.server_out_dir}/todo-server.dev"
+    let bin = "${cfg.server_out_dir}/todo-server.${seq}"
+    let cmd = std.sys.command(cfg.blood_bin)
+    std.sys.in_dir(mut cmd, cfg.root_dir)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, cfg.server_db)
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, cfg.server_entry)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, stage)
+    std.sys.arg(mut cmd, "--dev")
+    std.sys.arg(mut cmd, "--no-color")
+    cmd.env = .Some(make_build_env(cfg, cfg.use_x64_backend))
+    let t0 = std.perf.now_ns()
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => return .Err("failed to spawn blood compiler for server"),
+    }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    let ok = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok {
+        let msg = if !out.stderr.trim().is_empty() { out.stderr.clone() } else { out.stdout.clone() }
+        return .Err(msg)
+    }
+    // Copy stage -> versioned bin preserving executable mode (Replace + Preserve).
+    let _ = std.sys.Fs.copy_file(stage, bin) catch {
+        _ => return .Err("failed to stage server binary"),
+    }
+    .Ok((bin, ms))
+}
+
+priv fn spawn_and_wait(cfg: DevConfig, bin: str, seq: u64) -> Result<(std.sys.IoChild, u16, u64), str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client }
+{
+    let pf = "${cfg.server_out_dir}/port.${seq}"
+    let _ = try { std.sys.Fs.remove(pf)? }
+    let cmd = std.sys.command(bin)
+    std.sys.in_dir(mut cmd, cfg.root_dir)
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, "0")
+    std.sys.arg(mut cmd, "--port-file")
+    std.sys.arg(mut cmd, pf)
+    std.sys.arg(mut cmd, "--root")
+    std.sys.arg(mut cmd, cfg.root_dir)
+    std.sys.arg(mut cmd, "--db")
+    std.sys.arg(mut cmd, cfg.db_path)
+    std.sys.arg(mut cmd, "--wasm")
+    std.sys.arg(mut cmd, cfg.wasm_out)
+    std.sys.arg(mut cmd, "--release-wasm")
+    std.sys.arg(mut cmd, cfg.release_wasm_out)
+    std.sys.arg(mut cmd, "--dev")
+    if cfg.demo_edits_enabled {
+        std.sys.arg(mut cmd, "--demo-edits")
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let t0 = std.perf.now_ns()
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        _ => return .Err("failed to spawn server child"),
+    }
+    // Wait for port file + /__health 200 (up to 6 s).
+    let port: u16 = 0u16
+    for _i in 0..600u64 {
+        if port == 0u16 {
+            let txt = std.sys.Fs.read_text(pf) ?? ""
+            let p = std.num.parse_u64(txt.trim()) ?? 0u64
+            if p > 0u64 && p < 65536u64 {
+                port = p.to_u16()
+            }
+        }
+        if port > 0u16 {
+            let r: Result<http.ClientResponse, http.ClientError> = try {
+                http.Client.get("http://127.0.0.1:${port}/__health")?
+            }
+            if r is .Ok(resp) && resp.status == 200u16 {
+                let _ = try { std.sys.Fs.remove(pf)? }
+                let swap_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                return .Ok((move child, port, swap_ms))
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    child.abort()
+    .Err("new server child did not pass /__health within 6s")
+}
+
+priv fn classify_path(path: str) -> (bool, bool, bool, bool) {
+    // returns (contract, client, server, css)
+    if path.ends_with(".css") { return (false, false, false, true) }
+    if !path.ends_with(".blood") { return (false, false, false, false) }
+    if path.ends_with("_tests.blood") { return (false, false, false, false) }
+    if path.contains("/contract/") { return (true, false, false, false) }
+    if path.contains("/pkg/web/dev/") { return (false, false, false, false) }
+    if path.contains("/server/") || path.contains("/pkg/web/http/") { return (false, false, true, false) }
+    if path.contains("/ui/") || path.contains("/pkg/web/") { return (false, true, false, false) }
+    (false, false, false, false)
+}
+
+priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
+    needs {
+        DevCtx, http.SseHub, http.Client,
+        std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.os.Libc
+    }
+{
+    let _ = try { std.sys.Fs.make_dir_all(cfg.server_out_dir)? }
+
+    // Initial builds
+    let ch = compute_contract_hash(cfg.root_dir)
+    if !cfg.skip_initial_build || !(std.sys.Fs.exists(cfg.wasm_out) ?? false) {
+        std.sys.Stdio.eprintln("[web.dev] building initial client wasm32 --dev…")
+        match build_wasm(cfg) {
+            .Ok(ms) => {
+                std.sys.Stdio.eprintln("[web.dev] client wasm ready in ${ms} ms")
+                DevCtx.record_wasm(ms, ch)
+            },
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("[web.dev] initial wasm build failed:\n${msg}")
+                DevCtx.set_error(msg)
+            },
+        }
+    }
+
+    let active_child: Option<std.sys.IoChild> = .None
+    let active_bin = ""
+    let init_seq = DevCtx.next_seq()
+    std.sys.Stdio.eprintln("[web.dev] building initial server --dev…")
+    match build_server(cfg, init_seq) {
+        .Ok((bin, bms)) => {
+            std.sys.Stdio.eprintln("[web.dev] server built in ${bms} ms; starting child…")
+            match spawn_and_wait(cfg, bin, init_seq) {
+                .Ok((child, port, sms)) => {
+                    DevCtx.record_server(port, bms, sms, ch)
+                    let prev = std.mem.replace(mut active_child, .Some(move child))
+                    match move prev { .Some(pc) => pc.abort(), .None => () }
+                    active_bin = bin
+                    std.sys.Stdio.eprintln("[web.dev] child healthy on 127.0.0.1:${port} (boot ${sms} ms)")
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("[web.dev] child boot failed: ${e}")
+                    DevCtx.set_error(e)
+                },
+            }
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("[web.dev] initial server build failed:\n${msg}")
+            DevCtx.set_error(msg)
+        },
+    }
+
+    // Open pure-Blood recursive file watcher (inotify+epoll on Linux, FSEvents on macOS).
+    let wcfg = watch.Config {
+        ignore: [".git", "target", ".blood", "node_modules"],
+        coalesce_ms: 30u64,
+        gitignore: false,
+    }
+    let watcher_res: Result<watch.Watch, std.sys.IoError> = try { watch.Watch.open(move wcfg)? }
+    let .Ok(watcher) = watcher_res else {
+        std.sys.Stdio.eprintln("[web.dev] failed to open file watcher")
+        match move active_child { .Some(c) => c.abort(), .None => () }
+        return
+    }
+    for i in 0..cfg.watch_dirs.len() {
+        let _ = watcher.attach(cfg.watch_dirs[i])
+    }
+    std.sys.Stdio.eprintln("[web.dev] watching ${cfg.watch_dirs.len()} directories")
+
+    let events: Vec<watch.Event> = []
+    loop {
+        if DevCtx.should_stop() { break }
+        let sig = std.sys.Signals.try_recv(signals) ?? .None
+        if sig is .Some(_) {
+            std.sys.Stdio.eprintln("[web.dev] received shutdown signal; stopping child…")
+            DevCtx.request_stop()
+            break
+        }
+        events.clear()
+        let _ = watcher.next_batch(mut events, 60u64) ?? 0u64
+        let (rc, rs, rcs, sup_until) = DevCtx.take_requests()
+        let do_contract = false
+        let do_client = rc
+        let do_server = rs
+        let do_css = rcs
+        let now = std.perf.now_ns()
+        if now >= sup_until {
+            for i in 0..events.len() {
+                let (ct, cl, sv, cs) = classify_path(events[i].path)
+                if ct { do_contract = true }
+                if cl { do_client = true }
+                if sv { do_server = true }
+                if cs { do_css = true }
+            }
+        }
+        let from_req = rc || rs || rcs
+        if !do_contract && !do_client && !do_server && !do_css {
+            continue
+        }
+
+        if do_css {
+            let seq = DevCtx.next_seq()
+            emit_dev("css", std.json.encode(CssEv { path: "/assets/app.css", v: seq }))
+            std.sys.Stdio.eprintln("[web.dev] css swapped (v=${seq})")
+        }
+
+        let new_ch = compute_contract_hash(cfg.root_dir)
+
+        if do_contract {
+            let seq = DevCtx.next_seq()
+            DevCtx.set_building(true)
+            emit_dev("building", std.json.encode(BuildingEv { target: "contract" }))
+            let wr = build_wasm(cfg)
+            let sr = build_server(cfg, seq)
+            match (move wr, move sr) {
+                (.Ok(wms), .Ok((bin, sms))) => {
+                    match spawn_and_wait(cfg, bin, seq) {
+                        .Ok((child, port, swap_ms)) => {
+                            DevCtx.record_wasm(wms, new_ch)
+                            DevCtx.record_server(port, sms, swap_ms, new_ch)
+                            let old = std.mem.replace(mut active_child, .Some(move child))
+                            let old_bin = std.mem.replace(mut active_bin, bin)
+                            std.sys.Clock.sleep(std.time.millis(120i64))
+                            match move old { .Some(oc) => oc.abort(), .None => () }
+                            if !old_bin.is_empty() { let _ = try { std.sys.Fs.remove(old_bin)? } }
+                            emit_dev("swap", std.json.encode(SwapEv {
+                                url: "/__bw_dev/todo.wasm?v=${seq}",
+                                build_id: seq,
+                                wasm_ms: wms,
+                                server_ms: sms,
+                                swap_ms,
+                                contract_hash: new_ch,
+                            }))
+                            std.sys.Stdio.eprintln("[web.dev] contract pair swap: wasm ${wms} ms, server ${sms} ms, boot ${swap_ms} ms")
+                        },
+                        .Err(e) => {
+                            DevCtx.set_error(e)
+                            emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
+                        },
+                    }
+                },
+                (.Err(e), _) => {
+                    DevCtx.set_error(e)
+                    emit_dev("error", std.json.encode(ErrEv { target: "client", message: e.clone() }))
+                },
+                (_, .Err(e)) => {
+                    DevCtx.set_error(e)
+                    emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
+                },
+            }
+            continue
+        }
+
+        let client_ok = false
+        if do_client {
+            let seq = DevCtx.next_seq()
+            DevCtx.set_building(true)
+            emit_dev("building", std.json.encode(BuildingEv { target: "client" }))
+            match build_wasm(cfg) {
+                .Ok(wms) => {
+                    client_ok = true
+                    DevCtx.record_wasm(wms, new_ch)
+                    emit_dev("wasm", std.json.encode(WasmEv {
+                        url: "/__bw_dev/todo.wasm?v=${seq}",
+                        build_id: seq,
+                        elapsed_ms: wms,
+                        contract_hash: new_ch.clone(),
+                    }))
+                    std.sys.Stdio.eprintln("[web.dev] wasm rebuilt in ${wms} ms (v=${seq})")
+                },
+                .Err(e) => {
+                    DevCtx.set_error(e)
+                    emit_dev("error", std.json.encode(ErrEv { target: "client", message: e.clone() }))
+                    std.sys.Stdio.eprintln("[web.dev] wasm build error (old instance kept alive)")
+                },
+            }
+        }
+
+        // Rebuild server on server edits, OR silently after a client edit so SSR stays fresh on hard reload.
+        if do_server || client_ok {
+            let silent = !do_server && client_ok
+            let seq = DevCtx.next_seq()
+            if !silent {
+                DevCtx.set_building(true)
+                emit_dev("building", std.json.encode(BuildingEv { target: "server" }))
+            }
+            match build_server(cfg, seq) {
+                .Ok((bin, sms)) => {
+                    match spawn_and_wait(cfg, bin, seq) {
+                        .Ok((child, port, swap_ms)) => {
+                            DevCtx.record_server(port, sms, swap_ms, new_ch)
+                            let old = std.mem.replace(mut active_child, .Some(move child))
+                            let old_bin = std.mem.replace(mut active_bin, bin)
+                            std.sys.Clock.sleep(std.time.millis(120i64))
+                            match move old { .Some(oc) => oc.abort(), .None => () }
+                            if !old_bin.is_empty() { let _ = try { std.sys.Fs.remove(old_bin)? } }
+                            emit_dev("server", std.json.encode(ServerEv {
+                                build_id: seq,
+                                elapsed_ms: sms,
+                                swap_ms,
+                                contract_hash: new_ch,
+                                silent,
+                            }))
+                            std.sys.Stdio.eprintln("[web.dev] server swapped -> :${port} (build ${sms} ms, boot ${swap_ms} ms, silent=${silent})")
+                        },
+                        .Err(e) => {
+                            DevCtx.set_error(e)
+                            emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
+                        },
+                    }
+                },
+                .Err(e) => {
+                    DevCtx.set_error(e)
+                    emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
+                    std.sys.Stdio.eprintln("[web.dev] server build error (old child kept alive)")
+                },
+            }
+        }
+        if from_req {
+            // Drain the inotify echo of our own demo-edit write that queued while compiling.
+            events.clear()
+            let _ = watcher.next_batch(mut events, 0u64) ?? 0u64
+        }
+    }
+    watcher.close()
+    match move active_child { .Some(c) => c.abort(), .None => () }
+}
+
+/// Runs the `web.dev` supervisor on `127.0.0.1:<cfg.port>`.
+pub fn run(cfg: DevConfig)
+    needs {
+        std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
+        std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+        std.sys.Signals, std.os.Libc, std.tasks.Tasks
+    }
+    fails { std.sys.IoError }
+{
+    std.sys.Process.ignore_sigpipe()
+    // Open signal watcher before forking worker threads so they inherit the blocked mask.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let ch = compute_contract_hash(cfg.root_dir)
+    let state = Shared.new_mutex<SharedState>(SharedState.new(ch))
+    defer state.release_mutex()
+
+    let pcfg = http.PipeConfig {
+        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+        max_in_flight: 128u64,
+    }
+    let port = cfg.port
+    let cfg_sup = cfg.clone()
+
+    // The supervisor only fetches its own child over cleartext loopback.
+    provide {
+        tls.Disabled,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        http.SseHub.Memory(http.SseHubConfig {}),
+        DevCtx.Live(cfg, state),
+    } {
+        std.sys.Stdio.eprintln("[web.dev] supervisor listening on http://127.0.0.1:${port} (demo_edits=${cfg_sup.demo_edits_enabled})")
+        scope {
+            let t_srv = fork {
+                let _: Option<()> = try {
+                    let (srv, handle) = http.BoundServer.bind(http.ServerConfig {
+                        addr: http.LOOPBACK,
+                        port,
+                        drain_ms: 250u64,
+                    })?
+                    defer handle.release()
+                    provide {
+                        http.Ticker.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.Live(pcfg),
+                        DevExchange,
+                    } {
+                        srv.run()?
+                    }
+                }
+                DevCtx.request_stop()
+            }
+            supervisor_loop(cfg_sup, signals)
+            t_srv.cancel()
+        }
+    }
+}

@@ -1,0 +1,432 @@
+/// Pure-Blood hot-reload dev supervisor (`pkg/web/dev`).
+/// Holds the stable public port, serves `/__bw_dev/*` + SSE HMR hub, proxies all other
+/// traffic (including long-lived SSE) to the active `--dev` child over `http.PipeLane.Live`,
+/// watches source directories with `pkg/watch`, rebuilds client WASM (`--dev --emit cdylib`)
+/// and native server (`--dev`), health-checks the new child over the same SQLite WAL file,
+/// and atomically swaps traffic.
+namespace web.dev
+
+pub const DEV_TOPIC: str = "__bw_dev"
+
+/// One strictly allowlisted, reversible, fixed-snippet edit for `--demo-edits`.
+/// Never accepts arbitrary file paths or content from HTTP requests.
+@derive(Eq, Show)
+pub struct DemoEdit {
+    pub id: str
+    pub label: str
+    pub rel_path: str
+    pub original: str
+    pub alternate: str
+    pub kind: str // "client" | "server" | "css"
+}
+
+pub struct DevConfig {
+    pub port: u16
+    pub root_dir: str
+    pub blood_bin: str
+    pub wasm_entry: str
+    pub wasm_out: str
+    pub release_wasm_out: str
+    pub server_entry: str
+    pub server_out_dir: str
+    pub db_path: str
+    pub client_db: str
+    pub server_db: str
+    pub obj_cache: str
+    pub js_dir: str
+    pub watch_dirs: Vec<str>
+    pub demo_edits_enabled: bool
+    pub demo_edits: Vec<DemoEdit>
+    pub use_x64_backend: bool
+    pub skip_initial_build: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DevStatus {
+    pub active_port: u16
+    pub build_seq: u64
+    pub contract_hash: str
+    pub last_wasm_ms: u64
+    pub last_server_ms: u64
+    pub last_swap_ms: u64
+    pub last_error: str
+    pub building: bool
+    pub demo_edits: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DemoEditResult {
+    pub ok: bool
+    pub id: str
+    pub state: str // "alternate" | "original" | "reset" | "unchanged"
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WasmEv {
+    pub url: str
+    pub build_id: u64
+    pub elapsed_ms: u64
+    pub contract_hash: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ServerEv {
+    pub build_id: u64
+    pub elapsed_ms: u64
+    pub swap_ms: u64
+    pub contract_hash: str
+    pub silent: bool
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SwapEv {
+    pub url: str
+    pub build_id: u64
+    pub wasm_ms: u64
+    pub server_ms: u64
+    pub swap_ms: u64
+    pub contract_hash: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CssEv {
+    pub path: str
+    pub v: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ErrEv {
+    pub target: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct BuildingEv {
+    pub target: str
+}
+
+pub struct SharedState {
+    pub active_port: u16
+    pub build_seq: u64
+    pub contract_hash: str
+    pub last_wasm_ms: u64
+    pub last_server_ms: u64
+    pub last_swap_ms: u64
+    pub last_error: str
+    pub building: bool
+    pub req_client: bool
+    pub req_server: bool
+    pub req_css: bool
+    pub suppress_until_ns: u64
+    pub stop: bool
+}
+
+pub fn SharedState.new(contract_hash: str) -> SharedState {
+    SharedState {
+        active_port: 0u16,
+        build_seq: 1u64,
+        contract_hash: contract_hash.clone(),
+        last_wasm_ms: 0u64,
+        last_server_ms: 0u64,
+        last_swap_ms: 0u64,
+        last_error: "",
+        building: false,
+        req_client: false,
+        req_server: false,
+        req_css: false,
+        suppress_until_ns: 0u64,
+        stop: false,
+    }
+}
+
+pub shareable service DevCtx {
+    fn active_port() -> u16
+    fn status() -> DevStatus
+    fn js_dir() -> str
+    fn wasm_out() -> str
+    fn root_dir() -> str
+    fn demo_enabled() -> bool
+    fn demo_edits() -> Vec<DemoEdit>
+    fn request_rebuild(client: bool, server: bool, css: bool)
+    fn next_seq() -> u64
+    fn set_building(on: bool)
+    fn set_error(msg: str)
+    fn record_wasm(ms: u64, ch: str)
+    fn record_server(port: u16, build_ms: u64, swap_ms: u64, ch: str)
+    fn take_requests() -> (bool, bool, bool, u64)
+    fn should_stop() -> bool
+    fn request_stop()
+}
+
+pub layer DevCtx.Live(cfg: DevConfig, state: Shared<Mutex<SharedState>>): DevCtx {
+    fn active_port() -> u16 {
+        state.with_mutex { s => s.active_port }
+    }
+    fn status() -> DevStatus {
+        state.with_mutex { s =>
+            DevStatus {
+                active_port: s.active_port,
+                build_seq: s.build_seq,
+                contract_hash: s.contract_hash.clone(),
+                last_wasm_ms: s.last_wasm_ms,
+                last_server_ms: s.last_server_ms,
+                last_swap_ms: s.last_swap_ms,
+                last_error: s.last_error.clone(),
+                building: s.building,
+                demo_edits: cfg.demo_edits_enabled,
+            }
+        }
+    }
+    fn js_dir() -> str { cfg.js_dir.clone() }
+    fn wasm_out() -> str { cfg.wasm_out.clone() }
+    fn root_dir() -> str { cfg.root_dir.clone() }
+    fn demo_enabled() -> bool { cfg.demo_edits_enabled }
+    fn demo_edits() -> Vec<DemoEdit> { cfg.demo_edits.clone() }
+    fn request_rebuild(client: bool, server: bool, css: bool) {
+        let now = std.perf.now_ns()
+        state.with_mutex { s =>
+            if client { s.req_client = true }
+            if server { s.req_server = true }
+            if css { s.req_css = true }
+            // Suppress duplicate inotify echo of our own demo-edit write for 400 ms.
+            s.suppress_until_ns = now + 400_000_000u64
+        }
+    }
+    fn next_seq() -> u64 {
+        state.with_mutex { s =>
+            s.build_seq += 1u64
+            s.build_seq
+        }
+    }
+    fn set_building(on: bool) {
+        state.with_mutex { s => s.building = on }
+    }
+    fn set_error(msg: str) {
+        state.with_mutex { s =>
+            s.last_error = msg.clone()
+            s.building = false
+        }
+    }
+    fn record_wasm(ms: u64, ch: str) {
+        state.with_mutex { s =>
+            s.last_wasm_ms = ms
+            s.contract_hash = ch.clone()
+            s.last_error = ""
+            s.building = false
+        }
+    }
+    fn record_server(port: u16, build_ms: u64, swap_ms: u64, ch: str) {
+        state.with_mutex { s =>
+            s.active_port = port
+            s.last_server_ms = build_ms
+            s.last_swap_ms = swap_ms
+            s.contract_hash = ch.clone()
+            s.last_error = ""
+            s.building = false
+        }
+    }
+    fn take_requests() -> (bool, bool, bool, u64) {
+        state.with_mutex { s =>
+            let c = s.req_client
+            let sv = s.req_server
+            let cs = s.req_css
+            let sup = s.suppress_until_ns
+            s.req_client = false
+            s.req_server = false
+            s.req_css = false
+            (c, sv, cs, sup)
+        }
+    }
+    fn should_stop() -> bool { state.with_mutex { s => s.stop } }
+    fn request_stop() { state.with_mutex { s => s.stop = true } }
+}
+
+priv const R_DEV_EVENTS: u32 = 1u32
+priv const R_DEV_JS: u32 = 2u32
+priv const R_DEV_WASM: u32 = 3u32
+priv const R_DEV_STATUS: u32 = 4u32
+priv const R_DEV_DEMO: u32 = 5u32
+priv const R_APP_SSE: u32 = 6u32
+priv const R_ROOT_GET: u32 = 10u32
+priv const R_ROOT_POST: u32 = 11u32
+priv const R_ANY_GET: u32 = 12u32
+priv const R_ANY_POST: u32 = 13u32
+priv const R_ANY_PATCH: u32 = 14u32
+priv const R_ANY_PUT: u32 = 15u32
+priv const R_ANY_DELETE: u32 = 16u32
+
+priv fn apply_demo_edit(id: str) -> DemoEditResult needs { DevCtx, std.sys.Fs } {
+    let root = DevCtx.root_dir()
+    let edits = DevCtx.demo_edits()
+    if id == "reset" {
+        let rc = false
+        let rs = false
+        let rcs = false
+        let changed: u64 = 0u64
+        for i in 0..edits.len() {
+            let e = edits[i]
+            let full = "${root}/${e.rel_path}"
+            let cur = std.sys.Fs.read_text(full) ?? ""
+            if !cur.is_empty() && cur.contains(e.alternate) {
+                let next = cur.replace(e.alternate, e.original)
+                let wr: Result<(), std.sys.IoError> = try { std.sys.write_text(full, next)? }
+                if wr is .Ok(_) {
+                    changed += 1u64
+                    if e.kind == "client" { rc = true }
+                    else if e.kind == "server" { rs = true }
+                    else if e.kind == "css" { rcs = true }
+                }
+            }
+        }
+        if changed > 0u64 {
+            DevCtx.request_rebuild(rc, rs, rcs)
+            return DemoEditResult { ok: true, id: "reset", state: "reset", message: "Reset ${changed} demo edit(s)" }
+        }
+        return DemoEditResult { ok: true, id: "reset", state: "unchanged", message: "Already at original source" }
+    }
+
+    for i in 0..edits.len() {
+        let e = edits[i]
+        if e.id != id { continue }
+        let full = "${root}/${e.rel_path}"
+        let cur = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => return DemoEditResult { ok: false, id: id.clone(), state: "unchanged", message: "Could not read file" },
+        }
+        let (next, new_state): (str, str) = if cur.contains(e.original) {
+            (cur.replace(e.original, e.alternate), "alternate")
+        } else if cur.contains(e.alternate) {
+            (cur.replace(e.alternate, e.original), "original")
+        } else {
+            return DemoEditResult { ok: false, id: id.clone(), state: "unchanged", message: "Anchor snippet not found" }
+        }
+        std.sys.write_text(full, next) catch {
+            std.sys.IoError { .. } => return DemoEditResult { ok: false, id: id.clone(), state: "unchanged", message: "Could not write file" },
+        }
+        DevCtx.request_rebuild(e.kind == "client", e.kind == "server", e.kind == "css")
+        return DemoEditResult { ok: true, id: id.clone(), state: new_state, message: "${e.label} toggled" }
+    }
+    DemoEditResult { ok: false, id: id.clone(), state: "unchanged", message: "Unknown demo edit id" }
+}
+
+priv fn forward_header(move cr: http.ClientRequest, req: http.Request, name: str) -> http.ClientRequest {
+    if req.header(name) is .Some(val) {
+        let next: Result<http.ClientRequest, http.InvalidHeader> = try { cr.clone().with_header(name, val)? }
+        match move next {
+            .Ok(updated) => return updated,
+            .Err(_) => return cr,
+        }
+    }
+    cr
+}
+
+priv fn build_upstream(req: http.Request, port: u16, is_sse: bool) -> http.ClientRequest {
+    let path = std.text.from_utf8_lossy(req.path())
+    let q = std.text.from_utf8_lossy(req.query())
+    let url = if q.is_empty() {
+        "http://127.0.0.1:${port}${path}"
+    } else {
+        "http://127.0.0.1:${port}${path}?${q}"
+    }
+    let cr = http.ClientRequest.new(req.method(), url)
+    cr = forward_header(move cr, req, "Accept")
+    if !is_sse { cr = forward_header(move cr, req, "Accept-Encoding") }
+    cr = forward_header(move cr, req, "Content-Type")
+    cr = forward_header(move cr, req, "Origin")
+    cr = forward_header(move cr, req, "Sec-Fetch-Site")
+    cr = forward_header(move cr, req, "Last-Event-ID")
+    let fwd_host = req.header("X-Forwarded-Host") ?? (req.header("Host") ?? "")
+    if !fwd_host.is_empty() {
+        let next: Result<http.ClientRequest, http.InvalidHeader> = try { cr.clone().with_header("X-Forwarded-Host", fwd_host)? }
+        if next is .Ok(u) { cr = move u }
+    }
+    let body = req.body_bytes()
+    if !body.is_empty() {
+        let bv = Vec.with_capacity<u8>(body.len())
+        for i in 0..body.len() { bv.push(body[i]) }
+        cr = cr.with_bytes_body(move bv)
+    }
+    if is_sse {
+        cr = cr.with_timeout(http.ClientTimeout {
+            connect_ms: 5000u64,
+            headers_ms: 10_000u64,
+            total_ms: 0u64,
+            idle_ms: 0u64,
+        })
+    } else {
+        cr = cr.with_timeout(http.ClientTimeout {
+            connect_ms: 5000u64,
+            headers_ms: 15_000u64,
+            total_ms: 30_000u64,
+            idle_ms: 15_000u64,
+        })
+    }
+    cr
+}
+
+pub layer DevExchange: http.Exchange needs { DevCtx, http.SseHub, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, "/__bw_dev/events", R_DEV_EVENTS)?
+        b.add(.Get, "/__bw_dev/blood-dev.js", R_DEV_JS)?
+        b.add(.Get, "/__bw_dev/todo.wasm", R_DEV_WASM)?
+        b.add(.Get, "/__bw_dev/status", R_DEV_STATUS)?
+        b.add(.Post, "/__bw_dev/demo-edit", R_DEV_DEMO)?
+        b.add_stream(.Get, "/api/events", R_APP_SSE)?
+        b.add(.Get, "/", R_ROOT_GET)?
+        b.add(.Post, "/", R_ROOT_POST)?
+        b.add(.Get, "/*rest", R_ANY_GET)?
+        b.add(.Post, "/*rest", R_ANY_POST)?
+        b.add(.Patch, "/*rest", R_ANY_PATCH)?
+        b.add(.Put, "/*rest", R_ANY_PUT)?
+        b.add(.Delete, "/*rest", R_ANY_DELETE)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rid = meta.route_id
+        if rid == R_DEV_EVENTS {
+            let out = web.http.sse_subscribe(meta.conn_id, DEV_TOPIC, 15_000u64)
+            let st = DevCtx.status()
+            let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+                event: "hello",
+                id: "${st.build_seq}",
+                data: std.json.encode(st),
+            })
+            return out
+        }
+        if rid == R_DEV_JS {
+            return .Reply(web.http.serve_file("${DevCtx.js_dir()}/blood-dev.js", true))
+        }
+        if rid == R_DEV_WASM {
+            return .Reply(web.http.serve_file(DevCtx.wasm_out(), true))
+        }
+        if rid == R_DEV_STATUS {
+            return .Reply(http.Response.json(200u16, DevCtx.status()).with_header("Cache-Control", "no-store"))
+        }
+        if rid == R_DEV_DEMO {
+            if !DevCtx.demo_enabled() {
+                return .Reply(http.Response.status(404u16))
+            }
+            if !web.http.check_csrf(req, "") {
+                return .Reply(http.Response.text(403u16, "CSRF check failed"))
+            }
+            let q = std.text.from_utf8_lossy(req.query())
+            let id = web.query(q, "id") ?? ""
+            if id.is_empty() {
+                let raw = std.text.from_utf8_lossy(req.body_bytes())
+                let pairs = http.Form.parse(raw)
+                id = http.Form.get_cloned(pairs, "id") ?? ""
+            }
+            let res = apply_demo_edit(id)
+            let code: u16 = if res.ok { 200u16 } else { 400u16 }
+            return .Reply(http.Response.json(code, res).with_header("Cache-Control", "no-store"))
+        }
+
+        let port = DevCtx.active_port()
+        if port == 0u16 {
+            return .Reply(http.Response.text(503u16, "Dev server starting…\n").with_header("Retry-After", "1"))
+        }
+        let is_sse = rid == R_APP_SSE
+        let up = build_upstream(req, port, is_sse)
+        .Pipe { upstream: move up, flight: http.FlightId.new(meta.request_id) }
+    }
+}

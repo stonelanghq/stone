@@ -1,0 +1,101 @@
+/// Minimal single-island `bw_call` WASM ABI adapter for VDOM-free `web.slots` islands.
+/// Stores zero `fn` pointers in `std.hot` so `SlotBox<S, M>` stays `std.Storable`.
+namespace web.slots
+
+/// Persistent `std.hot` container holding an optional `SlotHost<S, M>` (no `fn` pointers).
+pub struct SlotBox<S, M> {
+    pub host: Option<SlotHost<S, M>>
+}
+
+/// Single entry point called by an `@export("bw_call")` WASM function for a `web.slots` island.
+pub fn serve<S: std.Storable, M: std.Storable + std.Clone>(
+    init: fn([u8]) -> S,
+    mount: fn(mut S, mut SlotArena<M>) -> (),
+    on_event: fn(mut S, move M, u8, [u8], mut SlotArena<M>) -> (),
+    op: u32,
+    h: u64,
+    _arg: u32,
+    input: [u8],
+    mut out: [u8],
+) -> u64 {
+    if op == web.ABI_INIT {
+        let empty: SlotBox<S, M> = SlotBox { host: .None }
+        return std.hot.box_new(move empty)
+    }
+    let .Some(sbox) = std.hot.try_box_take<SlotBox<S, M>>(h) else { return 0u64 }
+
+    let written: u64 = 0u64
+    if op == web.ABI_OPEN {
+        let r = web.WireIn.new(input)
+        let _name = r.bytes() ?? []
+        let _reduced = r.u8() ?? 0u8
+        let props = r.bytes() ?? []
+        let state = init(props.view_of())
+        sbox.host = .Some(SlotHost.new<S, M>(move state))
+        if !out.is_empty() { out[0u64] = 1u8 }
+        written = 1u64
+    } else if op == web.ABI_READ {
+        let opt = std.mem.replace(mut sbox.host, .None)
+        match move opt {
+            .Some(host) => {
+                written = host.flush(mut out)
+                sbox.host = .Some(move host)
+            }
+            .None => (),
+        }
+    } else if op == web.ABI_CLOSE {
+        sbox.host = .None
+    } else if op == web.ABI_COMMIT || op == web.ABI_ADOPT {
+        let opt = std.mem.replace(mut sbox.host, .None)
+        match move opt {
+            .Some(host) => {
+                let clear = op == web.ABI_ADOPT || (!input.is_empty() && input[0u64] == 1u8)
+                host.arena.reset()
+                host.queued.clear()
+                if clear {
+                    host.arena.ops.clear_root()
+                }
+                let SlotHost { state, arena, queued } = host
+                mount(mut state, mut arena)
+                let next = SlotHost { state: move state, arena: move arena, queued: move queued }
+                written = next.finish(mut out)
+                sbox.host = .Some(move next)
+            }
+            .None => (),
+        }
+    } else if op == web.ABI_EVENT {
+        let r = web.WireIn.new(input)
+        let kind = r.u8() ?? 0u8
+        if kind == web.IN_DOM {
+            let _epoch = r.u32() ?? 0u32
+            let ev_code = r.u8() ?? 0u8
+            let handler_id = r.u64() ?? 0u64
+            let payload = r.bytes() ?? []
+            if handler_id <= 0xffff_ffffu64 {
+                let opt = std.mem.replace(mut sbox.host, .None)
+                match move opt {
+                    .Some(host) => {
+                        let bound = host.binding_at(handler_id.to_u32())
+                        match move bound {
+                            .Some((msg, _kind)) => {
+                                host.begin()
+                                let SlotHost { state, arena, queued } = host
+                                on_event(mut state, move msg, ev_code, payload.view_of(), mut arena)
+                                let next = SlotHost { state: move state, arena: move arena, queued: move queued }
+                                written = next.finish(mut out)
+                                sbox.host = .Some(move next)
+                            }
+                            .None => {
+                                sbox.host = .Some(move host)
+                            }
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+    }
+
+    let _ = std.hot.try_box_put<SlotBox<S, M>>(h, move sbox)
+    written
+}

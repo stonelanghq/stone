@@ -157,6 +157,11 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `ui.terminal` | a terminal pane for `ui` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` |
 | `ui.android` | the Android and browser hosts | `ffi` (via dep) |
 | `ui.web` | the Android and browser hosts | pure |
+| `web` (early) | browser apps, server-rendered with WebAssembly islands | pure |
+| `web.slots` (early) | browser apps, server-rendered with WebAssembly islands | pure |
+| `web.http` (early) | browser apps, server-rendered with WebAssembly islands | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `web.dev` (early) | browser apps, server-rendered with WebAssembly islands | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio`, `ffi` |
+| `web_build` (early) | browser apps, server-rendered with WebAssembly islands | `Fs`, `Stdio` |
 | `tui` | full-screen and inline terminal apps | `Env`, `ffi` |
 | `terminal` | terminal screens, input decoding and drawing, under `tui` | `Env`, `ffi` |
 | `vt` | a terminal emulator without a window | pure |

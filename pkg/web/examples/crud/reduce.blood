@@ -1,0 +1,296 @@
+/// Messages and reducers: `init`, `on_mount`, `on`, and `handle_post`.
+/// Every mutation checks the user itself; hidden buttons are not an auth gate.
+namespace crud
+
+pub enum Msg {
+    Go(Route)
+    Routed(Route)
+    Search(str)
+    Filter(StatusFilter)
+    SortPick(str)
+    DraftTitle(str)
+    DraftPriority(str)
+    Create(web.Form)
+    SignIn(web.Form)
+    SignOut
+    EditStart(u64)
+    EditInput(str)
+    EditKey(str)
+    EditBlur
+    SetStatus(u64, Status)
+    Delete(u64)
+    Retry
+    Loaded(u32, Result<web.Reply, web.FetchErr>)
+}
+
+pub fn init(move p: Props) -> State {
+    State.from_props(move p)
+}
+
+pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
+    if s.route == Route.Login {
+        c.navigate(route_path(s.route), replace: true)
+    }
+    if s.load is .Pending {
+        start_load(mut s, mut c)
+    }
+}
+
+priv fn start_load(mut s: State, mut c: web.Cmds<Msg>) {
+    s.load = .Pending
+    s.load_req += 1u32
+    c.fetch(load_key(s.load_req), "/api/items")
+}
+
+priv fn finish_load(mut s: State, move res: Result<web.Reply, web.FetchErr>) {
+    match move res {
+        .Ok(reply) => {
+            if reply.status != 200u16 {
+                s.load = .Failed("The server answered ${reply.status}.")
+                return
+            }
+            let .Some(items) = parse_items(reply.text()) else {
+                s.load = .Failed("The server sent tasks this version cannot read.")
+                return
+            }
+            let last: u64 = 0u64
+            for i in 0..items.len() {
+                if items[i].id > last { last = items[i].id }
+            }
+            s.next_id = last + 1u64
+            s.load = .Ready(items.len())
+            s.items = move items
+        },
+        .Err(.Status(code, _)) => {
+            s.load = .Failed("The server answered ${code}.")
+        },
+        .Err(.Offline) => {
+            s.load = .Failed("Could not reach the server: offline")
+        },
+        .Err(.Timeout) => {
+            s.load = .Failed("Could not reach the server: timeout")
+        },
+        .Err(.Aborted) => {
+            s.load = .Failed("Could not reach the server: aborted")
+        },
+        .Err(_) => {
+            s.load = .Failed("Could not reach the server.")
+        },
+    }
+}
+
+/// Moves to `to`, or to wherever `gate` sends the visitor. The caller updates the history entry.
+priv fn visit(mut s: State, to: Route) -> Route {
+    let next = gate(to, s.signed_in())
+    if next == Route.Login && to != Route.Login { s.return_to = to }
+    s.route = next
+    s.edit = Edit.none()
+    s.errors = FormErrors.none()
+    s.notice = ""
+    next
+}
+
+/// True when signed in. Otherwise shows the sign-in page, which returns here afterwards.
+priv fn require_user(mut s: State, mut c: web.Cmds<Msg>) -> bool {
+    if s.signed_in() { return true }
+    let here = s.route
+    let _ = visit(mut s, .Login)
+    s.return_to = here
+    c.navigate(route_path(.Login))
+    false
+}
+
+/// Validates and stores a new task, or records the field errors and returns `None`.
+priv fn create_item(mut s: State, form: web.Form) -> Option<u64> {
+    let checked = check_item(form)
+    let Checked { title, priority, errors } = checked
+    let ok = errors.is_empty()
+    s.errors = move errors
+    if !ok { return .None }
+    let id = s.next_id
+    s.next_id += 1u64
+    s.items.push(Item { id, rev: 1u64, title, priority, status: .Open })
+    .Some(id)
+}
+
+/// Saves the inline edit. An invalid title keeps the editor open with an error and returns false.
+priv fn commit_edit(mut s: State) -> bool {
+    let .Some(i) = find_item(s, s.edit.id) else {
+        s.edit = Edit.none()
+        return true
+    }
+    let problem = title_error(s.edit.title)
+    if !problem.is_empty() {
+        s.edit.error = problem
+        return false
+    }
+    let title = s.edit.title.trim()
+    if s.items[i].title != title {
+        s.items[i].title = title
+        s.items[i].rev += 1u64
+    }
+    s.edit = Edit.none()
+    true
+}
+
+priv fn edit_target_id(c: web.Cmds<Msg>, route: Route, id: u64, leaf: str) -> web.Id {
+    let root = c.child_id(route_path(route))
+    if route == Route.List {
+        root.child("i-${id}").child(leaf)
+    } else {
+        root.child(leaf)
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    match move msg {
+        .Go(to) => {
+            if to == s.route { c.skip_draw(); return }
+            let next = visit(mut s, to)
+            c.navigate(route_path(next))
+        },
+        .Routed(to) => {
+            if to == s.route { c.skip_draw(); return }
+            let next = visit(mut s, to)
+            if next != to { c.navigate(route_path(next), replace: true) }
+        },
+        .Search(q) => {
+            s.query = move q
+        },
+        .Filter(want) => {
+            s.filter = want
+        },
+        .SortPick(raw) => {
+            s.sort = Sort.parse(raw)
+        },
+        .DraftTitle(val) => {
+            if char_count(val) > TITLE_MAX {
+                s.errors.title = title_error(val)
+            } else {
+                s.draft.title = move val
+                s.errors.title = ""
+            }
+        },
+        .DraftPriority(val) => {
+            if is_digits(val) {
+                s.draft.priority = move val
+                s.errors.priority = ""
+            } else {
+                s.errors.priority = "Priority is a number from 1 to 5."
+            }
+        },
+        .Create(form) => {
+            if !require_user(mut s, mut c) { return }
+            if !(s.load is .Ready(_)) {
+                s.notice = "Tasks are still loading. Try again in a moment."
+                return
+            }
+            let .Some(id) = create_item(mut s, form) else { return }
+            s.draft = Draft.blank()
+            if s.route == Route.New {
+                let next = visit(mut s, .Detail(id))
+                c.navigate(route_path(next))
+            }
+            s.notice = "Created task ${id}."
+        },
+        .SignIn(form) => {
+            let user = (form.get("user") ?? "").trim()
+            if user.is_empty() {
+                s.errors.user = "Enter your name."
+                return
+            }
+            s.user = user
+            let to = s.return_to
+            s.return_to = .List
+            let next = visit(mut s, to)
+            c.navigate(route_path(next), replace: true)
+        },
+        .SignOut => {
+            s.user = ""
+            let here = s.route
+            let next = visit(mut s, here)
+            c.navigate(route_path(next), replace: true)
+        },
+        .EditStart(id) => {
+            if !require_user(mut s, mut c) { return }
+            let .Some(i) = find_item(s, id) else { c.skip_draw(); return }
+            s.edit = Edit { id, title: s.items[i].title.clone(), error: "" }
+            let target = edit_target_id(c, s.route, id, "edit-input")
+            c.focus(target)
+        },
+        .EditInput(val) => {
+            if char_count(val) > TITLE_MAX {
+                s.edit.error = title_error(val)
+            } else {
+                s.edit.title = move val
+                s.edit.error = ""
+            }
+        },
+        .EditKey(key) => {
+            let id = s.edit.id
+            if key == "Escape" {
+                s.edit = Edit.none()
+            } else if key == "Enter" {
+                if !commit_edit(mut s) { return }
+            } else {
+                c.skip_draw()
+                return
+            }
+            let target = edit_target_id(c, s.route, id, "edit")
+            c.focus(target)
+        },
+        .EditBlur => {
+            let _ = commit_edit(mut s)
+        },
+        .SetStatus(id, to) => {
+            if !require_user(mut s, mut c) { return }
+            let .Some(i) = find_item(s, id) else { c.skip_draw(); return }
+            s.items[i].status = to
+            s.items[i].rev += 1u64
+        },
+        .Delete(id) => {
+            if !require_user(mut s, mut c) { return }
+            let .Some(i) = find_item(s, id) else { c.skip_draw(); return }
+            let _ = try { s.items.remove(i)? }
+            if s.edit.id == id { s.edit = Edit.none() }
+            if s.route == Route.Detail(id) {
+                let next = visit(mut s, .List)
+                c.navigate(route_path(next), replace: true)
+            }
+            s.notice = "Deleted task ${id}."
+        },
+        .Retry => {
+            start_load(mut s, mut c)
+        },
+        .Loaded(req, res) => {
+            if req != s.load_req { c.skip_draw(); return }
+            finish_load(mut s, move res)
+        },
+    }
+}
+
+// ── Server half ──────────────────────────────────────────────────────────────
+
+/// What an HTTP server passes in for `POST /items`. `user` comes from its own session cookie.
+pub struct PostReq {
+    pub origin: str
+    pub sec_fetch_site: str
+    pub user: str
+    pub body: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PostOutcome {
+    Created(u64)
+    Invalid
+    SignIn
+    Forbidden
+}
+
+/// Handles `POST /items` with the browser's own validation. On `Invalid`, `s.errors` says why.
+pub fn handle_post(mut s: State, req: PostReq, allowed_origin: str) -> PostOutcome {
+    if !web.check_csrf(req.origin, req.sec_fetch_site, allowed_origin) { return .Forbidden }
+    if req.user.is_empty() { return .SignIn }
+    let .Some(id) = create_item(mut s, web.Form.from_urlencoded(req.body)) else { return .Invalid }
+    .Created(id)
+}
