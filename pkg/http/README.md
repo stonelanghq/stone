@@ -170,22 +170,17 @@ layer App.Hello: http.App {
 `http.serve` runs on one core. In production, `http.serve_cores` runs one server per core on the same port, each with its own App layer:
 
 ```blood
-pub fn main() fails { std.sys.IoError } {
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let options = http.ServeOptions { addr: http.ANY_ADDR }
-        http.serve_cores(8080, options, { listener =>
-            provide { App.Hello } {
-                try { http.serve_on(listener, options, { _ => .Continue })? } catch {
-                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("a core stopped: $kind"),
-                    err => std.sys.Stdio.eprintln("a core stopped: ${err}"),
-                }
-            }
+        http.serve_cores(8080, options, { move core =>
+            provide { App.Hello } { http.serve_core(move core, options, { _ => .Continue }) }
         })?
     }
 }
 ```
 
-On Linux the kernel spreads new connections across the cores; on macOS, BSD and Windows `serve_cores` serves one core. Each core has its own copy of the layer, so keep state the cores share in a `std.sync.Shared`.
+No core serves until every core has opened its reactor, so a server that can't start on one core fails with that core's error instead of running short. A core that stops closes its listener at once and the others take its new connections. On Linux the kernel spreads new connections across the cores; on macOS, BSD and Windows `serve_cores` serves one core. Each core has its own copy of the layer, so keep state the cores share in a `std.sync.Shared`.
 
 ### Traps and recoverable failures
 

@@ -1875,19 +1875,25 @@ priv layer CoresApp: App {
     }
 }
 
+priv layer ClashApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+        b.add(Method.Get, "/", 1u32)?
+    }
+    fn handle(mut _req: Request) -> Response { Response.status(404u16) }
+}
+
 test "serve_cores runs one App per core on one port and every core stops on its own tick" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let width: u64 = serve_core_count()
         let port_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
         let cores_up: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-        let cores_clean: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let cores_ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
         let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
         let client_ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-        let cores_failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
         let listening: std.sync.WaitFlag = std.sync.WaitFlag.new()
         let options: ServeOptions = ServeOptions { tick_ms: .Some(2), drain_ms: 100 }
-        let failed: Option<std.sys.IoError> = try {
-            scope {
+        let outcome: u8 = scope {
                 let client: std.tasks.Task<(), std.sys.IoError> = fork {
                     defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
                     assert listening.wait_timeout(10_000_000_000u64)
@@ -1898,45 +1904,40 @@ test "serve_cores runs one App per core on one port and every core stops on its 
                         }
                     }
                 }
-                let served: Result<(), std.sys.IoError> = try serve_cores(0, options, { listener =>
+                let ran: u8 = try {
+                serve_cores(0, options, { move core =>
                     let _ = cores_up.fetch_add(1, std.sync.Ordering.AcqRel)
-                    let port: Option<u16> = try std.sys.Net.local_port(listener)
+                    let port: Option<u16> = try core.port()
                     std.sync.Atomic.store(port_seen, (port ?? 0u16).to_u64(), std.sync.Ordering.Release)
                     listening.notify_all()
-                    provide { CoresApp } {
-                        try {
-                            serve_on(listener, options, |_ms: u64| -> TickAction {
-                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
-                            })?
-                            let _ = cores_clean.fetch_add(1, std.sync.Ordering.AcqRel)
-                        } catch {
-                            std.sys.IoError { .. } => { let _ = cores_failed.fetch_add(1, std.sync.Ordering.AcqRel) },
-                            RouteConflict.Duplicate { .. }
-                                | RouteConflict.AmbiguousParam { .. }
-                                | RouteConflict.AmbiguousAffix { .. }
-                                | RouteConflict.DuplicateRouteId { .. }
-                                | RouteConflict.InvalidPattern { .. }
-                                | RouteConflict.BacktrackLimitExceeded { .. } => { let _ = cores_failed.fetch_add(1, std.sync.Ordering.AcqRel) },
-                        }
+                    let served: Served = provide { CoresApp } {
+                        serve_core(move core, options, |_ms: u64| -> TickAction {
+                            if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                        })
                     }
-                })
+                    if !served.failed() { let _ = cores_ok.fetch_add(1, std.sync.Ordering.AcqRel) }
+                    served
+                })?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8,
+                    RouteConflict.Duplicate { .. }
+                        | RouteConflict.AmbiguousParam { .. }
+                        | RouteConflict.AmbiguousAffix { .. }
+                        | RouteConflict.DuplicateRouteId { .. }
+                        | RouteConflict.InvalidPattern { .. }
+                        | RouteConflict.BacktrackLimitExceeded { .. } => 2u8,
+                }
                 let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
-                if served is .Err(err) { fail err }
-                if joined is .Err(err) { fail err }
+                if joined is .Err(_) { 3u8 } else { ran }
             }
-            .None
-        } catch {
-            err => .Some(err),
-        }
         let _ = std.sync.Atomic.into_inner<bool>(move done)
         let _ = std.sync.Atomic.into_inner<u64>(move port_seen)
         let up: u64 = std.sync.Atomic.into_inner<u64>(move cores_up)
-        let clean: u64 = std.sync.Atomic.into_inner<u64>(move cores_clean)
+        let ok: u64 = std.sync.Atomic.into_inner<u64>(move cores_ok)
         let oks: u64 = std.sync.Atomic.into_inner<u64>(move client_ok)
-        let core_failures: u64 = std.sync.Atomic.into_inner<u64>(move cores_failed)
         listening.close()
-        if failed is .Some(err) { fail err }
-        assert core_failures == 0 && up == width && clean == width
+        assert outcome == 0u8 && up == width && ok == width
         assert oks == 8
     }
 }
@@ -1947,21 +1948,16 @@ test "serve_cores sends every new connection to the cores still serving after on
         if !std.os.linux() || serve_core_count() < 2u64 { return }
         let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
         let port_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-        let serving: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
         let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
         let client_ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-        let cores_failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-        let quit_early: std.sync.WaitFlag = std.sync.WaitFlag.new()
-        let listening: std.sync.WaitFlag = std.sync.WaitFlag.new()
-        let never: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        let stopped: std.sync.WaitFlag = std.sync.WaitFlag.new()
         let options: ServeOptions = ServeOptions { tick_ms: .Some(2), drain_ms: 100 }
-        let failed: Option<std.sys.IoError> = try {
-            scope {
+        let outcome: u8 = scope {
                 let client: std.tasks.Task<(), std.sys.IoError> = fork {
                     defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
-                    assert quit_early.wait_timeout(10_000_000_000u64) && listening.wait_timeout(10_000_000_000u64)
-                    // Leaves serve_cores a moment to close the stopped core's listener.
-                    let _ = never.wait_timeout(50_000_000u64)
+                    // serve_core closes a stopping core's listener before it returns, so by now the
+                    // kernel can only queue connections on the cores still serving.
+                    assert stopped.wait_timeout(10_000_000_000u64)
                     let port: u16 = std.sync.Atomic.load(port_seen, std.sync.Ordering.Acquire).to_u16()
                     for _ in 0..8 {
                         if ask(port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 200, "core")? {
@@ -1969,51 +1965,104 @@ test "serve_cores sends every new connection to the cores still serving after on
                         }
                     }
                 }
-                let served: Result<(), std.sys.IoError> = try serve_cores(0, options, { listener =>
-                    let port: Option<u16> = try std.sys.Net.local_port(listener)
+                let ran: u8 = try {
+                serve_cores(0, options, { move core =>
+                    let port: Option<u16> = try core.port()
                     std.sync.Atomic.store(port_seen, (port ?? 0u16).to_u64(), std.sync.Ordering.Release)
-                    if calls.fetch_add(1, std.sync.Ordering.AcqRel) == 0u64 {
-                        quit_early.notify_all()
-                        return
+                    let first: bool = calls.fetch_add(1, std.sync.Ordering.AcqRel) == 0u64
+                    let served: Served = provide { CoresApp } {
+                        serve_core(move core, options, |_ms: u64| -> TickAction {
+                            if first || std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                        })
                     }
-                    let _ = serving.fetch_add(1, std.sync.Ordering.AcqRel)
-                    listening.notify_all()
-                    provide { CoresApp } {
-                        try {
-                            serve_on(listener, options, |_ms: u64| -> TickAction {
-                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
-                            })?
-                        } catch {
-                            std.sys.IoError { .. } => { let _ = cores_failed.fetch_add(1, std.sync.Ordering.AcqRel) },
-                            RouteConflict.Duplicate { .. }
-                                | RouteConflict.AmbiguousParam { .. }
-                                | RouteConflict.AmbiguousAffix { .. }
-                                | RouteConflict.DuplicateRouteId { .. }
-                                | RouteConflict.InvalidPattern { .. }
-                                | RouteConflict.BacktrackLimitExceeded { .. } => { let _ = cores_failed.fetch_add(1, std.sync.Ordering.AcqRel) },
-                        }
-                    }
-                })
+                    if first { stopped.notify_all() }
+                    served
+                })?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => 1u8,
+                    RouteConflict.Duplicate { .. }
+                        | RouteConflict.AmbiguousParam { .. }
+                        | RouteConflict.AmbiguousAffix { .. }
+                        | RouteConflict.DuplicateRouteId { .. }
+                        | RouteConflict.InvalidPattern { .. }
+                        | RouteConflict.BacktrackLimitExceeded { .. } => 2u8,
+                }
                 let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
-                if served is .Err(err) { fail err }
-                if joined is .Err(err) { fail err }
+                if joined is .Err(_) { 3u8 } else { ran }
             }
-            .None
-        } catch {
-            err => .Some(err),
-        }
         let _ = std.sync.Atomic.into_inner<bool>(move done)
         let _ = std.sync.Atomic.into_inner<u64>(move port_seen)
         let cores: u64 = std.sync.Atomic.into_inner<u64>(move calls)
-        let live: u64 = std.sync.Atomic.into_inner<u64>(move serving)
         let oks: u64 = std.sync.Atomic.into_inner<u64>(move client_ok)
-        let core_failures: u64 = std.sync.Atomic.into_inner<u64>(move cores_failed)
-        quit_early.close()
-        listening.close()
-        never.close()
-        if failed is .Some(err) { fail err }
-        assert cores >= 2 && live == cores - 1 && core_failures == 0
+        stopped.close()
+        assert outcome == 0u8 && cores >= 2
         assert oks == 8
+    }
+}
+
+test "serve_cores fails with the routes' conflict when every core fails to start" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let options: ServeOptions = ServeOptions { tick_ms: .Some(2), drain_ms: 0 }
+        let outcome: u8 = try {
+            serve_cores(0, options, { move core =>
+                let _ = calls.fetch_add(1, std.sync.Ordering.AcqRel)
+                provide { ClashApp } { serve_core(move core, options, |_ms: u64| -> TickAction { TickAction.Continue }) }
+            })?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+            RouteConflict.Duplicate { .. }
+                | RouteConflict.AmbiguousParam { .. }
+                | RouteConflict.AmbiguousAffix { .. }
+                | RouteConflict.DuplicateRouteId { .. }
+                | RouteConflict.InvalidPattern { .. }
+                | RouteConflict.BacktrackLimitExceeded { .. } => 2u8,
+        }
+        let cores: u64 = std.sync.Atomic.into_inner<u64>(move calls)
+        assert outcome == 2u8 && cores == serve_core_count()
+    }
+}
+
+test "serve_cores serves on no core when one core fails to start" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if !std.os.linux() || serve_core_count() < 2u64 { return }
+        let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let idle: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let options: ServeOptions = ServeOptions { tick_ms: .Some(2), drain_ms: 0 }
+        let outcome: u8 = try {
+            serve_cores(0, options, { move core =>
+                if calls.fetch_add(1, std.sync.Ordering.AcqRel) == 0u64 {
+                    provide { ClashApp } { serve_core(move core, options, |_ms: u64| -> TickAction { TickAction.Continue }) }
+                } else {
+                    // A core that got past the barrier would tick; stop it after about 4 s so a
+                    // broken barrier fails the assert below instead of hanging the test.
+                    let served: Served = provide { CoresApp } {
+                        serve_core(move core, options, |_ms: u64| -> TickAction {
+                            if ticks.fetch_add(1, std.sync.Ordering.AcqRel) > 2000u64 { TickAction.Stop } else { TickAction.Continue }
+                        })
+                    }
+                    if !served.failed() { let _ = idle.fetch_add(1, std.sync.Ordering.AcqRel) }
+                    served
+                }
+            })?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+            RouteConflict.Duplicate { .. }
+                | RouteConflict.AmbiguousParam { .. }
+                | RouteConflict.AmbiguousAffix { .. }
+                | RouteConflict.DuplicateRouteId { .. }
+                | RouteConflict.InvalidPattern { .. }
+                | RouteConflict.BacktrackLimitExceeded { .. } => 2u8,
+        }
+        let cores: u64 = std.sync.Atomic.into_inner<u64>(move calls)
+        let ticked: u64 = std.sync.Atomic.into_inner<u64>(move ticks)
+        let waited: u64 = std.sync.Atomic.into_inner<u64>(move idle)
+        assert outcome == 2u8 && cores == serve_core_count()
+        assert ticked == 0u64 && waited == cores - 1u64
     }
 }
 
