@@ -62,6 +62,81 @@ pub fn SecretKey.wipe(move sk: SecretKey) {
     seed.wipe()
 }
 
+/// Linear Ed25519 signing key expanded once from its 32-byte seed, for signing many messages
+/// with one key.
+///
+/// [[SecretKey.sign]] hands the backend the seed, and a Vial backend expands it on every call (a
+/// SHA-512 and a base-point multiplication). A `Signer` does that once at construction, so
+/// [[Signer.sign]] costs one base-point multiplication per signature. Signatures are
+/// byte-identical to [[SecretKey.sign]] with the same seed, on every backend.
+///
+/// The seed and the expanded key each sit in a heap-boxed `std.crypto.Secret`, written there in
+/// place. Implicit copies and silent drops are refused; consume every `Signer` with
+/// [[Signer.wipe]]. Formats as `"<REDACTED>"` via `std.Show`.
+pub linear struct Signer {
+    priv seed: std.crypto.Secret<[u8; 32]>,
+    priv key: std.crypto.Secret<std.crypto.Ed25519SigningKey>,
+}
+
+impl std.Show for Signer {
+    fn show(_s: Self, mut out: str) { out.push("<REDACTED>") }
+}
+
+priv fn signer_of_seed(seed: [u8]) -> Signer {
+    let seed_box = std.crypto.Secret.init_with<[u8; 32]>([0u8; 32], { mut dst: [u8; 32] =>
+        let _ = std.slice.copy_bytes(mut dst, seed)
+    })
+    // init_in_place takes the seed as an array, so it passes through one local that is zeroed
+    // straight after; the expanded key itself is written into its heap box in place.
+    let key_box = std.crypto.Secret.init_with(std.crypto.Ed25519SigningKey.zeroed(), { mut k: std.crypto.Ed25519SigningKey =>
+        let tmp: [u8; 32] = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut tmp, seed)
+        k.init_in_place(tmp)
+        std.mem.volatile_zero(mut tmp)
+    })
+    Signer { seed: seed_box, key: key_box }
+}
+
+/// Copies a 32-byte Ed25519 seed slice into a new `Signer` and expands it. Fails
+/// `crypto.Error.InvalidKeyLength` when `bytes.len() != 32`.
+///
+/// The caller remains responsible for wiping its own source buffer.
+pub fn Signer.from_bytes(bytes: [u8]) -> Signer fails { crypto.Error } {
+    if bytes.len() != 32 { fail crypto.Error.InvalidKeyLength }
+    signer_of_seed(bytes)
+}
+
+/// A `Signer` for the same seed as `sk`, read from `sk`'s own heap box without copying it onto
+/// the stack. `sk` stays usable and still has to be wiped.
+pub fn SecretKey.signer(sk: SecretKey) -> Signer {
+    signer_of_seed(sk.seed.expose_bytes())
+}
+
+/// The Ed25519 public key, computed once when the signer was built.
+pub fn Signer.public_key(s: Signer) -> PublicKey {
+    PublicKey { bytes: s.key.with_secret({ k: view std.crypto.Ed25519SigningKey => k.public_key() }) }
+}
+
+/// Deterministically signs `message`, byte-identical to [[SecretKey.sign]] with the same seed.
+pub fn Signer.sign(s: Signer, message: [u8]) -> Signature
+    needs { crypto.Crypto } fails { crypto.Error } {
+    let seed = s.seed.expose_bytes()
+    let r = s.key.with_secret({ k: view std.crypto.Ed25519SigningKey =>
+        try crypto.Crypto.ed25519_sign_expanded(seed, k, message)
+    })
+    match r {
+        .Ok(sig) => Signature { bytes: sig },
+        .Err(err) => fail err,
+    }
+}
+
+/// Overwrites the seed and the expanded key in place with volatile zero stores and consumes `s`.
+pub fn Signer.wipe(move s: Signer) {
+    let Signer { seed, key } = s
+    seed.wipe()
+    key.wipe()
+}
+
 /// 32-byte RFC 8032 Ed25519 public key encoding.
 ///
 /// Construction checks length only, not curve validity; `PublicKey.verify` validates the key and
