@@ -62,15 +62,19 @@ pub fn SecretKey.wipe(move sk: SecretKey) {
     seed.wipe()
 }
 
-/// Linear Ed25519 signing key expanded once from its 32-byte seed, for signing many messages
-/// with one key.
+/// Linear Ed25519 signing key built once from its 32-byte seed by the `crypto.Crypto` backend,
+/// for signing many messages with one key.
 ///
-/// [[SecretKey.sign]] hands the backend the seed, and a Vial backend expands it on every call (a
-/// SHA-512 and a base-point multiplication). A `Signer` does that once at construction, so
-/// [[Signer.sign]] costs one base-point multiplication per signature. Signatures are
-/// byte-identical to [[SecretKey.sign]] with the same seed, on every backend.
+/// [[SecretKey.sign]] hands the backend the seed on every call, and a Vial backend expands it
+/// each time (a SHA-512 and a base-point multiplication). [[Signer.from_bytes]] asks the backend
+/// to build the signer instead: `crypto.Unaudited` expands the seed once, so [[Signer.sign]] costs
+/// one base-point multiplication per signature, while a backend that keeps keys out of Vial code
+/// (such as OpenSSL's `Live`) stores the seed only and does no Vial key math at all. Signatures
+/// are byte-identical to [[SecretKey.sign]] with the same seed on every backend. Sign with the
+/// backend that built the signer: `Unaudited` fails `crypto.Error.Unsupported` on a signer it
+/// didn't expand.
 ///
-/// The seed and the expanded key each sit in a heap-boxed `std.crypto.Secret`, written there in
+/// The seed and any expansion each sit in a heap-boxed `std.crypto.Secret`, written there in
 /// place. Implicit copies and silent drops are refused; consume every `Signer` with
 /// [[Signer.wipe]]. Formats as `"<REDACTED>"` via `std.Show`.
 pub linear struct Signer {
@@ -82,10 +86,25 @@ impl std.Show for Signer {
     fn show(_s: Self, mut out: str) { out.push("<REDACTED>") }
 }
 
-priv fn signer_of_seed(seed: [u8]) -> Signer {
-    let seed_box = std.crypto.Secret.init_with<[u8; 32]>([0u8; 32], { mut dst: [u8; 32] =>
+priv fn seed_box_of(seed: [u8]) -> std.crypto.Secret<[u8; 32]> {
+    std.crypto.Secret.init_with<[u8; 32]>([0u8; 32], { mut dst: [u8; 32] =>
         let _ = std.slice.copy_bytes(mut dst, seed)
     })
+}
+
+/// Builds a `Signer` that holds only `seed`, for a `crypto.Crypto` backend that signs from seeds.
+/// Fails `crypto.Error.InvalidKeyLength` when `seed.len() != 32`. Does no key math.
+pub fn Signer.seed_only(seed: [u8]) -> Signer fails { crypto.Error } {
+    if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+    Signer { seed: seed_box_of(seed), key: std.crypto.Secret.new(std.crypto.Ed25519SigningKey.zeroed()) }
+}
+
+/// Builds a `Signer` that holds `seed` and its Vial expansion (`std.crypto.Ed25519SigningKey`),
+/// for a `crypto.Crypto` backend that signs in Vial. Fails `crypto.Error.InvalidKeyLength` when
+/// `seed.len() != 32`. The expansion comes from this seed and no other.
+pub fn Signer.expanded(seed: [u8]) -> Signer fails { crypto.Error } {
+    if seed.len() != 32 { fail crypto.Error.InvalidKeyLength }
+    let seed_box = seed_box_of(seed)
     // init_in_place takes the seed as an array, so it passes through one local that is zeroed
     // straight after; the expanded key itself is written into its heap box in place.
     let key_box = std.crypto.Secret.init_with(std.crypto.Ed25519SigningKey.zeroed(), { mut k: std.crypto.Ed25519SigningKey =>
@@ -97,40 +116,45 @@ priv fn signer_of_seed(seed: [u8]) -> Signer {
     Signer { seed: seed_box, key: key_box }
 }
 
-/// Copies a 32-byte Ed25519 seed slice into a new `Signer` and expands it. Fails
+/// Asks the backend to build a `Signer` from a 32-byte seed slice. Fails
 /// `crypto.Error.InvalidKeyLength` when `bytes.len() != 32`.
 ///
 /// The caller remains responsible for wiping its own source buffer.
-pub fn Signer.from_bytes(bytes: [u8]) -> Signer fails { crypto.Error } {
-    if bytes.len() != 32 { fail crypto.Error.InvalidKeyLength }
-    signer_of_seed(bytes)
+pub fn Signer.from_bytes(bytes: [u8]) -> Signer needs { crypto.Crypto } fails { crypto.Error } {
+    crypto.Crypto.ed25519_signer(bytes)?
 }
 
-/// A `Signer` for the same seed as `sk`, read from `sk`'s own heap box without copying it onto
-/// the stack. `sk` stays usable and still has to be wiped.
-pub fn SecretKey.signer(sk: SecretKey) -> Signer {
-    signer_of_seed(sk.seed.expose_bytes())
+/// Asks the backend to build a `Signer` for the same seed as `sk`, read from `sk`'s own heap box
+/// without copying it onto the stack. `sk` stays usable and still has to be wiped.
+pub fn SecretKey.signer(sk: SecretKey) -> Signer needs { crypto.Crypto } fails { crypto.Error } {
+    crypto.Crypto.ed25519_signer(sk.seed.expose_bytes())?
 }
 
-/// The Ed25519 public key, computed once when the signer was built.
-pub fn Signer.public_key(s: Signer) -> PublicKey {
-    PublicKey { bytes: s.key.with_secret({ k: view std.crypto.Ed25519SigningKey => k.public_key() }) }
+/// The Ed25519 public key, derived by the backend from the signer's seed.
+pub fn Signer.public_key(s: Signer) -> PublicKey needs { crypto.Crypto } fails { crypto.Error } {
+    PublicKey { bytes: crypto.Crypto.ed25519_public_key(s.seed.expose_bytes())? }
 }
 
 /// Deterministically signs `message`, byte-identical to [[SecretKey.sign]] with the same seed.
 pub fn Signer.sign(s: Signer, message: [u8]) -> Signature
     needs { crypto.Crypto } fails { crypto.Error } {
-    let seed = s.seed.expose_bytes()
-    let r = s.key.with_secret({ k: view std.crypto.Ed25519SigningKey =>
-        try crypto.Crypto.ed25519_sign_expanded(seed, k, message)
-    })
-    match r {
-        .Ok(sig) => Signature { bytes: sig },
-        .Err(err) => fail err,
-    }
+    Signature { bytes: crypto.Crypto.ed25519_sign_with(s, message)? }
 }
 
-/// Overwrites the seed and the expanded key in place with volatile zero stores and consumes `s`.
+/// The 32-byte seed, borrowed from its heap box without a copy, for a `crypto.Crypto` backend
+/// that only signs from seeds. It reveals no more than [[SecretKey.sign]] hands every backend.
+pub fn Signer.expose_seed(s: Signer) -> [u8] from { s } {
+    s.seed.expose_bytes()
+}
+
+/// Runs `f` with a view of the expanded key, for a `crypto.Crypto` backend that signs in Vial.
+/// The key stays in its heap box; for a signer built by [[Signer.seed_only]] it is the zeroed,
+/// unusable key (`is_wiped()` is true).
+pub fn Signer.with_expanded<R: ?Discard>(s: Signer, f: |view std.crypto.Ed25519SigningKey| -> R from { f }) -> R {
+    s.key.with_secret(f)
+}
+
+/// Overwrites the seed and any expanded key in place with volatile zero stores and consumes `s`.
 pub fn Signer.wipe(move s: Signer) {
     let Signer { seed, key } = s
     seed.wipe()

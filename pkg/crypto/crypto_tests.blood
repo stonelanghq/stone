@@ -51,6 +51,11 @@ priv fn expect_aes_key_err(bytes: [u8]) -> Option<Error> {
 
 // Intentionally writes/appends marker bytes before failing to exercise allocating-wrapper error
 // cleanup; compliant Crypto backends must leave `out` unchanged on error.
+//
+// The layer implements exactly the ops `Crypto` declares, and the checker refuses a layer that
+// lacks a declared op or defines one the service doesn't declare. So this file stops building if
+// a signing op taking a seed and an expanded key separately comes back to the service, and so
+// does every layer that still defines one.
 priv layer StubCrypto: Crypto {
     fn hmac_sha256(_key: [u8], _data: [u8]) -> [u8; 32] fails { Error } {
         [0x42u8; 32]
@@ -95,7 +100,11 @@ priv layer StubCrypto: Crypto {
         fail Error.Backend
     }
 
-    fn ed25519_sign_expanded(_seed: [u8], _key: std.crypto.Ed25519SigningKey, _message: [u8]) -> [u8; 64] fails { Error } {
+    fn ed25519_signer(seed: [u8]) -> crypto.ed25519.Signer fails { Error } {
+        crypto.ed25519.Signer.seed_only(seed)?
+    }
+
+    fn ed25519_sign_with(_signer: crypto.ed25519.Signer, _message: [u8]) -> [u8; 64] fails { Error } {
         fail Error.Backend
     }
 
@@ -605,11 +614,12 @@ test "Signer signs byte-identically to SecretKey on RFC 8032 vectors, keeps its 
     provide { Unaudited } {
         let s1 = crypto.ed25519.Signer.from_bytes(seed1)?
         defer crypto.ed25519.Signer.wipe(move s1)
-        assert s1.public_key().to_bytes() == want_pk1
+        assert s1.public_key()?.to_bytes() == want_pk1
         let sig1 = s1.sign(b"")?
         assert std.enc.hex_str(sig1.to_bytes()) == want_sig1
-        assert s1.public_key().verify(b"", sig1)
-        // The same signer signs again, and agrees with SecretKey on longer messages too.
+        assert s1.public_key()?.verify(b"", sig1)
+        // Unaudited built it expanded: the key in its box is live.
+        assert s1.with_expanded({ k: view std.crypto.Ed25519SigningKey => !k.is_wiped() })
         let sk1 = crypto.ed25519.SecretKey.new(seed1)
         defer crypto.ed25519.SecretKey.wipe(move sk1)
         for n in [1u64, 64u64, 255u64, 1024u64] {
@@ -619,31 +629,53 @@ test "Signer signs byte-identically to SecretKey on RFC 8032 vectors, keeps its 
 
         let sk2 = crypto.ed25519.SecretKey.from_bytes(seed2)?
         defer crypto.ed25519.SecretKey.wipe(move sk2)
-        let s2 = sk2.signer()
+        let s2 = sk2.signer()?
         defer crypto.ed25519.Signer.wipe(move s2)
         let msg2: [u8; 1] = [0x72u8]
         assert std.enc.hex_str(s2.sign(msg2)?.to_bytes()) == want_sig2
-        assert s2.public_key() == sk2.public_key()?
+        assert s2.public_key()? == sk2.public_key()?
+        assert s2.expose_seed() == seed2[0..32]
 
         let shown = ""
         s2.show(mut shown)
         assert shown == "<REDACTED>"
+
+        let b31: [u8; 31] = [0u8; 31]
+        let b33: [u8; 33] = [0u8; 33]
+        for bad in [b31[0..31], b33[0..33]] {
+            match try crypto.ed25519.Signer.from_bytes(bad) {
+                .Ok(s) => { s.wipe(); assert false },
+                .Err(err) => assert err == Error.InvalidKeyLength,
+            }
+        }
     }
-    let b31: [u8; 31] = [0u8; 31]
-    let b33: [u8; 33] = [0u8; 33]
-    for bad in [b31[0..31], b33[0..33]] {
-        match try crypto.ed25519.Signer.from_bytes(bad) {
+    for bad in [[0u8; 31][0..31], [0u8; 33][0..33]] {
+        match try crypto.ed25519.Signer.seed_only(bad) {
+            .Ok(s) => { s.wipe(); assert false },
+            .Err(err) => assert err == Error.InvalidKeyLength,
+        }
+        match try crypto.ed25519.Signer.expanded(bad) {
             .Ok(s) => { s.wipe(); assert false },
             .Err(err) => assert err == Error.InvalidKeyLength,
         }
     }
 }
 
-test "Signer.sign reports the backend's failure" {
+test "a seed-only Signer does no key math, and Unaudited refuses it with an Error instead of trapping" {
     let seed1 = hex_32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")?
-    let s = crypto.ed25519.Signer.from_bytes(seed1)?
+    // StubCrypto builds signers the way a seed-only backend does.
+    let s = provide { StubCrypto } { crypto.ed25519.Signer.from_bytes(seed1)? }
     defer crypto.ed25519.Signer.wipe(move s)
+    assert s.with_expanded({ k: view std.crypto.Ed25519SigningKey => k.is_wiped() })
+    assert s.expose_seed() == seed1[0..32]
     provide { StubCrypto } {
         assert (try s.sign(b"x")) is .Err(Error.Backend)
+    }
+    provide { Unaudited } {
+        assert (try s.sign(b"x")) is .Err(Error.Unsupported)
+        // The public key still comes from the backend, from the seed.
+        let sk = crypto.ed25519.SecretKey.new(seed1)
+        defer crypto.ed25519.SecretKey.wipe(move sk)
+        assert s.public_key()? == sk.public_key()?
     }
 }
