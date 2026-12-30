@@ -1,10 +1,13 @@
-/// The rules in `vial-ci.yml` that decide whether `vial-ci ok` can be trusted, read from the real file.
-/// Branch protection requires only that job, so a mistake in them lets a failed run merge.
+/// The rules in our workflows that nothing else would notice breaking, read from the real files. Branch
+/// protection requires only `vial-ci ok`, so a mistake in `vial-ci.yml` can let a failed run merge.
+/// `vial-sync.yml` can get a token that writes to this repository.
 namespace vial_ci;
 
-/// The workflow, relative to this tool's folder, where its tests run.
-priv fn real_workflow() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    std.sys.Fs.read_text("../../../.github/workflows/vial-ci.yml")?
+/// Relative to this tool's folder, where its tests run.
+priv const WORKFLOWS: str = "../../../.github/workflows"
+
+priv fn real_workflow(name: str = "vial-ci.yml") -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$WORKFLOWS/$name")?
 }
 
 /// The lines of `job`.
@@ -40,11 +43,11 @@ test "only these jobs may be skipped, and only for these reasons" {
         let start = lines.index_of("          MAY_SKIP: >-") ?? lines.len()
         assert std.text.join(lines.slice(start, lines.len()), "\n") == """
                       MAY_SKIP: >-
-                        $${{ github.event_name == 'pull_request' && 'apt-cache self-build' || '' }}
+                        $${{ github.event_name == 'pull_request' && 'apt-cache self-build speed' || '' }}
                         $${{ github.event_name == 'merge_group' && 'apt-cache' || '' }}
-                        $${{ github.event_name == 'push' && 'lint commits tests' || '' }}
-                        $${{ github.event_name == 'schedule' && 'lint commits apt-cache' || '' }}
-                        $${{ github.event_name == 'workflow_dispatch' && 'lint commits apt-cache' || '' }}
+                        $${{ github.event_name == 'push' && 'lint commits speed tests' || '' }}
+                        $${{ github.event_name == 'schedule' && 'lint commits speed apt-cache' || '' }}
+                        $${{ github.event_name == 'workflow_dispatch' && 'lint commits speed apt-cache' || '' }}
                         $${{ needs.tool.outputs.tests == '[]' && 'tests' || '' }}
                         $${{ contains(fromJSON('["docs", "tools"]'), needs.tool.outputs.scope) && 'compiler self-build tests commits' || '' }}
                     run: |
@@ -57,6 +60,84 @@ test "only these jobs may be skipped, and only for these reasons" {
 
 test "no job or step may fail without failing the run" {
     provide { std.sys.SystemFs } { assert !real_workflow()?.contains("continue-on-error") }
+}
+
+test "only a sync's own pull request goes without tests, so the merge queue still runs them all" {
+    provide { std.sys.SystemFs } {
+        let lines = [l.trim() for l in job_lines(real_workflow()?, "tool")]
+        let at = lines.index_of("IS_SYNC: >-")?
+        // GitHub sets head_ref for pull requests alone.
+        assert lines.slice(at + 1, at + 5) == [
+            "$${{ startsWith(github.head_ref, 'sync/')",
+            "&& github.event.pull_request.head.repo.id == github.repository_id",
+            "&& (github.event.pull_request.user.login == 'vialhq[bot]' || contains(github.event.pull_request.labels.*.name, 'sync'))",
+            "&& 'true' || '' }}",
+        ]
+        let skipping = lines.filter { l => l.contains("tests='[]'") }
+        assert skipping == ["if [ -n \"$$IS_SYNC\" ]; then tests='[]'; fi"]
+    }
+}
+
+test "vial-ci is built with the seed's std, never with the one it judges" {
+    provide { std.sys.SystemFs } {
+        for (file, job) in [("vial-ci.yml", "tool"), ("vial-sync.yml", "build")] {
+            let builds: u64 = 0
+            let pinned = false
+            for line in job_lines(real_workflow(file)?, job) {
+                if line.starts_with("      - ") { pinned = false }
+                if line == "          BLOOD_STD_STORE: $${{ runner.temp }}/seed/std-store" { pinned = true }
+                if line.contains(" build -o \"$$RUNNER_TEMP/vial-ci\"") {
+                    builds += 1
+                    assert pinned
+                }
+            }
+            assert builds == 1
+        }
+        // Blood takes std/ from the workspace it's in, so this folder has to be one of its own.
+        assert std.sys.Fs.read_text("workspace.blood")?.contains("Workspace { members: [\".\"] }")
+        assert !std.sys.Fs.exists("std")?
+    }
+}
+
+test "the merge queue always looks for a sync's benchmark, in Anomaly's own history" {
+    provide { std.sys.SystemFs } {
+        let lines = job_lines(real_workflow()?, "speed")
+        assert lines.slice(1, 3) == ["    if: github.event_name == 'merge_group'", "    needs: tool"]
+        let run = lines.index_of("        run: |") ?? fail Error { message: "no commands" }
+        assert [l.trim() for l in lines.slice(run + 1, lines.len()) if !l.is_empty()] == [
+            "chmod +x \"$$RUNNER_TEMP/bin/vial-ci\"",
+            "git fetch --quiet --no-tags https://github.com/anomalyco/blood.git +dev:refs/remotes/anomaly/dev",
+            "git fetch --quiet --no-tags origin refs/mirror/dev:refs/mirror/dev",
+            "\"$$RUNNER_TEMP/bin/vial-ci\" landing \"$$GITHUB_REF\" refs/remotes/anomaly/dev refs/mirror/dev",
+        ]
+    }
+}
+
+test "only the job that syncs can get the app's token, and it neither downloads nor runs a compiler" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow("vial-sync.yml")?
+        let sync = job_lines(workflow, "sync")
+        let granting = [l.clone() for l in workflow.lines() if l.contains("id-token:") || l.contains("write-all")]
+        assert granting == ["      id-token: write"]
+        assert sync.contains("      id-token: write") && sync.contains("    needs: build")
+        assert !sync.any { l => l.contains("seed") || l.contains("curl") }
+        assert workflow_jobs(workflow)? == ["build", "sync"]
+    }
+}
+
+test "the workflows we turn off are exactly Anomaly's, and none of ours" {
+    provide { std.sys.SystemFs } {
+        let lines = real_workflow("vial-sync.yml")?.lines()
+        let start = lines.index_of("          THEIRS: >-") ?? fail Error { message: "no list" }
+        let listed: Vec<str> = []
+        for line in lines.slice(start + 1, lines.len()) {
+            if !line.starts_with("            ") { break }
+            for name in line.split_whitespace() { listed.push(name.clone()) }
+        }
+        let theirs = [f.name.clone() for f in std.sys.Fs.list(WORKFLOWS)? if !f.name.starts_with("vial-")]
+        theirs.sort()
+        assert listed == theirs
+    }
 }
 
 test "only a pull request's first compiler build reuses object files" {
