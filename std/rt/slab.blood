@@ -65,7 +65,8 @@ pub const SLAB_KEEP: u64 = 256u64;
 /// Empty slabs the process's non-worker threads may keep between them past their own
 /// [[SLAB_KEEP]], counted in bytes in [[ROOT_SLAB_SHARED]]: 64 MiB for the whole process. Freed
 /// blocks a thread stashes ([[SMALL_STASH_BYTES_AT]], [[BOX_STASH_LEN_AT]]) count against the same
-/// floor and pool. Without them a
+/// floor and pool, and spare arena segments past their own allowance take from the same pool
+/// (`std.rt.ARENA_SPARE_MAX_BYTES`). Without them a
 /// thread that frees and rebuilds a big structure hands most of its slabs back and faults them in
 /// again every round: LangArena's `Binarytrees::Obj` (thirty 64 MiB trees) took 478,663 page faults
 /// keeping a quarter of the thread's slabs and 21,193 with this pool. One cap for the whole
@@ -571,9 +572,16 @@ priv fn slab_keep_admit(held: u64, add: u64, worker: bool, shared_at: u64) -> bo
     if worker { return after <= SLAB_KEEP_WORKER * SLAB_BYTES }
     if after <= SLAB_KEEP * SLAB_BYTES { return true }
     if after > (SLAB_KEEP + SLAB_KEEP_SHARED) * SLAB_BYTES { return false }
-    let grow: i64 = (slab_held_shared(after) - slab_held_shared(held)).to_i64()
-    if rt_atomic_add_i64(shared_at, 0u64, grow) + grow <= (SLAB_KEEP_SHARED * SLAB_BYTES).to_i64() { return true }
-    let _ = rt_atomic_add_i64(shared_at, 0u64, -grow)
+    slab_pool_take(slab_held_shared(after) - slab_held_shared(held), shared_at)
+}
+
+/// Takes `bytes` of the process-wide [[SLAB_KEEP_SHARED]] pool counted at `shared_at`, answering
+/// whether it had them; a refusal leaves the count as it found it.
+@overflow(trap)
+priv fn slab_pool_take(bytes: u64, shared_at: u64) -> bool {
+    let n: i64 = bytes.to_i64()
+    if rt_atomic_add_i64(shared_at, 0u64, n) + n <= (SLAB_KEEP_SHARED * SLAB_BYTES).to_i64() { return true }
+    let _ = rt_atomic_add_i64(shared_at, 0u64, -n)
     false
 }
 
@@ -581,8 +589,13 @@ priv fn slab_keep_admit(held: u64, add: u64, worker: bool, shared_at: u64) -> bo
 /// bytes it holds fall from `before` to `after`.
 @overflow(trap)
 priv fn slab_held_shrunk(before: u64, after: u64, shared_at: u64) {
-    let gone: u64 = slab_held_shared(before) - slab_held_shared(after)
-    if gone > 0u64 { let _ = rt_atomic_add_i64(shared_at, 0u64, -(gone.to_i64())) }
+    slab_pool_give(slab_held_shared(before) - slab_held_shared(after), shared_at)
+}
+
+/// Gives `bytes` back to the process-wide pool counted at `shared_at`.
+@overflow(trap)
+priv fn slab_pool_give(bytes: u64, shared_at: u64) {
+    if bytes > 0u64 { let _ = rt_atomic_add_i64(shared_at, 0u64, -(bytes.to_i64())) }
 }
 
 /// The owner's slab `s` every block of which came back: kept for reuse when [[slab_keep_admit]]
