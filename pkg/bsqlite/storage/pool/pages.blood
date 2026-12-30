@@ -280,10 +280,19 @@ priv fn fill_single_into(mut p: Pager, slot: FrameId, tag: Tag, at: Stored, hint
     hit
 }
 
+/// Whether a scan's read-ahead window (p.io.proof_run over p.io.read) can
+/// outlive a single-page fill and serve one: no private frame an eviction
+/// would write back, no pending edits, no dirty memory pages, no proof.
+priv fn window_kept(p: Pager) -> bool {
+    p.edits.heads.count == 0 && p.pool.private_slots.len() == 0 &&
+        p.pool.memory_dirty_count == 0 && !(p.proof is .Checking)
+}
+
 /// One committed page, read into the buffer of the frame it will occupy.
-/// A failed read or lease check leaves that frame vacant.
+/// A failed read or lease check leaves that frame vacant. The read goes to
+/// the frame, not p.io.read, so a scan's window survives it when kept.
 priv fn fill_single(mut p: Pager, tag: Tag, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
-    p.io.proof_run = .None
+    if !window_kept(p) { p.io.proof_run = .None }
     let at = stored_at(p, tag)?
     if p.pool.geometry.size > std.u64.MAX - p.bytes_read { fail Error.ResourceLimit }
     let slot = reserve_frame(mut p)?
@@ -412,6 +421,16 @@ priv fn remember_run(mut pool: BufferPool, tag: Tag, ahead: Lookahead, count: u3
 priv fn fill_resolved(mut p: Pager, tag: Tag, at: VisibilityAt, hint: ReadHint) -> Ticket needs { std.sys.Fs } fails { Error } {
     if tag.version is .Private(v) {
         return try { fault_private(mut p, tag, v)? } catch { e => { p.phase = .Poisoned; fail e } }
+    }
+    // A page a scan just read ahead (a join probing the table it walks) comes
+    // from the window instead of a second read.
+    if window_kept(p) && p.io.proof_run is .Some(run) && window_span(p, run, tag) is .Some(span) {
+        let slot = reserve_frame(mut p)?
+        let stamp = tick(mut p.clock)?
+        let hit = load_bytes(mut p.pool, slot, tag, stamp, p.io.read.view_span(span))?
+        // pool.prior stays the scan's, so its read-ahead keeps growing.
+        touch_frame(mut p.pool, slot, hint)
+        return hit
     }
     let ahead = if p.proof is .Checking { Lookahead { direction: 0, pages: 1 } }
         else { lookahead(p.pool, tag.page, hint) }
