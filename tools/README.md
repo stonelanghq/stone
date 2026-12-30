@@ -23,7 +23,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 ## CI, hygiene & ratchet baselines
 
 - Repo hygiene, folder-shape, silent-clone, symbol, and zero-compatibility gates live in [`apps/bdev/`](../apps/bdev/) (`blood-dev kaizen`).
-- `ci-select-compiler-tests.sh` (`ci-select-compiler-tests-test.sh`), `ci-host-test-inputs.tsv` — scoped CI compiler test selection
+- `ci-host-test-inputs.tsv` - host-level and mandatory deep/cross-platform test roots read by `blood-dev ci select-tests` and CI `scope`
 - `dual-accept-ratchet.tsv`, `folder-shape-ratchet.tsv`, `std-silent-clone-ratchet.tsv`, `symbol-ratchet.tsv` — pinned monotonic baseline tables
 - `bootstrap-members.txt` — expected compiler bootstrap package closure
 
