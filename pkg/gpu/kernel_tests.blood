@@ -1,0 +1,257 @@
+namespace gpu
+
+priv fn vadd(t: Thread, a: [f32], b: [f32], mut out: PerThread<f32>) {
+    let i = t.global_x()
+    if i < out.len() { out.set(t, a[i] + b[i]) }
+}
+
+/// Writes `group * 1000 + local`, so each element names the thread that set it.
+priv fn who(t: Thread, _a: [u32], _b: [u32], mut out: PerThread<u32>) {
+    if t.global_x() < out.len() { out.set(t, t.group_x() * 1000u32 + t.local_x()) }
+}
+
+/// The output's elements after a launch, freeing the buffer either way.
+priv fn collect<O: Elem + std.Copy>(move done: Result<Buf<O>, Failed<O>>) -> Vec<O> needs { Gpu } fails { Error } {
+    match move done {
+        .Ok(out) => {
+            let got: Result<Vec<O>, Error> = try { Result.Ok(out.download()?) } catch { e => Result.Err(e) }
+            out.free()
+            got?
+        }
+        .Err(f) => {
+            let e = f.error()
+            f.into_buf().free()
+            fail e
+        }
+    }
+}
+
+/// Launches `run` over `n` elements in `group`-thread groups and waits for it.
+priv fn run2<T: Elem + std.Copy + std.Storable>(
+    run: fn(Thread, [T], [T], mut PerThread<T>) -> (), group: u32, xs: [T], ys: [T],
+) -> Vec<T> needs { Gpu } fails { Error } {
+    let .Some(k) = Kernel.new(run, group) else { fail .InvalidDesc }
+    let .Some(grid) = Grid.cover(xs.len(), group) else { fail .InvalidDesc }
+    let a = Buf.upload(xs)?
+    defer Buf.free(move a)
+    let b = Buf.upload(ys)?
+    defer Buf.free(move b)
+    let out = Buf.zeroed<T>(xs.len())?
+    let done: Result<Buf<T>, Failed<T>> = match launch(k, grid, a, b, move out) {
+        .Ok(l) => l.wait()
+        .Err(f) => .Err(f)
+    }
+    collect(move done)?
+}
+
+test "launch adds two vectors and wait hands the output back" {
+    provide { Gpu.Sim } {
+        let xs: [f32; 5] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32]
+        let ys: [f32; 5] = [10.0f32, 20.0f32, 30.0f32, 40.0f32, 50.5f32]
+        // 3 groups of 2: the sixth thread is past the end and sets nothing.
+        let got: Result<Vec<f32>, Error> = try { Result.Ok(run2(vadd, 2u32, xs, ys)?) } catch { e => Result.Err(e) }
+        assert got is .Ok(v) && v.len() == 5
+        let .Ok(v) = got else { return }
+        assert v[0] == 11.0f32 && v[1] == 22.0f32 && v[2] == 33.0f32 && v[3] == 44.0f32 && v[4] == 55.5f32
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+/// `who` over `n` elements in 256-thread groups.
+priv fn who_over(n: u64) -> Vec<u32> needs { Gpu } fails { Error } {
+    let zeros: Vec<u32> = Vec.filled(n, 0u32)
+    run2(who, 256u32, zeros.view_of(), zeros.view_of())?
+}
+
+test "launch sets every element exactly once at grid edges 0, 1, 255, 256 and 257" {
+    provide { Gpu.Sim } {
+        let ns: [u64; 5] = [0, 1, 255, 256, 257]
+        let threads: [u64; 5] = [0, 256, 256, 256, 512]
+        let last: [u32; 5] = [0u32, 0u32, 254u32, 255u32, 1000u32]
+        let checked: u64 = 0
+        for c in 0..5 {
+            let .Some(grid) = Grid.cover(ns[c], 256u32) else { assert false; return }
+            assert grid.threads() == threads[c]
+            let got: Result<Vec<u32>, Error> = try { Result.Ok(who_over(ns[c])?) } catch { e => Result.Err(e) }
+            let .Ok(v) = got else { assert false; return }
+            assert v.len() == ns[c]
+            // Element i was set by thread i: local i % 256 in group i / 256.
+            for i in 0..v.len() { assert v[i] == (i / 256).to_u32() * 1000u32 + (i % 256).to_u32() }
+            if ns[c] > 0 { assert v[ns[c] - 1] == last[c] }
+            checked += 1
+        }
+        assert checked == 5
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+test "Grid.cover rounds up to whole groups and refuses impossible grids" {
+    let a = Grid.cover(257, 256u32)
+    assert a is .Some(g) && g.groups() == 2u32 && g.group_threads() == 256u32 && g.threads() == 512
+    assert Grid.cover(0, 1u32) is .Some(g) && g.groups() == 0u32
+    assert Grid.cover(10, 0u32) is .None
+    assert Grid.cover(10, 1024u32) is .Some(g) && g.groups() == 1u32
+    assert Grid.cover(10, 1025u32) is .None
+    // 4,294,967,295 groups fit a u32; one more doesn't.
+    assert Grid.cover(4_294_967_295 * 256, 256u32) is .Some(g) && g.groups() == 4_294_967_295u32
+    assert Grid.cover(4_294_967_295 * 256 + 1, 256u32) is .None
+}
+
+test "Kernel.new takes group sizes 1 to 1024" {
+    assert Kernel.new(vadd, 0u32) is .None
+    assert Kernel.new(vadd, 1u32) is .Some(k) && k.group_threads() == 1u32
+    assert Kernel.new(vadd, 1024u32) is .Some(k) && k.group_threads() == 1024u32
+    assert Kernel.new(vadd, 1025u32) is .None
+}
+
+priv fn run_pending_launch() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    SimGpuTape.set_auto_complete(false)
+    let .Some(k) = Kernel.new(vadd, 4u32) else { return 1u32 }
+    let .Some(grid) = Grid.cover(4, 4u32) else { return 2u32 }
+    let xs: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let a = Buf.upload(xs)?
+    defer Buf.free(move a)
+    let b = Buf.upload(xs)?
+    defer Buf.free(move b)
+    let out = Buf.zeroed<f32>(4)?
+    let l = match launch(k, grid, a, b, move out) {
+        .Ok(l) => l
+        .Err(f) => { f.into_buf().free(); return 3u32 }
+    }
+    // The result travels through the queue: one pending fence, and the staging buffer stays
+    // allocated beside a, b and out until it completes.
+    let in_flight = SimGpuTape.in_flight_fences()
+    let live = SimGpuTape.live_buffers()
+    let got = collect(l.wait())?
+    if in_flight != 1u64 || live != 4u64 { return 4u32 }
+    if SimGpuTape.in_flight_fences() != 0u64 || SimGpuTape.live_buffers() != 2u64 { return 5u32 }
+    if got.len() != 4 || got[0] != 2.0f32 || got[3] != 8.0f32 { return 6u32 }
+    0u32
+}
+
+test "launch delivers its output through a fence and frees the staging buffer when it completes" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_pending_launch()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+priv fn run_lost_launch() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    SimGpuTape.set_auto_complete(false)
+    let .Some(k) = Kernel.new(vadd, 4u32) else { return 1u32 }
+    let .Some(grid) = Grid.cover(4, 4u32) else { return 2u32 }
+    let xs: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let a = Buf.upload(xs)?
+    defer Buf.free(move a)
+    let b = Buf.upload(xs)?
+    defer Buf.free(move b)
+    let out = Buf.zeroed<f32>(4)?
+    let l = match launch(k, grid, a, b, move out) {
+        .Ok(l) => l
+        .Err(f) => { f.into_buf().free(); return 3u32 }
+    }
+    SimGpuTape.trigger_device_loss()
+    match l.wait() {
+        .Ok(o) => { o.free(); 4u32 }
+        .Err(f) => {
+            let lost = f.error() is .DeviceLost
+            f.into_buf().free()
+            if lost { 0u32 } else { 5u32 }
+        }
+    }
+}
+
+test "wait hands the output back with DeviceLost when the device is lost first" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_lost_launch()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+priv fn run_wrong_group() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    let .Some(k) = Kernel.new(vadd, 256u32) else { return 1u32 }
+    let .Some(grid) = Grid.cover(4, 128u32) else { return 2u32 }
+    let xs: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let a = Buf.upload(xs)?
+    defer Buf.free(move a)
+    let b = Buf.upload(xs)?
+    defer Buf.free(move b)
+    let out = Buf.zeroed<f32>(4)?
+    match launch(k, grid, a, b, move out) {
+        .Ok(l) => { collect(l.wait())?; 3u32 }
+        .Err(f) => {
+            let refused = f.error() is .InvalidDesc
+            f.into_buf().free()
+            if refused && SimGpuTape.in_flight_fences() == 0u64 { 0u32 } else { 4u32 }
+        }
+    }
+}
+
+test "launch refuses a grid whose group size isn't the kernel's and hands out back" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_wrong_group()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+/// Sets only even elements, to their index.
+priv fn evens(t: Thread, _a: [u32], _b: [u32], mut out: PerThread<u32>) {
+    let i = t.global_x()
+    if i < out.len() && i % 2 == 0 { out.set(t, i.to_u32()) }
+}
+
+priv fn run_keep_unset() -> Vec<u32> needs { Gpu } fails { Error } {
+    let .Some(k) = Kernel.new(evens, 8u32) else { fail .InvalidDesc }
+    let .Some(grid) = Grid.cover(5, 8u32) else { fail .InvalidDesc }
+    let none: [u32; 0] = []
+    let nines: [u32; 5] = [9u32, 9u32, 9u32, 9u32, 9u32]
+    let a = Buf.upload(none)?
+    defer Buf.free(move a)
+    let out = Buf.upload(nines)?
+    let done: Result<Buf<u32>, Failed<u32>> = match launch(k, grid, a, a, move out) {
+        .Ok(l) => l.wait()
+        .Err(f) => .Err(f)
+    }
+    collect(move done)?
+}
+
+test "elements no thread sets keep the values they had before the launch" {
+    provide { Gpu.Sim } {
+        let got: Result<Vec<u32>, Error> = try { Result.Ok(run_keep_unset()?) } catch { e => Result.Err(e) }
+        let .Ok(v) = got else { assert false; return }
+        assert v.len() == 5
+        assert v[0] == 0u32 && v[1] == 9u32 && v[2] == 2u32 && v[3] == 9u32 && v[4] == 4u32
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+test "Elem stores f32, u32 and i32 little-endian" {
+    let w: [u8; 12] = [0u8; 12]
+    Elem.store(0x0102_0304u32, mut w, 0)
+    Elem.store(-2i32, mut w, 4)
+    Elem.store(1.0f32, mut w, 8)
+    let want: [u8; 12] = [4u8, 3u8, 2u8, 1u8, 0xFEu8, 0xFFu8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0x80u8, 0x3Fu8]
+    for i in 0..12 { assert w[i] == want[i] }
+    let u: u32 = Elem.load(w, 0)
+    let s: i32 = Elem.load(w, 4)
+    let f: f32 = Elem.load(w, 8)
+    assert u == 0x0102_0304u32 && s == -2i32 && f == 1.0f32
+}
+
+test "a zero-length buffer uploads and downloads as empty" {
+    provide { Gpu.Sim } {
+        let empty: [f32; 0] = []
+        let got: Result<u64, Error> = try {
+            let b = Buf.upload(empty)?
+            let back: Result<Vec<f32>, Error> = try { Result.Ok(b.download()?) } catch { e => Result.Err(e) }
+            let n = b.len()
+            b.free()
+            Result.Ok(back?.len() + n)
+        } catch { e => Result.Err(e) }
+        assert got == Result.Ok(0u64)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
