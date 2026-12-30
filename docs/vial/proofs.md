@@ -145,6 +145,27 @@ A statement the checker can't prove stays a run-time check, so a wrong guess cos
 
 The agent adds a line and runs it again. Wuffs has shipped image decoders this way for years, with a checker and no solver.
 
+### Lines that take checks out
+
+A proof of Vial's removes nothing yet, but Blood's prover already drops a check once it's told how long a list is. So `check --proof` also looks for loops that check an index every turn, and says what to write before them:
+
+```text
+src/numbers.blood:12  numbers.add_into
+    assert a.len() <= b.len()
+src/grid.blood:31  grid.sum
+    let row = g[i - 1].view_of()
+    assert n <= row.len() + 1
+    and read row[j] instead of g[i - 1][j]
+```
+
+None of this is trusted. The lines are ordinary Blood, they run, and Blood's own prover takes the checks out.
+
+1. `suggest.blood` reads the source of the functions you named. For a loop over `a..b`, it works out what the last index needs, and says that. An item of a list of lists has a length of its own, so that one is read before the loop first.
+2. It only looks at a loop with no other loop in it, where every turn reaches the index and nothing leaves early. The line then fails when the loop would have, only sooner.
+3. `suggest_try.blood` compiles a private copy with the lines in it, and keeps the ones whose checks are gone. If some don't help, it tries the rest again without them.
+
+One case is yours to judge: a loop with nothing to do reads nothing, but the line still runs. `for i in 0..n { a[k + i] }` is fine with `n = 0` and any `k`, and `assert k + n <= a.len()` isn't. If the loop is the first thing in the function, a `requires` does the same and tells callers too.
+
 ### Where proofs live
 
 The stated facts live in the source. The detailed proof, called a certificate, lives in Blood's store and is never committed. A certificate names BIR instructions, and any compiler release can change those. In git they'd go stale at every upgrade and fill diffs nobody can review, and the checker verifies each one again anyway. Stated facts survive upgrades, and the compiler rebuilds certificates from them.
@@ -344,13 +365,14 @@ proof: 250 of 256 promises proven (97.6%), 6 left in 4 functions
 
 ## Hooks in Anomaly's files
 
-In the week to December 28, `compiler/prove` had 68 commits and `compiler/bir` 61. Vial's code stays in `compiler/vial/` (namespace `blood.vial`), and these are the only edits elsewhere. The first five are made.
+In the week to December 28, `compiler/prove` had 68 commits and `compiler/bir` 61. Vial's code stays in `compiler/vial/` (namespace `blood.vial`), and these are the only edits elsewhere. The first six are made.
 
 | File | Edit | Why it has to be there |
 |---|---|---|
 | `compiler/drive/cli_parse.blood` | `--proof[=N]` and `--fresh` on `check`, later `--proof` on `build` | Every flag is declared in its one table |
 | `compiler/drive/profile/types_prove.blood` | One field on the request, to say Vial's report is wanted | The request is how a flag reaches the code below |
 | `compiler/drive/profile/query_prove.blood` | Hand each closed program to Vial instead of the old report | It already turns names and files into a closed program |
+| `compiler/drive/session/prepare_readonly.blood` | Check functions on a private copy without linking them | A private function can't be linked by itself |
 | `compiler/drive/cache/roots.blood` | One file ending, `.k2p` | A cache file that isn't listed is never pruned |
 | `compiler/emit/object_receipt.blood` | One constant that marks these files' digests | Digest domains are only declared where the store is |
 | `compiler/drive/build/product/model.blood` | `build_product_base` answers "none" for `--proof` and audit builds | Looking up and saving a finished executable both start there |
@@ -359,7 +381,7 @@ In the week to December 28, `compiler/prove` had 68 commits and `compiler/bir` 6
 | `compiler/codegen/unit_input.blood` | One optional field for a function's certificate and decisions | It's all the gate gets to see of a function |
 | `compiler/prove/verify_bir.blood` | `verify_direct_unit` calls the core before it wraps the unit | Only this file can make the token code generation asks for |
 
-The first three are for counting, the next two for storing certificates, the last five for removing checks.
+The first three are for counting, the fourth for trying a suggested line, the next two for storing certificates, the last five for removing checks.
 
 Removing the "not yet" kinds would add a proved flag to `StrSlice` and `BufStrView`, a proved form of the trap branch, and the matching edits in `compiler/llvm/llvm_rt_views.blood` and `compiler/llvm/body/terminators.blood`.
 

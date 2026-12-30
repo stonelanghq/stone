@@ -1,0 +1,316 @@
+/// Finds loops that check an index on every turn, where a line before the loop could say it once. Blood's prover can
+/// use what an `assert` says about a list's length, and rarely finds that out by itself. `suggest_try.blood` sees
+/// whether a line takes the checks out.
+///
+/// It only looks at loops where every turn reaches the index and nothing leaves early. There the line fails when the
+/// loop would have, unless the loop has nothing to do.
+namespace blood.drive
+
+/// A function's source. An expression is known by its place in `exprs`.
+pub struct FnSource {
+    pub name: blood_core.DefName
+    path: str
+    /// Where `text` starts in the file.
+    start: u64
+    text: str
+    exprs: Vec<std.meta.ExprNode>
+    pats: Vec<std.meta.PatNode>
+    spans: Vec<blood.ingest.ExprSpan>
+}
+
+/// How one loop could be written.
+pub struct LoopFix {
+    loop_at: u32
+    /// How many loops come before it in the function, which stays the same when it's rewritten.
+    nth: u64
+    /// Lists that are items of others, each with the name it's read by before the loop.
+    rows: Vec<(str, str)> = []
+    /// What goes before the loop.
+    lines: Vec<str> = []
+    /// What the loop reads now, and what it reads then.
+    reads: Vec<(str, str)> = []
+    /// All of that as changes to the function's text, in order.
+    edits: Vec<blood.rewrite.SpanEdit> = []
+}
+
+pub fn FnSource.of(def: blood.Def, name: blood_core.DefName, at: blood.diag.StoreSpanContext) -> Option<FnSource> {
+    let start = at.anchor?.file_byte_lo.to_u64()
+    if at.smap.expr_spans.len() != def.exprs.len() { return .None }
+    .Some(FnSource {
+        name: name.clone(), path: at.path.clone(), start
+        text: at.item_text[at.smap.prefix_bytes.to_u64()..at.item_text.len()].clone()
+        exprs: def.exprs.clone(), pats: def.pats.clone(), spans: at.smap.expr_spans.clone()
+    })
+}
+
+priv fn FnSource.span(s: FnSource, at: u64) -> (u64, u64) {
+    let lo = s.spans[at].rel_lo.to_u64()
+    (lo, lo + s.spans[at].len.to_u64())
+}
+
+priv fn FnSource.words(s: FnSource, at: u64) -> str {
+    let (lo, hi) = s.span(at)
+    s.text[lo..hi].clone()
+}
+
+/// Which variable `at` is, if it's one. Two that share a name in the text are still told apart.
+priv fn FnSource.variable(s: FnSource, at: u64) -> Option<str> {
+    match s.exprs[at] { .Local { name } => .Some(name.clone()), .Param { index } => .Some("parameter $index"), _ => .None }
+}
+
+/// Every variable used in expression `at`.
+priv fn FnSource.variables(s: FnSource, at: u64) -> Vec<str> {
+    let names: Vec<str> = []
+    let todo: Vec<u32> = [at.to_u32()]
+    loop {
+        let next = todo.pop() ?? break names
+        if s.variable(next.to_u64()) is .Some(name) { names.push(name) }
+        blood.push_expr_children(mut todo, s.exprs[next.to_u64()])
+    }
+}
+
+/// A whole number as the source puts it, in terms of the counter of a loop.
+priv struct Amount {
+    /// How many times it has the counter.
+    turns: i64 = 0
+    /// Some words, each so many times.
+    parts: Vec<(str, i64)> = []
+    constant: i64 = 0
+}
+
+/// Whether `n` could be a place in a list. Two numbers like that can be multiplied without overflow.
+priv fn is_small(n: i64) -> bool { n.unsigned_abs() < 1 << 30 }
+
+/// `a + times * b`, or `None` past the limit.
+priv fn Amount.plus(a: Amount, times: i64, b: Amount) -> Option<Amount> {
+    let out = Amount { turns: a.turns + times * b.turns, parts: a.parts.clone(), constant: a.constant + times * b.constant }
+    for (words, n) in b.parts {
+        let known: Option<u64> = for i in 0..out.parts.len() { if out.parts[i].0 == words { break .Some(i) } } else { .None }
+        match known { .Some(i) => out.parts[i].1 += times * n, .None => out.parts.push((words.clone(), times * n)) }
+    }
+    out.parts = [part.clone() for part in out.parts if part.1 != 0]
+    if is_small(out.turns) && is_small(out.constant) && out.parts.all({ part => is_small(part.1) }) { .Some(out) } else { .None }
+}
+
+/// The parts of `a` with this sign, in words.
+priv fn Amount.side(a: Amount, sign: i64) -> str {
+    let words = [if n * sign == 1 { part.clone() } else { "${n * sign} * $part" } for (part, n) in a.parts if n * sign > 0]
+    if a.constant * sign > 0 { words.push("${a.constant * sign}") }
+    std.text.join(words, " + ")
+}
+
+/// That `list` has at least `a` items. What's taken off goes to the other side, where it can't go under zero.
+priv fn Amount.fits_in(a: Amount, list: str) -> str {
+    let spare = a.side(-1)
+    "assert ${a.side(1)} <= $list.len()${if spare.is_empty() { "" } else { " + $spare" }}"
+}
+
+priv fn number_in(node: std.meta.ExprNode) -> Option<i64> {
+    let n: u64 = match node {
+        .Lit { lit: .Int { high: 0, low } } => low
+        .Lit { lit: .U64 { value } } | .Uint { value } | .LitU64 { value } => value
+        _ => return .None
+    }
+    if n < 1 << 30 { .Some(n.to_i64()) } else { .None }
+}
+
+/// Whether `at` is a variable, a constant, a field, or a length. Reading it again gives the same and costs nothing.
+priv fn FnSource.is_plain(s: FnSource, at: u64) -> bool {
+    match s.exprs[at] {
+        .Local | .Param | .Def => true
+        .Field { base, .. } => s.is_plain(base.id)
+        .Call { args, .. } => args.len() == 1 && s.words(at) == "${s.words(args[0].value.id)}.len()" && s.is_plain(args[0].value.id)
+        _ => false
+    }
+}
+
+/// One turn of a loop that counts.
+priv struct Turn {
+    counter: str = ""
+    /// The indexes that every turn reaches.
+    reached: Vec<u64> = []
+    /// The variables that may be something else after it.
+    changed: Set<str> = Set.new()
+    /// The lists it only writes items of. They keep their length.
+    written: Set<str> = Set.new()
+    /// The variables it makes, each with the expression it starts as.
+    made: Map<str, u64> = Map.new()
+}
+
+/// Whether these variables are there before the turn, and the same after it.
+priv fn Turn.keeps(t: Turn, variables: Vec<str>) -> bool {
+    variables.all({ v => v != t.counter && !t.changed.contains(v) && !t.made.contains(v) })
+}
+
+/// What `at` comes to, if it only adds, takes off and multiplies the counter, numbers and what the turn keeps.
+priv fn FnSource.amount(s: FnSource, at: u64, turn: Turn) -> Option<Amount> {
+    if number_in(s.exprs[at]) is .Some(constant) { return .Some(Amount { constant }) }
+    if s.variable(at) is .Some(v) {
+        if v == turn.counter { return .Some(Amount { turns: 1 }) }
+        if turn.made.lookup(v) is .Some(value) && !turn.changed.contains(v) { return s.amount(value, turn) }
+    }
+    if s.is_plain(at) { return s.kept(at, turn) }
+    let .Binary { op, lhs, rhs } = s.exprs[at] else { return .None }
+    match op {
+        .Add => s.amount(lhs.id, turn)?.plus(1, s.amount(rhs.id, turn)?)
+        .Sub => s.amount(lhs.id, turn)?.plus(-1, s.amount(rhs.id, turn)?)
+        .Mul => match (number_in(s.exprs[lhs.id]), number_in(s.exprs[rhs.id])) {
+            (.Some(n), _) => Amount {}.plus(n, s.amount(rhs.id, turn)?)
+            (_, .Some(n)) => Amount {}.plus(n, s.amount(lhs.id, turn)?)
+            _ => if s.is_plain(lhs.id) && s.is_plain(rhs.id) { s.kept(at, turn) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// `at` in its own words, if the turn keeps it.
+priv fn FnSource.kept(s: FnSource, at: u64, turn: Turn) -> Option<Amount> {
+    if turn.keeps(s.variables(at)) { .Some(Amount { parts: [(s.words(at), 1)] }) } else { .None }
+}
+
+/// Whether `at` is an item of a list, and finding it runs nothing but sums. Then it can be read once for all turns.
+priv fn FnSource.is_item(s: FnSource, at: u64, turn: Turn) -> bool {
+    let .Index { base, index } = s.exprs[at] else { return false }
+    s.amount(index.id, turn) is .Some && (s.is_plain(base.id) || s.is_item(base.id, turn))
+}
+
+/// Notes in `turn` that `place` is written.
+priv fn FnSource.write(s: FnSource, place: u64, mut turn: Turn) {
+    let in_item = false
+    loop (at: u64 = place) {
+        if s.variable(at) is .Some(v) { let _ = if in_item { turn.written.insert(v) } else { turn.changed.insert(v) }; break }
+        match s.exprs[at] {
+            .Index { base, .. } => { in_item = true; continue(base.id) }
+            .Field { base, .. } => continue(base.id)
+            _ => break
+        }
+    }
+}
+
+/// How many of an expression's parts always run, counted from the first. `None` for one that may leave the loop, and
+/// for any that this file doesn't know.
+priv fn parts_that_run(node: std.meta.ExprNode) -> Option<u64> {
+    match node {
+        .If | .Binary { op: .And | .Or, .. } => .Some(1)
+        .Lit | .Unit | .Bool | .Int | .Uint | .LitU64 | .LitI64 | .Str | .Local | .Param | .Def | .Unary | .Binary | .Let | .Assign
+        | .Block | .Call | .StructInit | .EnumInit | .Field | .Index | .ByteSlice | .Tuple | .Move | .Assert => .Some(std.u64.MAX)
+        _ => .None
+    }
+}
+
+/// Reads the body of a loop. `None` when a turn can end early or has a loop of its own.
+priv fn FnSource.turn(s: FnSource, counter: str, body: u64) -> Option<Turn> {
+    let turn = Turn { counter: counter.clone() }
+    let todo: Vec<(u32, bool)> = [(body.to_u32(), true)]
+    loop {
+        let (next, runs) = todo.pop() ?? break
+        let at = next.to_u64()
+        let sure = parts_that_run(s.exprs[at])?
+        match s.exprs[at] {
+            .Index if runs => turn.reached.push(at)
+            .Let { name, value, .. } => turn.made.insert(name.clone(), value.id)
+            .Assign { place, .. } => s.write(place.id, mut turn)
+            .Move { value } => s.write(value.id, mut turn)
+            .Call { args, .. } if !s.is_plain(at) => for arg in args {
+                // The source doesn't say whether `xs.push(1)` changes `xs`.
+                let is_receiver = s.span(arg.value.id).0 == s.span(at).0
+                if is_receiver || !(arg.convention is .Read) { s.write(arg.value.id, mut turn) }
+            }
+            _ => ()
+        }
+        let parts: Vec<u32> = []
+        blood.push_expr_children(mut parts, s.exprs[at])
+        for k in 0..parts.len() { todo.push((parts[k], runs && k < sure)) }
+    }
+    turn.reached.sort()
+    .Some(turn)
+}
+
+/// The room a list needs for every `index` of a loop up to `end`: one more than the last. `None` when that isn't
+/// known, or is nothing.
+priv fn FnSource.room(s: FnSource, index: u64, turn: Turn, end: Amount) -> Option<Amount> {
+    let at = s.amount(index, turn)?
+    let step = at.turns
+    if step <= 0 { return .None }
+    let room = Amount { turns: 0, ..at }.plus(step, end)?.plus(1, Amount { constant: 1 - step })?
+    if room.side(1).is_empty() { .None } else { .Some(room) }
+}
+
+/// Lists and the room each needs. Of two needs that only differ by a constant, it keeps the larger.
+priv fn add_need(mut needs: Vec<(str, Amount)>, list: str, room: Amount) {
+    for (known, needed) in mut needs {
+        if known == list && needed.parts == room.parts { needed.constant = std.num.max(needed.constant, room.constant); return }
+    }
+    needs.push((list.clone(), room.clone()))
+}
+
+/// Whether `at` starts a statement, so that others can go before it.
+priv fn FnSource.starts_statement(s: FnSource, at: u64) -> bool {
+    let before = s.text[0..s.span(at).0]
+    let code = std.text.trim_end_view(before)
+    code.ends_with("{") || before[code.len()..before.len()].contains("\n")
+}
+
+/// The name for `list`, an item of another list, once it's read before the loop. It's one that `s` doesn't use.
+priv fn LoopFix.row(mut fix: LoopFix, s: FnSource, list: str) -> str {
+    for (name, was) in fix.rows { if was == list { return name.clone() } }
+    let n: u64 = 1
+    loop {
+        let name = if n == 1 { "row" } else { "row$n" }
+        if !s.text.contains(name) && !fix.rows.any({ row => row.0 == name }) {
+            fix.rows.push((name.clone(), list.clone()))
+            break name
+        }
+        n += 1
+    }
+}
+
+/// How to write the loop at `at` so that its checks on `open` indexes can go.
+priv fn FnSource.fix(s: FnSource, at: u64, nth: u64, open: Set<u64>) -> Option<LoopFix> {
+    let .For { each } = s.exprs[at] else { return .None }
+    let .Range { end, .. } = each.source else { return .None }
+    let .Bind { name: counter } = s.pats[each.binder.id] else { return .None }
+    if !s.starts_statement(at) { return .None }
+    let turn = s.turn(counter, each.body.id)?
+    let end = s.amount(end.id, Turn {})?
+    let fix = LoopFix { loop_at: at.to_u32(), nth }
+    let needs: Vec<(str, Amount)> = []
+    let edits: Vec<blood.rewrite.SpanEdit> = []
+    for id in turn.reached {
+        let .Index { base, index } = s.exprs[id] else { continue }
+        let used = s.variables(base.id)
+        if !open.contains(id) || !turn.keeps(used) { continue }
+        let .Some(room) = s.room(index.id, turn, end) else { continue }
+        if s.is_plain(base.id) { add_need(mut needs, s.words(base.id), room); continue }
+        if !s.is_item(base.id, turn) || used.any({ v => turn.written.contains(v) }) { continue }
+        let row = fix.row(s, s.words(base.id))
+        let (lo, hi) = s.span(base.id)
+        edits.push(blood.rewrite.SpanEdit { lo, hi, after: row.clone() })
+        fix.reads.push((s.words(id), "$row[${s.words(index.id)}]"))
+        add_need(mut needs, row, room)
+    }
+    if needs.is_empty() { return .None }
+    fix.lines = ["let $name = $list.view_of()" for (name, list) in fix.rows]
+    for (list, room) in needs { fix.lines.push(room.fits_in(list)) }
+    let (lo, _) = s.span(at)
+    fix.edits = [blood.rewrite.SpanEdit { lo, hi: lo, after: "${std.text.join(fix.lines, "\n")}\n" }]
+    fix.edits.append_move(move edits)
+    .Some(fix)
+}
+
+/// The index behind each check that Blood's prover left in `f`.
+priv fn FnSource.open_indexes(s: FnSource, f: compiler.BirFunction) -> Set<u64> {
+    let open: Set<u64> = Set.new()
+    for p in blood.vial.promises_of(f, { _ => 0 }).list {
+        if !(p.kind is .Bounds && p.proof is .Open) { continue }
+        if p.origin is .Some(origin) && named_index(s.exprs, origin.to_u64()) is .Some(at) { let _ = open.insert(at) }
+    }
+    open
+}
+
+/// Every loop in `s` that could do with a line, given the code it was compiled to.
+pub fn FnSource.loop_fixes(s: FnSource, f: compiler.BirFunction) -> Vec<LoopFix> {
+    let open = s.open_indexes(f)
+    let loops = [at for at in 0..s.exprs.len() if s.exprs[at] is .For]
+    [fix for nth in 0..loops.len() if s.fix(loops[nth], nth, open) is .Some(fix)]
+}

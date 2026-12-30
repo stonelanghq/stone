@@ -1,0 +1,100 @@
+/// Tries what `suggest.blood` finds on a private copy of the code. `check --proof` suggests what takes the checks out.
+namespace blood.drive
+
+/// The loops of one function that could do with a line.
+pub struct SlowLoops {
+    source: FnSource
+    pub fixes: Vec<LoopFix>
+}
+
+/// Reads a function's source and the code it was compiled to. `None` for a generic one, which has no code yet.
+pub fn SlowLoops.of(mut cs: blood.query.QuerySession, id: blood_core.DefId, name: blood_core.DefName, sites: ImportSites) -> Option<SlowLoops> needs { std.sys.Fs } {
+    let member: Option<blood.query.MemberInput> = cs.member_at(id) ?? .None
+    let found = member?
+    let def: Option<blood.Def> = try blood.ingest.hydrate_slot_def(found.form, found.targets)
+    let source = FnSource.of(def?, name, sites.context(name)?)?
+    let checked: Option<Vec<u8>> = cs.output(blood.query.member_product(id, .Access), .CheckedUnit) ?? .None
+    let answer = blood.query.decode_answer<blood.query.AccessUnit>(checked?.view_of()) ?? return .None
+    let .Solved(solved) = answer else { return .None }
+    let .Concrete { unit, .. } = solved.kind else { return .None }
+    let at: u64 = 0
+    let function = compiler.read_function(unit.body.view_of(), mut at, blood.link.probe_refs(unit), unit.types, true) ?? return .None
+    let fixes = source.loop_fixes(function)
+    .Some(SlowLoops { source, fixes })
+}
+
+/// The file at `path` with every fix of the functions in it. A function that isn't what was compiled stays as it is.
+priv fn fixed_file(root: str, path: str, slow: Vec<SlowLoops>) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    let disk = blood.drive_core.system_disk()
+    let .Ready { snap } = read_checkout_snapshot(mut disk, root, path) else { return .None }
+    let bytes: [u8] = snap.text
+    let edits: Vec<blood.rewrite.SpanEdit> = []
+    for s in slow {
+        let start = s.source.start
+        let compiled: [u8] = s.source.text
+        if s.source.path != path || start + compiled.len() > bytes.len() { continue }
+        if bytes[start..start + compiled.len()] != compiled { continue }
+        for fix in s.fixes {
+            for e in fix.edits { edits.push(blood.rewrite.SpanEdit { lo: start + e.lo, hi: start + e.hi, after: e.after.clone() }) }
+        }
+    }
+    let text = blood.rewrite.apply_span_edits(snap.text, move edits) ?? return .None
+    .Some(text)
+}
+
+/// Compiles a copy of the code with these fixes in it, and keeps the ones whose loops don't need a line any more.
+priv fn try_fixes(
+    slow: Vec<SlowLoops>, inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile,
+) -> Vec<SlowLoops> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let paths: Set<str> = Set.new()
+    for s in slow { let _ = paths.insert(s.source.path.clone()) }
+    let edits = [Qv2Override { path: path.clone(), text } for path in paths.items_view() if fixed_file(root, path, slow) is .Some(text)]
+    let names = [s.source.name.clone() for s in slow]
+    let .Ok(read) = qv2_b2b_prepare_at(inv, root, mut lib, identity, .Check { names: [] }, .Checked(names), .None, edits, mut prof)? else { return [] }
+    defer read.cs.close()
+    let ids: Map<blood_core.DefName, blood_core.DefId> = Map.new()
+    for e in read.entries { ids.insert(e.name.clone(), e.id) }
+    let out: Vec<SlowLoops> = []
+    for s in slow {
+        let .Some(id) = ids.lookup(s.source.name) else { continue }
+        let .Some(now) = SlowLoops.of(mut read.cs, id, s.source.name, read.sites) else { continue }
+        let fixes = [fix.clone() for fix in s.fixes if !now.fixes.any({ left => left.nth == fix.nth })]
+        if !fixes.is_empty() { out.push(SlowLoops { fixes, ..s.clone() }) }
+    }
+    out
+}
+
+/// The fixes in `slow` that work. `sites` is where things are in the code as it stands.
+priv fn working_fixes(
+    slow: Vec<SlowLoops>, inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, sites: ImportSites,
+    mut prof: blood.drive_core.RunProfile,
+) -> Vec<blood.vial.Suggestion> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    let tries = slow.clone()
+    // A line may only have worked thanks to one that didn't, so what's left is tried until all of it works.
+    loop {
+        let count = fixes_in(tries)
+        if count == 0 { break }
+        tries = try_fixes(tries, inv, root, mut lib, identity, mut prof)?
+        if fixes_in(tries) == count { break }
+    }
+    let out: Vec<blood.vial.Suggestion> = []
+    for s in tries { s.suggest(sites, mut out) }
+    out
+}
+
+priv fn fixes_in(slow: Vec<SlowLoops>) -> u64 {
+    let sum: u64 = 0
+    for s in slow { sum += s.fixes.len() }
+    sum
+}
+
+priv fn SlowLoops.suggest(s: SlowLoops, sites: ImportSites, mut out: Vec<blood.vial.Suggestion>) {
+    let name = s.source.name
+    for fix in s.fixes {
+        let (file, line, _, _) = prove_site_loc(s.source.path, .Some(fix.loop_at), sites.context(name))
+        out.push(blood.vial.Suggestion {
+            file, line, function: blood.declared_join(name.ns, name.label), lines: fix.lines.clone()
+            reads: [blood.vial.NewRead { was: was.clone(), now: now.clone() } for (was, now) in fix.reads]
+        })
+    }
+}
