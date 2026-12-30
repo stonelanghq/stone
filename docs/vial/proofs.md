@@ -58,9 +58,9 @@ One function, `sites`, lists the promises of an operation, of every index inside
 
 A test compares it with `compiler/llvm/runtime/needs.blood`, which lists the traps each operation's code may call. Any trap named there and missing from `sites` fails the test, apart from a short list of reasons (`Cast` declares one it never calls).
 
-**"Can't crash"** means no execution reaches a trap, for any arguments the types and `requires` clauses allow. Three things are outside it. There's no check to prove for the first two, so they don't count in the share. The report names them beside it, and `--proof=100` fails while either is there:
+**"Can't crash"** means no execution reaches a trap, for any arguments the types and `requires` clauses allow. Three things are outside it. There's no check to prove for the first two, so they don't count in the share. The report names the functions where nothing limits them, and `--proof=100` fails while there's one. It doesn't add up what many small requests take together, so a goal of 100 doesn't promise that the program fits in the memory a machine has:
 
-- **Out of memory.** The report names each function that takes memory with no limit. That's a list whose length isn't in the source, one that takes more than 1 MB, one of items that own memory themselves, or anything added to a list, a text or a recursive value.
+- **Out of memory.** The report names each function that takes memory with no limit. That's a list whose length isn't in the source, one that takes more than 1 MB, one of items that own memory themselves, or anything added to a list, a text or a recursive value. An arena frees nothing until it closes, so a slice of any size counts too when a loop can take it again while the same arena is open.
 - **Stack overflow.** The report names each function that can call itself, however indirectly, and each one that can need more than 4 MB of stack together with what it calls. A thread gets 8 MB. The sum takes every value in a function as if none shared room, so it's usually too high. A thread that's started with a smaller stack isn't covered.
 - **Running forever.** A hang isn't a crash. Proving that loops end is a later promise.
 
