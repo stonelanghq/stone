@@ -127,7 +127,8 @@ test "View.scope routes through View.memo on a cache hit, in either nesting" {
     rec.commit_with_memos(move t2, move s2, mut ops)
 
     // Memo around a scope.
-    let left_b = click_id(Id.from_bits(wire_mix(Id.root().raw(), 7u64)), ["left", "b"])
+    // A scope's id comes from its key path alone, so the memo frame around it isn't part of it.
+    let left_b = click_id(Id.root(), ["left", "b"])
     assert rec.memos.owner_of(left_b) == 7u64
     let ma = std.mem.replace(mut rec.memos, MemoStore.new())
     let va = View.from_core<PageMsg>(ViewCore.new_route_with(Store.new(), move ma, .Dom { handler_id: left_b, ev_code: EV_CLICK }, []))
@@ -149,7 +150,8 @@ priv fn rows(ids: [u64], mut v: View<PageMsg>) {
     v.ul { v =>
         v.each(ids, { id => "${id}" }) { id, v =>
             v.li { v =>
-                v.scope("row", { move m => .Row(id, move m) }) { v => picker(mut v) }
+                let k = "row-${id}"
+                v.scope(k, { move m => .Row(id, move m) }) { v => picker(mut v) }
             }
         }
     }
@@ -161,7 +163,7 @@ priv fn rows_321(mut v: View<PageMsg>) { rows([3u64, 2u64, 1u64], mut v) }
 test "View.scope in a keyed list lifts the row id and keeps handler ids across a reorder" {
     let a = render_handlers<PageMsg>(rows_123)
     let b = render_handlers<PageMsg>(rows_321)
-    let row2_b = click_id(Id.root(), ["2", "row", "b"])
+    let row2_b = click_id(Id.root(), ["row-2", "b"])
     assert a[3u64] == row2_b
     assert b[3u64] == row2_b
     assert a[0u64] == b[4u64]
@@ -199,8 +201,118 @@ priv fn child_on(move m: PickMsg, mut c: Cmds<PickMsg>) {
 
 test "Cmds.scope lifts queued child messages and passes host commands through" {
     let c = Cmds.new<PageMsg>()
-    c.scope({ move m => .Right(move m) }) { cc => child_on(.Pick(1u8), mut cc) }
+    c.scope("right", { move m => .Right(move m) }) { cc => child_on(.Pick(1u8), mut cc) }
     assert c.queued == [PageMsg.Right(.Pick(2u8))]
-    assert c.refreshes == ["list"]
+    assert c.refreshes == ["right/list"]
     assert !c.skip
+}
+
+// Two instances of one component that fetch, stream, wait and load under the same keys.
+
+@derive(Eq, Show)
+priv enum FeedMsg {
+    Got(u16)
+    Ev
+    Tick
+}
+
+@derive(Eq, Show)
+priv enum TwoMsg {
+    A(FeedMsg)
+    B(FeedMsg)
+}
+
+priv fn feed_draw(mut v: View<FeedMsg>) {
+    v.on_fetch("load") { move r => if r is .Ok(rep) { .Got(rep.status) } else { .Got(0u16) } }
+    web.net.events(mut v, "feed", "/feed") { move _e => .Ev }
+    v.after("tick", std.time.seconds(1), .Tick)
+    let _ = v.load<u64, FeedMsg>("count", "/count")
+    v.div(key: "box") { v => v.text("feed") }
+}
+
+priv fn feed_on(move _m: FeedMsg, mut c: Cmds<FeedMsg>) {
+    c.fetch("load", "/load")
+    c.abort("load")
+    c.refresh("count")
+    let id = c.child_id("box")
+    c.focus(id)
+}
+
+priv fn two_feeds(mut v: View<TwoMsg>) {
+    v.scope("a", { move m => .A(move m) }) { v => feed_draw(mut v) }
+    v.scope("b", { move m => .B(move m) }) { v => feed_draw(mut v) }
+}
+
+priv fn route_target(move target: RouteTarget, move payload: Vec<u8>) -> Vec<TwoMsg> {
+    let v = View.from_core<TwoMsg>(ViewCore.new_route(Store.new(), move target, move payload))
+    two_feeds(mut v)
+    let View { core: _, routed } = v
+    routed
+}
+
+test "View.scope and Cmds.scope give fetch, SSE, timer and load keys the same prefix" {
+    let c = Cmds.new<TwoMsg>()
+    c.scope("b", { move m => .B(move m) }) { cc => feed_on(.Tick, mut cc) }
+    assert c.host[0u64].key == "b/load"
+    assert c.host[1u64].key == "b/load"
+    assert c.refreshes == ["b/count"]
+
+    let v = View.from_core<TwoMsg>(ViewCore.new_render(Store.new(), false))
+    two_feeds(mut v)
+    assert v.core.sse_decls.len() == 2u64
+    assert v.core.sse_decls[0u64].key == "a/feed"
+    assert v.core.sse_decls[1u64].key == "b/feed"
+    assert v.core.timer_decls[1u64].key == "b/tick"
+    assert v.core.store.loads[1u64].key == "b/count"
+
+    // A reply to b's fetch reaches only b.
+    let pw = WireOut.new()
+    pw.u8(1u8)
+    pw.u16(200u16)
+    let empty: [u8; 0] = []
+    pw.bytes(empty)
+    assert route_target(.Fetch { key: "b/load" }, pw.into_vec()) == [TwoMsg.B(.Got(200u16))]
+    let ew = WireOut.new()
+    ew.u8(0u8)
+    assert route_target(.Sse { key: "a/feed" }, ew.into_vec()) == [TwoMsg.A(.Ev)]
+    assert route_target(.Timer { key: "b/tick" }, []) == [TwoMsg.B(.Tick)]
+    // The unprefixed key belongs to neither instance.
+    assert route_target(.Timer { key: "tick" }, []).is_empty()
+}
+
+test "Cmds.child_id inside Cmds.scope is the id of the element in View.scope, also in a list" {
+    let box_b = scope_path_id(["b"]).child("box")
+    let v = View.from_core<TwoMsg>(ViewCore.new_render(Store.new(), false))
+    v.ul { v =>
+        v.li(key: "7") { v =>
+            v.scope("b", { move m => .B(move m) }) { v => feed_draw(mut v) }
+        }
+    }
+    let found = for i in 0..v.core.tree.nodes.len() {
+        if v.core.tree.nodes[i].key_id == box_b.raw() { break true }
+    } else { false }
+    assert found
+    // The host command carries the same id.
+    let c2 = Cmds.new<TwoMsg>()
+    c2.scope("b", { move m => .B(move m) }) { cc => feed_on(.Tick, mut cc) }
+    assert c2.host[2u64].id == box_b.raw()
+}
+
+priv fn dup_rows(mut v: View<PageMsg>) {
+    v.ul { v =>
+        v.li(key: "1") { v => v.scope("row", { move m => .Row(1u64, move m) }) { v => picker(mut v) } }
+        v.li(key: "2") { v => v.scope("row", { move m => .Row(2u64, move m) }) { v => picker(mut v) } }
+    }
+}
+
+test "two scopes with one key path record a fault and still route clicks to the right one" {
+    let v = View.from_core<PageMsg>(ViewCore.new_render(Store.new(), false))
+    dup_rows(mut v)
+    assert v.core.faults.len() == 1u64
+    assert v.core.faults[0u64].path == "row"
+    let ids: Vec<u64> = []
+    for i in 0..v.core.tree.handlers.len() { ids.push(v.core.tree.handlers[i].id) }
+    assert ids[2u64] != ids[0u64]
+    let (r, _s) = route_click<PageMsg>(Store.new(), ids[3u64], dup_rows)
+    assert r == [PageMsg.Row(2u64, .Pick(2u8))]
 }
