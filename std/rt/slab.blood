@@ -160,6 +160,38 @@ pub const SMALL_STASH_AT: u64 = SLAB_CURSOR_AT + 64u64;
 @overflow(trap)
 pub fn small_stash_at(k: u64) -> u64 { SMALL_STASH_AT + (k << 4u64) }
 
+/// The `%BufCacheExt` word (word 36, bytes 288..296) that tells a stash in use from one left
+/// alone, for [[slab_drain_others]]: bits 0..16 count the thread's fresh-slab carves with no kept
+/// slab, wrapping, and bits 16..32, 32..48 and 48..64 hold that count plus one from when class 0's,
+/// class 1's and the 16-byte stash last took or handed out a chain ([[stash_mark_used]]), zero for
+/// one that never has. A stash last used at count `0xFFFF` also stores zero, so it reads as never
+/// used and drains on the next carve, early by at most three carves once every 65,536. It tells no
+/// class head apart from an empty table, so [[buf_cache_ext_unused]] skips it.
+pub const STASH_USE_AT: u64 = SMALL_STASH_AT + 32u64;
+/// Fresh-slab carves a stash must go unused through before [[slab_drain_others]] gives its chains
+/// back. A stash a thread keeps pushing to and adopting from is one it is about to need again.
+pub const STASH_COLD_CARVES: u64 = 4u64;
+/// [[STASH_USE_AT]]'s slot for the 16-byte stash; slots 0 and 1 are the 32- and 64-byte classes.
+pub const STASH_USE_BOX16: u64 = 2u64;
+
+/// Stamps stash `slot`'s last use with the thread's current carve count ([[STASH_USE_AT]]).
+@inline(always)
+@overflow(wrap)
+priv fn stash_mark_used(table: u64, slot: u64) {
+    let w: u64 = rt_load_u64(table, STASH_USE_AT)
+    let sh: u64 = 16u64 + (slot << 4u64)
+    rt_store_u64(table, STASH_USE_AT, (w & ((0xFFFFu64 << sh) ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | (((w + 1u64) & 0xFFFFu64) << sh))
+}
+
+/// Whether stash `slot` never took or handed out a chain, or went unused through
+/// [[STASH_COLD_CARVES]] carves since, by the [[STASH_USE_AT]] word `w`.
+@inline(always)
+@overflow(wrap)
+priv fn stash_cold(w: u64, slot: u64) -> bool {
+    let stamp: u64 = (w >> (16u64 + (slot << 4u64))) & 0xFFFFu64
+    stamp == 0u64 || (((w & 0xFFFFu64) + 1u64 - stamp) & 0xFFFFu64) >= STASH_COLD_CARVES
+}
+
 /// How many filled slabs a thread checks for one every block of which came back before it takes a
 /// new slab.
 pub const SLAB_SCAN: u64 = 8u64;
@@ -674,6 +706,34 @@ priv fn slab_check_listed(s: u64, k: u64, scrub: bool) {
     }
 }
 
+/// Gives the chains `table`'s thread stashed for classes other than `k` back to their slabs, for a
+/// thread about to carve a new class-`k` slab with none kept: a slab all of whose blocks sat in
+/// those chains retires to the kept list ([[slab_retire]]) and is carved instead. Stashed blocks
+/// pin their slabs to their own class: a thread that freed 16 MiB of 32-byte blocks in scattered
+/// order and then allocated 16 MiB of 64-byte ones grew from 20 MiB resident to 36 without this,
+/// and to 23 with it. Runs only when a thread carves a fresh slab with none kept. A 32- or 64-byte
+/// allocation usually gets there only once its own list and stash are empty, but one aligned past
+/// 16 bytes skips its class's stash ([[block_new]]), so it can arrive with that stash full; the
+/// drain leaves class `k`'s own stash alone either way. It also leaves alone a stash the thread
+/// pushed to or adopted from within the last [[STASH_COLD_CARVES]] carves: one that churns in bursts
+/// while another class grows refills and empties every burst, and draining it each time cost a
+/// 64-byte-growing, 32-byte-churning probe 78% more instructions for no memory back. The stacks
+/// the stashes use stay allocated for their next push, so a drain doesn't free and allocate them.
+@cold
+@overflow(trap)
+priv fn slab_drain_others(table: u64, k: u64, scrub: bool) {
+    if std.os.target_os() == 3u8 { return () }
+    let w0: u64 = rt_load_u64(table, STASH_USE_AT)
+    let w: u64 = (w0 & (0xFFFFu64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)) | ((w0 + 1u64) & 0xFFFFu64)
+    rt_store_u64(table, STASH_USE_AT, w)
+    if rt_load_u64(table, SMALL_STASH_BYTES_AT) != 0u64 {
+        for c: u64 in 0..SLAB_CLASSES { if c != k && stash_cold(w, c) { small_stash_flush_class(table, c, scrub, true) } }
+    }
+    if k != SLAB_CLASS_BOX16 && rt_load_u64(table, BOX_STASH_LEN_AT) != 0u64 && stash_cold(w, STASH_USE_BOX16) {
+        box_flush_stash_16(table, scrub, true)
+    }
+}
+
 /// A new empty slab of class `k` owned by `table`'s thread, or zero when none could be had. A
 /// kept slab's free list is checked under its old class before it is reset; a never-used one has none.
 /// The owner word is published last, with release, so a thread that reads it sees the slab whole:
@@ -681,6 +741,7 @@ priv fn slab_check_listed(s: u64, k: u64, scrub: bool) {
 @cold
 @overflow(trap)
 priv fn slab_fresh(table: u64, k: u64, scrub: bool) -> u64 {
+    if rt_load_u64(table, SLAB_KEPT_AT) == 0u64 { slab_drain_others(table, k, scrub) }
     let s: u64 = slab_page(table)
     if s != 0u64 {
         slab_check_listed(s, slab_class(s), scrub)
@@ -1024,7 +1085,7 @@ priv fn slab_trim_pool(table: u64, keep_max: u64) {
 @overflow(trap)
 priv fn slab_abandon_all(table: u64) {
     let scrub: bool = rt_scrub_enabled()
-    box_flush_stash_16(table, scrub)
+    box_flush_stash_16(table, scrub, false)
     small_stash_flush(table, scrub)
     for k: u64 in 0..SLAB_ALL_CLASSES {
         let cur: u64 = rt_load_u64(table, slab_cell(k, SLAB_CUR))
