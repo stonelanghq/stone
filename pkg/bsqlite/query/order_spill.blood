@@ -12,10 +12,12 @@ priv const ORDER_SPILL_MIN: u64 = 1 << 20
 /// merge reads at most 32 runs per level.
 priv const ORDER_SPILL_FANIN: u64 = 32
 
-/// Sorted runs of ORDER BY result rows, each in its own spool. `on` only for a
-/// top-level query whose rows are rendered (typed results stay in memory);
-/// `dir` is where a reader may open its unlinked sort spool.
-priv struct OrderSpill { priv runs: Vec<Spool> = [], priv levels: Vec<u32> = [], priv floor: u64 = 0, priv on: bool = false, priv off: bool = false, priv dir: str = "" }
+/// Sorted runs of ORDER BY or DISTINCT result rows, each in its own spool. `on`
+/// only for a top-level query whose rows are rendered (typed results stay in
+/// memory); `dir` is where a reader may open its unlinked sort spool. `keyed`
+/// runs (DISTINCT) are sorted by DISTINCT key and first-seen ordinal instead of
+/// by ORDER BY, so a merge sees every copy of a key together, earliest first.
+priv struct OrderSpill { priv runs: Vec<Spool> = [], priv levels: Vec<u32> = [], priv floor: u64 = 0, priv on: bool = false, priv off: bool = false, priv keyed: bool = false, priv dir: str = "" }
 
 /// The directory beside a database file, where a reader sorts through an unlinked spool.
 priv fn reader_sort_dir(path: str) -> str {
@@ -33,10 +35,58 @@ priv fn order_spill_at(p: Pager) -> u64 {
     std.num.min(std.num.max(bytes, ORDER_SPILL_MIN), ORDER_SPILL_AT)
 }
 
-/// Whether the rows collected so far should go to a run: an ORDER BY with no
-/// LIMIT and no DISTINCT.
+/// Whether the rows collected so far should go to a run: an ORDER BY or a
+/// DISTINCT with no LIMIT.
 priv fn order_spill_due(q: Query, r: Results, at: u64) -> bool {
-    r.retained >= at && q.order.len() > 0 && r.cap == 0 && !q.distinct && !q.defer_key_err
+    r.retained >= at && (q.order.len() > 0 || q.distinct) && r.cap == 0 && !q.defer_key_err
+}
+
+/// Sort rows for an ORDER BY run: by ORDER BY, or by first-seen ordinal when
+/// there is none (DISTINCT without ORDER BY keeps SQLite's first-seen order).
+priv fn spill_sort(q: Query, mut rows: Vec<OutRow>) fails { Error } {
+    if q.order.len() > 0 { sort_results(q, mut rows)?; return }
+    rows.sort_by(|a: OutRow, b: OutRow| -> Ordering { a.ord.cmp(b.ord) })
+}
+
+/// The DISTINCT key of a collected row, the same bytes `project` puts in the
+/// DISTINCT map: every result column under its collation, NULLs equal.
+priv fn distinct_key_of(q: Query, row: OutRow, mut key: std.bytes.Bytes) {
+    key.clear()
+    for j in 0..q.cols.len() {
+        let v: OwnedVal = row.vals[j]
+        let lits: [u8] = match v { .Text(b) => b.view_of(), .Blob(b) => b.view_of(), _ => b"" }
+        append_key(owned_ref(v, 0, .Literals), Buf { row: b"", lits, agg: b"" }, expr_coll(q, q.cols[j].expr), mut key)
+    }
+}
+
+/// Write the collected DISTINCT rows to `run` in (key, ordinal) order. Without a
+/// LIMIT every admitted row added its key to the DISTINCT map just before, so
+/// the map's keys line up with the rows; otherwise the keys are rebuilt.
+priv fn spill_write_keyed(mut w: Workspace, q: Query, mut r: Results, mut run: Spool) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = r.rows.len()
+    let rebuilt: Vec<Vec<u8>> = []
+    if r.distinct.len() != n {
+        let kb = std.bytes.Bytes.new()
+        for row in r.rows {
+            distinct_key_of(q, row, mut kb)
+            rebuilt.push(own_bytes(kb.view_of()))
+        }
+    }
+    let kv: [Vec<u8>] = if rebuilt.len() == n { rebuilt.view_of() } else { r.distinct.keys_view() }
+    let rv: [OutRow] = r.rows.view_of()
+    let perm: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { perm.push(i.to_u32()) }
+    perm.sort_by(|a: u32, b: u32| -> Ordering {
+        let ia: u64 = a.to_u64()
+        let ib: u64 = b.to_u64()
+        let c: Ordering = std.bytes.cmp(kv[ia].view_of(), kv[ib].view_of())
+        if c is .Equal { rv[ia].ord.cmp(rv[ib].ord) } else { c }
+    })
+    let buf = std.bytes.Bytes.new()
+    for i in perm {
+        encode_keyed_row(kv[i.to_u64()].view_of(), rv[i.to_u64()], mut buf)
+        spool_row(mut w, mut run, buf.view_of())?
+    }
 }
 
 /// Sort the collected rows and move them to a new run. Without a scratch file
@@ -59,17 +109,23 @@ priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: Order
     if s.runs.len() == 0 { s.floor = w.spool_top }
     // Full levels are merged only now that another run follows them: at the end
     // delivery reads up to ORDER_SPILL_FANIN runs per level itself, so merging
-    // them then would rewrite every row for nothing.
+    // them then would rewrite every row for nothing. The collected rows stay in
+    // memory meanwhile, so peak memory is one spill point of rows plus the
+    // merge's one row per run.
     let compacted = try { order_spill_compact(mut w, q, mut s)? }
     if compacted is .Err(e) { rewind_spool(mut w, s.floor); s.runs.clear(); s.levels.clear(); fail e }
     let top = w.spool_top
-    sort_results(q, mut r.rows)?
     let run = spool_new()
-    let buf = std.bytes.Bytes.new()
     let wrote = try {
-        for row in r.rows {
-            encode_out_row(row, mut buf)
-            spool_row(mut w, mut run, buf.view_of())?
+        if s.keyed {
+            spill_write_keyed(mut w, q, mut r, mut run)?
+        } else {
+            spill_sort(q, mut r.rows)?
+            let buf = std.bytes.Bytes.new()
+            for row in r.rows {
+                encode_out_row(row, mut buf)
+                spool_row(mut w, mut run, buf.view_of())?
+            }
         }
         bk_spool_flush(mut w, mut run)?
     }
@@ -81,13 +137,17 @@ priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: Order
     }
     r.rows.clear()
     r.retained = 0
+    // The DISTINCT map's keys went into the run; the delivery merge finds later
+    // copies of them there.
+    if s.keyed { r.distinct.clear() }
     s.runs.push(move run)
     s.levels.push(0)
 }
 
 /// While the last ORDER_SPILL_FANIN runs share a level, merge them into one run
 /// a level up, past them in the spill file. Their space comes back only when
-/// the statement's spill watermark moves back after delivery.
+/// the statement's spill watermark moves back after delivery. A keyed merge
+/// keeps only the first copy of each key.
 priv fn order_spill_compact(mut w: Workspace, q: Query, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
     loop {
         let n = s.runs.len()
@@ -102,10 +162,15 @@ priv fn order_spill_compact(mut w: Workspace, q: Query, mut s: OrderSpill) needs
         }
         let merged = spool_new()
         let none: Vec<OutRow> = []
-        let m = merge_new(mut w, q, mut group, mut none)?
+        let m = merge_start(mut w, q, mut group, mut none, s.keyed)?
         let buf = std.bytes.Bytes.new()
         while merge_pop(mut w, q, mut m, mut group, mut none)? is .Some(row) {
-            encode_out_row(row, mut buf)
+            if s.keyed {
+                if m.dup { continue }
+                encode_keyed_row(m.key.view_of(), row, mut buf)
+            } else {
+                encode_out_row(row, mut buf)
+            }
             spool_row(mut w, mut merged, buf.view_of())?
         }
         bk_spool_flush(mut w, mut merged)?
@@ -115,12 +180,30 @@ priv fn order_spill_compact(mut w: Workspace, q: Query, mut s: OrderSpill) needs
 }
 
 /// A k-way merge over the runs and the sorted in-memory rows (source `runs.len()`),
-/// as a binary min-heap of source heads ordered by the in-memory comparator.
-priv struct Merge { priv heads: Vec<Option<OutRow>>, priv heap: Vec<u64>, priv mem: u64 = 0, priv buf: std.bytes.Bytes }
+/// as a binary min-heap of source heads. Plain merges order heads by the
+/// in-memory comparator; keyed merges by DISTINCT key, then ordinal. After each
+/// keyed pop, `key` holds the popped row's key and `dup` says whether the row
+/// before it had the same one.
+priv struct Merge {
+    priv heads: Vec<Option<OutRow>>,
+    priv heap: Vec<u64>,
+    priv mem: u64 = 0,
+    priv buf: std.bytes.Bytes,
+    priv keyed: bool = false,
+    priv hkeys: Vec<Vec<u8>> = [],
+    priv key: Vec<u8> = [],
+    priv dup: bool = false,
+    priv popped: bool = false,
+}
 
 priv fn merge_less(q: Query, m: Merge, a: u64, b: u64) -> bool fails { Error } {
     let .Some(x) = m.heads[a] else { fail Error.Corrupt }
     let .Some(y) = m.heads[b] else { fail Error.Corrupt }
+    if m.keyed {
+        let c: Ordering = std.bytes.cmp(m.hkeys[a].view_of(), m.hkeys[b].view_of())
+        if !(c is .Equal) { return c is .Less }
+        return x.ord < y.ord
+    }
     order_cmp(q, x, y) is .Less
 }
 
@@ -147,7 +230,8 @@ priv fn merge_sift_up(q: Query, mut m: Merge) fails { Error } {
     }
 }
 
-/// Load the next row of `src` into its head slot; false at its end.
+/// Load the next row of `src` into its head slot; false at its end. Keyed
+/// merges read runs only (their rows in memory go to a run first).
 priv fn merge_fill(mut w: Workspace, mut m: Merge, mut runs: Vec<Spool>, mut rows: Vec<OutRow>, src: u64) -> bool needs { std.sys.Fs } fails { Error } {
     if src == runs.len() {
         if m.mem >= rows.len() { m.heads[src] = .None; return false }
@@ -156,13 +240,27 @@ priv fn merge_fill(mut w: Workspace, mut m: Merge, mut runs: Vec<Spool>, mut row
         return true
     }
     if !spool_next(mut w, mut runs[src], mut m.buf)? { m.heads[src] = .None; return false }
+    if m.keyed {
+        let b: [u8] = m.buf.view_of()
+        if b.len() < 8 { fail Error.Corrupt }
+        let klen = std.bytes.load_u64_le(b, 0)
+        if klen > b.len() - 8 { fail Error.Corrupt }
+        m.hkeys[src].clear()
+        m.hkeys[src].push_bytes(b[8..8 + klen])
+        m.heads[src] = .Some(decode_out_row(b[8 + klen..b.len()])?)
+        return true
+    }
     m.heads[src] = .Some(decode_out_row(m.buf.view_of())?)
     true
 }
 
-priv fn merge_new(mut w: Workspace, q: Query, mut runs: Vec<Spool>, mut rows: Vec<OutRow>) -> Merge needs { std.sys.Fs } fails { Error } {
-    let m = Merge { heads: [], heap: [], buf: std.bytes.Bytes.new() }
-    for _ in 0..runs.len() + 1 { m.heads.push(.None) }
+priv fn merge_start(mut w: Workspace, q: Query, mut runs: Vec<Spool>, mut rows: Vec<OutRow>, keyed: bool) -> Merge needs { std.sys.Fs } fails { Error } {
+    if keyed && rows.len() > 0 { fail Error.Corrupt }
+    let m = Merge { heads: [], heap: [], buf: std.bytes.Bytes.new(), keyed }
+    for _ in 0..runs.len() + 1 {
+        m.heads.push(.None)
+        if keyed { m.hkeys.push([]) }
+    }
     for src in 0..runs.len() + 1 {
         if merge_fill(mut w, mut m, mut runs, mut rows, src)? {
             m.heap.push(src)
@@ -172,11 +270,23 @@ priv fn merge_new(mut w: Workspace, q: Query, mut runs: Vec<Spool>, mut rows: Ve
     m
 }
 
+priv fn merge_new(mut w: Workspace, q: Query, mut runs: Vec<Spool>, mut rows: Vec<OutRow>) -> Merge needs { std.sys.Fs } fails { Error } {
+    merge_start(mut w, q, mut runs, mut rows, false)?
+}
+
 /// The next row in order, or `.None` once every source is exhausted.
 priv fn merge_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>, mut rows: Vec<OutRow>) -> Option<OutRow> needs { std.sys.Fs } fails { Error } {
     if m.heap.len() == 0 { return .None }
     let src = m.heap[0]
     let .Some(row) = std.mem.replace(mut m.heads[src], .None) else { fail Error.Corrupt }
+    if m.keyed {
+        // Swap the popped key out. Its slot takes the previous key's buffer,
+        // which the source's next record overwrites.
+        let k: Vec<u8> = std.mem.replace(mut m.hkeys[src], std.mem.replace(mut m.key, []))
+        m.dup = m.popped && std.bytes.cmp(m.hkeys[src].view_of(), k.view_of()) is .Equal
+        m.key = k
+        m.popped = true
+    }
     if !merge_fill(mut w, mut m, mut runs, mut rows, src)? {
         let last = m.heap.len() - 1
         m.heap.swap(0, last)
@@ -189,19 +299,10 @@ priv fn merge_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>
 /// Merge every run with the rows still in memory and render them in order,
 /// skipping OFFSET rows (spilling only happens without a LIMIT). The spill
 /// file space goes back whether or not delivery finishes.
-priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
     let delivered = try {
-        sort_results(q, mut r.rows)?
-        let m = merge_new(mut w, q, mut s.runs, mut r.rows)?
-        let skip: u64 = q.offset
-        let shown: u64 = 0
-        while merge_pop(mut w, q, mut m, mut s.runs, mut r.rows)? is .Some(row) {
-            if skip > 0 { skip -= 1; continue }
-            if shown == 0 && mode.header { put_header(q, mut out)? }
-            render_row_vals(row, mut out)?
-            shown += 1
-        }
-        shown
+        if s.keyed { distinct_spill_deliver(mut w, q, mode, mut r, mut s, at, mut out)? }
+        else { order_spill_render(mut w, q, mode, mut r, mut s, mut out)? }
     }
     r.rows.clear()
     r.retained = 0
@@ -212,6 +313,53 @@ priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Result
         .Ok(n) => n,
         .Err(e) => fail e,
     }
+}
+
+priv fn order_spill_render(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+    spill_sort(q, mut r.rows)?
+    let m = merge_new(mut w, q, mut s.runs, mut r.rows)?
+    let skip: u64 = q.offset
+    let shown: u64 = 0
+    while merge_pop(mut w, q, mut m, mut s.runs, mut r.rows)? is .Some(row) {
+        if skip > 0 { skip -= 1; continue }
+        if shown == 0 && mode.header { put_header(q, mut out)? }
+        render_row_vals(row, mut out)?
+        shown += 1
+    }
+    shown
+}
+
+/// DISTINCT delivery in two passes. The rows still in memory become one more
+/// keyed run; a keyed merge of all runs keeps the first-seen row of each key;
+/// those rows then go through an ORDER BY spill of their own (by first-seen
+/// ordinal without an ORDER BY) and are rendered.
+priv fn distinct_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+    if r.rows.len() > 0 {
+        order_spill_run(mut w, q, mut r, mut s)?
+        // The spill turned itself off (disk full), so these rows can't join the merge.
+        if r.rows.len() > 0 { fail Error.Full }
+    }
+    r.distinct.clear()
+    let second = OrderSpill { on: true, dir: s.dir.clone() }
+    let none: Vec<OutRow> = []
+    let m = merge_start(mut w, q, mut s.runs, mut none, true)?
+    while merge_pop(mut w, q, mut m, mut s.runs, mut none)? is .Some(row) {
+        if m.dup { continue }
+        admit(q, mut r, move row)?
+        if r.retained >= at { order_spill_run(mut w, q, mut r, mut second)? }
+    }
+    let shown = order_spill_render(mut w, q, mode, mut r, mut second, mut out)?
+    second.runs.clear()
+    second.levels.clear()
+    shown
+}
+
+/// A keyed run record: the key's length, the key, then the row.
+priv fn encode_keyed_row(key: [u8], row: OutRow, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u64_le(key.len())
+    out.push_bytes(key)
+    encode_out_row_tail(row, mut out)
 }
 
 priv fn encode_out_val(v: OwnedVal, mut out: std.bytes.Bytes) {
@@ -228,6 +376,10 @@ priv fn encode_out_val(v: OwnedVal, mut out: std.bytes.Bytes) {
 /// byte and its payload.
 priv fn encode_out_row(row: OutRow, mut out: std.bytes.Bytes) {
     out.clear()
+    encode_out_row_tail(row, mut out)
+}
+
+priv fn encode_out_row_tail(row: OutRow, mut out: std.bytes.Bytes) {
     out.push_u64_le(row.ord)
     out.push_u64_le(row.bytes)
     out.push_u64_le(row.vals.len())
