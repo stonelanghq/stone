@@ -58,10 +58,10 @@ One function, `sites`, lists the promises of an operation, of every index inside
 
 A test compares it with `compiler/llvm/runtime/needs.blood`, which lists the traps each operation's code may call. Any trap named there and missing from `sites` fails the test, apart from a short list of reasons (`Cast` declares one it never calls).
 
-**"Can't crash"** means no execution reaches a trap, for any arguments the types and `requires` clauses allow. Three things are outside it. There's no check to prove for the first two, so they don't count in the share. The report names them beside it, and `--proof=100` fails while either is there:
+**"Can't crash"** means no execution reaches a trap, for any arguments the types and `requires` clauses allow. Three things are outside it. There's no check to prove for the first two, so they don't count in the share. The report names the functions where nothing limits them, and `--proof=100` fails while there's one. It doesn't add up what many small requests take together, so a goal of 100 doesn't promise that the program fits in the memory a machine has:
 
-- **Out of memory.** The report names each function that takes memory with no limit: a list whose length isn't a small number in the source, or anything added to a list, a text or a recursive value.
-- **Stack overflow.** The report names each function that can call itself, however indirectly. It doesn't look at how much stack a single call takes.
+- **Out of memory.** The report names each function that takes memory with no limit. That's a list whose length isn't in the source, one that takes more than 1 MB, one of items that own memory themselves, or anything added to a list, a text or a recursive value. An arena frees nothing until it closes, so a slice of any size counts too when a loop can take it again while the same arena is open.
+- **Stack overflow.** The report names each function that can call itself, however indirectly, and each one that can need more than 4 MB of stack together with what it calls. A thread gets 8 MB. The sum takes every value in a function as if none shared room, so it's usually too high. A thread that's started with a smaller stack isn't covered.
 - **Running forever.** A hang isn't a crash. Proving that loops end is a later promise.
 
 ## Facts across calls
@@ -293,7 +293,7 @@ proof: 250 of 256 promises proven (97.6%), 6 left in 4 functions
 (QOI. Blood's prover alone leaves 78 of 288 open, or proves 72.9%. The total is smaller here because 32 of those 78 are checks nobody wrote, which only count while they're open.)
 
 - **The total** is every promise of every function reached, most of `std` included, plus the conditions a person wrote: each `assert`, `ensures` and `where` constructor, and each `requires` at each call. A crash in `std.bytes.load_u32_be` is a crash in QOI, so its promise counts. Inferred facts never add to the total, so a better finder can't change it.
-- **`std/rt` is left out of the total.** It's trusted already, and its out-of-memory traps and C calls would hold every program that allocates below 100%.
+- **`std/rt` is left out of the total.** It's trusted already, and its out-of-memory traps and C calls would hold every program that allocates below 100%. Some of its functions stop the program on purpose, say for text that isn't UTF-8. A call to one of those is an open promise.
 - **A generic function counts once per instance**, because each instance is its own code and its own proof.
 - **A method counts like any function.** If its `impl` or layer has no type or service left to fill in, it's compiled and counted even when nothing calls it. So are the methods it inherits, wherever they're written.
 - **Code outside function bodies counts too:** the default of a field or a parameter, a type's `where` rule, and the `let` and `defer` of a layer. Nothing compiles it by itself, so the report lists the calls and operators it's made of. Each function it calls counts, a `requires` it owes is open, and so is a call to a generic that nothing here compiled.
@@ -303,7 +303,7 @@ proof: 250 of 256 promises proven (97.6%), 6 left in 4 functions
 - **A proven check is only a promise if someone wrote it:** an operator such as `a + b`, or an index or a range. Blood adds others, to step a loop, to end `a..=b`, to pass an array on as a slice, or in what it expands a call to. Counting those would raise the share with every loop and every `map`. One that can't be proven is still listed, because it can fail.
 - **Proven** means the checker or Blood's prover accepted it, and it either relied on no before or its function is settled.
 - **Removed** is a separate number, printed by `build --proof` and counted from the code that was written out. It's lower: some kinds keep their check, and precompiled `std` functions keep every check that Blood's own prover didn't already remove.
-- The share is rounded down, and it prints 100% only for "can't crash" as defined above. While C code, unsafe code, recursion, memory without a limit or a body that isn't counted is left, it stops at 99.9% and lists them. With no promises at all it says "nothing to count", gives no share and meets no goal: a goal on a file with only types or tests is a mistake in the setup.
+- The share is rounded down, and it prints 100% only for "can't crash" as defined above. While C code, unsafe code, recursion, too much stack, memory without a limit or a body that isn't counted is left, it stops at 99.9% and lists them. With no promises at all it says "nothing to count", gives no share and meets no goal: a goal on a file with only types or tests is a mistake in the setup.
 - Ownership and `needs` don't add to it. Breaking either already fails the build, so counting them would only inflate the number.
 - Wrapping operations aren't promises, even when Blood's prover tightens them. After that BIR can't tell a proven `wrapping_add` from a proven `+`, but the source can.
 - `blood check --proof=100` fails below 100, which is all CI needs. Without `--proof`, nothing changes.
