@@ -27,13 +27,13 @@ or release archives.
   `pkg/verify/`, `pkg/tls/`, and `harness/` into a private temp workspace, runs `blood lint` and `blood test` on
   the driver, lints and builds the harness with `BLOOD_STD_STORE=0` and `--release --symbols`,
   checks the native Valgrind guard (exit `3`), verifies both negative controls exit `42` with
-  `1/1` matching taint context, runs all 34 fail-closed suites expecting exit `0` with `0/0`
+  `1/1` matching taint context, runs all 35 fail-closed suites expecting exit `0` with `0/0`
   Memcheck errors under `BLOOD_RT_NOCACHE=1 BLOOD_RT_SCRUB=1`, optionally runs the 4 tracked
   non-blocking audit suites (`--include-known-leaks`), runs the fail-closed
   `objdump -d` `div`/`idiv` gate (zero allowlisted instructions), and writes logs plus
   `summary.md` under `--out`.
 - `harness/` (`package.blood`, `main.blood`, `tls.blood`, `extra.blood`, `more.blood`, `edges.blood`) — standalone Blood harness covering:
-  - **34 fail-closed suites (`--all`, 0 Memcheck errors required):**
+  - **35 fail-closed suites (`--all`, 0 Memcheck errors required):**
     1. `ct` (`std.crypto.ct_*`)
     2. `ed25519` (`std.crypto.ed25519_*`)
     3. `hmac` (`std.crypto.hmac_sha{256,384,512}_*`, streaming)
@@ -68,6 +68,7 @@ or release archives.
     32. `tls_sha_hmac_hkdf_boundaries` (`tls.hkdf_expand_label` at exact `info_len = 128` inline vs `129` cold, `tls.hmac_into` and streaming `tls.Hmac` at exact block-size and block-size+1 keys plus empty message, `tls.hkdf_extract` over-block-size salt, `tls.hkdf_expand` 1 B and empty-info, `tls.hash_into` 56/112 B and 64/128 B, and `tls.Sha2` cross-block `fork`)
     33. `aead_hoisted_and_rekey_boundaries` (`AesGcmHoisted.seal_spans` for AES-128 and AES-256 across powers 1/4/8 and 0..=256 B edges, `chacha20_poly1305_seal_spans` 1..=129 B empty-middle + 1-byte suffix, `tls.HalfConn` 3 consecutive rekeys across all three suites, and direct `tls.AeadKey.new`/`seal`/`zeroize` with `tls.internal.disarm_aead_key` at 0 and 128 B)
     34. `mlkem` (`std.crypto.mlkem768_keygen_from_seed` with poisoned `z`, `mlkem768_encaps_from_seed` with poisoned `m`, `mlkem768_decaps` with poisoned `dk_pke` and `z` on an honest ciphertext and on a changed one (implicit rejection); `d` stays unpoisoned because `rho` derives from it and SampleNTT rejects on that public seed)
+    35. `aes_gcm_siv` (`std.crypto.aes_gcm_siv_seal` with poisoned key and plaintext: RFC 8452 C.1 and C.2 64-byte messages for AES-128 and AES-256, and 600-byte messages across the 512-byte POLYVAL chunk; open isn't poisoned because it branches on whether the tag matched)
   - **2 negative controls:** `--self-test-leak` (branch taint) and `--self-test-mem-leak` (address taint).
   - **4 tracked known-issue / declassification audit modes (`--include-known-leaks`):**
     `--known-tls-ec-mul`, `--known-tls-ecdsa-sign`, `--known-tls-rsa-pss`, and
@@ -140,7 +141,7 @@ manifest's compiler flags (no ARM64 sysroot or linker required), disassembles ev
 - **`BLOOD_CPU=generic` (SSE2-only):** The `SimdIsa.Generic` `emit_lane_swizzle`
   stack-spill/indexed-load issue was fixed on `main`, so all 13 fail-closed suites at the time
   passed on `--cpu generic` with the updated shipping compiler (`lto=off` and `lto=full`, included
-  in `v0.0.9+`); the fail-closed set was later expanded to 34 suites.
+  in `v0.0.9+`); the fail-closed set was later expanded to 35 suites.
   `crypto-ctgrind.yml` runs fast `x86-64-v3` / `lto=off` by default (with `workflow_dispatch`
   selectable CPU/LTO), while `compiler-release.yml` gates both `x86-64-v3` and `generic` against
   the newly built compiler.

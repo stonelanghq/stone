@@ -133,7 +133,7 @@ not `pkg/tls`-only):
   latches pin off AES-NI, PCLMULQDQ, and SHA-NI, and results hold only for the fixed public lengths tested.
   `x86-64-v3` (AVX2/BMI2) is outside `tools/binsec`.
 - **`tools/ctgrind`** (`.github/workflows/crypto-ctgrind.yml` and `.github/workflows/compiler-release.yml`):
-  34 fail-closed Valgrind Memcheck suites (covering `std.crypto` and `pkg/tls`; in those suites,
+  35 fail-closed Valgrind Memcheck suites (covering `std.crypto` and `pkg/tls`; in those suites,
   only key setup and `*_seal` paths run with poisoned secrets, while `aes_gcm_open`,
   `chacha20_poly1305_open`, and `HalfConn.open` run with unpoisoned keys for functional round-trip
   and tampered-tag checks only; poisoned-secret `HalfConn.open` runs only inside the tracked capped
