@@ -6,7 +6,7 @@ Measure first: same machine, one change, old and new runs interleaved.
 
 | Question | Command |
 |---|---|
-| Which `blood` stage is slow or heavy? | add `--self-profile` (or `--self-profile-json`, `--self-profile-trace FILE`) |
+| Which `blood` stage is slow? | add `--self-profile` (or `--self-profile-json`, `--self-profile-trace FILE`) |
 | Where does my program spend its time? | `blood profile ENTRY --lines`; `--callers SUBSTR` shows who calls a function |
 | What does a function compile to? | `blood profile ENTRY --fn SUBSTR --asm` |
 | What allocates, and what's still live at exit? | `blood profile ENTRY --alloc`, `--heap-live` |
@@ -21,7 +21,7 @@ In code: `std.perf.now_ns()`, and per-thread `heap_allocs()`, `heap_bytes()` and
 
 ## Benchmarks
 
-`blood bench [-k SUBSTR] [--samples N] [--hw] [--save TAG] [--compare REF]` runs every public `bench_*` function (`mut b: std.perf.Bencher` -> `u64`, no `needs`, `fails`, `requires` or type params). Any matched benchmark declaring `needs` exits 1 (`unsupported_service_needs` in `--json`) before running any benchmark:
+`blood bench [-k SUBSTR] [--samples N] [--hw] [--save TAG] [--compare REF]` runs every public `bench_*` function (`mut b: std.perf.Bencher` -> `u64`, no `needs`, `fails`, `requires` or type params). Any matched benchmark declaring `needs` exits 1 (`unsupported_service_needs` in `--json`) before any runs:
 
 ```blood
 pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
@@ -36,7 +36,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 - Release builds keep overflow checks. Compare with a rival that does too (`rustc -O -C overflow-checks=yes`) for the same CPU.
 - Try `blood build` with `--lto thin` (Linux targets need `ld.lld`), `--opt 3`, or `--pgo generate`, merge `.profraw` with a matching host `llvm-profdata` (not shipped; `xcrun llvm-profdata` for Apple Clang; `BLOOD_LLVM_BIN` for `profile --profdata`), then `--pgo use=merged.profdata`. Re-profile after changes.
 - `BLOOD_THREADS` (`1..=4096`; `0`, invalid or `>4096` fall back to CPUs) sets `PoolTasks` width up to `Tasks.carrier_limit()`, `BLOOD_JOBS` compiler workers. `BLOOD_OBJ_CACHE=0` turns off the object cache.
-- When you build for your own system, `BLOOD_CPU` picks the CPU: `native` for this machine, `generic` for any, or a name Clang knows, such as `apple-m4`. The default is `x86-64-v3` (needs AVX2) on x86-64 and `apple-m1` on Apple silicon Macs.
+- When you build for your own system, `BLOOD_CPU` picks the CPU: `native` for this machine, `generic` for any, or a name Clang knows, like `apple-m4`. The default is `x86-64-v3` (needs AVX2) on x86-64 and `apple-m1` on Apple silicon Macs.
 - To check hot-path allocations, warm up, then verify `heap_allocs()` and `buffer_copies()` stay flat (per worker in parallel code).
 
 ## Budgets and overflow
@@ -46,7 +46,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 
 ## Hints, SIMD, layout
 
-- `@inline` is a hint, `@inline(always)` forces, `@inline(never)` keeps a hot helper out of line. A release build compiles a program in pieces, and can't copy some `@inline(always)` functions from one piece to another: ones over 2,048 operations once compiled, ones that call themselves or C, start a task, use the arena, read a `std.perf` counter or handle an `fn(..)` value (a parameter counts), and ones with `@cold`, `@target_feature`, `@budget(max_steps: ..)` or an exported C name. `blood build` warns when that leaves a call. Split a tiny `@inline` fast path from a `@cold` slow path; never put both on one function.
+- `@inline` is a hint, `@inline(always)` forces; `blood build` warns where it can't. `@inline(never)` keeps a helper out of line. Split a tiny `@inline` fast path from a `@cold` slow path; never both on one function.
 - SIMD: `std.simd.*.load_slice`/`store_slice`. On x86-64-v3 prefer two `u8x32` with `boolx32.bitmask()` over `u8x64`, and don't use `pdep`/`pext` without a check (slow on AMD Zen 1 and 2).
 - Parallelism: `std.tasks.par_for_chunks_mut`, `par_map_dynamic`; pad atomics written by different threads with `@align(128)` or `std.sync.CachePadded<T>`.
 - `@derive(Eq, Ord)` compares tags first; `@derive(std.SoA)` stores each field in its own `Vec`.
