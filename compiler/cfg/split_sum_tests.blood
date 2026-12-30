@@ -66,3 +66,79 @@ test "split sums refuse a store, a call, a division, a signed total and a second
 test "split sums refuse a read the loop's counter doesn't index" {
     assert sst_unchanged("fn n(xs: [u64]) -> u64 { let t: u64 = 0u64; for i in 0u64..xs.len { t += xs[i / 2u64] }; t }", ".n")?
 }
+
+priv const SST_SUM: str = "fn sum(xs: [u64]) -> u64 { let t: u64 = 0u64; for x in xs { t += x }; t }"
+
+/// The loop's `i + 1`: the add whose second argument is the literal 1.
+priv fn sst_step(g: Cfg) -> Option<(OpId, OpId)> {
+    for oi in 0..g.ops.rows.len() {
+        let Op.Pure { scalar: Scalar.Binary { op: std.meta.BinOp.Add }, args, .. } = g.ops.rows[oi] else { continue }
+        if args.len() != 2 { continue }
+        let Arg.Temp { temp: one } = args[1] else { continue }
+        for li in 0..g.ops.rows.len() {
+            if g.ops.rows[li] is Op.Pure { dst, scalar: Scalar.Lit { bits: 1 }, .. } && dst == one {
+                return .Some((blood.Ordinal.of(oi), blood.Ordinal.of(li)))
+            }
+        }
+    }
+    .None
+}
+
+test "split sums refuse a counter that doesn't step by exactly 1" {
+    // The guard counts passes as bound - start: true only for `i + 1`.
+    let p = blood.own.compile_probe_closed(SST_SUM, ".sum")?
+    assert split_loop_sums(p.cfg) is .Some
+    let .Some((add, lit)) = sst_step(p.cfg) else { fail NotFound {} }
+    // Stepped by 2.
+    let by2 = p.cfg.clone()
+    let Op.Pure { dst, .. } = by2.op(lit) else { fail NotFound {} }
+    cfg_set_row(mut by2.ops, lit, Op.Pure { dst, scalar: Scalar.Lit { bits: 2 }, args: [], traps: false })
+    assert split_loop_sums(by2) is .None
+    // Stepped by xor.
+    let byx = p.cfg.clone()
+    let Op.Pure { dst: d2, args, .. } = byx.op(add) else { fail NotFound {} }
+    cfg_set_row(mut byx.ops, add, Op.Pure { dst: d2, scalar: Scalar.Binary { op: std.meta.BinOp.BitXor }, args: args.clone(), traps: false })
+    assert split_loop_sums(byx) is .None
+}
+
+test "split sums refuse a loop whose buffer is written after its length is taken" {
+    let p = blood.own.compile_probe_closed(SST_SUM, ".sum")?
+    let g = p.cfg.clone()
+    // The loop's buffer is the root of the place the pre-header takes the length of.
+    let len_place: Option<PlaceId> = for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is Op.Intrinsic { row, args, .. } && row is blood.intrinsics.IntrinsicId.SliceLen && args.len() == 1 && args[0] is Arg.Site { site } {
+            break Option<PlaceId>.Some(g.use_site(site).place)
+        }
+    } else { Option<PlaceId>.None }
+    let .Some(buf) = len_place else { fail NotFound {} }
+    let head: u64 = for i in 0..g.blocks.rows.len() { if g.blocks.rows[i].loop_head is .Some { break i } } else { fail NotFound {} }
+    let Term.Branch { yes, .. } = g.blocks.rows[head].term else { fail NotFound {} }
+    // `buf = buf` at the top of the body: a write the loop makes to its own buffer.
+    let ty = g.place(buf).ty
+    let t = blood.push_id(mut g.temps, ty)
+    let site: UseId = blood.push_id(mut g.uses, UseSite { place: buf, how: Use.Value, op: blood.Ordinal.of(g.ops.rows.len()) })
+    let r = cfg_append_op(mut g, Op.Read { dst: t, site }, Option<u32>.None)
+    let f = cfg_append_op(mut g, Op.Fill { dst: buf, src: t }, Option<u32>.None)
+    let body = g.block(yes)
+    let ops: Vec<OpId> = [r, f]
+    for o in body.ops { ops.push(o) }
+    cfg_set_row(mut g.blocks, yes, Block { ops, ..body })
+    assert split_loop_sums(g) is .None
+}
+
+test "split sums refuse a counter narrower than u64" {
+    assert sst_unchanged("fn u(n: u32) -> u64 { let t: u64 = 0u64; for _ in 0u32..n { t += 5u64 }; t }", ".u")?
+}
+
+test "two totals in one loop are both split" {
+    let src = "fn two(xs: [u64]) -> u64 { let a: u64 = 0u64; let b: u64 = 0u64; for x in xs { a += x; b += 1u64 }; a ^ b }"
+    let (_, changed) = sst_plan(src, ".two")?
+    assert changed
+    let p = blood.own.compile_probe_closed(src, ".two")?
+    let preds = rh_preds(p.cfg)
+    let totals: u64 = 0
+    for h in 0..p.cfg.blocks.rows.len() {
+        if p.cfg.blocks.rows[h].loop_head is .Some && ss_plan(p.cfg, preds, h) is .Some(plan) { totals = plan.accs.len() }
+    }
+    assert totals == 2
+}

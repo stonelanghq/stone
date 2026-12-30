@@ -9,8 +9,10 @@
 /// When the copy leaves, it adds `t + lo + (hi << 32)` exactly. If that overflows, it puts the
 /// counter and every total back as they were when the loop started and runs the original loop,
 /// untouched, which traps at the op, site and line it always would.
-/// Otherwise it stores the totals and goes on. With fewer than 2^32 passes neither half-sum can
-/// wrap, so the copy's sums are exact; a guard before the loop sends longer loops to the original.
+/// Otherwise it stores the totals and goes on. The counter is a `u64` stepped by exactly 1 a pass
+/// ([[ss_steps_one]]) toward a bound the loop never writes, so the copy runs `bound - start`
+/// passes; with fewer than 2^32 of them neither half-sum can wrap, so the copy's sums are exact. A
+/// guard before the loop sends longer loops to the original.
 ///
 /// Running the original loop again from its start is safe because the copy changes nothing anyone
 /// can see: it holds no store but to locals, calls nothing, and every read in it either can't
@@ -51,22 +53,82 @@ priv fn ss_unsigned(g: Cfg, ty: blood.TyId) -> bool {
     i < g.types.nodes.len() && g.types.nodes[i] is blood.TyNode.Int { signed: false, .. }
 }
 
-/// The place whose length the loop's bound holds: the pre-header's `fill bound <- len(place)`.
-priv fn ss_bound_buffer(g: Cfg, lp: RhLoop) -> Option<PlaceId> {
-    let pre = g.blocks.rows[blood.Ordinal.index(lp.pre)]
-    let found: Option<PlaceId> = .None
-    for o in pre.ops {
-        let Op.Fill { dst, src } = g.op(o) else { continue }
+/// The place whose length the loop's bound holds: the pre-header's `fill bound <- len(place)`,
+/// where the place is rooted at a local that nothing writes after the length is taken, in the
+/// pre-header or in the loop. None otherwise, and then no element read in the loop counts as safe.
+priv fn ss_bound_buffer(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Option<PlaceId> {
+    let pre = g.blocks.rows[blood.Ordinal.index(lp.pre)].ops
+    let found: Option<(PlaceId, u64)> = .None
+    let bound_fill: u64 = 0
+    for k in 0..pre.len() {
+        let Op.Fill { dst, src } = g.op(pre[k]) else { continue }
         if rh_whole_local(g, dst) != .Some(lp.bound) { continue }
         found = .None
-        for o2 in pre.ops {
-            if g.op(o2) is Op.Intrinsic { dst: d2, row, args, .. } && d2 == src && args.len() == 1
+        bound_fill = k
+        for k2 in 0..k {
+            if g.op(pre[k2]) is Op.Intrinsic { dst: d2, row, args, .. } && d2 == src && args.len() == 1
                 && (row is blood.intrinsics.IntrinsicId.BufLen || row is blood.intrinsics.IntrinsicId.SliceLen) {
-                if args[0] is Arg.Site { site } { found = .Some(g.use_site(site).place) }
+                if args[0] is Arg.Site { site } { found = .Some((g.use_site(site).place, k2)) }
             }
         }
     }
-    found
+    let .Some((place, at)) = found else { return .None }
+    let .Some(root) = rh_root_local(g, place) else { return .None }
+    if written.contains(root) { return .None }
+    for k in at + 1..pre.len() {
+        if k == bound_fill { continue }
+        match g.op(pre[k]) {
+            Op.Fill { dst, .. } => if rh_root_local(g, dst) == .Some(root) || rh_whole_local(g, dst) == .Some(lp.bound) { return .None }
+            Op.Bind { local, .. } => if local == root { return .None }
+            Op.Read { site, .. } => {
+                let us = g.use_site(site)
+                if (us.how is Use.Mut || us.how is Use.Move) && rh_root_local(g, us.place) == .Some(root) { return .None }
+            }
+            Op.Call | Op.Intrinsic | Op.Closure | Op.SpliceMut => return .None
+            _ => ()
+        }
+    }
+    .Some(place)
+}
+
+/// Whether the loop steps its counter by exactly 1 a pass: the counter's one fill takes
+/// `read(counter) + 1`, directly or through one local the body's first block fills (the `for`
+/// lowering's successor slot). The 2^32 guard counts passes as `bound - start`, which holds only
+/// for this step.
+priv fn ss_steps_one(g: Cfg, lp: RhLoop, defs: Map<u32, OpId>, counter: Set<u32>, fills: Map<u32, u64>) -> bool {
+    let src: Option<TempId> = for i in 0..lp.inside.len() {
+        if !lp.inside[i] { continue }
+        let hit: Option<TempId> = for o in g.blocks.rows[i].ops {
+            if g.op(o) is Op.Fill { dst, src } && rh_whole_local(g, dst) == .Some(lp.counter) { break Option<TempId>.Some(src) }
+        } else { Option<TempId>.None }
+        if hit is .Some { break hit }
+    } else { Option<TempId>.None }
+    let .Some(t) = src else { return false }
+    // Through the successor slot: `fill slot <- i + 1` in the body, `fill counter <- read(slot)`.
+    let step_src: TempId = match rh_def(g, defs, t) {
+        .Some(o) => match g.op(o) {
+            Op.Read { site, .. } => {
+                let .Some(slot) = rh_whole_local(g, g.use_site(site).place) else { return false }
+                if slot == lp.counter || fills.get_cloned(blood.Ordinal.index(slot).to_u32()) != .Some(1u64) { return false }
+                let inner: Option<TempId> = for i in 0..lp.inside.len() {
+                    if !lp.inside[i] { continue }
+                    let hit: Option<TempId> = for o2 in g.blocks.rows[i].ops {
+                        if g.op(o2) is Op.Fill { dst, src: s2 } && rh_whole_local(g, dst) == .Some(slot) { break Option<TempId>.Some(s2) }
+                    } else { Option<TempId>.None }
+                    if hit is .Some { break hit }
+                } else { Option<TempId>.None }
+                inner ?? return false
+            }
+            _ => t
+        }
+        .None => return false
+    }
+    let .Some(add) = rh_def(g, defs, step_src) else { return false }
+    let Op.Pure { scalar: Scalar.Binary { op: std.meta.BinOp.Add }, args, .. } = g.op(add) else { return false }
+    if args.len() != 2 { return false }
+    let c0 = args[0] is Arg.Temp { temp: x } && counter.contains(blood.Ordinal.index(x).to_u32())
+    let c1 = args[1] is Arg.Temp { temp: y } && counter.contains(blood.Ordinal.index(y).to_u32())
+    (c0 && ss_const(g, defs, args[1]) == .Some(1u64)) || (c1 && ss_const(g, defs, args[0]) == .Some(1u64))
 }
 
 /// Whether a read of `p` can't trap in the loop: no element step, or one element step that is
@@ -95,6 +157,39 @@ priv fn ss_const(g: Cfg, defs: Map<u32, OpId>, a: Arg) -> Option<u64> {
     if args.len() == 0 && bits >= 1 { .Some(bits) } else { .None }
 }
 
+/// How many times each temp is used in the loop: as an op's argument, a fill's source, a branch's
+/// condition, or an element step's index.
+priv fn ss_uses(g: Cfg, lp: RhLoop) -> Map<u32, u64> {
+    let uses: Map<u32, u64> = Map.new()
+    for i in 0..lp.inside.len() {
+        if !lp.inside[i] { continue }
+        if g.blocks.rows[i].term is Term.Branch { cond, .. } { ss_bump(mut uses, cond) }
+        for o in g.blocks.rows[i].ops {
+            let sites: Vec<UseId> = []
+            match g.op(o) {
+                Op.Pure { args, .. } | Op.Intrinsic { args, .. } => for a in args {
+                    match a { Arg.Temp { temp } => ss_bump(mut uses, temp), Arg.Site { site } => sites.push(site) }
+                }
+                Op.Fill { dst, src } => {
+                    ss_bump(mut uses, src)
+                    for st in g.place(dst).steps { if st is Step.Element { at } { ss_bump(mut uses, at) } }
+                }
+                Op.Read { site, .. } => sites.push(site)
+                _ => ()
+            }
+            for site in sites {
+                for st in g.place(g.use_site(site).place).steps { if st is Step.Element { at } { ss_bump(mut uses, at) } }
+            }
+        }
+    }
+    uses
+}
+
+priv fn ss_bump(mut uses: Map<u32, u64>, t: TempId) {
+    let k = blood.Ordinal.index(t).to_u32()
+    uses.insert(k, (uses.get_cloned(k) ?? 0u64) + 1)
+}
+
 /// The read of `total` that defines `r` in the loop, if one does.
 priv fn ss_total_read(g: Cfg, defs: Map<u32, OpId>, r: TempId, total: blood.LocalId) -> Option<OpId> {
     let .Some(ro) = rh_def(g, defs, r) else { return .None }
@@ -105,6 +200,8 @@ priv fn ss_total_read(g: Cfg, defs: Map<u32, OpId>, r: TempId, total: blood.Loca
 /// The plan for the loop headed at `head`, without changing `g`.
 priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
     let .Some(lp) = rh_loop(g, preds, head) else { return .None }
+    // A narrower counter can't run 2^32 passes; the guard's cap wouldn't fit its type.
+    if !ss_u64(g, lp.int_ty) { return .None }
     let nops: u64 = 0
     for i in 0..lp.inside.len() { if lp.inside[i] { nops += g.blocks.rows[i].ops.len() } }
     if nops > RH_MAX_OPS { return .None }
@@ -114,7 +211,7 @@ priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
     let defs = rh_defs(g, lp)
     let counter = rh_counter_temps(g, lp, defs, written)
     if counter.len() == 0 { return .None }
-    let buffer = ss_bound_buffer(g, lp)
+    let buffer = ss_bound_buffer(g, lp, written)
     // Reads per local, and the fills of each.
     let reads: Map<u32, u64> = Map.new()
     let fills: Map<u32, u64> = Map.new()
@@ -165,6 +262,14 @@ priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
         }
     }
     if accs.len() == 0 { return .None }
+    if !ss_steps_one(g, lp, defs, counter, fills) { return .None }
+    // The total's read feeds only its add, and the add only the fill: the copy drops all three.
+    let uses = ss_uses(g, lp)
+    for a in accs {
+        let .Some(rt) = g.op(a.read).defined_temp() else { return .None }
+        let .Some(at) = g.op(a.add).defined_temp() else { return .None }
+        if uses.get_cloned(blood.Ordinal.index(rt).to_u32()) != .Some(1u64) || uses.get_cloned(blood.Ordinal.index(at).to_u32()) != .Some(1u64) { return .None }
+    }
     // Every other local the loop writes must be rewritten before it is read on each pass, so a
     // rerun recomputes it: filled once, in the body's first block, and read there only after.
     let Term.Branch { yes, .. } = g.blocks.rows[head].term else { return .None }
