@@ -13,7 +13,7 @@ pub struct State {
     pub function: view compiler.BirFunction
     pub around: view Around
     pub values: Values = Values {}
-    /// `None` stands for a value nobody has asked about yet.
+    /// What each register holds, or `None` if nothing has set it on the way here.
     regs: Vec<Option<u32>> = []
     /// The registers given a value, in order, so that leaving a branch can take it back.
     set: Vec<u32> = []
@@ -57,9 +57,13 @@ priv fn sets_once(f: compiler.BirFunction) -> bool {
 }
 
 /// Whether the checker can follow `f` at all. It can't follow a pointer that's kept in a register
-/// or slot and written through later, or a function that goes back to an earlier point on a trap. And
-/// where ways meet, it takes a register to hold what it did before, so nothing may set one twice.
+/// or slot and written through later, or a function that goes back to an earlier point on a trap. What's
+/// wired to a call can write slots that no operation names, and nothing here reads the wiring.
+///
+/// Where ways meet, a register is taken to hold what it did before, so nothing may set one twice. Blood's
+/// verifier refuses that too, but the core doesn't count on it.
 pub fn is_readable(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> bool {
+    if !f.wired.is_empty() || !f.needs.is_empty() || !f.call_caps.is_empty() { return false }
     if f.reg_types.any({ ty => is_pointer(types, ty) }) || f.slots.any({ slot => is_pointer(types, slot.ty) }) { return false }
     sets_once(f) && f.blocks.all({ block => block.insts.all({ inst => !(inst.op is .UnwindBegin) }) })
 }
@@ -75,13 +79,18 @@ pub fn State.reg_type(s: State, reg: u32) -> u32 {
     if reg.to_u64() < s.function.reg_types.len() { s.function.reg_types[reg.to_u64()] } else { std.u32.MAX }
 }
 
-/// The value in register `reg`.
-pub fn State.reg(mut s: State, reg: u32) -> u32 {
-    if reg.to_u64() >= s.regs.len() { return s.values.unknown(.Other) }
-    if s.regs[reg.to_u64()] is .Some(value) { return value }
+/// The value in register `reg`, if something has set it on the way here.
+pub fn State.held_in(s: State, reg: u32) -> Option<u32> { if reg.to_u64() < s.regs.len() { s.regs[reg.to_u64()] } else { .None } }
+
+/// The value in register `reg`. One that nothing on the way here has set could hold anything, and something else
+/// each time it's read. Blood's verifier refuses such a read, but the core doesn't count on that.
+pub fn State.reg(mut s: State, reg: u32) -> u32 { s.held_in(reg) ?? s.values.unknown(.Other) }
+
+/// Gives register `reg` a new value, about which nothing is known but its type.
+pub fn State.renew_reg(mut s: State, reg: u32) {
+    if reg.to_u64() >= s.regs.len() { return }
     let value = s.values.of_type(s.around.types, s.reg_type(reg))
     s.put(reg, value)
-    value
 }
 
 priv fn State.put(mut s: State, reg: u32, value: u32) {
@@ -203,13 +212,10 @@ pub fn State.forget(mut s: State, place: compiler.BirPlace) {
 pub fn State.set_slot(mut s: State, slot: u32, value: u32) { s.put_slot(slot, .Some(value)) }
 pub fn State.forget_slot(mut s: State, slot: u32) { s.put_slot(slot, .None) }
 
-pub fn State.forget_reg(mut s: State, reg: u32) {
-    if reg.to_u64() < s.regs.len() { s.regs[reg.to_u64()] = .None }
-}
-
 /// Forgets what every slot holds.
 pub fn State.forget_all(mut s: State) {
-    // Nothing was ever known about a slot that nobody asked about, so there's nothing to forget.
+    // A slot nobody has asked about has no value yet, so there's nothing to forget. If a pointer can reach
+    // it, it's one of the shared ones, which never keep a value anyway.
     for i in 0..s.slots.len() { if s.slots[i] is .Some(_) { s.put_slot(i.to_u32(), .None) } }
 }
 
@@ -228,7 +234,7 @@ pub fn State.now(s: State) -> Moment {
 }
 
 pub fn State.go_back(mut s: State, to: Moment) {
-    while s.set.len() > to.set { let reg = s.set.pop() ?? break; s.forget_reg(reg) }
+    while s.set.len() > to.set { let reg = s.set.pop() ?? break; s.regs[reg.to_u64()] = .None }
     while s.before.len() > to.before {
         let (slot, held, written) = s.before.pop() ?? break
         s.slots[slot.to_u64()] = held
