@@ -1,18 +1,25 @@
-/// Split sums. A counted loop that adds into an unsigned 64-bit total (`for x in xs { t += x }`)
-/// keeps one checked add per pass, and that branch keeps the loop scalar. This pass runs a copy of
-/// the loop with no trap in it:
+/// Split sums. A counted loop that adds into an unsigned 64-bit total (`for x in xs { t += x }`,
+/// or `t += r.a + 2 * r.b + 3 * r.c`) keeps one checked add per pass, and every checked op in the
+/// term keeps another. Those branches keep the loop scalar. This pass runs a copy of the loop
+/// with no trap in it, as two wrapping sums a backend can vectorize:
 ///
-/// the total's add becomes two wrapping sums, one of each term's high 32 bits and one of its low
-/// 32 bits, which LLVM (or any backend) can vectorize as plain add reductions. Nothing else in the
-/// loop may trap: a term computed with checked ops keeps the loop as it is.
+/// - `S`, the terms themselves, computed with wrapping ops (what an unchecked build would do);
+/// - `H`, each term's leaves' high 32 bits, times the constant each leaf is multiplied by.
 ///
-/// When the copy leaves, it adds `t + lo + (hi << 32)` exactly. If that overflows, it puts the
-/// counter and every total back as they were when the loop started and runs the original loop,
-/// untouched, which traps at the op, site and line it always would.
-/// Otherwise it stores the totals and goes on. The counter is a `u64` stepped by exactly 1 every
-/// pass, in the latch ([[ss_steps_one]]) toward a bound the loop never writes, so the copy runs `bound - start`
-/// passes; with fewer than 2^32 of them neither half-sum can wrap, so the copy's sums are exact. A
-/// guard before the loop sends longer loops to the original.
+/// A term built from `+` and `*` by constants of at least 1 is `sum(c_k * f_k)` over its leaves,
+/// so its exact value is `H_term * 2^32 + L_term`, where `L_term` sums `c_k` times the leaves' low
+/// 32 bits. Over `n` passes, with `C` the sum of a term's constants and `n * C < 2^32`, neither
+/// `H` nor the exact low sum `L` can wrap, and `L = S - H * 2^32` modulo 2^64. So the exact total
+/// `t + H * 2^32 + L` fits exactly when `H < 2^32`, `S >= H * 2^32` and `t + S` doesn't carry.
+/// Every intermediate of such a term is at most the term, so a checked op inside the term that
+/// would overflow makes the exact total overflow too.
+///
+/// When the copy leaves and the total fits, it stores `t + S`. Otherwise it puts the counter and
+/// every total back as they were when the loop started and runs the original loop, untouched,
+/// which traps at the op, site and line it always would. The counter is a `u64` stepped by
+/// exactly 1 every pass, in the latch ([[ss_steps_one]]), toward a bound the loop never writes,
+/// so the copy runs `n = bound - start` passes, and a guard before the loop sends loops of
+/// `n * C >= 2^32` to the original.
 ///
 /// Running the original loop again from its start is safe because the copy changes nothing anyone
 /// can see: it holds no store but to locals, calls nothing, and every read in it either can't
@@ -21,8 +28,13 @@
 /// rewritten on every pass before they are read, so the rerun recomputes them.
 namespace blood.cfg;
 
-/// The most passes the copy may run: below 2^32, a sum of 32-bit halves can't wrap a `u64`.
+/// 2^32: a term's high and low halves are below it, and `n * C` must stay below it.
 priv const SS_MAX_TRIP: u64 = 4294967296
+
+/// The largest sum of constants a term may have.
+priv const SS_MAX_COEF: u64 = 65536
+
+
 
 /// A total the loop adds into: `fill total <- read(total) + term`, once a pass.
 priv struct SsAcc {
@@ -34,6 +46,12 @@ priv struct SsAcc {
     priv fill: OpId
     /// The temp holding the term in the original loop.
     priv term: TempId
+    /// The term's leaves, each with the constant it is multiplied by.
+    priv leaves: Vec<(TempId, u64)>
+    /// The term's `+` and `*` ops, which the copy computes wrapping.
+    priv tree: Vec<OpId>
+    /// The sum of the leaves' constants.
+    priv coef: u64
 }
 
 priv struct SsPlan {
@@ -53,10 +71,41 @@ priv fn ss_unsigned(g: Cfg, ty: blood.TyId) -> bool {
     i < g.types.nodes.len() && g.types.nodes[i] is blood.TyNode.Int { signed: false, .. }
 }
 
-/// The place whose length the loop's bound holds: the pre-header's `fill bound <- len(place)`,
-/// where the place is rooted at a local that nothing writes after the length is taken, in the
-/// pre-header or in the loop. None otherwise, and then no element read in the loop counts as safe.
-priv fn ss_bound_buffer(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Option<PlaceId> {
+/// The places the loop's counter may index without a check: the place whose length the bound
+/// holds (the pre-header's `fill bound <- len(place)`), and a local the pre-header fills with
+/// `slice(place, 0, that length)`, which `for` makes over a `Vec` of `Copy` items. Each is rooted
+/// at a local nothing writes after the length is taken, in the pre-header or in the loop. Empty
+/// otherwise, and then no element read in the loop counts as safe.
+priv fn ss_bound_buffers(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Vec<PlaceId> {
+    let .Some((place, len, at)) = ss_bound_len(g, lp, written) else { return [] }
+    let out: Vec<PlaceId> = [place]
+    let pre = g.blocks.rows[blood.Ordinal.index(lp.pre)].ops
+        for k in at + 1..pre.len() {
+        let Op.Fill { dst, src } = g.op(pre[k]) else { continue }
+        let .Some(view) = rh_whole_local(g, dst) else { continue }
+        if view == lp.bound || view == lp.counter || written.contains(view) { continue }
+        let made: Option<OpId> = for k2 in at + 1..k { if g.op(pre[k2]).defined_temp() == .Some(src) { break Option<OpId>.Some(pre[k2]) } } else { Option<OpId>.None }
+        let .Some(so) = made else { continue }
+        let Op.Intrinsic { row, args, .. } = g.op(so) else { continue }
+        if !(row is blood.intrinsics.IntrinsicId.BufSlice) || args.len() != 3 { continue }
+        let Arg.Site { site } = args[0] else { continue }
+        if g.use_site(site).place != place { continue }
+        let Arg.Temp { temp: lo } = args[1] else { continue }
+        let Arg.Temp { temp: hi } = args[2] else { continue }
+        if hi != len { continue }
+        let zero = for k2 in 0..k { if g.op(pre[k2]) is Op.Pure { dst: zd, scalar: Scalar.Lit { bits: 0 }, args: za, .. } && zd == lo && za.len() == 0 { break true } } else { false }
+        if !zero { continue }
+        // Filled once in the pre-header, and not written again before the loop.
+        let again = for k3 in k + 1..pre.len() { if g.op(pre[k3]) is Op.Fill { dst: d3, .. } && rh_root_local(g, d3) == .Some(view) { break true } } else { false }
+        if again { continue }
+        out.push(dst)
+    }
+    out
+}
+
+/// The pre-header's `fill bound <- len(place)`: the place, the length's temp and the length op's
+/// index, when the place is rooted at a local nothing writes after the length is taken.
+priv fn ss_bound_len(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Option<(PlaceId, TempId, u64)> {
     let pre = g.blocks.rows[blood.Ordinal.index(lp.pre)].ops
     let found: Option<(PlaceId, u64)> = .None
     let bound_fill: u64 = 0
@@ -73,6 +122,7 @@ priv fn ss_bound_buffer(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Opti
         }
     }
     let .Some((place, at)) = found else { return .None }
+    let len = match g.op(pre[at]).defined_temp() { .Some(t) => t, .None => return .None }
     let .Some(root) = rh_root_local(g, place) else { return .None }
     if written.contains(root) { return .None }
     for k in at + 1..pre.len() {
@@ -85,11 +135,13 @@ priv fn ss_bound_buffer(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Opti
                 let us = g.use_site(site)
                 if (us.how is Use.Mut || us.how is Use.Move) && rh_root_local(g, us.place) == .Some(root) { return .None }
             }
-            Op.Call | Op.Intrinsic | Op.Closure | Op.SpliceMut => return .None
+            Op.Call | Op.Closure | Op.SpliceMut => return .None
+            // Only the slice of the buffer `for` makes, which reads it.
+            Op.Intrinsic { row, .. } => if !(row is blood.intrinsics.IntrinsicId.BufSlice) { return .None }
             _ => ()
         }
     }
-    .Some(place)
+    .Some((place, len, at))
 }
 
 /// Whether the loop steps its counter by exactly 1 every pass: the counter's one fill sits in the
@@ -139,14 +191,14 @@ priv fn ss_steps_one(g: Cfg, lp: RhLoop, preds: Vec<Vec<u64>>, defs: Map<u32, Op
 
 /// Whether a read of `p` can't trap in the loop: no element step, or one element step that is
 /// the loop's counter indexing `buffer`, with only fields after it.
-priv fn ss_place_safe(g: Cfg, p: PlaceId, buffer: Option<PlaceId>, counter: Set<u32>) -> bool {
+priv fn ss_place_safe(g: Cfg, p: PlaceId, buffers: Vec<PlaceId>, counter: Set<u32>) -> bool {
     let steps = g.place(p).steps
     let pre = rh_prefixes(g, p)
     for k in 0..steps.len() {
         match steps[k] {
             Step.Element { at } => {
                 if !counter.contains(blood.Ordinal.index(at).to_u32()) { return false }
-                if buffer != .Some(pre[k]) { return false }
+                if !buffers.contains(pre[k]) { return false }
             }
             Step.Field { .. } => ()
             Step.VariantField { .. } | Step.UnionField { .. } | Step.Deref => return false
@@ -161,6 +213,44 @@ priv fn ss_const(g: Cfg, defs: Map<u32, OpId>, a: Arg) -> Option<u64> {
     let .Some(d) = rh_def(g, defs, temp) else { return .None }
     let Op.Pure { scalar: Scalar.Lit { bits }, args, .. } = g.op(d) else { return .None }
     if args.len() == 0 && bits >= 1 { .Some(bits) } else { .None }
+}
+
+/// Collect the term at `t` as `sum(coeff_k * leaf_k)`: `+` and `*` by a constant of at least 1 are
+/// the tree, anything else is a leaf. False for a type other than `u64` or a constant past
+/// [[SS_MAX_COEF]].
+priv fn ss_linear(g: Cfg, defs: Map<u32, OpId>, t: TempId, coeff: u64, mut leaves: Vec<(TempId, u64)>, mut tree: Vec<OpId>, depth: u32) -> bool {
+    if depth > 16 || coeff > SS_MAX_COEF || !ss_u64(g, g.temp_ty(t)) { return false }
+    let .Some(o) = rh_def(g, defs, t) else {
+        leaves.push((t, coeff))
+        return true
+    }
+    let Op.Pure { scalar: Scalar.Binary { op }, args, .. } = g.op(o) else {
+        leaves.push((t, coeff))
+        return true
+    }
+    if args.len() != 2 { leaves.push((t, coeff)); return true }
+    let Arg.Temp { temp: a } = args[0] else { return false }
+    let Arg.Temp { temp: b } = args[1] else { return false }
+    match op {
+        std.meta.BinOp.Add => {
+            tree.push(o)
+            self(g, defs, a, coeff, mut leaves, mut tree, depth + 1) && self(g, defs, b, coeff, mut leaves, mut tree, depth + 1)
+        }
+        std.meta.BinOp.Mul => match (ss_const(g, defs, args[0]), ss_const(g, defs, args[1])) {
+            (_, .Some(c)) => {
+                if c > SS_MAX_COEF { return false }
+                tree.push(o)
+                self(g, defs, a, coeff * c, mut leaves, mut tree, depth + 1)
+            }
+            (.Some(c), _) => {
+                if c > SS_MAX_COEF { return false }
+                tree.push(o)
+                self(g, defs, b, coeff * c, mut leaves, mut tree, depth + 1)
+            }
+            _ => { leaves.push((t, coeff)); true }
+        }
+        _ => { leaves.push((t, coeff)); true }
+    }
 }
 
 /// How many times each temp is used in the loop: as an op's argument, a fill's source, a branch's
@@ -222,7 +312,7 @@ priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
     let defs = rh_defs(g, lp)
     let counter = rh_counter_temps(g, lp, defs, written)
     if counter.len() == 0 { return .None }
-    let buffer = ss_bound_buffer(g, lp, written)
+    let buffer = ss_bound_buffers(g, lp, written)
     // Reads per local, and the fills of each.
     let reads: Map<u32, u64> = Map.new()
     let fills: Map<u32, u64> = Map.new()
@@ -266,7 +356,14 @@ priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
                 (_, .Some(ro)) => (ro, a0)
                 _ => continue
             }
-            accs.push(SsAcc { total, ty, read, add, fill: ops[k], term })
+            let leaves: Vec<(TempId, u64)> = []
+            let tree: Vec<OpId> = []
+            if !ss_linear(g, defs, term, 1, mut leaves, mut tree, 0) { return .None }
+            let coef: u64 = 0
+            for e in leaves { coef += e.1 }
+            if coef == 0 || coef > SS_MAX_COEF { return .None }
+            for o in tree { in_acc.insert(o) }
+            accs.push(SsAcc { total, ty, read, add, fill: ops[k], term, leaves, tree, coef })
             in_acc.insert(read)
             in_acc.insert(add)
             in_acc.insert(ops[k])
@@ -280,6 +377,12 @@ priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
         let .Some(rt) = g.op(a.read).defined_temp() else { return .None }
         let .Some(at) = g.op(a.add).defined_temp() else { return .None }
         if uses.get_cloned(blood.Ordinal.index(rt).to_u32()) != .Some(1u64) || uses.get_cloned(blood.Ordinal.index(at).to_u32()) != .Some(1u64) { return .None }
+        // Each value a term's `+` or `*` makes feeds only the next op up the term, or the total's
+        // add, so the copy's wrapped values reach nothing else.
+        for o in a.tree {
+            let .Some(t) = g.op(o).defined_temp() else { return .None }
+            if uses.get_cloned(blood.Ordinal.index(t).to_u32()) != .Some(1u64) { return .None }
+        }
     }
     // Every other local the loop writes must be rewritten before it is read on each pass, so a
     // rerun recomputes it: filled once, in the body's first block, and read there only after.
@@ -318,7 +421,7 @@ priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
                         if args.len() != 2 { return .None }
                         let Arg.Site { site } = args[0] else { return .None }
                         let Arg.Temp { temp: at } = args[1] else { return .None }
-                        if !counter.contains(blood.Ordinal.index(at).to_u32()) || buffer != .Some(g.use_site(site).place) { return .None }
+                        if !counter.contains(blood.Ordinal.index(at).to_u32()) || !buffer.contains(g.use_site(site).place) { return .None }
                     } else if !(row is blood.intrinsics.IntrinsicId.BufLen) { return .None }
                 }
                 Op.Pure { scalar, args, traps, .. } => {
@@ -395,7 +498,7 @@ priv fn ss_rewrite(mut g: Cfg, plan: SsPlan) -> bool {
     let saved_counter = ss_new_local(mut g, cty)
     let saved: Vec<blood.LocalId> = [ss_new_local(mut g, a.ty) for a in plan.accs]
     let hi: Vec<blood.LocalId> = [ss_new_local(mut g, a.ty) for a in plan.accs]
-    let lo: Vec<blood.LocalId> = [ss_new_local(mut g, a.ty) for a in plan.accs]
+    let sums: Vec<blood.LocalId> = [ss_new_local(mut g, a.ty) for a in plan.accs]
     {
         let ops: Vec<OpId> = []
         let c = ss_get(mut g, mut ops, mut ix, saved_counter, cty, span)
@@ -406,7 +509,7 @@ priv fn ss_rewrite(mut g: Cfg, plan: SsPlan) -> bool {
         }
         rh_close(mut g, restore, move ops, Term.Goto { to: orig })
     }
-    // Guard: the trip count fits, then save the counter and totals and zero the half-sums.
+    // Guard: the trip count fits, then save the counter and totals and zero the sums.
     let first = rh_block(mut g)
     let cur = first
     let ops: Vec<OpId> = []
@@ -415,7 +518,10 @@ priv fn ss_rewrite(mut g: Cfg, plan: SsPlan) -> bool {
     let runs = rh_pure(mut g, mut ops, boo, rh_bin(.Ge), [Arg.Temp { temp: n }, Arg.Temp { temp: s }], false, span)
     rh_test(mut g, mut cur, mut ops, runs, orig)
     let trip = rh_pure(mut g, mut ops, cty, rh_bin(.Sub), [Arg.Temp { temp: n }, Arg.Temp { temp: s }], true, span)
-    let cap = ss_lit(mut g, mut ops, cty, SS_MAX_TRIP, span)
+    // `n * C <= 2^32 - 1` for the largest `C`: then no half-sum can wrap.
+    let coef: u64 = 1
+    for a in plan.accs { if a.coef > coef { coef = a.coef } }
+    let cap = ss_lit(mut g, mut ops, cty, (SS_MAX_TRIP - 1) / coef + 1, span)
     let fits = rh_pure(mut g, mut ops, boo, rh_bin(.Lt), [Arg.Temp { temp: trip }, Arg.Temp { temp: cap }], false, span)
     rh_test(mut g, mut cur, mut ops, fits, orig)
     ss_fill(mut g, mut ops, mut ix, saved_counter, cty, s, span)
@@ -424,11 +530,11 @@ priv fn ss_rewrite(mut g: Cfg, plan: SsPlan) -> bool {
         ss_fill(mut g, mut ops, mut ix, saved[k], plan.accs[k].ty, t, span)
         let z = ss_lit(mut g, mut ops, plan.accs[k].ty, 0, span)
         ss_fill(mut g, mut ops, mut ix, hi[k], plan.accs[k].ty, z, span)
-        ss_fill(mut g, mut ops, mut ix, lo[k], plan.accs[k].ty, z, span)
+        ss_fill(mut g, mut ops, mut ix, sums[k], plan.accs[k].ty, z, span)
     }
     // The copy, and where it leaves.
     let done = rh_block(mut g)
-    let .Some(copy_head) = ss_copy_loop(mut g, mut ix, plan, hi, lo, done, span) else { return false }
+    let .Some(copy_head) = ss_copy_loop(mut g, mut ix, plan, hi, sums, done, span) else { return false }
     rh_close(mut g, cur, std.mem.take(mut ops), Term.Goto { to: copy_head })
     // Exit: add each total exactly, or rerun the original loop if it overflows.
     let exit = match g.blocks.rows[blood.Ordinal.index(lp.head)].term { Term.Branch { no, .. } => no, _ => return false }
@@ -438,18 +544,20 @@ priv fn ss_rewrite(mut g: Cfg, plan: SsPlan) -> bool {
     for k in 0..plan.accs.len() {
         let ty = plan.accs[k].ty
         let t0 = ss_get(mut g, mut eops, mut ix, plan.accs[k].total, ty, span)
-        let l = ss_get(mut g, mut eops, mut ix, lo[k], ty, span)
+        let sm = ss_get(mut g, mut eops, mut ix, sums[k], ty, span)
         let h = ss_get(mut g, mut eops, mut ix, hi[k], ty, span)
-        let c1 = ss_wrap(mut g, mut eops, ty, .Add, t0, l, span)
-        let no1 = rh_pure(mut g, mut eops, boo, rh_bin(.Ge), [Arg.Temp { temp: c1 }, Arg.Temp { temp: t0 }], false, span)
-        rh_test(mut g, mut cur2, mut eops, no1, restore)
+        // `H < 2^32`, so `H * 2^32` doesn't wrap.
         let top = ss_lit(mut g, mut eops, ty, SS_MAX_TRIP - 1, span)
-        let no2 = rh_pure(mut g, mut eops, boo, rh_bin(.Le), [Arg.Temp { temp: h }, Arg.Temp { temp: top }], false, span)
-        rh_test(mut g, mut cur2, mut eops, no2, restore)
+        let no1 = rh_pure(mut g, mut eops, boo, rh_bin(.Le), [Arg.Temp { temp: h }, Arg.Temp { temp: top }], false, span)
+        rh_test(mut g, mut cur2, mut eops, no1, restore)
+        // `S >= H * 2^32`: the terms' exact sum, `H * 2^32 + (S - H * 2^32)`, is `S` itself.
         let scale = ss_lit(mut g, mut eops, ty, SS_MAX_TRIP, span)
         let hs = ss_wrap(mut g, mut eops, ty, .Mul, h, scale, span)
-        let c2 = ss_wrap(mut g, mut eops, ty, .Add, c1, hs, span)
-        let no3 = rh_pure(mut g, mut eops, boo, rh_bin(.Ge), [Arg.Temp { temp: c2 }, Arg.Temp { temp: c1 }], false, span)
+        let no2 = rh_pure(mut g, mut eops, boo, rh_bin(.Ge), [Arg.Temp { temp: sm }, Arg.Temp { temp: hs }], false, span)
+        rh_test(mut g, mut cur2, mut eops, no2, restore)
+        // `t + S` doesn't carry.
+        let c2 = ss_wrap(mut g, mut eops, ty, .Add, t0, sm, span)
+        let no3 = rh_pure(mut g, mut eops, boo, rh_bin(.Ge), [Arg.Temp { temp: c2 }, Arg.Temp { temp: t0 }], false, span)
         rh_test(mut g, mut cur2, mut eops, no3, restore)
         finals.push(c2)
     }
@@ -460,9 +568,10 @@ priv fn ss_rewrite(mut g: Cfg, plan: SsPlan) -> bool {
     true
 }
 
-/// Copy the loop with fresh temps and use sites. Each total's read, add and fill become two
-/// wrapping half-sums of the term. The copy's exit edge goes to `done`. Returns the copy's header, or None when an op can't be copied.
-priv fn ss_copy_loop(mut g: Cfg, mut ix: PlaceIndex, plan: SsPlan, hi: Vec<blood.LocalId>, lo: Vec<blood.LocalId>, done: BlockId, span: Option<u32>) -> Option<BlockId> {
+/// Copy the loop with fresh temps and use sites. Each term's `+` and `*` wrap; each total's read,
+/// add and fill become `S += term` and `H += sum(c_k * (leaf_k >> 32))`, both wrapping. The copy's
+/// exit edge goes to `done`. Returns the copy's header, or None when an op can't be copied.
+priv fn ss_copy_loop(mut g: Cfg, mut ix: PlaceIndex, plan: SsPlan, hi: Vec<blood.LocalId>, sums: Vec<blood.LocalId>, done: BlockId, span: Option<u32>) -> Option<BlockId> {
     let lp = plan.lp
     let n = lp.inside.len()
     let block_map: Map<u64, BlockId> = Map.new()
@@ -475,6 +584,8 @@ priv fn ss_copy_loop(mut g: Cfg, mut ix: PlaceIndex, plan: SsPlan, hi: Vec<blood
         }
     }
     let no_rows: Map<u64, u64> = Map.new()
+    let tree_ops: Set<OpId> = Set.new()
+    for a in plan.accs { for o in a.tree { tree_ops.insert(o) } }
     for i in 0..n {
         if !lp.inside[i] { continue }
         let blk = g.blocks.rows[i].clone()
@@ -482,20 +593,36 @@ priv fn ss_copy_loop(mut g: Cfg, mut ix: PlaceIndex, plan: SsPlan, hi: Vec<blood
         for o in blk.ops {
             let acc: Option<u64> = for k in 0..plan.accs.len() { if plan.accs[k].read == o || plan.accs[k].add == o || plan.accs[k].fill == o { break Option<u64>.Some(k) } } else { Option<u64>.None }
             if acc is .Some(k) {
-                // The fill is where the term is ready: add its halves into the half-sums there.
+                // The fill is where the term is ready: add it into `S`, and its leaves' scaled high
+                // halves into `H`.
                 if plan.accs[k].fill != o { continue }
                 let ty = plan.accs[k].ty
                 let term = rh_t(temp_map, plan.accs[k].term)
+                let s0 = ss_get(mut g, mut ops, mut ix, sums[k], ty, span)
+                let s1 = ss_wrap(mut g, mut ops, ty, .Add, s0, term, span)
+                ss_fill(mut g, mut ops, mut ix, sums[k], ty, s1, span)
                 let sh = ss_lit(mut g, mut ops, ty, 32, span)
-                let top = rh_pure(mut g, mut ops, ty, rh_bin(.Shr), [Arg.Temp { temp: term }, Arg.Temp { temp: sh }], false, span)
-                let mask = ss_lit(mut g, mut ops, ty, SS_MAX_TRIP - 1, span)
-                let bot = rh_pure(mut g, mut ops, ty, rh_bin(.BitAnd), [Arg.Temp { temp: term }, Arg.Temp { temp: mask }], false, span)
+                let part: Option<TempId> = .None
+                for e in plan.accs[k].leaves {
+                    let top = rh_pure(mut g, mut ops, ty, rh_bin(.Shr), [Arg.Temp { temp: rh_t(temp_map, e.0) }, Arg.Temp { temp: sh }], false, span)
+                    let scaled = if e.1 == 1 { top } else {
+                        let c = ss_lit(mut g, mut ops, ty, e.1, span)
+                        ss_wrap(mut g, mut ops, ty, .Mul, top, c, span)
+                    }
+                    part = .Some(match part { .Some(p) => ss_wrap(mut g, mut ops, ty, .Add, p, scaled, span), .None => scaled })
+                }
+                let .Some(p) = part else { return .None }
                 let h0 = ss_get(mut g, mut ops, mut ix, hi[k], ty, span)
-                let h1 = ss_wrap(mut g, mut ops, ty, .Add, h0, top, span)
+                let h1 = ss_wrap(mut g, mut ops, ty, .Add, h0, p, span)
                 ss_fill(mut g, mut ops, mut ix, hi[k], ty, h1, span)
-                let l0 = ss_get(mut g, mut ops, mut ix, lo[k], ty, span)
-                let l1 = ss_wrap(mut g, mut ops, ty, .Add, l0, bot, span)
-                ss_fill(mut g, mut ops, mut ix, lo[k], ty, l1, span)
+                continue
+            }
+            if tree_ops.contains(o) {
+                // A term's `+` or `*`, wrapping.
+                let Op.Pure { dst, scalar: Scalar.Binary { op: bop }, args, .. } = g.op(o) else { return .None }
+                let Arg.Temp { temp: a } = args[0] else { return .None }
+                let Arg.Temp { temp: b } = args[1] else { return .None }
+                ss_wrap_into(mut g, mut ops, rh_t(temp_map, dst), bop, rh_t(temp_map, a), rh_t(temp_map, b), g.op_span(o))
                 continue
             }
             let at = rh_next_op(g)
