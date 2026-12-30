@@ -1590,27 +1590,92 @@ priv fn inst_bir_op_nondet(op: compiler.BirOp) -> bool {
 }
 
 /// The specialized body may be deterministic even when an unspecialized service call
-/// wasn't. Callees contribute their own tiers when the test cone closes.
-priv fn inst_unit_tier(lu: blood.link.LinkUnit, move planned: Option<compiler.BirFunction>) -> (TestTier, Option<compiler.BirFunction>) {
+/// wasn't. Callees contribute their own tiers when the test cone closes. The last value says whether
+/// `lu` reads a local back through its address ([[inst_own_reads]]), a visible reason for its cone to
+/// look nondeterministic when it isn't.
+priv fn inst_unit_tier(lu: blood.link.LinkUnit, env: blood.Sigs, move planned: Option<compiler.BirFunction>) -> (TestTier, Option<compiler.BirFunction>, bool) {
     let f = try {
         blood.link.unit_body_or_decode(lu, move planned)?
     } catch {
-        blood.Unsupported { .. } | std.Malformed { .. } => return (.HostEffectful, .None)
+        blood.Unsupported { .. } | std.Malformed { .. } => return (.HostEffectful, .None, false)
     }
-    let tier = inst_fn_tier(f)
-    (tier, .Some(f))
+    let own_reads = inst_own_reads(f, lu.unit, env)
+    let tier = inst_fn_tier(f, own_reads)
+    (tier, .Some(f), own_reads.len() != 0)
+}
+
+/// The registers of `f`, each defined once, that hold the address of a one-field local and only go into
+/// loads of that field as the type it has. Such a load is a copy of the field, so neither can make a
+/// result differ from run to run. A load as another type could: read as numbers, a `str` shows its heap
+/// address.
+priv fn inst_own_reads(f: compiler.BirFunction, unit: blood.Unit, env: blood.Sigs) -> Set<u32> {
+    let local = Map.new<u32, u32>()
+    for block in f.blocks { for inst in block.insts {
+        if inst.op is .AtomicAddr { dst, place } && place.projections.len() == 0 && place.root.to_u64() < f.slots.len() {
+            let slot = f.slots[place.root.to_u64()]
+            if slot.kind is .Local | .Temp { local.insert(dst, slot.ty) }
+        }
+    } }
+    let kept = Set.new<u32>()
+    if local.len() == 0 { return kept }
+    for addr in local.keys_view() { let _ = kept.insert(addr) }
+    let defined = Set.new<u32>()
+    let reads: Vec<u32> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            let (first, second) = compiler.op_defs(inst.op)
+            for def in [first, second] {
+                if def is .Some(reg) && !defined.insert(reg) { let _ = kept.remove(reg) }
+            }
+            if inst.op is .CellLoad { dst, addr } && local.get_cloned(addr) is .Some(ty) {
+                if dst.to_u64() >= f.reg_types.len() || !inst_loads_only_field(unit, env, ty, f.reg_types[dst.to_u64()]) { let _ = kept.remove(addr) }
+                continue
+            }
+            reads.clear()
+            compiler.op_push_reads(inst.op, mut reads)
+            for reg in reads { let _ = kept.remove(reg) }
+        }
+        if compiler.term_read(block.term) is .Some(reg) { let _ = kept.remove(reg) }
+    }
+    kept
+}
+
+/// Whether `load` is the type of the only field of `held`, both structs over the same type arguments. The
+/// interpreter answers a load from a one-field struct's address with that field, so a load of `held` itself
+/// would differ from native code.
+priv fn inst_loads_only_field(unit: blood.Unit, env: blood.Sigs, held: u32, load: u32) -> bool {
+    if held.to_u64() >= unit.types.len() || load.to_u64() >= unit.types.len() { return false }
+    let .Struct { def: outer } = unit.types[held.to_u64()] else { return false }
+    let .Struct { def: inner } = unit.types[load.to_u64()] else { return false }
+    if outer.to_u64() >= unit.refs.len() || inner.to_u64() >= unit.refs.len() { return false }
+    let .Slot { slot, type_args, .. } = unit.refs[outer.to_u64()] else { return false }
+    let .Slot { slot: want, type_args: want_args, .. } = unit.refs[inner.to_u64()] else { return false }
+    if blood_core.packed(type_args) != blood_core.packed(want_args) { return false }
+    let .Some(row) = blood.row_at(env, slot) else { return false }
+    let sig = env.sig_view(row.to_u64())
+    let .Struct { fields, .. } = sig.node else { return false }
+    if fields.len() != 1 { return false }
+    let .Named { slot: first, args } = sig.types.nodes[blood.Ordinal.index(fields[0].ty)] else { return false }
+    if args.len() != type_args.len() { return false }
+    for i in 0..args.len() {
+        if !(sig.types.nodes[blood.Ordinal.index(args[i])] is .Param { index } && index.to_u64() == i) { return false }
+    }
+    let first_row = blood.sig_walk(env, row, first, 0)
+    first_row is .Some(_) && first_row == blood.row_at(env, want)
 }
 
 /// Native sort and string-spare helpers use raw loads, stores and slice views behind a
 /// `steps() == 0` guard. The VM answers these operations from guest cells or raises a Gap if
-/// reached. Any other nondeterministic operation still requires native execution.
-priv fn inst_fn_tier(f: compiler.BirFunction) -> TestTier {
+/// reached. Any other nondeterministic operation still requires native execution. `own_reads` is
+/// [[inst_own_reads]] of `f`.
+priv fn inst_fn_tier(f: compiler.BirFunction, own_reads: Set<u32> = Set.new()) -> TestTier {
     let tier = TestTier.Pure
     for block in f.blocks {
         if block.term is .Interrupt { return .HostEffectful }
         for inst in block.insts {
             if !inst_bir_op_nondet(inst.op) { continue }
             match inst.op {
+                .AtomicAddr { dst: addr, .. } | .CellLoad { addr, .. } if own_reads.contains(addr) => ()
                 .PerfCounter { counter: .Steps, .. }
                 | .RtSlicePtr | .RtSliceFromParts | .RtBufFromParts | .RtLoadU8 | .RtLoadU64
                 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
@@ -1793,7 +1858,7 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         } else {
             // Temporarily wrap `unit` and `refs` in `LinkUnit` so `decode_unit_body` borrows them without cloning.
             let lu = blood.link.LinkUnit { id: inst_id, unit: move unit, refs: move refs }
-            let (tier, reused) = inst_unit_tier(lu, move function)
+            let (tier, reused, reads_own) = inst_unit_tier(lu, env, move function)
             if tier is .RunDependent {
                 if !(source_is_std && FrontReads.pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std) {
                     flags = flags | UNIT_FLAG_PROCESS
@@ -1810,7 +1875,7 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
                 } else {
                     flags = flags | UNIT_FLAG_RUN_DEPENDENT
                 }
-            } else if tier is .Pure && scan_calls.len() == 0 {
+            } else if tier is .Pure && scan_calls.len() == 0 && !reads_own {
                 // A nondeterministic leaf with no visible reason is still unproved.
                 flags = flags | UNIT_FLAG_PROCESS
             } else {
