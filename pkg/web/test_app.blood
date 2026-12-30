@@ -195,43 +195,79 @@ priv fn test_app_fire<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El, ev
     ran
 }
 
-// Re-finding an element after a render: by its key id when it has one, otherwise by tag,
-// role and name, taking the same place among the elements that share them.
+// Re-finding an element after a render the way the reconciler pairs nodes: a keyed element
+// by its key; an unkeyed one by the path from its nearest keyed ancestor (or the root), as
+// its place among unkeyed same-tag siblings at each level. A missing step means the render
+// replaced it. The tag, role and name must still match at the end.
 
 priv struct Ident {
     pub key: u64
+    pub anchor: u64
+    pub steps: Vec<(str, u64)>
     pub tag: str
     pub role: str
     pub name: str
-    pub nth: u64
 }
 
-priv fn ident_hit<S: Storable, M: Storable>(t: TestApp<S, M>, i: u64, key: u64, tag: str, role: str, name: str) -> bool {
-    if key != 0u64 { return t.dom[i].key == key }
-    t.dom[i].key == 0u64 && t.dom[i].tag == tag && role_of(t, i.to_u32()) == role && name_of(t, i.to_u32()) == name
+priv fn siblings_of<S: Storable, M: Storable>(t: TestApp<S, M>, parent: u32) -> [u32] {
+    if parent == NO_NODE { t.roots.view_of() } else { t.dom[parent.to_u64()].children.view_of() }
 }
 
 priv fn ident_of<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> Ident {
-    let key = t.dom[idx.to_u64()].key
-    let tag = t.dom[idx.to_u64()].tag.clone()
-    let role = role_of(t, idx)
-    let name = name_of(t, idx)
-    let nth: u64 = 0u64
-    for i in 0..idx.to_u64() {
-        if ident_hit(t, i, key, tag, role, name) { nth += 1u64 }
+    let steps: Vec<(str, u64)> = []
+    let cur = idx
+    while cur != NO_NODE && t.dom[cur.to_u64()].key == 0u64 {
+        let n = t.dom[cur.to_u64()]
+        let sibs = siblings_of(t, n.parent)
+        let pos: u64 = 0u64
+        for i in 0..sibs.len() {
+            if sibs[i] == cur { break }
+            let o = t.dom[sibs[i].to_u64()]
+            if o.key == 0u64 && o.tag == n.tag { pos += 1u64 }
+        }
+        steps.push((n.tag.clone(), pos))
+        cur = n.parent
     }
-    Ident { key, tag, role, name, nth }
+    steps.reverse()
+    let anchor = if cur == NO_NODE { 0u64 } else { t.dom[cur.to_u64()].key }
+    Ident {
+        key: t.dom[idx.to_u64()].key, anchor, steps: move steps,
+        tag: t.dom[idx.to_u64()].tag.clone(), role: role_of(t, idx), name: name_of(t, idx),
+    }
+}
+
+priv fn by_key<S: Storable, M: Storable>(t: TestApp<S, M>, key: u64) -> u32 {
+    for i in 0..t.dom.len() {
+        if t.dom[i].key == key { return i.to_u32() }
+    }
+    NO_NODE
 }
 
 priv fn refind<S: Storable, M: Storable>(t: TestApp<S, M>, id: Ident) -> Option<El> {
-    let seen: u64 = 0u64
-    for i in 0..t.dom.len() {
-        if ident_hit(t, i, id.key, id.tag, id.role, id.name) {
-            if seen == id.nth { return .Some(El { idx: i.to_u32() }) }
-            seen += 1u64
+    let at = if id.key != 0u64 { by_key(t, id.key) } else {
+        let parent = if id.anchor == 0u64 { NO_NODE } else { by_key(t, id.anchor) }
+        if id.anchor != 0u64 && parent == NO_NODE { return .None }
+        let cur = parent
+        for s in 0..id.steps.len() {
+            let (tag, pos) = id.steps[s]
+            let sibs = siblings_of(t, cur)
+            let seen: u64 = 0u64
+            let next = NO_NODE
+            for i in 0..sibs.len() {
+                let o = t.dom[sibs[i].to_u64()]
+                if o.key == 0u64 && o.tag == tag {
+                    if seen == pos { next = sibs[i]; break }
+                    seen += 1u64
+                }
+            }
+            if next == NO_NODE { return .None }
+            cur = next
         }
+        cur
     }
-    .None
+    if at == NO_NODE { return .None }
+    if t.dom[at.to_u64()].tag != id.tag || role_of(t, at) != id.role || name_of(t, at) != id.name { return .None }
+    .Some(El { idx: at })
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -339,11 +375,19 @@ pub fn TestApp.is_checked<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) ->
 pub fn TestApp.is_disabled<S: Storable, M: Storable>(t: TestApp<S, M>, el: El) -> bool {
     let n = t.dom[el.idx.to_u64()]
     if dom_attr(n, "disabled") is .Some(_) { return true }
-    // Only a disabled <fieldset> passes it down to the controls inside.
+    // Only a disabled <fieldset> passes it down to the controls inside, except those in its
+    // first <legend>.
+    let below = el.idx
     let cur = n.parent
     while cur != NO_NODE {
         let p = t.dom[cur.to_u64()]
-        if p.tag == "fieldset" && dom_attr(p, "disabled") is .Some(_) { return true }
+        if p.tag == "fieldset" && dom_attr(p, "disabled") is .Some(_) {
+            let first_legend = for i in 0..p.children.len() {
+                if t.dom[p.children[i].to_u64()].tag == "legend" { break p.children[i] }
+            } else { NO_NODE }
+            if below != first_legend { return true }
+        }
+        below = cur
         cur = p.parent
     }
     false
@@ -579,23 +623,32 @@ priv fn pct_encode(s: str, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn fields_into<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32, mut out: std.bytes.Bytes) {
+priv fn push_pair(name: str, val: str, mut out: std.bytes.Bytes) {
+    if out.len() > 0u64 { out.push_byte(38u8) }
+    pct_encode(name, mut out)
+    out.push_byte(61u8)
+    pct_encode(val, mut out)
+}
+
+/// The form's entries in document order, as FormData(form, submitter) builds them: enabled
+/// named fields, and the submitter itself when it has a name.
+priv fn fields_into<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32, submitter: u32, mut out: std.bytes.Bytes) {
     let n = t.dom[idx.to_u64()]
-    if n.tag == "input" || n.tag == "textarea" || n.tag == "select" {
+    if idx == submitter {
+        let name = dom_attr(n, "name") ?? ""
+        if !name.is_empty() && !t.is_disabled(El { idx }) { push_pair(name, dom_attr(n, "value") ?? "", mut out) }
+    } else if n.tag == "input" || n.tag == "textarea" || n.tag == "select" {
         let name = dom_attr(n, "name") ?? ""
         let ty = input_type(n)
         let skip = name.is_empty() || t.is_disabled(El { idx })
             || ((ty == "checkbox" || ty == "radio") && !(n.checked ?? false))
             || ty == "submit" || ty == "button"
         if !skip {
-            if out.len() > 0u64 { out.push_byte(38u8) }
-            pct_encode(name, mut out)
-            out.push_byte(61u8)
             let val = if ty == "checkbox" || ty == "radio" { dom_attr(n, "value") ?? "on" } else { n.value ?? (dom_attr(n, "value") ?? "") }
-            pct_encode(val, mut out)
+            push_pair(name, val, mut out)
         }
     }
-    for i in 0..n.children.len() { fields_into(t, n.children[i], mut out) }
+    for i in 0..n.children.len() { fields_into(t, n.children[i], submitter, mut out) }
 }
 
 /// Clicks `el`. A click on a submit button also submits its form.
@@ -628,23 +681,11 @@ pub fn TestApp.submit<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El) ->
     submit_with(mut t, el, NO_NODE)
 }
 
-/// Submits like FormData(form, submitter): enabled named fields, plus the submitter's own
-/// name and value when it has a name.
 priv fn submit_with<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El, submitter: u32) -> bool {
     let f = form_of(t, el.idx)
     if f == NO_NODE { return false }
     let out = std.bytes.Bytes.new()
-    fields_into(t, f, mut out)
-    if submitter != NO_NODE {
-        let sb = t.dom[submitter.to_u64()]
-        let name = dom_attr(sb, "name") ?? ""
-        if !name.is_empty() {
-            if out.len() > 0u64 { out.push_byte(38u8) }
-            pct_encode(name, mut out)
-            out.push_byte(61u8)
-            pct_encode(dom_attr(sb, "value") ?? "", mut out)
-        }
-    }
+    fields_into(t, f, submitter, mut out)
     test_app_fire(mut t, El { idx: f }, EV_SUBMIT, out.view_of())
 }
 
