@@ -5,6 +5,7 @@
 //   js/blood-tap.min.js     Tier 1 declarative runtime (0 WASM)
 //   js/blood-motion.min.js  Lazy motion chunk
 //   js/blood-net.min.js     Lazy net/SSE/timer/route/shortcut chunk
+//   js/blood-fault.min.js   Lazy error-boundary recovery chunk (loaded on the first trap)
 //   js/blood-core.min.js    Core BWOP v4 runtime (lazy-imports *.min.js chunks)
 //   js/blood-boot.min.js    Single-request boot + core bundle (lazy-imports *.min.js chunks)
 // With --all, also rebuilds blood-{worker,canvas2d,gpu,audio,worklet}.min.js.
@@ -15,7 +16,7 @@ const all = process.argv.includes("--all");
 const lazyPlugin = {
   name: "bw-lazy-chunks",
   setup(build) {
-    build.onResolve({ filter: /^\.\/blood-(motion|net)\.js$/ }, (args) => ({
+    build.onResolve({ filter: /^\.\/blood-(motion|net|fault)\.js$/ }, (args) => ({
       path: args.path.replace(/\.js$/, ".min.js"),
       external: true,
     }));
@@ -49,6 +50,7 @@ async function buildOne(entry, outfile, keepLazy = false) {
 await buildOne("js/blood-tap.js", "js/blood-tap.min.js");
 await buildOne("js/blood-motion.js", "js/blood-motion.min.js");
 await buildOne("js/blood-net.js", "js/blood-net.min.js");
+await buildOne("js/blood-fault.js", "js/blood-fault.min.js");
 await buildOne("js/blood-core.js", "js/blood-core.min.js", true);
 await buildOne("js/blood-boot.js", "js/blood-boot.min.js", true);
 
