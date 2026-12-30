@@ -26,7 +26,7 @@ hardware last mile.
 | `handles.blood` | Linear handles (`Buffer`, `Texture`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `CommandBuffer`), usage masks, descriptors, and `Error`. |
 | `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions and explicit `Fence` submission. |
 | `buf.blood` | `Buf<T>`: typed device buffers of `f32`, `u32` or `i32` (`Elem`), with `zeroed`, `upload`, `download` and `free`. |
-| `kernel.blood` | Kernels written in Blood: `Thread`, 1-D `Grid`, `PerThread` outputs, `Kernel`, and the `launch` / `Launch.wait` pair that lends buffers to a kernel until its fence. |
+| `kernel.blood` | Kernels written in Blood: `Thread`, 1-D `Grid`, `PerThread` outputs, `Kernel2`, and the `launch2` / `Launch2.wait` pair that lends buffers to a kernel until its fence. |
 | `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, and canonical `SimOp` tracing. |
 
 ## Conventions
@@ -58,12 +58,12 @@ fn vadd(t: gpu.Thread, a: [f32], b: [f32], mut out: gpu.PerThread<f32>) {
 }
 ```
 
-`launch(k, grid, a, b, move out)` lends `a` and `b` and takes `out` until `Launch.wait` hands it
+`launch2(k, grid, a, b, move out)` lends `a` and `b` and takes `out` until `Launch2.wait` hands it
 back. Until then, freeing `a` or `b` is `live_view`, touching `out` is `use_after_move`, and
 dropping the launch is `linear_not_consumed`. On failure (`.InvalidDesc` for a grid whose group
 size isn't the kernel's, `.DeviceLost` at `wait`), `Failed.into_buf` returns `out`.
 
-The compiler doesn't lower kernels to device code yet, so `launch` runs every thread on the host
+The compiler doesn't lower kernels to device code yet, so `launch2` runs every thread on the host
 and delivers the result through the queue: one host copy of each buffer, and one queued copy into
 `out` from a staging buffer freed when its fence completes. Fences and device loss behave as on a
 device. A thread that traps, such as one setting an element past the end, traps the program.

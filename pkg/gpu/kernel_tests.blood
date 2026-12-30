@@ -30,14 +30,14 @@ priv fn collect<O: Elem + std.Copy>(move done: Result<Buf<O>, Failed<O>>) -> Vec
 priv fn run2<T: Elem + std.Copy + std.Storable>(
     run: fn(Thread, [T], [T], mut PerThread<T>) -> (), group: u32, xs: [T], ys: [T],
 ) -> Vec<T> needs { Gpu } fails { Error } {
-    let .Some(k) = Kernel.new(run, group) else { fail .InvalidDesc }
-    let .Some(grid) = Grid.cover(xs.len(), group) else { fail .InvalidDesc }
+    let .Some(k) = Kernel2.new(run, group) else { fail .InvalidDesc }
+    let .Some(grid) = k.cover(xs.len()) else { fail .InvalidDesc }
     let a = Buf.upload(xs)?
     defer Buf.free(move a)
     let b = Buf.upload(ys)?
     defer Buf.free(move b)
     let out = Buf.zeroed<T>(xs.len())?
-    let done: Result<Buf<T>, Failed<T>> = match launch(k, grid, a, b, move out) {
+    let done: Result<Buf<T>, Failed<T>> = match launch2(k, grid, a, b, move out) {
         .Ok(l) => l.wait()
         .Err(f) => .Err(f)
     }
@@ -97,16 +97,23 @@ test "Grid.cover rounds up to whole groups and refuses impossible grids" {
     assert Grid.cover(4_294_967_295 * 256 + 1, 256u32) is .None
 }
 
-test "Kernel.new takes group sizes 1 to 1024" {
-    assert Kernel.new(vadd, 0u32) is .None
-    assert Kernel.new(vadd, 1u32) is .Some(k) && k.group_threads() == 1u32
-    assert Kernel.new(vadd, 1024u32) is .Some(k) && k.group_threads() == 1024u32
-    assert Kernel.new(vadd, 1025u32) is .None
+test "Kernel2.cover sizes the grid to the kernel's group" {
+    let .Some(k) = Kernel2.new(vadd, 128u32) else { assert false; return }
+    assert k.cover(129) is .Some(g) && g.groups() == 2u32 && g.group_threads() == 128u32
+    assert k.cover(4_294_967_295 * 128) is .Some(g) && g.groups() == 4_294_967_295u32
+    assert k.cover(4_294_967_295 * 128 + 1) is .None
+}
+
+test "Kernel2.new takes group sizes 1 to 1024" {
+    assert Kernel2.new(vadd, 0u32) is .None
+    assert Kernel2.new(vadd, 1u32) is .Some(k) && k.group_threads() == 1u32
+    assert Kernel2.new(vadd, 1024u32) is .Some(k) && k.group_threads() == 1024u32
+    assert Kernel2.new(vadd, 1025u32) is .None
 }
 
 priv fn run_pending_launch() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     SimGpuTape.set_auto_complete(false)
-    let .Some(k) = Kernel.new(vadd, 4u32) else { return 1u32 }
+    let .Some(k) = Kernel2.new(vadd, 4u32) else { return 1u32 }
     let .Some(grid) = Grid.cover(4, 4u32) else { return 2u32 }
     let xs: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
     let a = Buf.upload(xs)?
@@ -114,7 +121,7 @@ priv fn run_pending_launch() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     let b = Buf.upload(xs)?
     defer Buf.free(move b)
     let out = Buf.zeroed<f32>(4)?
-    let l = match launch(k, grid, a, b, move out) {
+    let l = match launch2(k, grid, a, b, move out) {
         .Ok(l) => l
         .Err(f) => { f.into_buf().free(); return 3u32 }
     }
@@ -139,7 +146,7 @@ test "launch delivers its output through a fence and frees the staging buffer wh
 
 priv fn run_lost_launch() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     SimGpuTape.set_auto_complete(false)
-    let .Some(k) = Kernel.new(vadd, 4u32) else { return 1u32 }
+    let .Some(k) = Kernel2.new(vadd, 4u32) else { return 1u32 }
     let .Some(grid) = Grid.cover(4, 4u32) else { return 2u32 }
     let xs: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
     let a = Buf.upload(xs)?
@@ -147,7 +154,7 @@ priv fn run_lost_launch() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     let b = Buf.upload(xs)?
     defer Buf.free(move b)
     let out = Buf.zeroed<f32>(4)?
-    let l = match launch(k, grid, a, b, move out) {
+    let l = match launch2(k, grid, a, b, move out) {
         .Ok(l) => l
         .Err(f) => { f.into_buf().free(); return 3u32 }
     }
@@ -171,7 +178,9 @@ test "wait hands the output back with DeviceLost when the device is lost first" 
 }
 
 priv fn run_wrong_group() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
-    let .Some(k) = Kernel.new(vadd, 256u32) else { return 1u32 }
+    // With auto-complete off, a submission would leave a fence pending.
+    SimGpuTape.set_auto_complete(false)
+    let .Some(k) = Kernel2.new(vadd, 256u32) else { return 1u32 }
     let .Some(grid) = Grid.cover(4, 128u32) else { return 2u32 }
     let xs: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
     let a = Buf.upload(xs)?
@@ -179,7 +188,7 @@ priv fn run_wrong_group() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
     let b = Buf.upload(xs)?
     defer Buf.free(move b)
     let out = Buf.zeroed<f32>(4)?
-    match launch(k, grid, a, b, move out) {
+    match launch2(k, grid, a, b, move out) {
         .Ok(l) => { collect(l.wait())?; 3u32 }
         .Err(f) => {
             let refused = f.error() is .InvalidDesc
@@ -204,14 +213,14 @@ priv fn evens(t: Thread, _a: [u32], _b: [u32], mut out: PerThread<u32>) {
 }
 
 priv fn run_keep_unset() -> Vec<u32> needs { Gpu } fails { Error } {
-    let .Some(k) = Kernel.new(evens, 8u32) else { fail .InvalidDesc }
+    let .Some(k) = Kernel2.new(evens, 8u32) else { fail .InvalidDesc }
     let .Some(grid) = Grid.cover(5, 8u32) else { fail .InvalidDesc }
     let none: [u32; 0] = []
     let nines: [u32; 5] = [9u32, 9u32, 9u32, 9u32, 9u32]
     let a = Buf.upload(none)?
     defer Buf.free(move a)
     let out = Buf.upload(nines)?
-    let done: Result<Buf<u32>, Failed<u32>> = match launch(k, grid, a, a, move out) {
+    let done: Result<Buf<u32>, Failed<u32>> = match launch2(k, grid, a, a, move out) {
         .Ok(l) => l.wait()
         .Err(f) => .Err(f)
     }
