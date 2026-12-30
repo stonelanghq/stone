@@ -87,6 +87,22 @@ priv fn hash_wipe_calls(body: str, sym: str) -> bool {
     false
 }
 
+/// Counts non-cold calls in `body` to the mangled Blood symbol prefix `sym`.
+priv fn hash_wipe_call_count(body: str, sym: str) -> u64 {
+    let quoted = "@\"blood$$"
+    quoted.push(sym)
+    let plain = "@blood$$"
+    plain.push(sym)
+    let n: u64 = 0
+    for line in std.text.lines_views(body) {
+        if line.contains("call ") && !line.contains(".cold.")
+            && (line.contains(quoted) || line.contains(plain)) {
+            n = n + 1
+        }
+    }
+    n
+}
+
 /// Counts volatile zeroing operations (`llvm.memset(..., i1 true)` or `store volatile`) in `body`,
 /// ignoring unrelated intrinsics such as `llvm.cttz(..., i1 true)`.
 priv fn hash_wipe_volatile_ops(body: str) -> u64 {
@@ -183,6 +199,15 @@ test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O
             assert std.text.count(raw_cv, r"std.hash.blake3_wipe_output_if_keyed$") == 1
         }
 
+        // `hash_batches_keyed` (keyed one-shots of 16 chunks and up on AVX-512, which the probe's
+        // 16,385-byte input takes there) calls its five 32-byte wipes (a chunk's value, the stack,
+        // `h.key`, `h.cv`, `last`), the gstack wipe and the output wipe.
+        let .Some(raw_hbk) = hash_wipe_find_fn(raw_ir, r"std.hash.hash_batches_keyed$")
+            else { assert false; return }
+        assert hash_wipe_call_count(raw_hbk, r"std.hash.blake3_wipe_words$") == 5
+        assert hash_wipe_call_count(raw_hbk, r"std.hash.blake3_wipe_g16$") == 1
+        assert hash_wipe_call_count(raw_hbk, r"std.hash.blake3_wipe_output$") == 1
+
         // -O3 IR (single shard, default non-LTO): optimize the unmodified shard as emitted, plus a
         // copy pinning the four shard-local helpers that `-O3` inlines and drops under `internal`
         // linkage so their standalone homing and keyed-flag wipe checks stay enforced too (on
@@ -190,6 +215,7 @@ test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O
         let cc = blood.drive_core.cc_program()
         let opt_ir = hash_wipe_opt_o3(cc, shard_path, "$dir/opt.ll")?
         let pinned_syms = [
+            r"std.hash.hash_batches_keyed$",
             r"std.hash.compress_4chunks_x4_key_into$",
             r"std.hash.collapse4_to_cv$",
             r"std.hash.collapse8_to_cv$",
@@ -252,5 +278,16 @@ test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O
         }
         assert hash_wipe_volatile_ops(opt_hmk) >= 217
         assert std.text.count(opt_hmk, "asm sideeffect") >= 257
+
+        // `hash_batches_keyed` at -O3 keeps every wipe as volatile memsets: 64 of 32 bytes (54 stack
+        // entries, `h.key`, `h.cv`, `last`, a chunk's value and the output's chaining values) and
+        // 79 of 64 bytes (72 for the nine gstack levels, the rest blocks), with no wipe calls left.
+        let .Some(opt_hbk) = hash_wipe_find_fn(pinned_opt_ir, r"std.hash.hash_batches_keyed$")
+            else { assert false; return }
+        for wipe_sym in [r"std.hash.blake3_wipe_words$", r"std.hash.blake3_wipe_g16$", r"std.hash.blake3_wipe_output$"] {
+            assert !hash_wipe_calls(opt_hbk, wipe_sym)
+        }
+        assert std.text.count(opt_hbk, "i64 32, i1 true)") >= 64
+        assert std.text.count(opt_hbk, "i64 64, i1 true)") >= 79
     }
 }
