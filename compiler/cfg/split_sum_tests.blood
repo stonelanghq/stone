@@ -113,10 +113,13 @@ test "split sums refuse a loop whose buffer is written after its length is taken
     let .Some(buf) = len_place else { fail NotFound {} }
     let head: u64 = for i in 0..g.blocks.rows.len() { if g.blocks.rows[i].loop_head is .Some { break i } } else { fail NotFound {} }
     let Term.Branch { yes, .. } = g.blocks.rows[head].term else { fail NotFound {} }
-    // `buf = buf` at the top of the body: a write the loop makes to its own buffer.
+    // `buf = xs` at the top of the body, from the parameter and with no read of `buf` first: a
+    // write to the loop's own buffer that only the buffer check refuses.
     let ty = g.place(buf).ty
+    let ix = PlaceIndex.of(g)
+    let xs = ix.root(mut g, Root.Local { local: blood.Ordinal.of(0) }, g.locals.rows[0].ty)
     let t = blood.push_id(mut g.temps, ty)
-    let site: UseId = blood.push_id(mut g.uses, UseSite { place: buf, how: Use.Value, op: blood.Ordinal.of(g.ops.rows.len()) })
+    let site: UseId = blood.push_id(mut g.uses, UseSite { place: xs, how: Use.Value, op: blood.Ordinal.of(g.ops.rows.len()) })
     let r = cfg_append_op(mut g, Op.Read { dst: t, site }, Option<u32>.None)
     let f = cfg_append_op(mut g, Op.Fill { dst: buf, src: t }, Option<u32>.None)
     let body = g.block(yes)
@@ -141,4 +144,41 @@ test "two totals in one loop are both split" {
         if p.cfg.blocks.rows[h].loop_head is .Some && ss_plan(p.cfg, preds, h) is .Some(plan) { totals = plan.accs.len() }
     }
     assert totals == 2
+}
+
+test "split sums refuse a counter step that a pass can skip" {
+    // The `for` sum's latch fill `i = succ` moved into a block a branch can step around: on a
+    // skipped pass the counter stays put, so `bound - start` no longer counts passes.
+    let p = blood.own.compile_probe_closed(SST_SUM, ".sum")?
+    let g = p.cfg.clone()
+    let head: u64 = for i in 0..g.blocks.rows.len() { if g.blocks.rows[i].loop_head is .Some { break i } } else { fail NotFound {} }
+    let preds = rh_preds(g)
+    let Term.Branch { cond: hc, yes, .. } = g.blocks.rows[head].term else { fail NotFound {} }
+    let latch: u64 = for q in preds[head] { if rh_reaches(g, blood.Ordinal.index(yes), q, head) { break q } } else { fail NotFound {} }
+    // The block that jumps to the latch.
+    let into: u64 = for b in 0..g.blocks.rows.len() { if g.blocks.rows[b].term is Term.Goto { to } && blood.Ordinal.index(to) == latch && b != latch { break b } } else { fail NotFound {} }
+    let lb = g.block(blood.Ordinal.of(latch))
+    // The control keeps the fill in the latch: the same branch, with an empty block on one arm.
+    let control = g.clone()
+    let empty: BlockId = blood.push_id(mut control.blocks, Block { ops: [], term: Term.Goto { to: blood.Ordinal.of(latch) }, loop_head: .None })
+    let moved: BlockId = blood.push_id(mut g.blocks, Block { ops: lb.ops.clone(), term: Term.Goto { to: blood.Ordinal.of(latch) }, loop_head: .None })
+    cfg_set_row(mut g.blocks, blood.Ordinal.of(latch), Block { ops: [], ..lb })
+    // `x < x` on a value the body reads: never true, but nothing here knows that.
+    let ib = g.block(blood.Ordinal.of(into))
+    // The last read there is the term (the first is the total's own, which may have no other use).
+    let x: Option<TempId> = .None
+    for o in ib.ops { if g.op(o) is Op.Read { dst, .. } { x = .Some(dst) } }
+    let .Some(xt) = x else { fail NotFound {} }
+    let c = blood.push_id(mut g.temps, g.temp_ty(hc))
+    let cmp = cfg_append_op(mut g, Op.Pure { dst: c, scalar: Scalar.Binary { op: std.meta.BinOp.Lt }, args: [Arg.Temp { temp: xt }, Arg.Temp { temp: xt }], traps: false }, Option<u32>.None)
+    let ops = ib.ops.clone()
+    ops.push(cmp)
+    let c2 = blood.push_id(mut control.temps, g.temp_ty(hc))
+    let cmp2 = cfg_append_op(mut control, Op.Pure { dst: c2, scalar: Scalar.Binary { op: std.meta.BinOp.Lt }, args: [Arg.Temp { temp: xt }, Arg.Temp { temp: xt }], traps: false }, Option<u32>.None)
+    let ops2 = ib.ops.clone()
+    ops2.push(cmp2)
+    cfg_set_row(mut control.blocks, blood.Ordinal.of(into), Block { ops: ops2, term: Term.Branch { cond: c2, yes: empty, no: blood.Ordinal.of(latch) }, ..ib.clone() })
+    assert split_loop_sums(control) is .Some
+    cfg_set_row(mut g.blocks, blood.Ordinal.of(into), Block { ops, term: Term.Branch { cond: c, yes: moved, no: blood.Ordinal.of(latch) }, ..ib })
+    assert split_loop_sums(g) is .None
 }

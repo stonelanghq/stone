@@ -9,8 +9,8 @@
 /// When the copy leaves, it adds `t + lo + (hi << 32)` exactly. If that overflows, it puts the
 /// counter and every total back as they were when the loop started and runs the original loop,
 /// untouched, which traps at the op, site and line it always would.
-/// Otherwise it stores the totals and goes on. The counter is a `u64` stepped by exactly 1 a pass
-/// ([[ss_steps_one]]) toward a bound the loop never writes, so the copy runs `bound - start`
+/// Otherwise it stores the totals and goes on. The counter is a `u64` stepped by exactly 1 every
+/// pass, in the latch ([[ss_steps_one]]) toward a bound the loop never writes, so the copy runs `bound - start`
 /// passes; with fewer than 2^32 of them neither half-sum can wrap, so the copy's sums are exact. A
 /// guard before the loop sends longer loops to the original.
 ///
@@ -78,7 +78,8 @@ priv fn ss_bound_buffer(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Opti
     for k in at + 1..pre.len() {
         if k == bound_fill { continue }
         match g.op(pre[k]) {
-            Op.Fill { dst, .. } => if rh_root_local(g, dst) == .Some(root) || rh_whole_local(g, dst) == .Some(lp.bound) { return .None }
+            // A fill through a step could reach the buffer by another name: refuse any.
+            Op.Fill { dst, .. } => if g.place_view(dst).steps.len() != 0 || rh_root_local(g, dst) == .Some(root) || rh_whole_local(g, dst) == .Some(lp.bound) { return .None }
             Op.Bind { local, .. } => if local == root { return .None }
             Op.Read { site, .. } => {
                 let us = g.use_site(site)
@@ -91,17 +92,18 @@ priv fn ss_bound_buffer(g: Cfg, lp: RhLoop, written: Set<blood.LocalId>) -> Opti
     .Some(place)
 }
 
-/// Whether the loop steps its counter by exactly 1 a pass: the counter's one fill takes
+/// Whether the loop steps its counter by exactly 1 every pass: the counter's one fill sits in the
+/// latch, the header's one predecessor inside the loop, which every pass runs; and it takes
 /// `read(counter) + 1`, directly or through one local the body's first block fills (the `for`
 /// lowering's successor slot). The 2^32 guard counts passes as `bound - start`, which holds only
 /// for this step.
-priv fn ss_steps_one(g: Cfg, lp: RhLoop, defs: Map<u32, OpId>, counter: Set<u32>, fills: Map<u32, u64>) -> bool {
-    let src: Option<TempId> = for i in 0..lp.inside.len() {
-        if !lp.inside[i] { continue }
-        let hit: Option<TempId> = for o in g.blocks.rows[i].ops {
-            if g.op(o) is Op.Fill { dst, src } && rh_whole_local(g, dst) == .Some(lp.counter) { break Option<TempId>.Some(src) }
-        } else { Option<TempId>.None }
-        if hit is .Some { break hit }
+priv fn ss_steps_one(g: Cfg, lp: RhLoop, preds: Vec<Vec<u64>>, defs: Map<u32, OpId>, counter: Set<u32>, fills: Map<u32, u64>) -> bool {
+    let head = blood.Ordinal.index(lp.head)
+    let latches: Vec<u64> = []
+    for p in preds[head] { if p < lp.inside.len() && lp.inside[p] { latches.push(p) } }
+    if latches.len() != 1 { return false }
+    let src: Option<TempId> = for o in g.blocks.rows[latches[0]].ops {
+        if g.op(o) is Op.Fill { dst, src } && rh_whole_local(g, dst) == .Some(lp.counter) { break Option<TempId>.Some(src) }
     } else { Option<TempId>.None }
     let .Some(t) = src else { return false }
     // Through the successor slot: `fill slot <- i + 1` in the body, `fill counter <- read(slot)`.
@@ -158,7 +160,7 @@ priv fn ss_const(g: Cfg, defs: Map<u32, OpId>, a: Arg) -> Option<u64> {
 }
 
 /// How many times each temp is used in the loop: as an op's argument, a fill's source, a branch's
-/// condition, or an element step's index.
+/// condition, an element step's index, or the root of a place a read, an op or a fill names.
 priv fn ss_uses(g: Cfg, lp: RhLoop) -> Map<u32, u64> {
     let uses: Map<u32, u64> = Map.new()
     for i in 0..lp.inside.len() {
@@ -172,17 +174,22 @@ priv fn ss_uses(g: Cfg, lp: RhLoop) -> Map<u32, u64> {
                 }
                 Op.Fill { dst, src } => {
                     ss_bump(mut uses, src)
-                    for st in g.place(dst).steps { if st is Step.Element { at } { ss_bump(mut uses, at) } }
+                    ss_bump_place(g, mut uses, dst)
                 }
                 Op.Read { site, .. } => sites.push(site)
                 _ => ()
             }
-            for site in sites {
-                for st in g.place(g.use_site(site).place).steps { if st is Step.Element { at } { ss_bump(mut uses, at) } }
-            }
+            for site in sites { ss_bump_place(g, mut uses, g.use_site(site).place) }
         }
     }
     uses
+}
+
+/// Count the temps place `p` names: its root, when a temp, and each element step's index.
+priv fn ss_bump_place(g: Cfg, mut uses: Map<u32, u64>, p: PlaceId) {
+    let pl = g.place(p)
+    if pl.root is Root.Temp { temp } { ss_bump(mut uses, temp) }
+    for st in pl.steps { if st is Step.Element { at } { ss_bump(mut uses, at) } }
 }
 
 priv fn ss_bump(mut uses: Map<u32, u64>, t: TempId) {
@@ -262,7 +269,7 @@ priv fn ss_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<SsPlan> {
         }
     }
     if accs.len() == 0 { return .None }
-    if !ss_steps_one(g, lp, defs, counter, fills) { return .None }
+    if !ss_steps_one(g, lp, preds, defs, counter, fills) { return .None }
     // The total's read feeds only its add, and the add only the fill: the copy drops all three.
     let uses = ss_uses(g, lp)
     for a in accs {
