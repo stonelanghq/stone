@@ -145,10 +145,10 @@ Anomaly's own Blood refuses a lock with our packages in it. `blood pkg update` m
 
 | Command | Prints |
 |---|---|
-| `blood --version`, `blood vial --version` | `blood 0.0.25 (#1a2b3c4d, store vintage #e480e909) vial dev` |
-| `vial --version` | `vial dev (blood 0.0.25, #1a2b3c4d, store vintage #e480e909)` |
+| `blood --version`, `blood vial --version` | `blood 0.0.25 (#1a2b3c4d, store vintage #e480e909) vial dev, LLVM 23.1.8` |
+| `vial --version` | `vial dev (blood 0.0.25, #1a2b3c4d, store vintage #e480e909), LLVM 23.1.8` |
 
-Vial goes last because scripts read the start: Anomaly's CI looks for `blood X.Y.Z`, and `bench/tui-stack/run.sh` takes the compiler's hash from right after the bracket. The ending tells us a bug report came from Vial. `--json` gains one field, `vial`. `dev` becomes a number at Vial's first release.
+Vial goes last because scripts read the start: Anomaly's CI looks for `blood X.Y.Z`, and `bench/tui-stack/run.sh` takes the compiler's hash from right after the bracket. The ending tells us a bug report came from Vial. The LLVM is the one release builds use, and it's missing when they use clang instead. `--json` gains two fields, `vial` and `llvm`. `dev` becomes a number at Vial's first release.
 
 `blood vial check --help` prints Blood's help. `vial check --help` says `vial` and lists Vial's flags too. The title of `vial --help` has the same version as `vial --version`.
 
