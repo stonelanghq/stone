@@ -42,8 +42,11 @@ pass each inbound JSON-RPC message to `feed()` in arrival order to receive typed
   (exposing a monotonic `i64` wire ID starting at `1`) synchronously before `take_outbound()`.
   `SendContext` carries `mcp_name` (caller-overridable for any method, not a closed table) and
   `headers`. `validate_mcp_headers` and `extract_mcp_headers` validate RFC 9110 `1*tchar`
-  `x-mcp-header` annotations and project `Mcp-Param-*` headers without forcing a schema scan on
-  stdio transports.
+  `x-mcp-header` annotations on properties reached through `properties` keys at any depth
+  (refusing one anywhere else, such as under `items` or `oneOf`) and project `Mcp-Param-*`
+  headers from each property's path, without forcing a schema scan on stdio transports.
+  `mcp_name_header` and `extract_mcp_headers` send a value that can't be a plain header value
+  as `=?base64?...?=`, and integers stay within the JavaScript safe range.
 - **`Execution { NotStarted, MayHaveRun }` and no hidden retries:** `take_outbound()` marks drained
   requests as sent. `close()` marks drained calls `MayHaveRun` and unsent calls `NotStarted`,
   failing each pending call once. `stream_ended()` immediately fails a call with `ReplyLost` and

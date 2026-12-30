@@ -386,8 +386,11 @@ pub enum HeaderType {
 /// One validated `x-mcp-header` binding declared on a tool's `inputSchema` property.
 @derive(Eq, Show)
 pub struct HeaderParam {
-    /// Top-level property name in `inputSchema.properties`.
+    /// Name of the annotated property: the last key of `path`.
     pub property: str
+    /// The chain of `properties` keys from the schema root to the property (`["region"]` for a
+    /// top-level one, `["opts", "tenant"]` for `opts.tenant`).
+    pub path: Vec<str>
     /// Validated RFC 9110 `tchar` token from `x-mcp-header`.
     pub token: str
     /// Full HTTP header name (`Mcp-Param-<token>`).
@@ -458,28 +461,117 @@ priv fn encode_mcp_header_value(move s: str) -> str {
     "$BASE64_HEADER_PREFIX$encoded$BASE64_HEADER_SUFFIX"
 }
 
-/// Builds a `("Mcp-Name", value)` header pair when `name` is non-empty printable ASCII without
-/// leading or trailing spaces (`0x20`), control characters, or bytes `>= 0x80`; returns `.None`
-/// otherwise.
+/// Builds the `("Mcp-Name", value)` header pair for `name`, or `.None` when it is empty. A name
+/// that can't be a plain header value (control characters including tab and DEL, bytes `>= 0x7F`,
+/// leading or trailing spaces) or that looks like the `=?base64?...?=` sentinel is sent as
+/// `=?base64?<standard-base64>?=`.
 pub fn mcp_name_header(name: str) -> Option<(str, str)> {
-    if name.is_empty() || !is_valid_header_value(name) {
+    if name.is_empty() {
         return .None
     }
-    .Some((HEADER_MCP_NAME.clone(), name.clone()))
+    .Some((HEADER_MCP_NAME.clone(), encode_mcp_header_value(name.clone())))
 }
 
-/// Validates top-level `x-mcp-header` annotations on a tool's `inputSchema` per MCP `2026-07-28`.
+/// `path` joined with `.`, for messages.
+priv fn dotted_path(path: [str]) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        if i > 0 { out.push(".") }
+        out.push(path[i])
+    }
+    out
+}
+
+/// How deep [[validate_mcp_headers]] follows `properties`: the depth `mcp.http.Server` reads.
+priv const MAX_HEADER_SCHEMA_DEPTH: u64 = 32
+
+/// JSON Schema keywords whose values are data, not subschemas, so an `x-mcp-header` key inside
+/// them isn't an annotation.
+priv fn is_schema_data_keyword(key: str) -> bool {
+    key == "const" || key == "enum" || key == "default" || key == "examples"
+}
+
+/// Validates `x-mcp-header` annotations on a tool's `inputSchema` per MCP `2026-07-28`.
 ///
-/// Deduplicates `properties` by decoded key name (last-key-wins, matching `std.json`), then
-/// enforces non-empty RFC 9110 `1*tchar` syntax, case-insensitive uniqueness across the schema, and
-/// primitive property types (`string`, `integer`, or `boolean`; `number` is rejected).
+/// An annotation may sit on any property reached from the root through `properties` keys alone,
+/// at any depth up to 32 levels (the depth `mcp.http.Server` reads). Each `properties` object is
+/// deduplicated by key (last-key-wins, matching `std.json`). Fails on non-empty RFC 9110
+/// `1*tchar` syntax, case-insensitive duplicates across the whole schema, non-primitive property
+/// types (`string`, `integer` and `boolean` only; `number` is rejected), and an annotation
+/// anywhere else: on the root, or under `items`, `oneOf`, `allOf`, `not`, `if`/`then`/`else`,
+/// `$defs` or any other keyword, which the spec says makes the tool invalid.
 pub fn validate_mcp_headers(input_schema: mcp.JsonObject) -> Vec<HeaderParam> fails { Error } {
     let doc = std.json.Doc.parse_with(input_schema.as_str(), strict_parse_options()) catch {
         err => fail invalid_message("invalid inputSchema JSON: ${err.format()}", .NotStarted),
     }
     let out: Vec<HeaderParam> = []
-    let .Some(props) = doc.root().get("properties") else { return out }
-    if !props.is_object() { return out }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let root_path: Vec<str> = []
+    walk_header_schema(doc.root(), root_path.view_of(), 0, true, mut seen, mut out)?
+    out
+}
+
+/// Walks the schema object `node` at `path`. `reachable` is whether a chain of `properties` keys
+/// alone leads here from the root.
+priv fn walk_header_schema(
+    node: std.json.DocNode,
+    path: [str],
+    depth: u64,
+    reachable: bool,
+    mut seen: std.BTreeSet<str>,
+    mut out: Vec<HeaderParam>,
+) fails { Error } {
+    if !node.is_object() || depth >= MAX_HEADER_SCHEMA_DEPTH { return }
+    let it = node.fields()
+    loop {
+        let .Some(field) = it.next(node) else { break }
+        let key = field.key_str()
+        if key == "properties" {
+            if field.value.is_object() {
+                walk_header_properties(field.value, path, depth, reachable, mut seen, mut out)?
+            }
+        } else if key == "x-mcp-header" {
+            // A reachable property's own annotation was read by its parent's properties walk.
+            if !reachable || path.is_empty() {
+                let at = if path.is_empty() { "the inputSchema root" } else { "'${dotted_path(path)}'" }
+                fail invalid_message("x-mcp-header on $at isn't reached through properties alone", .NotStarted)
+            }
+        } else if !is_schema_data_keyword(key) {
+            walk_header_subschemas(field.value, path, depth + 1, mut seen, mut out)?
+        }
+    }
+}
+
+/// Walks a keyword's value that may hold subschemas (a schema, an array of them, or an object of
+/// them), none reachable through `properties` alone.
+priv fn walk_header_subschemas(
+    value: std.json.DocNode,
+    path: [str],
+    depth: u64,
+    mut seen: std.BTreeSet<str>,
+    mut out: Vec<HeaderParam>,
+) fails { Error } {
+    if depth >= MAX_HEADER_SCHEMA_DEPTH { return }
+    if value.is_object() {
+        walk_header_schema(value, path, depth, false, mut seen, mut out)?
+    } else if value.is_array() {
+        let it = value.elems()
+        loop {
+            let .Some(item) = it.next(value) else { break }
+            walk_header_subschemas(item, path, depth + 1, mut seen, mut out)?
+        }
+    }
+}
+
+/// Reads the annotations on the properties in `props`, then walks each property's own schema.
+priv fn walk_header_properties(
+    props: std.json.DocNode,
+    path: [str],
+    depth: u64,
+    reachable: bool,
+    mut seen: std.BTreeSet<str>,
+    mut out: Vec<HeaderParam>,
+) fails { Error } {
     let last_idx: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let scan = props.fields()
     let scan_i: u64 = 0
@@ -488,7 +580,6 @@ pub fn validate_mcp_headers(input_schema: mcp.JsonObject) -> Vec<HeaderParam> fa
         last_idx.insert(field.key_str(), scan_i)
         scan_i += 1
     }
-    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     let it = props.fields()
     let idx: u64 = 0
     loop {
@@ -499,56 +590,129 @@ pub fn validate_mcp_headers(input_schema: mcp.JsonObject) -> Vec<HeaderParam> fa
         if last_idx.get_cloned(prop_name) != .Some(cur_idx) { continue }
         let prop_node = field.value
         if !prop_node.is_object() { continue }
-        let .Some(hdr_node) = prop_node.get("x-mcp-header") else { continue }
-        let .Some(token) = hdr_node.as_str() else {
-            fail invalid_message("x-mcp-header on '$prop_name' must be a string", .NotStarted)
+        let prop_path: Vec<str> = []
+        for i in 0..path.len() { prop_path.push(path[i].clone()) }
+        prop_path.push(prop_name.clone())
+        let dotted = dotted_path(prop_path.view_of())
+        if reachable {
+            if prop_node.get("x-mcp-header") is .Some(hdr_node) {
+                out.push(header_param(prop_node, hdr_node, prop_name, prop_path.clone(), dotted, mut seen)?)
+            }
         }
-        if !is_http_token(token) {
-            fail invalid_message(
-                "x-mcp-header '$token' on '$prop_name' is not a valid HTTP token",
-                .NotStarted,
-            )
-        }
-        let lower = std.text.ascii_lower_str(token)
-        if !seen.insert(lower) {
-            fail invalid_message("duplicate x-mcp-header '$token' in inputSchema", .NotStarted)
-        }
-        let kind_opt: Option<HeaderType> = match prop_node.get("type") {
-            .Some(tn) => match tn.as_str() {
-                .Some(t) => {
-                    if t == "string" {
-                        .Some(.String)
-                    } else if t == "integer" {
-                        .Some(.Integer)
-                    } else if t == "boolean" {
-                        .Some(.Boolean)
-                    } else {
-                        .None
-                    }
-                }
-                .None => .None,
-            },
-            .None => .None,
-        }
-        let .Some(kind) = kind_opt else {
-            fail invalid_message(
-                "x-mcp-header on '$prop_name' requires type string, integer, or boolean",
-                .NotStarted,
-            )
-        }
-        let header = "$HEADER_MCP_PARAM_PREFIX$token"
-        out.push(HeaderParam { property: prop_name, token, header, kind })
+        walk_header_schema(prop_node, prop_path.view_of(), depth + 1, reachable, mut seen, mut out)?
     }
-    out
+}
+
+priv fn header_param(
+    prop_node: std.json.DocNode,
+    hdr_node: std.json.DocNode,
+    move prop_name: str,
+    move path: Vec<str>,
+    dotted: str,
+    mut seen: std.BTreeSet<str>,
+) -> HeaderParam fails { Error } {
+    let .Some(token) = hdr_node.as_str() else {
+        fail invalid_message("x-mcp-header on '$dotted' must be a string", .NotStarted)
+    }
+    if !is_http_token(token) {
+        fail invalid_message("x-mcp-header '$token' on '$dotted' is not a valid HTTP token", .NotStarted)
+    }
+    let lower = std.text.ascii_lower_str(token)
+    if !seen.insert(lower) {
+        fail invalid_message("duplicate x-mcp-header '$token' in inputSchema", .NotStarted)
+    }
+    let type_name: str = match prop_node.get("type") {
+        .Some(tn) => tn.as_str() ?? "",
+        .None => "",
+    }
+    let kind: HeaderType = if type_name == "string" {
+        .String
+    } else if type_name == "integer" {
+        .Integer
+    } else if type_name == "boolean" {
+        .Boolean
+    } else {
+        fail invalid_message(
+            "x-mcp-header on '$dotted' requires type string, integer, or boolean",
+            .NotStarted,
+        )
+    }
+    let header = "$HEADER_MCP_PARAM_PREFIX$token"
+    HeaderParam { property: prop_name, path, token, header, kind }
+}
+
+/// The JavaScript safe integer bound, `2^53 - 1`, that `x-mcp-header` integers must stay within.
+priv const MAX_SAFE_HEADER_INT: u64 = 9_007_199_254_740_991
+
+/// Reads a JSON integer as `mcp.http.Server` does: an optional `-`, digits, and an optional
+/// fraction of zeros (`42.0`). Returns `.None` for anything else, including exponents.
+priv fn header_int_text(raw: str) -> Option<(bool, u64)> {
+    let neg = raw.len() > 0 && raw.byte(0) == '-'
+    let start: u64 = if neg { 1 } else { 0 }
+    let end = std.text.find(raw, ".") ?? raw.len()
+    if end <= start { return .None }
+    for i in end + 1..raw.len() {
+        if raw.byte(i) != '0' { return .None }
+    }
+    if end < raw.len() && end + 1 == raw.len() { return .None }
+    let digits = raw[start..end]
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(n) = parsed else { return .None }
+    .Some((neg, n))
+}
+
+/// The header value for the argument at `path` under `node`, or `.None` when a step of the path
+/// is missing or not an object, or the value is `null`.
+priv fn header_value_at(node: std.json.DocNode, path: [str], kind: HeaderType, dotted: str) -> Option<str> fails { Error } {
+    if path.is_empty() { return header_value_of(node, kind, dotted)? }
+    if !node.is_object() { return .None }
+    let .Some(next) = node.get(path[0]) else { return .None }
+    header_value_at(next, path[1..path.len()], kind, dotted)?
+}
+
+priv fn header_value_of(val: std.json.DocNode, kind: HeaderType, dotted: str) -> Option<str> fails { Error } {
+    if val.is_null() { return .None }
+    match kind {
+        .String => {
+            let .Some(s) = val.as_str() else {
+                fail invalid_message("x-mcp-header value for '$dotted' must be a string", .NotStarted)
+            }
+            .Some(encode_mcp_header_value(move s))
+        }
+        .Boolean => {
+            let .Some(b) = val.as_bool() else {
+                fail invalid_message("x-mcp-header value for '$dotted' must be a boolean", .NotStarted)
+            }
+            .Some(if b { "true" } else { "false" })
+        }
+        .Integer => {
+            let raw = std.text.from_utf8_lossy(val.raw_bytes())
+            let parsed: Option<(bool, u64)> = if val.is_number() { header_int_text(raw) } else { .None }
+            let .Some((neg, n)) = parsed else {
+                fail invalid_message("x-mcp-header value for '$dotted' must be an integer", .NotStarted)
+            }
+            if n > MAX_SAFE_HEADER_INT {
+                fail invalid_message(
+                    "x-mcp-header value for '$dotted' is outside the safe integer range ±(2^53 - 1)",
+                    .NotStarted,
+                )
+            }
+            .Some(if neg && n != 0 { "-$n" } else { "$n" })
+        }
+    }
 }
 
 /// Validates `x-mcp-header` annotations on `input_schema` and projects matching primitive values
-/// from `arguments` into `("Mcp-Param-<token>", value)` header pairs (SEP-2243).
+/// from `arguments`, read at each annotation's property path, into `("Mcp-Param-<token>", value)`
+/// header pairs (SEP-2243).
 ///
-/// Missing and JSON `null` arguments are omitted. Non-null runtime values must match the property's
-/// declared `HeaderType` (otherwise failing with `Error.Kind.InvalidMessage`). String values with
-/// leading or trailing spaces, control characters, bytes `>= 0x7F`, or the `=?base64?...?=`
-/// sentinel pattern are encoded as `=?base64?<standard-base64>?=`.
+/// Missing and JSON `null` arguments are omitted, as is a value under a missing or non-object
+/// step of the path. Non-null values must match the property's declared `HeaderType`, and
+/// integers must lie within `-(2^53 - 1)..=(2^53 - 1)` and are sent in canonical form (`42.0`
+/// goes as `42`); otherwise this fails with `Error.Kind.InvalidMessage`. A string that can't be a
+/// plain header value (control characters including tab and DEL, bytes `>= 0x7F`, leading or
+/// trailing spaces) or that looks like the `=?base64?...?=` sentinel is sent as
+/// `=?base64?<standard-base64>?=`. An empty string goes as an empty header value.
 pub fn extract_mcp_headers(
     input_schema: mcp.JsonObject,
     arguments: mcp.JsonObject,
@@ -562,40 +726,9 @@ pub fn extract_mcp_headers(
     let root = doc.root()
     for i in 0..params.len() {
         let p = params[i]
-        let .Some(val) = root.get(p.property) else { continue }
-        if val.is_null() { continue }
-        match p.kind {
-            .String => {
-                let .Some(s) = val.as_str() else {
-                    fail invalid_message(
-                        "x-mcp-header value for '${p.property}' must be a string",
-                        .NotStarted,
-                    )
-                }
-                out.push((p.header.clone(), encode_mcp_header_value(move s)))
-            }
-            .Boolean => {
-                let .Some(b) = val.as_bool() else {
-                    fail invalid_message(
-                        "x-mcp-header value for '${p.property}' must be a boolean",
-                        .NotStarted,
-                    )
-                }
-                let text = if b { "true" } else { "false" }
-                out.push((p.header.clone(), text))
-            }
-            .Integer => {
-                if val.as_i64() is .Some(n) {
-                    out.push((p.header.clone(), "$n"))
-                } else if val.as_u64() is .Some(n) {
-                    out.push((p.header.clone(), "$n"))
-                } else {
-                    fail invalid_message(
-                        "x-mcp-header value for '${p.property}' must be an integer",
-                        .NotStarted,
-                    )
-                }
-            }
+        let dotted = dotted_path(p.path.view_of())
+        if header_value_at(root, p.path.view_of(), p.kind, dotted)? is .Some(value) {
+            out.push((p.header.clone(), value))
         }
     }
     out

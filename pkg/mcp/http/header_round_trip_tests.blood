@@ -1,0 +1,101 @@
+/// Headers built by `mcp.client` for a `2026-07-28` request are the ones `Server.handle` accepts:
+/// SEP-2243 `Mcp-Name` and `Mcp-Param-*`, including nested properties, base64 values and nulls.
+namespace mcp.http
+
+/// The `route` tool's `inputSchema`, given to both the server's catalog and the client.
+priv fn round_trip_schema() -> str {
+    cat_strs([
+        r#"{"type":"object","properties":{"#,
+        r#""region":{"type":"string","x-mcp-header":"Region"},"#,
+        r#""limit":{"type":"integer","x-mcp-header":"Limit"},"#,
+        r#""dry":{"type":"boolean","x-mcp-header":"Dry"},"#,
+        r#""opts":{"type":"object","properties":{"tenant":{"type":"string","x-mcp-header":"Tenant"}}}}}"#,
+    ])
+}
+
+priv fn round_trip_server() -> Server fails { mcp.Error, Error } {
+    let schema = mcp.Schema.parse(round_trip_schema())?
+    let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [mcp.Tool.new("route", "Routes by its headers.", move schema)],
+        resources: .Static { items: [mcp.Resource { uri: "mem://hello", name: "hello" }] },
+    })?
+    Server.new(Server.Config { session: mcp.Session.Config.new("rt", "1.0") }, move catalog)?
+}
+
+priv fn cat_strs(parts: [str]) -> str {
+    let out = ""
+    for i in 0..parts.len() { out.push(parts[i]) }
+    out
+}
+
+priv fn round_trip_call(mut srv: Server, args_json: str, tamper: bool) -> Response fails { mcp.Error, mcp.client.Error, Error } {
+    let schema = mcp.JsonObject.parse(round_trip_schema())?
+    let args = mcp.JsonObject.parse(args_json)?
+    let headers = modern_headers("tools/call")
+    let .Some((name_h, name_v)) = mcp.client.mcp_name_header("route") else { fail Error { kind: .InvalidHeader, message: "no Mcp-Name" } }
+    headers.push(Header { name: name_h, value: name_v })
+    let params = mcp.client.extract_mcp_headers(schema, args)?
+    for i in 0..params.len() {
+        let value = if tamper && i == 0 { "${params[i].1}x" } else { params[i].1.clone() }
+        headers.push(Header { name: params[i].0.clone(), value })
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"route\",\"arguments\":$args_json,")
+    body.push_str(modern_meta())
+    body.push_str("}}")
+    srv.handle(Request { method: .Post, headers, body: std.bytes.Bytes.into_vec(move body) })?.response
+}
+
+test "mcp.client's Mcp-Param and Mcp-Name headers pass Server.handle's SEP-2243 checks" {
+    let srv = round_trip_server()?
+    let cases: [str; 16] = [
+        r#"{"region":"us-west1"}"#,
+        r#"{"region":"caf\u00e9"}"#,
+        r#"{"region":"bad\r\nname"}"#,
+        r#"{"region":" lead"}"#,
+        r#"{"region":"trail "}"#,
+        r#"{"region":"tab\there"}"#,
+        r#"{"region":"del\u007f"}"#,
+        r#"{"region":"=?base64?literal?="}"#,
+        r#"{"region":""}"#,
+        r#"{"region":null}"#,
+        r#"{"limit":9007199254740991}"#,
+        r#"{"limit":-9007199254740991}"#,
+        r#"{"limit":42.0}"#,
+        r#"{"dry":false,"opts":{"tenant":"\u00fc"}}"#,
+        r#"{"opts":{"tenant":"acme"}}"#,
+        r#"{"opts":null,"region":"eu"}"#,
+    ]
+    for i in 0..cases.len() {
+        let resp = round_trip_call(mut srv, cases[i], false)?
+        if resp.status != 200 { std.test.fail_msg("case $i (${cases[i]}): status ${resp.status}: ${body_str(resp)}") }
+    }
+    // The check is live: a value that doesn't match its argument is refused.
+    let tampered = round_trip_call(mut srv, r#"{"opts":{"tenant":"acme"}}"#, true)?
+    assert tampered.status == 400
+
+    // Mcp-Name on resources/read carries the URI, encoded when it can't be a plain header value.
+    let uris: [str; 7] = [
+        "mem://hello",
+        "mem://caf\u{e9}",
+        "mem://a b",
+        " mem://lead",
+        "mem://tab\there",
+        "mem://del\u{7f}",
+        "=?base64?bWVt?=",
+    ]
+    for i in 0..uris.len() {
+        let headers = modern_headers("resources/read")
+        let .Some((name_h, name_v)) = mcp.client.mcp_name_header(uris[i]) else { assert false; return }
+        headers.push(Header { name: name_h, value: name_v })
+        let body = std.bytes.Bytes.new()
+        body.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":")
+        std.json.push_str(mut body, uris[i])
+        body.push_str(",")
+        body.push_str(modern_meta())
+        body.push_str("}}")
+        let resp = srv.handle(Request { method: .Post, headers, body: std.bytes.Bytes.into_vec(move body) })?.response
+        let text = body_str(resp)
+        if resp.status == 400 || text.contains("-32020") { std.test.fail_msg("uri $i: status ${resp.status}: $text") }
+    }
+}
