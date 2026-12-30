@@ -75,6 +75,35 @@ layer in `provide { ... }`:
 - **Secret redaction:** `Show` on `Client.Config` redacts `bearer` and `Authorization`,
   `Proxy-Authorization`, and `Cookie` header values; `Show` on `Client` prints only `has_auth`.
 
+## Live serving (`mcp.http.run`, `mcp.http.serve`)
+
+`run(bound, server, options)` serves a `Handler` on an `http.BoundServer` until it shuts down:
+
+```blood
+priv layer Tools: mcp.http.Handler needs { std.tasks.Tasks } {
+    fn on_event(call: mcp.http.Call, move event: mcp.Event) {
+        let .CallTool { call: tool } = move event else { return }
+        let _ = call.notify_progress(mcp.Progress { progress: 1.0, total: .Some(2.0) })
+        let _ = try std.tasks.sleep(std.time.millis(400))
+        let _ = call.reply_tool(mcp.Tool.Result.text("done"))
+    }
+}
+
+provide { Tools } { mcp.http.serve(8080, move server)? }
+```
+
+- Handlers run on `options.workers` worker tasks, never on the reactor, so they may block. What a
+  handler sends through its `Call` (`notify_progress`, `reply_*`) wakes the reactor and
+  reaches the client at once; the client above gets the first progress about 400 ms before the
+  reply.
+- A `POST` that needs the handler is answered as SSE right away and its stream ends after the
+  reply. Closing that stream, or legacy `notifications/cancelled`, cancels the call:
+  `Call.cancelled()` turns true, and `Server.disconnect` frees the session's slot.
+- One endpoint serves `2026-07-28` and `2025-11-25` side by side, chosen by
+  `MCP-Protocol-Version`, including the legacy `GET` listen stream, which `DELETE` ends.
+- A handler that returns without replying answers with an internal error; when every worker is
+  busy and `options.queue` is full, a request gets one at once.
+
 ## Live server adapter (`pkg/http`)
 
 - `Server.http_config()` returns an `http.Config` matching `max_message_bytes`, `max_header_bytes`,

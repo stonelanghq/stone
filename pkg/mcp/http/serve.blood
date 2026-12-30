@@ -1,0 +1,371 @@
+/// Live `pkg/http` serving for [[Server]]: requests are answered on worker tasks, and a `POST`'s
+/// SSE response streams its progress notifications as the handler sends them, with the
+/// reply last. Covers [[Handler]], [[Call]], [[Options]], [[run]] and [[serve]].
+namespace mcp.http
+
+/// Answers the MCP requests [[run]] receives. Runs on worker tasks, not the reactor (unless
+/// [[Handler.quick]] says otherwise), so a handler may block and take its time: what it sends
+/// through `call` reaches the client at once.
+pub shareable service Handler {
+    /// Answers `event` through `call` before returning, with [[Call.reply_tool]],
+    /// [[Call.reply_error]] or another `Call.reply_*`. Notifications sent first
+    /// ([[Call.notify_progress]]) go out ahead of the reply. A call left unanswered
+    /// gets an internal error.
+    fn on_event(call: Call, move event: mcp.Event);
+
+    /// Whether `event` is answered quickly and sends no notifications. A quick event runs on the
+    /// reactor instead of a worker and gets a JSON reply on a connection that stays open, which
+    /// is about 3x the throughput of a streamed one; a handler that blocks on it stalls every
+    /// connection. If it sends notifications anyway, they and the reply go out together as SSE.
+    fn quick(_event: mcp.Event) -> bool { false }
+}
+
+/// Where [[run]] serves and how many requests it answers at once.
+pub struct Options {
+    /// Path of the MCP endpoint, which takes `POST`, `GET` and `DELETE`.
+    pub path: str = "/mcp"
+    /// Worker tasks running [[Handler.on_event]].
+    pub workers: u64 = 4
+    /// Requests that may wait for a worker; past that, a request gets an internal error.
+    pub queue: u64 = 64
+}
+
+/// One request a [[Handler]] answers. Each method takes effect at once and wakes the reactor, so
+/// a notification reaches the client while the handler keeps working.
+pub linear struct Call {
+    priv live: std.sync.Shared<std.sync.Mutex<Live>>
+    priv wake: http.ServerHandle
+    priv stream: u64
+}
+
+/// Whether the client has gone: it closed the response stream (on `2026-07-28`, that is how it
+/// cancels) or sent `notifications/cancelled`. A handler doing long work should check this and
+/// stop; its reply is dropped either way.
+pub fn Call.cancelled(c: Call) -> bool {
+    std.sync.Shared.with_mutex<Live, bool>(c.live) { l => is_gone(l, c.stream) }
+}
+
+/// Sends `notifications/progress` for this call. Returns `false` when the client sent no progress
+/// token, `progress` doesn't increase, or the stream is gone or full.
+pub fn Call.notify_progress(c: Call, progress: mcp.Progress) -> bool {
+    let ok = std.sync.Shared.with_mutex<Live, bool>(c.live) { mut l => l.server.notify_progress(c.stream, progress) }
+    c.wake.wake()
+    ok
+}
+
+/// Replies to `tools/call`.
+pub fn Call.reply_tool(c: Call, move result: mcp.Tool.Result) -> mcp.ReplyStatus {
+    let out = std.sync.Shared.with_mutex<Live, mcp.ReplyStatus>(c.live) { mut l => l.server.reply_tool(c.stream, move result) }
+    c.wake.wake()
+    out
+}
+
+/// Replies to `resources/list`.
+pub fn Call.reply_resources(c: Call, move page: mcp.Page<mcp.Resource>) -> mcp.ReplyStatus {
+    let out = std.sync.Shared.with_mutex<Live, mcp.ReplyStatus>(c.live) { mut l => l.server.reply_resources(c.stream, move page) }
+    c.wake.wake()
+    out
+}
+
+/// Replies to `resources/read`.
+pub fn Call.reply_resource_contents(
+    c: Call,
+    move contents: Vec<mcp.Resource.Contents>,
+    cache: Option<mcp.CachePolicy> = .None,
+) -> mcp.ReplyStatus fails { mcp.Error } {
+    defer c.wake.wake()
+    std.sync.Shared.with_mutex<Live, mcp.ReplyStatus>(c.live) { mut l =>
+        l.server.reply_resource_contents(c.stream, move contents, cache)?
+    }
+}
+
+/// Replies to `prompts/list`.
+pub fn Call.reply_prompts(c: Call, move page: mcp.Page<mcp.Prompt>) -> mcp.ReplyStatus {
+    let out = std.sync.Shared.with_mutex<Live, mcp.ReplyStatus>(c.live) { mut l => l.server.reply_prompts(c.stream, move page) }
+    c.wake.wake()
+    out
+}
+
+/// Replies to `prompts/get`.
+pub fn Call.reply_prompt(c: Call, move result: mcp.Prompt.Result) -> mcp.ReplyStatus {
+    let out = std.sync.Shared.with_mutex<Live, mcp.ReplyStatus>(c.live) { mut l => l.server.reply_prompt(c.stream, move result) }
+    c.wake.wake()
+    out
+}
+
+/// Replies to any other request with a raw JSON result.
+pub fn Call.reply_raw(c: Call, move result: mcp.JsonObject, result_type: str = "complete") -> mcp.ReplyStatus {
+    let out = std.sync.Shared.with_mutex<Live, mcp.ReplyStatus>(c.live) { mut l => l.server.reply_raw(c.stream, move result, result_type) }
+    c.wake.wake()
+    out
+}
+
+/// Replies with a JSON-RPC error.
+pub fn Call.reply_error(c: Call, move error: jsonrpc.RpcError) -> mcp.ReplyStatus {
+    let out = std.sync.Shared.with_mutex<Live, mcp.ReplyStatus>(c.live) { mut l => l.server.reply_error(c.stream, move error) }
+    c.wake.wake()
+    out
+}
+
+/// Serves [[Handler]] at `options.path` on `bound` until it shuts down, then waits for the workers.
+/// `server`'s limits should match `bound`'s `http.Config` (see [[Server.http_config]]).
+///
+/// A `POST` that needs the handler is answered as SSE (`200 text/event-stream`) at once, and its
+/// stream carries what the handler sends, ending after the reply. Closing that stream cancels the
+/// call ([[Call.cancelled]]). Legacy `2025-11-25` clients may also open a `GET` stream for
+/// notifications outside a call; `DELETE` ends the session and its streams. Which revision a
+/// request speaks is read from its `MCP-Protocol-Version`, on one endpoint.
+pub fn run(move bound: http.BoundServer, move server: Server, options: Options = Options {})
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let handle: http.ServerHandle = bound.handle()
+    defer handle.release()
+    let live = std.sync.Shared.new_mutex<Live>(Live {
+        server: move server,
+        gone: [],
+        initial: std.BTreeMap.new(),
+        flights: std.BTreeMap.new(),
+        calls: [],
+    })
+    defer std.sync.Shared.release_mutex(move live)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(std.num.max<u64>(options.queue, 1))
+    defer std.sync.Channel.release(move jobs)
+    let workers: u64 = std.num.max<u64>(options.workers, 1)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..workers {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { work(live, jobs, handle) }
+            tasks.push_linear(move t)
+        }
+        let io_failed: Option<std.sys.IoError> = .None
+        let routes_failed: Option<http.RouteConflict> = .None
+        try {
+            provide { Endpoint(live, jobs, handle, options.path), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                bound.run()?
+            }
+        } catch {
+            std.sys.IoError { kind, path } => io_failed = .Some(std.sys.io(kind, path)),
+            err => routes_failed = .Some(err),
+        }
+        // Workers finish the requests already queued, then see the channel closed.
+        jobs.close()
+        for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+        if routes_failed is .Some(err) { fail err }
+        if io_failed is .Some(err) { fail err }
+    }
+}
+
+/// Binds loopback `port` with limits from `server` and calls [[run]].
+pub fn serve(port: u16, move server: Server, options: Options = Options {})
+    needs { Handler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let (bound, handle) = http.BoundServer.bind(http.ServerConfig { port, config: server.http_config() })?
+    handle.release()
+    run(move bound, move server, options)?
+}
+
+priv struct Live {
+    priv server: Server
+    /// Streams whose client closed them or cancelled their call.
+    priv gone: Vec<u64>
+    /// SSE bytes `Server.handle` returned with each stream, sent before its first frames.
+    priv initial: std.BTreeMap<u64, Vec<u8>>
+    /// The stream each live response is pulling, by `http.RequestMeta.request_id`.
+    priv flights: std.BTreeMap<u64, u64>
+    /// In-flight calls and their streams, for `notifications/cancelled`.
+    priv calls: Vec<(mcp.CallId, u64)>
+}
+
+priv struct Job {
+    priv stream: u64
+    priv event: mcp.Event
+}
+
+priv const ROUTE_POST: u32 = 1
+priv const ROUTE_GET: u32 = 2
+priv const ROUTE_DELETE: u32 = 3
+
+priv fn is_gone(l: Live, stream: u64) -> bool {
+    for i in 0..l.gone.len() {
+        if l.gone[i] == stream { return true }
+    }
+    false
+}
+
+priv fn mark_gone(mut l: Live, stream: u64) {
+    if !is_gone(l, stream) { l.gone.push(stream) }
+}
+
+priv fn call_stream(l: Live, call: mcp.CallId) -> Option<u64> {
+    for i in 0..l.calls.len() {
+        if l.calls[i].0 == call { return .Some(l.calls[i].1) }
+    }
+    .None
+}
+
+/// The call an event asks the handler to answer, if any.
+priv fn event_call(event: mcp.Event) -> Option<mcp.CallId> {
+    match event {
+        .CallTool { call } => .Some(call.id),
+        .ListResources { request } => .Some(request.id),
+        .ReadResource { request } => .Some(request.id),
+        .ListPrompts { request } => .Some(request.id),
+        .GetPrompt { request } => .Some(request.id),
+        .Request { request } => .Some(request.id),
+        .Initialized | .Cancelled | .LogLevelChanged => .None,
+    }
+}
+
+/// Forgets `stream` once its handler has returned, answering it with an internal error if the
+/// handler didn't.
+priv fn finish_call(mut l: Live, stream: u64) {
+    let _ = l.server.reply_error(stream, jsonrpc.RpcError.internal_error("the handler returned without a reply"))
+    let kept: Vec<u64> = []
+    for i in 0..l.gone.len() {
+        if l.gone[i] != stream { kept.push(l.gone[i]) }
+    }
+    l.gone = move kept
+    let calls: Vec<(mcp.CallId, u64)> = []
+    for i in 0..l.calls.len() {
+        if l.calls[i].1 != stream { calls.push(l.calls[i]) }
+    }
+    l.calls = move calls
+}
+
+priv fn work(live: std.sync.Shared<std.sync.Mutex<Live>>, jobs: std.sync.Channel<Job>, wake: http.ServerHandle) needs { Handler } {
+    loop {
+        let got: Result<Job, std.sync.ChannelClosed> = try jobs.recv()
+        let .Ok(job) = move got else { return }
+        let Job { stream, event } = move job
+        let call = Call { live: live.share(), wake: wake.share(), stream }
+        Handler.on_event(call, move event)
+        let Call { live: held, wake: rung, .. } = move call
+        std.sync.Shared.with_mutex<Live, ()>(held) { mut l => finish_call(mut l, stream) }
+        rung.wake()
+        rung.release()
+        std.sync.Shared.release_mutex(move held)
+    }
+}
+
+/// What [[Endpoint]] does with a request once `Server.handle` has seen it.
+priv enum Step {
+    /// Send this.
+    Answer { outcome: http.Outcome }
+    /// Run the handler on the reactor for `event`, then send `response` finished.
+    Quick { response: Response, stream: u64, event: mcp.Event }
+}
+
+/// Decides how to answer what `Server.handle` returned, queueing a worker's job in `queued`.
+priv fn answer_outcome(mut l: Live, meta: http.RequestMeta, move outcome: Outcome, mut queued: Option<Job>) -> Step needs { Handler } {
+    let Outcome { response, event, stream_id, closed_streams, .. } = move outcome
+    for i in 0..closed_streams.len() { mark_gone(mut l, closed_streams[i]) }
+    if event is .Some(ev) {
+        match stream_id {
+            .Some(sid) => {
+                if event_call(ev) is .Some(cid) { l.calls.push((cid, sid)) }
+                if Handler.quick(ev) { return .Quick { response, stream: sid, event: move ev } }
+                queued = .Some(Job { stream: sid, event: move ev })
+            },
+            .None => if ev is .Cancelled { call: .Some(cid), .. } {
+                if call_stream(l, cid) is .Some(sid) { mark_gone(mut l, sid) }
+            },
+        }
+    }
+    .Answer { outcome: stream_response(mut l, meta, move response) }
+}
+
+/// The HTTP answer for `response`: SSE pulled from its stream, or a plain reply.
+priv fn stream_response(mut l: Live, meta: http.RequestMeta, move response: Response) -> http.Outcome {
+    let Response { status, headers, body } = move response
+    match move body {
+        .Sse { stream_id: sid, initial } => {
+            let head_of = Response { status, headers, body: .Empty }
+            match try to_http_response_head(head_of) {
+                .Ok(head) => {
+                    l.initial.insert(sid, move initial)
+                    l.flights.insert(meta.request_id, sid)
+                    http.Outcome.Pull { head, flight: http.FlightId.new(sid) }
+                },
+                .Err(_) => {
+                    let _ = l.server.disconnect(sid)
+                    http.Outcome.Reply(plain(500, "mcp.http: bad response head"))
+                },
+            }
+        },
+        other => http.Outcome.Reply(to_http_response(Response { status, headers, body: move other })),
+    }
+}
+
+priv fn plain(status: u16, move text: str) -> http.Response {
+    http.Response.text(status, move text)
+}
+
+/// The `http.Exchange` behind [[run]]: hands events to the workers and streams SSE responses
+/// through `pull`, so frames go out as the handler queues them.
+priv layer Endpoint(
+    live: std.sync.Shared<std.sync.Mutex<Live>>,
+    jobs: std.sync.Channel<Job>,
+    wake: http.ServerHandle,
+    path: str,
+): http.Exchange needs { Handler, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b, path, ROUTE_POST, ROUTE_GET, ROUTE_DELETE)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(ans) { return http.Outcome.Reply(ans) }
+        let queued: Option<Job> = .None
+        let step: Step = std.sync.Shared.with_mutex<Live, Step>(live) { mut l =>
+            // `None`: a malformed request `Server.handle` couldn't answer, or no random session ID.
+            let got: Option<Outcome> = try l.server.handle_http(req)
+            match move got {
+                .None => Step.Answer { outcome: http.Outcome.Reply(plain(500, "mcp.http: request failed")) },
+                .Some(outcome) => answer_outcome(mut l, meta, move outcome, mut queued),
+            }
+        }
+        let out: http.Outcome = match move step {
+            .Answer { outcome } => outcome,
+            .Quick { response, stream, event } => {
+                let call = Call { live: live.share(), wake: wake.share(), stream }
+                Handler.on_event(call, move event)
+                let Call { live: held, wake: rung, .. } = move call
+                rung.release()
+                std.sync.Shared.release_mutex(move held)
+                std.sync.Shared.with_mutex<Live, http.Outcome>(live) { mut l =>
+                    finish_call(mut l, stream)
+                    http.Outcome.Reply(l.server.finish_http_response(move response))
+                }
+            },
+        }
+        if std.mem.replace(mut queued, .None) is .Some(job) {
+            let stream = job.stream
+            if jobs.try_send(move job) is .Err(_) {
+                std.sync.Shared.with_mutex<Live, ()>(live) { mut l =>
+                    let _ = l.server.reply_error(stream, jsonrpc.RpcError.internal_error("the server is busy"))
+                    finish_call(mut l, stream)
+                }
+            }
+        }
+        out
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let sid = flight.raw()
+        std.sync.Shared.with_mutex<Live, http.PullStep>(live) { mut l =>
+            if l.initial.remove(sid) is .Some(first) { out.push_bytes(first.view_of()) }
+            let frames = l.server.take_stream_frames(sid)
+            out.push_bytes(frames.bytes.view_of())
+            if frames.finished { http.PullStep.Done } else { http.PullStep.Wait }
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        std.sync.Shared.with_mutex<Live, ()>(live) { mut l =>
+            if l.flights.remove(meta.request_id) is .Some(sid) {
+                let _ = l.initial.remove(sid)
+                // A stream closed before its reply cancels the call; after it, this finds nothing.
+                if l.server.disconnect(sid) is .Some(_) { mark_gone(mut l, sid) }
+            }
+        }
+    }
+}
