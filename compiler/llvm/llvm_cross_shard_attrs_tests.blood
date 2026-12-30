@@ -1634,3 +1634,76 @@ test "bounded_loop_counters_full proves inline-wrapped BufGrowU8 and rejects uns
     assert csa_wc_inline_nofull_count(.LendLimit) == 0
     assert csa_wc_inline_nofull_count(.WriteLimit) == 0
 }
+
+@derive(Copy)
+priv enum CsaInPlaceCase { GrowThenCut, GrowOnly, CutThenGrow, KeepsOne, CutsToOne, OtherRoom, PushAfter, WriteLimit }
+
+/// Appends the `u64` constant `bits`, in a register of its own.
+priv fn csa_number(mut insts: Vec<BirInst>, mut regs: Vec<u32>, bits: u64) -> u32 {
+    let r = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    insts.push(quiet_inst(BirOp.Const { dst: r, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits } }))
+    r
+}
+
+/// `let v = Vec.new(); <grow v to n, cut v to 0>; let i = 0; while i < n { v.push(0); i += 1 }`,
+/// as `blood.cfg.reserve_push_loops` leaves it, and how many pushes need no room check.
+priv fn csa_in_place_nofull_count(case: CsaInPlaceCase) -> u64 {
+    let regs: Vec<u32> = []
+    let pre: Vec<BirInst> = []
+    let r_buf = csa_wc_reg(mut regs, CSA_WC_TY_BUF_U64)
+    pre.push(quiet_inst(BirOp.BufNew { dst: r_buf, elem_ty: CSA_WC_TY_U64 }))
+    let r_vec = csa_wc_reg(mut regs, CSA_WC_TY_VEC_U64)
+    pre.push(quiet_inst(BirOp.MakeStruct { dst: r_vec, struct_hash: CSA_WC_STRUCT_DEF, fields: [r_buf] }))
+    let filled = quiet_inst(BirOp.StorePlace { place: csa_wc_place(1u32), src: r_vec })
+    filled.ownership = Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: csa_wc_place(1u32) }, src: BirValueUse.Consume { reg: r_vec } })
+    pre.push(filled)
+    let zero = csa_number(mut pre, mut regs, 0)
+    let one = csa_number(mut pre, mut regs, 1)
+    pre.push(quiet_inst(BirOp.StorePlace { place: csa_wc_place(2u32), src: zero }))
+    let r_cap = csa_wc_reg(mut regs, CSA_WC_TY_U64)
+    pre.push(csa_load_copy(r_cap, 0u32, []))
+    let items = BirPlace { root: 1u32, projections: [BirProj.Field { field_idx: 0u64, field_ty: CSA_WC_TY_BUF_U64 }] }
+    let grow = quiet_inst(BirOp.BufGrowU8 {
+        place: items.clone(), used: if case is .KeepsOne { one } else { zero }, new_cap: if case is .OtherRoom { one } else { r_cap }, bounds: Bounds.Checked,
+    })
+    let cut = quiet_inst(BirOp.BufTruncate { place: items.clone(), len: if case is .CutsToOne { one } else { zero } })
+    match case {
+        .GrowOnly => pre.push(grow)
+        .CutThenGrow => { pre.push(cut); pre.push(grow) }
+        _ => { pre.push(grow); pre.push(cut) }
+    }
+    if case is .PushAfter { pre.push(quiet_inst(BirOp.BufPush { place: items, elem: zero })) }
+    let blocks = csa_wc_loop_blocks(mut regs, move pre, 2u32, 1u32, 0u32, CSA_WC_TY_U64, CSA_WC_TY_BUF_U64, BirScalar.U64)
+    if case is .WriteLimit { blocks[2].insts.push(quiet_inst(BirOp.StorePlace { place: csa_wc_place(0u32), src: one })) }
+    let counted = csa_wc_counted_for(regs.len(), 3u64, blocks, true)
+    let f = BirFunction {
+        counted,
+        def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [BirParam { name: "n", slot: 0u32, ty: CSA_WC_TY_U64, convention: ParamConvention.Read }],
+        return_type: CSA_WC_TY_U64,
+        slots: [
+            BirSlot { id: 0u32, name: "n", ty: CSA_WC_TY_U64, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "v", ty: CSA_WC_TY_VEC_U64, kind: BirSlotKind.Local },
+            BirSlot { id: 2u32, name: "i", ty: CSA_WC_TY_U64, kind: BirSlotKind.Local },
+        ],
+        reg_types: regs, blocks, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let m = unit_empty_module()
+    m.types = csa_wc_types()
+    m.structs = csa_wc_structs()
+    let ops = flat_ops_of(f.blocks)
+    let scan = bounded_loop_counters_full(f, m, ops, function_debug_blocks(f))
+    let n: u64 = 0
+    for flat in 0..ops.len() {
+        if ops[flat] is .BufPush && is_nofull_push(scan.nofull_pushes, flat) { n += 1 }
+    }
+    n
+}
+
+test "a list grown to the loop's bound and cut to nothing where it lies needs no room check" {
+    assert csa_in_place_nofull_count(.GrowThenCut) == 1
+    let cases: Vec<CsaInPlaceCase> = [.GrowOnly, .CutThenGrow, .KeepsOne, .CutsToOne, .OtherRoom, .PushAfter, .WriteLimit]
+    for case in cases {
+        assert csa_in_place_nofull_count(case) == 0
+    }
+}
