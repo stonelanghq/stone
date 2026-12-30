@@ -1,0 +1,128 @@
+/// Compares `blood.vial.promises_of` with `needed_unit_rt_syms`, which lists the traps code
+/// generation may call for a body. Lives in this namespace to reuse the operand tests' examples.
+namespace compiler
+
+/// Every value of a fieldless enum, read back from its wire tags.
+priv fn vial_every<T: bind.Pack>() -> Vec<T> {
+    let out: Vec<T> = []
+    loop (tag: u64 = 0) {
+        let raw: buf<u8> = std.buf.new()
+        bind.Pack.pack(tag, mut raw)
+        let at: u64 = 0
+        let value: T = unpack_at(raw.view_of(), mut at) ?? break out
+        out.push(move value)
+        continue(tag + 1)
+    }
+}
+
+/// Whether an open promise of one of `kinds` answers for a trap of kind `trap`. Memory and the heap budget are outside
+/// the promises, and step budgets are off in these bodies.
+priv fn vial_answers(trap: Option<BirTrapKind>, kinds: Vec<blood.vial.PromiseKind>, entry_rules: u64) -> bool {
+    let .Some(kind) = trap else { return true }
+    match kind {
+        .IntegerOverflow => kinds.contains(.Overflow) || kinds.contains(.Division)
+        .DivisionByZero => kinds.contains(.Division)
+        .ShiftOutOfBounds => kinds.contains(.Shift)
+        .BoundsCheck => kinds.contains(.Bounds)
+        .Utf8Boundary => kinds.contains(.Text) || kinds.contains(.CBoundary)
+        .AssertionFailed => kinds.contains(.Stated) || kinds.contains(.Unreachable) || kinds.contains(.CBoundary)
+        .EnsuresViolation => kinds.contains(.Stated)
+        .RequiresViolation => entry_rules > 0
+        .CallbackOffThread => kinds.contains(.CBoundary)
+        .ArenaOutOfMemory | .HeapBudgetExceeded => true
+        .StepBudgetExceeded | .HostMemoryLimit | .HostDepthLimit | .Deadlock => kinds.contains(.Unreachable)
+    }
+}
+
+/// The traps code generation may call for `f` that no open promise answers for. With `proven_indexes`,
+/// a proven bounds check answers too: code generation lists the trap for those as well.
+priv fn vial_unanswered(f: BirFunction, label: str, proven_indexes: bool = false) -> Vec<str> {
+    let types: Vec<BirTypeNode> = [.Unit for _ in 0..12]
+    let promises = blood.vial.promises_of(f, blood.vial.sites_no_rules)
+    let kinds = [p.kind for p in promises.list if p.proof is .Open || (proven_indexes && p.kind is .Bounds)]
+    let out: Vec<str> = []
+    for sym in needed_unit_rt_syms(f, .Off, false, types, []) {
+        let .Some(row) = trap_hook(sym[1..sym.len()]) else { continue }
+        if !vial_answers(row.kind, kinds, promises.entry_rules) { out.push("$label: ${row.name}") }
+    }
+    out
+}
+
+priv fn vial_one(op: BirOp) -> BirFunction { blood.vial.sites_body([op.clone()], .Return { value: 0, origin: .None }) }
+
+test "every trap code generation may call for an operation has a promise" {
+    let missing: Vec<str> = []
+    for c in lo_all_cases() { missing.append_move(vial_unanswered(vial_one(c.op), bir_op_name(c.op), true)) }
+    // `Cast` declares a trap it never calls. The two target tests ask for one in blocks that are
+    // cut because they belong to another system.
+    assert missing == ["Cast: integer_overflow", "TargetLinux: assertion_failed", "TargetOs: assertion_failed"]
+}
+
+test "every arithmetic form that may trap has a promise" {
+    let missing: Vec<str> = []
+    let forms = vial_every<BirBinOp>()
+    for i in 0..forms.len() {
+        let op = forms[i]
+        let label = "binary form $i"
+        missing.append_move(vial_unanswered(vial_one(.Binary { dst: 1, operand_ty: 0, op, lhs: 2, rhs: 3 }), label))
+        missing.append_move(vial_unanswered(vial_one(.LaneBinary { dst: 1, ty: 0, op, lhs: 2, rhs: 3 }), "lane $label"))
+    }
+    let unary = vial_every<BirUnaryOp>()
+    for op in unary { missing.append_move(vial_unanswered(vial_one(.Unary { dst: 1, ty: 0, op, src: 2 }), "unary")) }
+    assert missing == []
+    // A form that upstream adds changes these, and is tested from then on.
+    assert (forms.len(), unary.len()) == (40u64, 10u64)
+}
+
+test "every way a block can trap has a promise" {
+    let missing: Vec<str> = []
+    let kinds = vial_every<BirTrapKind>()
+    for kind in kinds { missing.append_move(vial_unanswered(blood.vial.sites_body([], .Trap { kind, origin: .None }), trap_name(kind))) }
+    assert missing == []
+    assert kinds.len() == 15
+}
+
+/// Operations with a range check of their own, on places without an index that could hide it.
+priv fn vial_range_ops() -> Vec<BirOp> {
+    let place = BirPlace { root: 1, projections: [] }
+    let bounds: Bounds = .Checked
+    let out: Vec<BirOp> = [
+        .CheckBounds { place: place.clone(), index: 2 },
+        .LaneGet { dst: 1, ty: 0, src: 2, index: 3, bounds },
+        .StrSlice { dst: 1, src: 2, start: 3, end: 4, bounds },
+        .StrByte { dst: 1, src: 2, index: 3, bounds },
+        .LoadLe { dst: 1, is_u64: true, src: 2, index: 3, bounds },
+        .StoreLe { place: place.clone(), width: .U64, value: 2, index: 3, bounds },
+        .SliceSub { dst: 1, elem_ty: 0, src: 2, start: 3, end: 4, bounds },
+        .BufGet { dst: 1, source: .Place { place: place.clone() }, index: 2, bounds, take: false },
+        .BufSet { place: place.clone(), index: 2, elem: 3, bounds, taken: false },
+        .BufPop { dst: 1, place: place.clone(), bounds },
+        .BufCopyBytes { place: place.clone(), at: 2, src: .None, from: 3, count: 4, bounds },
+        .BufGrowU8 { place: place.clone(), used: 2, new_cap: 3, bounds },
+        .BufSlice { dst: 1, elem_ty: 0, place: place.clone(), start: 2, end: 3, writable: false, bounds },
+        .BufStrView { dst: 1, place: place.clone(), from: 2, to: 3, bounds },
+        .BufIntoStr { dst: 1, src: 2, len: 3, bounds },
+        .CryptoSha256Blocks { state: place.clone(), blocks: 2, bounds },
+        .CryptoAesCtrXor { dst_ok: 1, dst: place.clone(), rk: 2, iv_ctr: 3, src: 4, bounds },
+        .CryptoGhashBlocks { dst_ok: 1, tag: place.clone(), h: 2, blocks: 3, bounds },
+        .CryptoSha512Blocks { dst_ok: 1, state: place.clone(), blocks: 2, bounds },
+        .CryptoSha1Blocks { dst_ok: 1, state: place, blocks: 2, bounds },
+    ]
+    for kind in vial_every<LaneOpKind>() {
+        out.push(.LaneOp { dst: .Some(1), ty: 0, kind, args: [2, 3, 4], place: .None, bounds })
+    }
+    out
+}
+
+test "a range check of an operation's own has a promise, on every operation that has one" {
+    let missing: Vec<str> = []
+    let checked: u64 = 0
+    for op in vial_range_ops() {
+        let f = vial_one(op)
+        missing.append_move(vial_unanswered(f, bir_op_name(op)))
+        if blood.vial.promises_of(f, blood.vial.sites_no_rules).list.len() > 0 { checked += 1 }
+    }
+    assert missing == []
+    // The 20 listed, and the 5 lane operations that check a range.
+    assert checked == 25
+}
