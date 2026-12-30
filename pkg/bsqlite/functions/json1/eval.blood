@@ -298,6 +298,13 @@ priv fn j_hex4_val(z: [u8], at: u64) -> u32 {
     (j_hex_val(z[at]) << 12) | (j_hex_val(z[at + 1]) << 8) | (j_hex_val(z[at + 2]) << 4) | j_hex_val(z[at + 3])
 }
 
+/// The payload bits of a UTF-8 lead byte at or above 0xc0 (SQLite's
+/// sqlite3Utf8Trans1 table).
+priv fn j_utf8_lead(c: u32) -> u32 {
+    if c < 0xe0 { c - 0xc0 } else if c < 0xf0 { c - 0xe0 } else if c < 0xf8 { c - 0xf0 }
+    else if c < 0xfc { c - 0xf8 } else if c < 0xfe { c - 0xfc } else { 0 }
+}
+
 /// Bytes of escaped line breaks at the front of `z` (SQLite's jsonBytesToBypass).
 priv fn j_line_skip(z: [u8]) -> u64 {
     let n: u64 = z.len()
@@ -316,17 +323,24 @@ priv fn j_line_skip(z: [u8]) -> u64 {
     i
 }
 
+/// SQLite's JSON_INVALID_CHAR: jsonUnescapeOneChar's "no character" result.
+/// A real escape that decodes to this value is refused the same way.
+const J_INVALID_CHAR: u32 = 0x99999
+
 /// Length of the JSON5 escape at the front of `z` (SQLite's
-/// jsonUnescapeOneChar), or None when it decodes to no character.
+/// jsonUnescapeOneChar), or None when it decodes to J_INVALID_CHAR.
 priv fn j_json5_escape(z: [u8]) -> Option<u64> {
     let n: u64 = z.len()
     if n < 2 { return .None }
     let e = z[1]
     if e == 'u' {
         if n < 6 { return .None }
-        let pair: bool = (j_hex4_val(z, 2) & 0xfc00) == 0xd800 && n >= 12 && z[6] == '\\' && z[7] == 'u'
-            && (j_hex4_val(z, 8) & 0xfc00) == 0xdc00
-        return .Some(if pair { 12 } else { 6 })
+        let v: u32 = j_hex4_val(z, 2)
+        if (v & 0xfc00) == 0xd800 && n >= 12 && z[6] == '\\' && z[7] == 'u' && (j_hex4_val(z, 8) & 0xfc00) == 0xdc00 {
+            let c: u32 = ((v & 0x3ff) << 10) + (j_hex4_val(z, 8) & 0x3ff) + 0x10000
+            return if c == J_INVALID_CHAR { .None } else { .Some(12) }
+        }
+        return .Some(6)
     }
     if e == '0' { return if n > 2 && j_digit(z[2]) { .None } else { .Some(2) } }
     if e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' || e == 'v' || e == '\'' || e == '"' || e == '/' || e == '\\' {
@@ -341,12 +355,18 @@ priv fn j_json5_escape(z: [u8]) -> Option<u64> {
             let .Some(m) = j_json5_escape(z[skip..]) else { return .None }
             return .Some(skip + m)
         }
+        // sqlite3Utf8ReadLimited: at most 4 bytes, no check on the result
         let len: u64 = 1
-        if z[skip] >= 0xc0 {
+        let c: u32 = z[skip].to_u32()
+        if c >= 0xc0 {
+            c = j_utf8_lead(c)
             let lim: u64 = if n - skip > 4 { 4 } else { n - skip }
-            while len < lim && (z[skip + len] & 0xc0) == 0x80 { len += 1 }
+            while len < lim && (z[skip + len] & 0xc0) == 0x80 {
+                c = (c << 6) + (z[skip + len] & 0x3f).to_u32()
+                len += 1
+            }
         }
-        return .Some(skip + len)
+        return if c == J_INVALID_CHAR { .None } else { .Some(skip + len) }
     }
     .None
 }
