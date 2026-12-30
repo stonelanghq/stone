@@ -17,7 +17,30 @@ priv const ORDER_SPILL_FANIN: u64 = 32
 /// memory); `dir` is where a reader may open its unlinked sort spool. `keyed`
 /// runs (DISTINCT) are sorted by DISTINCT key and first-seen ordinal instead of
 /// by ORDER BY, so a merge sees every copy of a key together, earliest first.
-priv struct OrderSpill { priv runs: Vec<Spool> = [], priv levels: Vec<u32> = [], priv floor: u64 = 0, priv on: bool = false, priv off: bool = false, priv keyed: bool = false, priv dir: str = "" }
+priv struct OrderSpill {
+    priv runs: Vec<Spool> = [],
+    priv levels: Vec<u32> = [],
+    priv floor: u64 = 0,
+    priv on: bool = false,
+    priv off: bool = false,
+    priv keyed: bool = false,
+    /// A derived table or CTE with no ORDER BY or DISTINCT: rows past the spill
+    /// point go out as chunks in arrival order, which is the order its reader
+    /// takes them; `runs` holds the chunks and `count` their rows.
+    priv append: bool = false,
+    priv count: u64 = 0,
+    /// The spill point, less what the statement's other relations already hold.
+    priv at: u64 = 0,
+    priv dir: str = "",
+}
+
+/// A derived table's or CTE's rows in the spill file, as chunks read in order.
+/// Each chunk is written in one go, so chunks never interleave with another
+/// spool's rows. They stay until the statement ends.
+priv struct RelSpool { priv chunks: Vec<Spool> = [], priv rows: u64 = 0, priv real_aff: bool = false }
+
+/// Where merged rows go: rendered to the output, or (`on`) into a relation's spool.
+priv struct RelSink { priv on: bool = false, priv spool: Spool, priv buf: std.bytes.Bytes }
 
 /// The directory beside a database file, where a reader sorts through an unlinked spool.
 priv fn reader_sort_dir(path: str) -> str {
@@ -35,10 +58,17 @@ priv fn order_spill_at(p: Pager) -> u64 {
     std.num.min(std.num.max(bytes, ORDER_SPILL_MIN), ORDER_SPILL_AT)
 }
 
-/// Whether the rows collected so far should go to a run: an ORDER BY or a
-/// DISTINCT with no LIMIT.
-priv fn order_spill_due(q: Query, r: Results, at: u64) -> bool {
-    r.retained >= at && (q.order.len() > 0 || q.distinct) && r.cap == 0 && !q.defer_key_err
+/// The spill point for a query whose statement already holds `held` bytes in
+/// other relations, so nested subqueries share one budget (1 MiB at least).
+priv fn order_spill_at_after(p: Pager, held: u64) -> u64 {
+    let at = order_spill_at(p)
+    std.num.max(if held < at { at - held } else { 0 }, ORDER_SPILL_MIN)
+}
+
+/// Whether the rows collected so far should go to a run: an ORDER BY, a
+/// DISTINCT or a relation chunk, with no LIMIT.
+priv fn order_spill_due(q: Query, r: Results, s: OrderSpill) -> bool {
+    r.retained >= s.at && (q.order.len() > 0 || q.distinct || s.append) && r.cap == 0 && !q.defer_key_err
 }
 
 /// Sort rows for an ORDER BY run: by ORDER BY, or by first-seen ordinal when
@@ -88,6 +118,10 @@ priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: Order
             .Err(_) => { s.off = true; return },
         }
     }
+    if s.append {
+        order_spill_chunk(mut w, mut r, mut s)?
+        return
+    }
     if s.runs.len() == 0 { s.floor = w.spool_top }
     // Full levels are merged only now that another run follows them: at the end
     // delivery reads up to ORDER_SPILL_FANIN runs per level itself, so merging
@@ -127,6 +161,100 @@ priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: Order
     if s.keyed { r.distinct.clear() }
     s.runs.push(move run)
     s.levels.push(0)
+}
+
+/// Write the collected rows, in arrival order, as one more relation chunk.
+priv fn order_spill_chunk(mut w: Workspace, mut r: Results, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
+    let top = w.spool_top
+    let chunk = spool_new()
+    let wrote = try {
+        let buf = std.bytes.Bytes.new()
+        for row in r.rows {
+            encode_rel_row(row, mut buf)
+            spool_row(mut w, mut chunk, buf.view_of())?
+        }
+        bk_spool_flush(mut w, mut chunk)?
+    }
+    if wrote is .Err(e) {
+        rewind_spool(mut w, top)
+        // Rows already in chunks come before these, so there is no going back to memory.
+        if !(e is .Unsupported | .Io | .Full) || s.runs.len() > 0 { fail e }
+        s.off = true
+        return
+    }
+    if s.runs.len() == 0 { s.floor = top }
+    s.count += r.rows.len()
+    r.rows.clear()
+    r.retained = 0
+    s.runs.push(move chunk)
+}
+
+/// Hand a typed query's spilled rows to its relation as chunks, in the order
+/// its reader takes them: arrival order, or merged by ORDER BY or DISTINCT
+/// into one chunk. The chunks stay in the spill file until the statement ends,
+/// so nothing here moves the watermark back.
+priv fn order_spill_relation(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output) -> RelSpool needs { std.sys.Fs } fails { Error } {
+    if s.append {
+        if r.rows.len() > 0 {
+            order_spill_chunk(mut w, mut r, mut s)?
+            if r.rows.len() > 0 { fail Error.Corrupt }
+        }
+        s.levels.clear()
+        return RelSpool { chunks: std.mem.replace(mut s.runs, []), rows: s.count }
+    }
+    let sink = RelSink { on: true, spool: spool_new(), buf: std.bytes.Bytes.new() }
+    let n: u64 = if s.keyed {
+        distinct_spill_deliver(mut w, q, mode, mut r, mut s, s.at, mut out, mut sink)?
+    } else {
+        order_spill_render(mut w, q, mode, mut r, mut s, mut out, mut sink)?
+    }
+    bk_spool_flush(mut w, mut sink.spool)?
+    r.rows.clear()
+    r.retained = 0
+    s.runs.clear()
+    s.levels.clear()
+    let chunks: Vec<Spool> = []
+    chunks.push(move sink.spool)
+    RelSpool { chunks: move chunks, rows: n }
+}
+
+/// A fresh read cursor over a relation chunk, so every scan of a CTE starts at
+/// its first row.
+priv fn spool_cursor(s: Spool) -> Spool {
+    let c = spool_new()
+    c.span = s.span
+    if s.span is .None { c.memory.push_bytes(s.memory.view_of()) }
+    c
+}
+
+/// Read a spooled relation back into memory for a reader that indexes its
+/// rows, charged as if it had never left: past the limit this fails just as
+/// the relation would have without the spill.
+priv fn rel_unspool(mut w: Workspace, mut env: Scope, id: u64) needs { std.sys.Fs } fails { Error } {
+    let .Some(rs) = std.mem.replace(mut env.tables[id].spooled, .None) else { return }
+    let buf = std.bytes.Bytes.new()
+    let rows: Vec<OutRow> = []
+    let bytes: u64 = 0
+    for chunk in rs.chunks {
+        let cur = spool_cursor(chunk)
+        while spool_next(mut w, mut cur, mut buf)? {
+            let row = decode_out_row(buf.view_of())?
+            if rs.real_aff { rel_row_real_affinity(env.tables[id].cols.view_of(), mut row.vals) }
+            charge(mut bytes, row.bytes)?
+            rows.push(move row)
+        }
+    }
+    charge(mut env.retained, bytes)?
+    env.tables[id].retained += bytes
+    env.tables[id].rows = move rows
+}
+
+/// SQLite's REAL affinity on a derived column, applied as a spooled row is read.
+priv fn rel_row_real_affinity(cols: [ColSpec], mut vals: Vec<OwnedVal>) {
+    let n = std.num.min(vals.len(), cols.len())
+    for k in 0..n {
+        if cols[k].affinity is .Real && vals[k] is .Int(v) { vals[k] = .Real(v.to_f64()) }
+    }
 }
 
 /// While the last ORDER_SPILL_FANIN runs share a level, merge them into one run
@@ -286,8 +414,9 @@ priv fn merge_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>
 /// file space goes back whether or not delivery finishes.
 priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
     let delivered = try {
-        if s.keyed { distinct_spill_deliver(mut w, q, mode, mut r, mut s, at, mut out)? }
-        else { order_spill_render(mut w, q, mode, mut r, mut s, mut out)? }
+        let sink = RelSink { spool: spool_new(), buf: std.bytes.Bytes.new() }
+        if s.keyed { distinct_spill_deliver(mut w, q, mode, mut r, mut s, at, mut out, mut sink)? }
+        else { order_spill_render(mut w, q, mode, mut r, mut s, mut out, mut sink)? }
     }
     r.rows.clear()
     r.retained = 0
@@ -300,15 +429,20 @@ priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Result
     }
 }
 
-priv fn order_spill_render(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn order_spill_render(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output, mut sink: RelSink) -> u64 needs { std.sys.Fs } fails { Error } {
     spill_sort(q, mut r.rows)?
     let m = merge_new(mut w, q, mut s.runs, mut r.rows)?
     let skip: u64 = q.offset
     let shown: u64 = 0
     while merge_pop(mut w, q, mut m, mut s.runs, mut r.rows)? is .Some(row) {
         if skip > 0 { skip -= 1; continue }
-        if shown == 0 && mode.header { put_header(q, mut out)? }
-        render_row_vals(row, mut out)?
+        if sink.on {
+            encode_rel_row(row, mut sink.buf)
+            spool_row(mut w, mut sink.spool, sink.buf.view_of())?
+        } else {
+            if shown == 0 && mode.header { put_header(q, mut out)? }
+            render_row_vals(row, mut out)?
+        }
         shown += 1
     }
     shown
@@ -318,7 +452,7 @@ priv fn order_spill_render(mut w: Workspace, q: Query, mode: Run, mut r: Results
 /// keyed run; a keyed merge of all runs keeps the first-seen row of each key;
 /// those rows then go through an ORDER BY spill of their own (by first-seen
 /// ordinal without an ORDER BY) and are rendered.
-priv fn distinct_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn distinct_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, mut out: Output, mut sink: RelSink) -> u64 needs { std.sys.Fs } fails { Error } {
     if r.rows.len() > 0 {
         order_spill_run(mut w, q, mut r, mut s)?
         // order_spill_run fails rather than keep keyed rows back once runs exist.
@@ -333,10 +467,22 @@ priv fn distinct_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Res
         admit(q, mut r, move row)?
         if r.retained >= at { order_spill_run(mut w, q, mut r, mut second)? }
     }
-    let shown = order_spill_render(mut w, q, mode, mut r, mut second, mut out)?
+    let shown = order_spill_render(mut w, q, mode, mut r, mut second, mut out, mut sink)?
     second.runs.clear()
     second.levels.clear()
     shown
+}
+
+/// A relation row record: like encode_out_row without the ORDER BY keys,
+/// which a typed row sheds.
+priv fn encode_rel_row(row: OutRow, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u64_le(row.ord)
+    out.push_u64_le(row.bytes)
+    out.push_u64_le(row.vals.len())
+    out.push_u64_le(0)
+    out.push_byte(if row.col0_json { 1 } else { 0 })
+    for v in row.vals { encode_out_val(v, mut out) }
 }
 
 /// A keyed run record: the key's length, the key, then the row.

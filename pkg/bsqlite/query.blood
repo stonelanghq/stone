@@ -29,6 +29,15 @@ priv struct Relation {
     fts_missing: Vec<i64> = [],
     retained: u64 = 0,
     skipped: u64 = 0,
+    /// Rows that went to the spill file instead of `rows` (then empty). Only a
+    /// lone FROM source is read from here; any other reader keeps the limit.
+    spooled: Option<RelSpool> = .None,
+}
+
+/// How many rows a relation holds, in memory or spooled.
+@inline
+priv fn rel_len(rel: Relation) -> u64 {
+    match rel.spooled { .Some(rs) => rs.rows, .None => rel.rows.len() }
 }
 
 @inline
@@ -56,6 +65,9 @@ priv struct Run {
     priv key_proj: KeyProj = .None,
     /// Outer equality predicates forwarded into a `UNION ALL` compound source.
     priv pushed: PushedRef = .Absent,
+    /// A FROM source (derived table, view or CTE body) whose rows may go to the
+    /// spill file past the statement's spill point.
+    priv spill_rel: bool = false,
 }
 
 priv fn column_label(c: ProjCol) -> str {
@@ -581,9 +593,16 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
-    if !(mode.destination is .Typed) && (q.order.len() > 0 || q.distinct) && q.limit is .None {
-        acc.spill.on = true
-        acc.spill.keyed = q.distinct
+    let typed = mode.destination is .Typed
+    if (!typed || mode.spill_rel) && q.limit is .None {
+        if q.order.len() > 0 || q.distinct {
+            acc.spill.on = true
+            acc.spill.keyed = q.distinct
+        } else if typed && q.offset == 0 && !q.has_agg && !has_win(q) {
+            acc.spill.on = true
+            acc.spill.append = true
+        }
+        acc.spill.at = order_spill_at_after(p, env.retained)
         if p.files.main is .Some { acc.spill.dir = reader_sort_dir(p.files.path) }
     }
     let wr_disj: Option<DisjunctiveIndex> = if t.without_rowid && q.filter is .Some(fe) &&
@@ -680,8 +699,14 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
         Plan.NoTable
     }
+    if acc.spill.runs.len() > 0 && mode.destination is .Typed {
+        let rs = order_spill_relation(mut p.work, q, mode, mut acc.results, mut acc.spill, mut out)?
+        let n = rs.rows
+        rel.spooled = .Some(move rs)
+        return Outcome { plan, rows: n, peak_rows: acc.results.peak }
+    }
     if acc.spill.runs.len() > 0 {
-        let shown = order_spill_deliver(mut p.work, q, mode, mut acc.results, mut acc.spill, order_spill_at(p), mut out)?
+        let shown = order_spill_deliver(mut p.work, q, mode, mut acc.results, mut acc.spill, acc.spill.at, mut out)?
         return Outcome { plan, rows: shown, peak_rows: acc.results.peak }
     }
     finish(q, t, plan, mode, move acc, mut rel, mut out)?

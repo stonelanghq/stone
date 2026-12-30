@@ -239,3 +239,60 @@ test "DISTINCT past the spill point merges keyed runs and keeps the first-seen r
         assert os_same(mut ro, "SELECT DISTINCT b, c FROM t", 75000)? == first
     }
 }
+
+test "a derived table or CTE past 128 MiB is read back from the spill file" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/derived.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB); BEGIN;")?
+        let st = db.prepare("INSERT INTO big VALUES (?1, ?2)")?
+        let filled = try {
+            // 3,400 rows x 40 KiB: about 136 MiB, past MAX_RETAINED as one relation.
+            for i in 0..3400u64 {
+                let b: Vec<u8> = Vec.filled(40_960, 0x41u8)
+                let v: u64 = 3400 - i
+                b[0] = (v >> 8).to_u8()
+                b[1] = (v & 0xff).to_u8()
+                st.reset(mut db)?
+                st.bind(1, .Int(i.to_i64() + 1))?
+                st.bind(2, .Blob(move b))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        let r = db.query("SELECT count(*), sum(length(x)) FROM (SELECT x FROM big)")?
+        assert r.rows[0].vals[0] is .Int(3400) && r.rows[0].vals[1] is .Int(139_264_000)
+        let c = db.query("WITH c AS (SELECT id, x FROM big) SELECT count(*), max(id) FROM c WHERE length(x) = 40960")?
+        assert c.rows[0].vals[0] is .Int(3400) && c.rows[0].vals[1] is .Int(3400)
+        // An ORDER BY child too big for the top-k scan falls back to sorted runs,
+        // merged into the relation's spool.
+        let o = db.query("SELECT id FROM (SELECT id, x FROM big ORDER BY x DESC) LIMIT 3")?
+        assert o.rows.len() == 3 && o.rows[0].vals[0] is .Int(1) && o.rows[2].vals[0] is .Int(3)
+        // A join indexes its sources in memory, so this one still stops at the limit.
+        assert (try db.query("SELECT count(*) FROM (SELECT id, x FROM big) d JOIN big ON big.id = d.id")) is .Err(.ResourceLimit)
+    }
+}
+
+test "a spooled derived table that a join reads back gives the in-memory answer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-derived-unspool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/unspool.db", "")?
+        defer Database.close(move db)
+        os_fill(mut db, 7000)?
+        let qs: [str] = [
+            "SELECT d.id, t.name FROM (SELECT id, g, pad FROM t) d JOIN t ON t.id = d.id WHERE d.g = 3",
+            "SELECT count(*) FROM t WHERE id IN (SELECT id FROM (SELECT id, pad FROM t WHERE g = 5))",
+            "SELECT * FROM (SELECT g, name, pad FROM t ORDER BY name, id) WHERE g IS NULL",
+        ]
+        for sql in qs {
+            let _ = db.exec("PRAGMA cache_size = -2000000;")?
+            let (whole, _) = os_tsv(mut db, sql)?
+            let _ = db.exec("PRAGMA cache_size = -1024;")?
+            let (spilled, _) = os_tsv(mut db, sql)?
+            assert spilled == whole
+        }
+    }
+}
