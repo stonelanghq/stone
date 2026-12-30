@@ -259,7 +259,7 @@ The finder can be wrong or slow without harm, because the core checks what it re
 4. **Guess and drop.** Walk again. Drop every claim that some way in can't show, until the rest hold together, and then every claim that no proof uses. Repeat while new ones turn up. A claim that fell twice isn't tried again: until it falls, others take it as true and don't ask for what they need.
 5. **The agent.** Whatever is left.
 
-The finder stops after a fixed number of steps, never after a time, so every machine gets the same answer. It takes the functions in an order that goes by their code, not by where they were found, so a new package in the workspace changes nothing in the others.
+The finder stops after a fixed number of steps, never after a time, so every machine gets the same answer. It searches each group of functions that call each other by itself, in an order that goes by their code and not by where they were found. So what's proven in a function depends on nothing that no call links it to.
 
 ## Caching and speed
 
