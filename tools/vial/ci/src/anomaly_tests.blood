@@ -104,3 +104,73 @@ test "so does a change to the files that say it, and those exist" {
         }
     }
 }
+
+/// The text of `path` in `commit`.
+priv fn text_in(repo: str, commit: str, path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } { git(repo, ["show", "$commit:$path"])? }
+
+priv const OLD_SETTINGS: str = "{\"lexicon\": true}\n"
+
+priv const NEW_SETTINGS: str = "{\"cache_keys\": true}\n"
+
+/// Merges a pull request into a `main` with `before` as lint settings. It adds `c`, and leaves `after` as settings
+/// or deletes them for `""`.
+priv fn queue_settings(repo: str, before: str, after: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let _ = commit_fork(repo, (LINT_SETTINGS, before.clone()), [("a", "one\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "-b", "change", "main"])?
+    if after == "" {
+        let _ = git(repo, ["rm", "--quiet", LINT_SETTINGS.clone()])?
+    } else {
+        std.sys.write_text(std.path.join(repo, LINT_SETTINGS), after)?
+    }
+    let change = commit(repo, [("c", "new\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "main"])?
+    queue_up(repo, change)?
+}
+
+test "both sides are linted by the settings a change brings, and nothing else about them differs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_settings(repo, OLD_SETTINGS, NEW_SETTINGS)?
+            let range = lint_range(repo, unreachable("dev"), merged_change(repo)?, "blood")?
+            assert git(repo, ["diff", "--name-only", "HEAD^1", range.base.clone()])? == "$LINT_SETTINGS\n"
+            assert text_in(repo, range.base, LINT_SETTINGS)? == NEW_SETTINGS
+            assert git(repo, ["diff", "HEAD", range.head.clone()])? == ""
+            assert git(repo, ["merge-base", range.base.clone(), range.head.clone()])?.trim() == range.base
+            assert git(repo, ["status", "--porcelain"])? == ""
+        }?
+    }
+}
+
+test "settings that a change deletes are gone on both sides" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_settings(repo, OLD_SETTINGS, "")?
+            let range = lint_range(repo, unreachable("dev"), merged_change(repo)?, "/no/such/blood")?
+            assert git(repo, ["ls-tree", "--name-only", range.base.clone()])? == "a\nb\n"
+            assert git(repo, ["ls-tree", "--name-only", range.head])? == "a\nb\nc\n"
+        }?
+    }
+}
+
+test "a change that leaves the settings alone is compared as it is" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_settings(repo, OLD_SETTINGS, OLD_SETTINGS)?
+            let change = merged_change(repo)?
+            let range = lint_range(repo, unreachable("dev"), change, "/no/such/blood")?
+            assert range.base == change.base && range.head == git(repo, ["rev-parse", "HEAD"])?.trim()
+        }?
+    }
+}
+
+test "settings that the compiler doesn't accept stop the comparison, which would never read them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        for settings in ["{ BROKEN\n", "{\"no_such_rule\": true}\n", "{\"lexicon\": \"yes\"}\n"] {
+            with_repo { repo =>
+                queue_settings(repo, OLD_SETTINGS, settings)?
+                let error = try { let _ = lint_range(repo, unreachable("dev"), merged_change(repo)?, "blood")?; "" } catch { Error { message } => message, _ => ? }
+                assert error.starts_with("blood-lint.json doesn't work: lint: invalid ")
+            }?
+        }
+    }
+}
