@@ -343,8 +343,8 @@ priv fn count_step(ctx: IdiomCtx, slot: u32, bits: u64, write_pos: u64) -> Optio
 }
 
 priv const COUNT_LANES: u64 = 32
-/// A lane holds up to 255. The two loads for the end of the range may add one each to a block's.
-priv const COUNT_MAX_VECTORS: u64 = 253
+/// A lane holds up to 255. The load for the end of the range may add one to a block's.
+priv const COUNT_MAX_VECTORS: u64 = 254
 
 /// `<32 x i8>` of `byte` in every lane.
 priv fn push_count_splat(mut out: str, fe: FnEmitter, tag: str, n: u64, byte: CountByte) -> str fails { BodyGap } {
@@ -373,9 +373,9 @@ priv fn push_count_test(mut out: str, fe: FnEmitter, count: CountIdiom, n: u64, 
     out.push(key); push_inst_end(mut out, fe)
 }
 
-/// Counts blocks of up to 253 vectors of 32 bytes, each lane keeping its own count in a byte. Then the
-/// last 0 to 31 bytes: 16 if they are there, and the rest from a load of the range's last 16 bytes, less
-/// the lanes already counted. A range of 8 to 15 bytes is its first 8 and last 8, the same way.
+/// Counts blocks of up to 254 vectors of 32 bytes, each lane keeping its own count in a byte. The last 0
+/// to 31 bytes come from a load of the range's last 32, less the lanes already counted. A range of 8 to
+/// 16 bytes is its first 8 and last 8, and one of 17 to 32 its first 16 and last 16, the same way.
 ///
 /// Runs when the range has at least 8 bytes and the loop would reach its end without a trap: every
 /// index in bounds, and room in the count for all of them. Otherwise the loop runs from the start. It
@@ -389,7 +389,9 @@ priv fn push_count_idiom(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule
 
     push_ir_load(mut out, fe, "%lc_i0_$n", "i64", idx_ptr, 8)
     let end = push_idiom_u64(mut out, fe, "%lc_end_", n, count.end)?
-    emit_ir2(mut out, fe, "  %lc_len_~n = sub i64 ~0, %lc_i0_~n\n  %lc_some_~n = icmp ult i64 %lc_i0_~n, ~0\n  %lc_enough_~n = icmp uge i64 %lc_len_~n, 8\n  %lc_long_~n = and i1 %lc_some_~n, %lc_enough_~n\n  br i1 %lc_long_~n, label %lc_check_~n, label ~1\nlc_check_~:", n, end, loop_label)
+    // The weight keeps this test apart from the checks after it. LLVM would do them all in one, and a range
+    // too short for this code would pay for them. One that ends before it starts wraps, and `some` refuses it.
+    emit_ir2(mut out, fe, "  %lc_len_~n = sub i64 ~0, %lc_i0_~n\n  %lc_enough_~n = icmp uge i64 %lc_len_~n, 8\n  br i1 %lc_enough_~n, label %lc_check_~n, label ~1, !prof !0\nlc_check_~:  %lc_some_~n = icmp ult i64 %lc_i0_~n, ~0\n", n, end, loop_label)
 
     let offset = push_idiom_u64(mut out, fe, "%lc_off_", n, count.offset)?
     let (bytes, len) = match count.source {
@@ -406,23 +408,27 @@ priv fn push_count_idiom(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule
         count_before = "%lc_cw_$n"
     }
     let count_max = std.u64.MAX >> (64 - count.count_bits)
-    emit_ir3(mut out, fe, "  %lc_off_ok_~n = icmp ule i64 ~0, ~1\n  %lc_past_~n = sub i64 ~1, ~0\n  %lc_in_~n = icmp ule i64 ~2, %lc_past_~n\n  %lc_bounds_~n = and i1 %lc_off_ok_~n, %lc_in_~n\n", n, offset, len, end)
+    emit_ir3(mut out, fe, "  %lc_off_ok_~n = icmp ule i64 ~0, ~1\n  %lc_past_~n = sub i64 ~1, ~0\n  %lc_in_~n = icmp ule i64 ~2, %lc_past_~n\n  %lc_inside_~n = and i1 %lc_off_ok_~n, %lc_in_~n\n  %lc_bounds_~n = and i1 %lc_some_~n, %lc_inside_~n\n", n, offset, len, end)
     emit_ir3(mut out, fe, "  %lc_room_~n = sub i64 ~0, ~1\n  %lc_fits_~n = icmp ule i64 %lc_len_~n, %lc_room_~n\n  %lc_ok_~n = and i1 %lc_bounds_~n, %lc_fits_~n\n  br i1 %lc_ok_~n, label %lc_fast_~n, label ~2~E\nlc_fast_~:", n, ir_id("", count_max), count_before, loop_label)
 
     let base = push_idiom_byte_gep(mut out, fe, "%lc_base_", "%lc_basei_", n, bytes, count.offset, offset)
     let key = push_count_splat(mut out, fe, "key", n, count.key)?
     let mask: Option<str> = if count.mask is .Some(byte) { .Some(push_count_splat(mut out, fe, "mask", n, byte)?) } else { .None }
-    emit_ir0(mut out, fe, "  %lc_whole_~n = icmp uge i64 %lc_len_~n, 16\n  br i1 %lc_whole_~n, label %lc_block_~n, label %lc_short_~n\n", n)
-    push_count_short(mut out, fe, count, n, base, end, mask, key)
-    emit_ir1(mut out, fe, "lc_block_~:  %lc_at_~n = phi i64 [ %lc_i0_~n, %lc_fast_~n ], [ %lc_from_~n, %lc_sum_~n ]\n  %lc_found_~n = phi i64 [ 0, %lc_fast_~n ], [ %lc_total_~n, %lc_sum_~n ]\n  %lc_left_~n = sub nuw i64 ~0, %lc_at_~n\n  %lc_vectors_~n = udiv i64 %lc_left_~n, ${COUNT_LANES}\n  %lc_most_~n = icmp ult i64 %lc_vectors_~n, ${COUNT_MAX_VECTORS}\n  %lc_take_~n = select i1 %lc_most_~n, i64 %lc_vectors_~n, i64 ${COUNT_MAX_VECTORS}\n  %lc_span_~n = mul nuw i64 %lc_take_~n, ${COUNT_LANES}\n  %lc_stop_~n = add nuw i64 %lc_at_~n, %lc_span_~n\n  %lc_any_~n = icmp ne i64 %lc_take_~n, 0\n  br i1 %lc_any_~n, label %lc_vec_~n, label %lc_mid_~n\n", n, end)
+    emit_ir0(mut out, fe, "  %lc_two8_~n = icmp ule i64 %lc_len_~n, 16\n  br i1 %lc_two8_~n, label %lc_ends8_~n, label %lc_wide_~n\nlc_wide_~:  %lc_two16_~n = icmp ule i64 %lc_len_~n, 32\n  br i1 %lc_two16_~n, label %lc_ends16_~n, label %lc_block_~n\n", n)
+    push_count_ends(mut out, fe, count, n, 8, base, end, mask, key)
+    push_count_ends(mut out, fe, count, n, 16, base, end, mask, key)
+    emit_ir1(mut out, fe, "lc_block_~:  %lc_at_~n = phi i64 [ %lc_i0_~n, %lc_wide_~n ], [ %lc_from_~n, %lc_sum_~n ]\n  %lc_found_~n = phi i64 [ 0, %lc_wide_~n ], [ %lc_total_~n, %lc_sum_~n ]\n  %lc_left_~n = sub nuw i64 ~0, %lc_at_~n\n  %lc_vectors_~n = udiv i64 %lc_left_~n, ${COUNT_LANES}\n  %lc_most_~n = icmp ult i64 %lc_vectors_~n, ${COUNT_MAX_VECTORS}\n  %lc_take_~n = select i1 %lc_most_~n, i64 %lc_vectors_~n, i64 ${COUNT_MAX_VECTORS}\n  %lc_span_~n = mul nuw i64 %lc_take_~n, ${COUNT_LANES}\n  %lc_stop_~n = add nuw i64 %lc_at_~n, %lc_span_~n\n  br label %lc_vec_~n\n", n, end)
 
     emit_ir0(mut out, fe, "lc_vec_~:  %lc_i_~n = phi i64 [ %lc_at_~n, %lc_block_~n ], [ %lc_i1_~n, %lc_vec_~n ]\n  %lc_lanes_~n = phi <32 x i8> [ zeroinitializer, %lc_block_~n ], [ %lc_lanes1_~n, %lc_vec_~n ]\n", n)
     push_count_test(mut out, fe, count, n, "hit", COUNT_LANES, base, "%lc_i_$n", mask, key)
     emit_ir0(mut out, fe, "  %lc_ones_~n = zext <32 x i1> %lc_hit_~n to <32 x i8>\n  %lc_lanes1_~n = add <32 x i8> %lc_lanes_~n, %lc_ones_~n\n  %lc_i1_~n = add nuw i64 %lc_i_~n, ${COUNT_LANES}\n  %lc_more_~n = icmp ult i64 %lc_i1_~n, %lc_stop_~n\n  br i1 %lc_more_~n, label %lc_vec_~n, label %lc_mid_~n\n", n)
 
-    emit_ir1(mut out, fe, "lc_mid_~:  %lc_mlanes_~n = phi <32 x i8> [ zeroinitializer, %lc_block_~n ], [ %lc_lanes1_~n, %lc_vec_~n ]\n  %lc_rest_~n = sub nuw i64 ~0, %lc_stop_~n\n  %lc_again_~n = icmp uge i64 %lc_rest_~n, ${COUNT_LANES}\n  br i1 %lc_again_~n, label %lc_sum_~n, label %lc_tail_~n\n", n, end)
-    push_count_tail(mut out, fe, count, n, base, end, mask, key)
-    emit_ir1(mut out, fe, "lc_sum_~:  %lc_all_~n = phi <32 x i8> [ %lc_mlanes_~n, %lc_mid_~n ], [ %lc_elanes_~n, %lc_last_~n ], [ %lc_slanes_~n, %lc_short_~n ]\n  %lc_had_~n = phi i64 [ %lc_found_~n, %lc_mid_~n ], [ %lc_found_~n, %lc_last_~n ], [ 0, %lc_short_~n ]\n  %lc_from_~n = phi i64 [ %lc_stop_~n, %lc_mid_~n ], [ ~0, %lc_last_~n ], [ ~0, %lc_short_~n ]\n  %lc_go_~n = phi i1 [ true, %lc_mid_~n ], [ false, %lc_last_~n ], [ false, %lc_short_~n ]\n  %lc_add32_~n = zext <32 x i8> %lc_all_~n to <32 x i16>\n", n, end)
+    emit_ir1(mut out, fe, "lc_mid_~:  %lc_rest_~n = sub nuw i64 ~0, %lc_stop_~n\n  %lc_again_~n = icmp uge i64 %lc_rest_~n, ${COUNT_LANES}\n  br i1 %lc_again_~n, label %lc_sum_~n, label %lc_tail_~n\n", n, end)
+    emit_ir1(mut out, fe, "lc_tail_~:  %lc_end32_~n = sub nuw i64 ~0, ${COUNT_LANES}\n  %lc_seen_~n = sub nuw i64 ${COUNT_LANES}, %lc_rest_~n\n", n, end)
+    push_count_test(mut out, fe, count, n, "final", COUNT_LANES, base, "%lc_end32_$n", mask, key)
+    push_count_unseen(mut out, fe, n, "final", "seen", COUNT_LANES)
+    emit_ir0(mut out, fe, "  %lc_tones_~n = zext <32 x i1> %lc_finalu_~n to <32 x i8>\n  %lc_tlanes_~n = add <32 x i8> %lc_lanes1_~n, %lc_tones_~n\n  br label %lc_sum_~n\n", n)
+    emit_ir1(mut out, fe, "lc_sum_~:  %lc_all_~n = phi <32 x i8> [ %lc_lanes1_~n, %lc_mid_~n ], [ %lc_tlanes_~n, %lc_tail_~n ], [ %lc_lanes8_~n, %lc_ends8_~n ], [ %lc_lanes16_~n, %lc_ends16_~n ]\n  %lc_had_~n = phi i64 [ %lc_found_~n, %lc_mid_~n ], [ %lc_found_~n, %lc_tail_~n ], [ 0, %lc_ends8_~n ], [ 0, %lc_ends16_~n ]\n  %lc_from_~n = phi i64 [ %lc_stop_~n, %lc_mid_~n ], [ ~0, %lc_tail_~n ], [ ~0, %lc_ends8_~n ], [ ~0, %lc_ends16_~n ]\n  %lc_go_~n = phi i1 [ true, %lc_mid_~n ], [ false, %lc_tail_~n ], [ false, %lc_ends8_~n ], [ false, %lc_ends16_~n ]\n  %lc_add32_~n = zext <32 x i8> %lc_all_~n to <32 x i16>\n", n, end)
     push_count_sum(mut out, fe, n)
     emit_ir0(mut out, fe, "  %lc_sum16_~n = extractelement <32 x i16> %lc_add1_~n, i64 0\n  %lc_sum64_~n = zext i16 %lc_sum16_~n to i64\n  %lc_total_~n = add nuw i64 %lc_had_~n, %lc_sum64_~n\n  br i1 %lc_go_~n, label %lc_block_~n, label %lc_done_~n\nlc_done_~:", n)
 
@@ -455,41 +461,17 @@ priv fn push_count_unseen(mut out: str, fe: FnEmitter, n: u64, hit: str, seen: s
     emit_ir4(mut out, fe, "  %lc_~0t_~n = trunc i64 %lc_~1_~n to i8\n  %lc_~0i_~n = insertelement <~2 x i8> poison, i8 %lc_~0t_~n, i64 0\n  %lc_~0s_~n = shufflevector <~2 x i8> %lc_~0i_~n, <~2 x i8> poison, <~2 x i32> zeroinitializer\n  %lc_~0n_~n = icmp uge <~2 x i8> ~3, %lc_~0s_~n\n  %lc_~0u_~n = and <~2 x i1> %lc_~0_~n, %lc_~0n_~n\n", n, hit, seen, "$width", numbers)
 }
 
-/// Counts a range of 8 to 15 bytes into `%lc_slanes_<n>`.
-priv fn push_count_short(mut out: str, fe: FnEmitter, count: CountIdiom, n: u64, base: str, end: str, mask: Option<str>, key: str) {
-    emit_ir0(mut out, fe, "lc_short_~:", n)
-    let key8 = push_count_narrow(mut out, fe, n, "key", 8, key)
-    let mask8: Option<str> = if mask is .Some(m) { .Some(push_count_narrow(mut out, fe, n, "mask", 8, m)) } else { .None }
-    push_count_test(mut out, fe, count, n, "first", 8, base, "%lc_i0_$n", mask8, key8)
-    emit_ir1(mut out, fe, "  %lc_end8_~n = sub nuw i64 ~0, 8\n  %lc_twice_~n = sub nuw i64 16, %lc_len_~n\n", n, end)
-    push_count_test(mut out, fe, count, n, "second", 8, base, "%lc_end8_$n", mask8, key8)
-    push_count_unseen(mut out, fe, n, "second", "twice", 8)
-    emit_ir1(mut out, fe, "  %lc_both_~n = shufflevector <8 x i1> %lc_first_~n, <8 x i1> %lc_secondu_~n, <16 x i32> ~0\n", n, lane_range_mask(0, 16))
-    push_count_low_lanes(mut out, fe, n, "both", "zeroinitializer", "slanes")
-    emit_ir0(mut out, fe, "  br label %lc_sum_~n\n", n)
-}
-
-/// Adds the last 0 to 31 bytes, `%lc_rest_<n>` of them from `%lc_stop_<n>` on, to `%lc_mlanes_<n>` as
-/// `%lc_elanes_<n>`.
-priv fn push_count_tail(mut out: str, fe: FnEmitter, count: CountIdiom, n: u64, base: str, end: str, mask: Option<str>, key: str) {
-    emit_ir0(mut out, fe, "lc_tail_~:", n)
-    let key16 = push_count_narrow(mut out, fe, n, "key", 16, key)
-    let mask16: Option<str> = if mask is .Some(m) { .Some(push_count_narrow(mut out, fe, n, "mask", 16, m)) } else { .None }
-    emit_ir0(mut out, fe, "  %lc_half_~n = icmp uge i64 %lc_rest_~n, 16\n  br i1 %lc_half_~n, label %lc_mid16_~n, label %lc_last_~n\nlc_mid16_~:", n)
-    push_count_test(mut out, fe, count, n, "next", 16, base, "%lc_stop_$n", mask16, key16)
-    push_count_low_lanes(mut out, fe, n, "next", "%lc_mlanes_$n", "hlanes")
-    emit_ir0(mut out, fe, "  br label %lc_last_~n\nlc_last_~:  %lc_tlanes_~n = phi <32 x i8> [ %lc_mlanes_~n, %lc_tail_~n ], [ %lc_hlanes_~n, %lc_mid16_~n ]\n", n)
-    emit_ir1(mut out, fe, "  %lc_end16_~n = sub nuw i64 ~0, 16\n", n, end)
-    push_count_test(mut out, fe, count, n, "final", 16, base, "%lc_end16_$n", mask16, key16)
-    emit_ir0(mut out, fe, "  %lc_odd_~n = and i64 %lc_rest_~n, 15\n  %lc_seen_~n = sub nuw i64 16, %lc_odd_~n\n", n)
-    push_count_unseen(mut out, fe, n, "final", "seen", 16)
-    push_count_low_lanes(mut out, fe, n, "finalu", "%lc_tlanes_$n", "elanes")
-    emit_ir0(mut out, fe, "  br label %lc_sum_~n\n", n)
-}
-
-/// `lanes` with one more in each of its low 16 that `%lc_<hit>_<n>` has set, as `%lc_<sum>_<n>`.
-priv fn push_count_low_lanes(mut out: str, fe: FnEmitter, n: u64, hit: str, lanes: str, sum: str) {
-    emit_ir4(mut out, fe, "  %lc_~0o_~n = zext <16 x i1> %lc_~0_~n to <16 x i8>\n  %lc_~0w_~n = shufflevector <16 x i8> %lc_~0o_~n, <16 x i8> zeroinitializer, <32 x i32> ~3\n  %lc_~2_~n = add <32 x i8> ~1, %lc_~0w_~n\n", n, hit, lanes, sum, lane_range_mask(0, COUNT_LANES))
+/// Counts a range of `width` to `2 * width` bytes into `%lc_lanes<width>_<n>`: the first `width` and the last,
+/// less what both hold. `width` is 8 or 16.
+priv fn push_count_ends(mut out: str, fe: FnEmitter, count: CountIdiom, n: u64, width: u64, base: str, end: str, mask: Option<str>, key: str) {
+    emit_ir3(mut out, fe, "lc_ends~0_~:  %lc_end~0_~n = sub nuw i64 ~1, ~0\n  %lc_twice~0_~n = sub nuw i64 ~2, %lc_len_~n\n", n, "$width", end, "${width * 2}")
+    let narrow_key = push_count_narrow(mut out, fe, n, "key", width, key)
+    let narrow_mask: Option<str> = if mask is .Some(m) { .Some(push_count_narrow(mut out, fe, n, "mask", width, m)) } else { .None }
+    push_count_test(mut out, fe, count, n, "first$width", width, base, "%lc_i0_$n", narrow_mask, narrow_key)
+    push_count_test(mut out, fe, count, n, "last$width", width, base, "%lc_end${width}_$n", narrow_mask, narrow_key)
+    push_count_unseen(mut out, fe, n, "last$width", "twice$width", width)
+    emit_ir3(mut out, fe, "  %lc_both~0_~n = shufflevector <~0 x i1> %lc_first~0_~n, <~0 x i1> %lc_last~0u_~n, <~1 x i32> ~2\n", n, "$width", "${width * 2}", lane_range_mask(0, width * 2))
+    emit_ir3(mut out, fe, "  %lc_ones~0_~n = zext <~1 x i1> %lc_both~0_~n to <~1 x i8>\n  %lc_lanes~0_~n = shufflevector <~1 x i8> %lc_ones~0_~n, <~1 x i8> zeroinitializer, <32 x i32> ~2\n  br label %lc_sum_~n\n", n, "$width", "${width * 2}", lane_range_mask(0, COUNT_LANES))
 }
 
 /// Adds up the 16-bit lanes of `%lc_add32_<n>` into lane 0 of `%lc_add1_<n>`, half onto half. LLVM turns
