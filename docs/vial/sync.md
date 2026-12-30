@@ -103,7 +103,7 @@ Vial is built with the Blood release in [`seed.json`](../../.github/release/seed
 
 ## Numbers
 
-Each Monday the run adds a row to `upstream/pace.md` in vial-notes:
+Each Monday a run adds a row to `upstream/pace.md` in vial-notes. GitHub doesn't run schedules in a fork, so start it: `gh workflow run vial-sync.yml -f week=true`. Each such run adds a row, so once a week is enough.
 
 | Column | What it counts |
 | --- | --- |
