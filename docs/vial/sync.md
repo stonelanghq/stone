@@ -125,7 +125,7 @@ Each of these came with a sync, and a commit of ours takes it out again. Git cou
 
 | Commit | What it does | Why we leave it out |
 | --- | --- | --- |
-| `5ecad1c0b` | Groups functions into object files for release builds by how they call each other | Six benchmarks take more instructions, `sort_unstable_by_1000` 2.32 times as many |
+| `5ecad1c0b` | Groups functions into object files for release builds by how they call each other | Six benchmarks take more instructions, `sort_unstable_by_1000` 2.32 times as many. A version that keeps whole groups together loses most of the gain and still costs 2% on `nbody`, `map_insert` and `bsed_regex` |
 
 ## Access
 
