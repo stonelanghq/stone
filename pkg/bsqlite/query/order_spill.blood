@@ -48,31 +48,13 @@ priv fn spill_sort(q: Query, mut rows: Vec<OutRow>) fails { Error } {
     rows.sort_by(|a: OutRow, b: OutRow| -> Ordering { a.ord.cmp(b.ord) })
 }
 
-/// The DISTINCT key of a collected row, the same bytes `project` puts in the
-/// DISTINCT map: every result column under its collation, NULLs equal.
-priv fn distinct_key_of(q: Query, row: OutRow, mut key: std.bytes.Bytes) {
-    key.clear()
-    for j in 0..q.cols.len() {
-        let v: OwnedVal = row.vals[j]
-        let lits: [u8] = match v { .Text(b) => b.view_of(), .Blob(b) => b.view_of(), _ => b"" }
-        append_key(owned_ref(v, 0, .Literals), Buf { row: b"", lits, agg: b"" }, expr_coll(q, q.cols[j].expr), mut key)
-    }
-}
-
-/// Write the collected DISTINCT rows to `run` in (key, ordinal) order. Without a
-/// LIMIT every admitted row added its key to the DISTINCT map just before, so
-/// the map's keys line up with the rows; otherwise the keys are rebuilt.
+/// Write the collected DISTINCT rows to `run` in (key, ordinal) order. Spilling
+/// needs no LIMIT, and without one every admitted row added its key to the
+/// DISTINCT map just before, so the map's keys line up with the rows.
 priv fn spill_write_keyed(mut w: Workspace, q: Query, mut r: Results, mut run: Spool) needs { std.sys.Fs } fails { Error } {
     let n: u64 = r.rows.len()
-    let rebuilt: Vec<Vec<u8>> = []
-    if r.distinct.len() != n {
-        let kb = std.bytes.Bytes.new()
-        for row in r.rows {
-            distinct_key_of(q, row, mut kb)
-            rebuilt.push(own_bytes(kb.view_of()))
-        }
-    }
-    let kv: [Vec<u8>] = if rebuilt.len() == n { rebuilt.view_of() } else { r.distinct.keys_view() }
+    if r.distinct.len() != n { fail Error.Corrupt }
+    let kv: [Vec<u8>] = r.distinct.keys_view()
     let rv: [OutRow] = r.rows.view_of()
     let perm: Vec<u32> = Vec.with_capacity(n)
     for i in 0..n { perm.push(i.to_u32()) }
@@ -132,6 +114,9 @@ priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: Order
     if wrote is .Err(e) {
         rewind_spool(mut w, top)
         if !(e is .Unsupported | .Io | .Full) { fail e }
+        // DISTINCT rows held back in memory could never join the keyed merge, so
+        // once runs exist the query ends here with the error that stopped it.
+        if s.keyed && s.runs.len() > 0 { fail e }
         s.off = true
         return
     }
@@ -336,8 +321,8 @@ priv fn order_spill_render(mut w: Workspace, q: Query, mode: Run, mut r: Results
 priv fn distinct_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
     if r.rows.len() > 0 {
         order_spill_run(mut w, q, mut r, mut s)?
-        // The spill turned itself off (disk full), so these rows can't join the merge.
-        if r.rows.len() > 0 { fail Error.Full }
+        // order_spill_run fails rather than keep keyed rows back once runs exist.
+        if r.rows.len() > 0 { fail Error.Corrupt }
     }
     r.distinct.clear()
     let second = OrderSpill { on: true, dir: s.dir.clone() }
