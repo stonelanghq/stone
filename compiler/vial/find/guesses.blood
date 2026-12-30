@@ -1,21 +1,23 @@
 /// Claims worth trying before anything asks for them. Most turn out not to hold, and are dropped.
 namespace blood.vial
 
-/// How far `f`'s loops step: the numbers, 2 or more, that it adds to a slot and stores back there.
-priv fn strides(f: compiler.BirFunction) -> Vec<i64> {
-    let out: Vec<i64> = []
+/// How a function changes the number in a slot, and by which number if that's written out.
+@derive(Copy)
+priv struct Update { slot: u32, op: compiler.BirBinOp, by: Option<i64> }
+
+/// Every slot that `f` loads, changes and stores back in one block, as a loop does with what it counts.
+priv fn updates_in(f: compiler.BirFunction) -> Vec<Update> {
+    let out: Vec<Update> = []
     for block in f.blocks {
         let numbers: Map<u32, i64> = Map.new()
         let loads: Map<u32, u32> = Map.new()
-        let sums: Map<u32, (u32, i64)> = Map.new()
+        let changed: Map<u32, Update> = Map.new()
         for inst in block.insts {
             match inst.op {
                 .Const { dst, value: .Scalar { scalar, bits } } => if number_of(scalar, bits) is .Some(n) { numbers.insert(dst, n) }
                 .LoadPlace { dst, place, .. } => if place.projections.is_empty() { loads.insert(dst, place.root) }
-                .Binary { dst, op: .IntAddChecked | .IntAddNoWrap, lhs, rhs, .. } =>
-                    if loads.lookup(lhs) is .Some(slot) && numbers.lookup(rhs) is .Some(n) { sums.insert(dst, (slot, n)) }
-                .StorePlace { place, src } =>
-                    if sums.lookup(src) is .Some((slot, n)) && slot == place.root && n >= 2 && n <= STRIDE_LIMIT && !out.contains(n) { out.push(n) }
+                .Binary { dst, op, lhs, rhs, .. } => if loads.lookup(lhs) is .Some(slot) { changed.insert(dst, Update { slot, op, by: numbers.lookup(rhs) }) }
+                .StorePlace { place, src } => if changed.lookup(src) is .Some(update) && update.slot == place.root { out.push(update) }
                 _ => ()
             }
         }
@@ -23,11 +25,25 @@ priv fn strides(f: compiler.BirFunction) -> Vec<i64> {
     out
 }
 
+/// How far `f`'s loops step: the numbers, 2 or more, that it adds to a slot.
+priv fn strides(f: compiler.BirFunction) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for update in updates_in(f) {
+        if update.op is .IntAddChecked | .IntAddNoWrap && update.by is .Some(n) && n >= 2 && n <= STRIDE_LIMIT && !out.contains(n) { out.push(n) }
+    }
+    out
+}
+
 /// Steps past this aren't a loop over a sequence.
 priv const STRIDE_LIMIT: i64 = 64
 
+/// The slots that `f` takes something off, as a loop does with the length that's left.
+priv fn shrinking(f: compiler.BirFunction) -> Vec<u32> {
+    [update.slot for update in updates_in(f) if update.op is .IntSubChecked | .IntSubNoWrap | .IntSubWrap]
+}
+
 /// The names at place `k` that stand for whole slots, apart by whether they change on the way back there: the 64-bit
-/// numbers that do, and the sequences that don't.
+/// numbers that do, signed or not, and the sequences that don't.
 priv fn moving_and_still(d: Draft, m: Member, k: u64) -> (Vec<u32>, Vec<u32>) {
     let (moving, still): (Vec<u32>, Vec<u32>) = ([], [])
     let place = d.places[k]
@@ -46,19 +62,24 @@ priv fn moving_and_still(d: Draft, m: Member, k: u64) -> (Vec<u32>, Vec<u32>) {
 
 /// Proposes that slots stay multiples of the steps.
 pub fn propose_strides(mut d: Draft, m: Member) {
-    for by in strides(m.function) {
-        for k in 0..d.places.len() {
-            for n in moving_and_still(d, m, k).0 { let _ = d.propose(k, Claimed { fact: Fact { sum: Sum.of(n), claim: .Divides { by } } }) }
+    let steps = strides(m.function)
+    if steps.is_empty() { return }
+    for k in 0..d.places.len() {
+        for n in moving_and_still(d, m, k).0 {
+            for by in steps { let _ = d.propose(k, Claimed { fact: Fact { sum: Sum.of(n), claim: .Divides { by } } }) }
         }
     }
 }
 
-/// Proposes that two numbers a loop changes stay inside a sequence together, as a start and a length do. No check asks
-/// for that: it follows from nothing that's known, and only shows itself once it's there.
+/// Proposes that two numbers a loop changes stay inside a sequence together, when it takes something off one of them, as
+/// it does with a start and a length. No check asks for that: it follows from nothing that's known, and only shows
+/// itself once it's there.
 pub fn propose_spans(mut d: Draft, m: Member) {
+    let shrinks = shrinking(m.function)
+    if shrinks.is_empty() { return }
     for k in 0..d.places.len() {
         let (moving, still) = moving_and_still(d, m, k)
-        if moving.len() != 2 { continue }
+        if moving.len() != 2 || !moving.any({ n => d.places[k].claims.names[n.to_u64()].root is .Slot { id } && shrinks.contains(id) }) { continue }
         for s in still {
             let rest = sum_of(Sum.of(s), -1, Sum.of(moving[0])) ?? continue
             if sum_of(rest, -1, Sum.of(moving[1])) is .Some(sum) { let _ = d.propose(k, Claimed { fact: Fact { sum } }) }
