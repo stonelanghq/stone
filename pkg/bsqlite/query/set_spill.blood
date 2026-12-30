@@ -1,0 +1,168 @@
+namespace bsqlite
+
+// UNION, EXCEPT and INTERSECT over arms that spilled. Each side becomes
+// sorted, de-duplicated runs in SQLite's set order; a merge of the two
+// sides writes the result as one chunk, in that order, as SQLite's
+// temp b-tree returns it.
+
+/// Write a batch of one side's rows as a run: sorted by set comparison and
+/// position, keeping the first copy of each row (the first wins within a side).
+priv fn set_flush_run(mut w: Workspace, set_coll: [Option<Collation>], mut batch: Vec<OutRow>, mut runs: Vec<Spool>) needs { std.sys.Fs } fails { Error } {
+    if batch.len() == 0 { return }
+    batch.sort_by(|a: OutRow, b: OutRow| -> Ordering {
+        let c: Ordering = set_compare(set_coll, a, b)
+        if c is .Equal { a.ord.cmp(b.ord) } else { c }
+    })
+    let run = spool_new()
+    let buf = std.bytes.Bytes.new()
+    for i in 0..batch.len() {
+        if i > 0 && set_compare(set_coll, batch[i - 1], batch[i]) is .Equal { continue }
+        encode_rel_row(batch[i], mut buf)
+        spool_row(mut w, mut run, buf.view_of())?
+    }
+    bk_spool_flush(mut w, mut run)?
+    batch.clear()
+    runs.push(move run)
+}
+
+/// One side of a set operation as sorted runs. Rows take their position in
+/// the side as their ordinal, so ties keep the first; batches go out at `at`.
+priv fn set_side_runs(mut w: Workspace, move rows: Vec<OutRow>, spooled: Option<RelSpool>, cols: [ColSpec], set_coll: [Option<Collation>], at: u64) -> Vec<Spool> needs { std.sys.Fs } fails { Error } {
+    let runs: Vec<Spool> = []
+    let batch: Vec<OutRow> = []
+    let bytes: u64 = 0
+    let pos: u64 = 0
+    for i in 0..rows.len() {
+        let row = std.mem.replace(mut rows[i], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
+        row.ord = pos
+        pos += 1
+        bytes += row.bytes
+        batch.push(move row)
+        if bytes >= at { set_flush_run(mut w, set_coll, mut batch, mut runs)?; bytes = 0 }
+    }
+    if spooled is .Some(rs) {
+        let buf = std.bytes.Bytes.new()
+        for chunk in rs.chunks {
+            let cur = spool_cursor(chunk)
+            while spool_next(mut w, mut cur, mut buf)? {
+                let row = decode_out_row(buf.view_of())?
+                if rs.real_aff { rel_row_real_affinity(cols, mut row.vals) }
+                row.ord = pos
+                pos += 1
+                bytes += row.bytes
+                batch.push(move row)
+                if bytes >= at { set_flush_run(mut w, set_coll, mut batch, mut runs)?; bytes = 0 }
+            }
+        }
+    }
+    set_flush_run(mut w, set_coll, mut batch, mut runs)?
+    runs
+}
+
+priv fn set_merge_start(mut w: Workspace, q: Query, mut runs: Vec<Spool>, set_coll: [Option<Collation>]) -> Merge needs { std.sys.Fs } fails { Error } {
+    let m = Merge { heads: [], heap: [], buf: std.bytes.Bytes.new(), set: true }
+    for c in set_coll { m.set_coll.push(c) }
+    let none: Vec<OutRow> = []
+    for _ in 0..runs.len() + 1 { m.heads.push(.None) }
+    for src in 0..runs.len() {
+        if merge_fill(mut w, mut m, mut runs, mut none, src)? {
+            m.heap.push(src)
+            merge_sift_up(q, mut m)?
+        }
+    }
+    m
+}
+
+/// The next distinct row of one side: the first copy, dropping the rest.
+priv fn set_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>) -> Option<OutRow> needs { std.sys.Fs } fails { Error } {
+    let none: Vec<OutRow> = []
+    let .Some(row) = merge_pop(mut w, q, mut m, mut runs, mut none)? else { return .None }
+    while m.heap.len() > 0 {
+        let .Some(h) = m.heads[m.heap[0]] else { fail Error.Corrupt }
+        if !(set_compare(m.set_coll.view_of(), h, row) is .Equal) { break }
+        let _ = merge_pop(mut w, q, mut m, mut runs, mut none)?
+    }
+    .Some(row)
+}
+
+priv fn set_cmp_heads(set_coll: [Option<Collation>], l: Option<OutRow>, r: Option<OutRow>) -> Ordering {
+    let .Some(a) = l else { return .Greater }
+    let .Some(b) = r else { return .Less }
+    set_compare(set_coll, a, b)
+}
+
+priv fn set_emit(mut w: Workspace, mut dst: Spool, mut buf: std.bytes.Bytes, row: OutRow) needs { std.sys.Fs } fails { Error } {
+    encode_rel_row(row, mut buf)
+    spool_row(mut w, mut dst, buf.view_of())?
+}
+
+/// UNION, EXCEPT or INTERSECT of `left` and `right` when either spilled. Like
+/// combine_rows: the first copy wins within a side; on a tie UNION keeps the
+/// right side's row (1 UNION 1.0 is 1.0), INTERSECT the left's. The result is
+/// one chunk in set order.
+priv fn rel_set_op(mut w: Workspace, q: Query, mut left: Relation, move right: Relation, op: SetOp, at: u64) needs { std.sys.Fs } fails { Error } {
+    let lrows: Vec<OutRow> = std.mem.replace(mut left.rows, [])
+    let lsp: Option<RelSpool> = std.mem.replace(mut left.spooled, .None)
+    let rrows: Vec<OutRow> = std.mem.replace(mut right.rows, [])
+    let rsp: Option<RelSpool> = std.mem.replace(mut right.spooled, .None)
+    let lcols: Vec<ColSpec> = left.cols.clone()
+    let rcols: Vec<ColSpec> = right.cols.clone()
+    // Column affinities and collations merge first, as for in-memory arms; the
+    // merged set collations order both sides.
+    combine_rows(mut left, move right, op, false)?
+    let sc: Vec<Option<Collation>> = left.set_coll.clone()
+    // A side still in memory goes to runs first, so its rows are freed before
+    // the other side's batches fill; batches stop at the ORDER BY spill point.
+    let batch_at: u64 = std.num.min(at, ORDER_SPILL_AT)
+    let lruns: Vec<Spool> = []
+    let rruns: Vec<Spool> = []
+    if lsp is .Some && rsp is .None {
+        rruns = set_side_runs(mut w, move rrows, rsp, rcols.view_of(), sc.view_of(), batch_at)?
+        lruns = set_side_runs(mut w, move lrows, lsp, lcols.view_of(), sc.view_of(), batch_at)?
+    } else {
+        lruns = set_side_runs(mut w, move lrows, lsp, lcols.view_of(), sc.view_of(), batch_at)?
+        rruns = set_side_runs(mut w, move rrows, rsp, rcols.view_of(), sc.view_of(), batch_at)?
+    }
+    let lm = set_merge_start(mut w, q, mut lruns, sc.view_of())?
+    let rm = set_merge_start(mut w, q, mut rruns, sc.view_of())?
+    let l: Option<OutRow> = set_pop(mut w, q, mut lm, mut lruns)?
+    let r: Option<OutRow> = set_pop(mut w, q, mut rm, mut rruns)?
+    let dst = spool_new()
+    let buf = std.bytes.Bytes.new()
+    let n: u64 = 0
+    while l is .Some || r is .Some {
+        let c: Ordering = set_cmp_heads(sc.view_of(), l, r)
+        if c is .Less {
+            if !(op is .Intersect) {
+                let .Some(row) = l else { fail Error.Corrupt }
+                set_emit(mut w, mut dst, mut buf, row)?
+                n += 1
+            }
+            l = set_pop(mut w, q, mut lm, mut lruns)?
+        } else if c is .Greater {
+            if op is .Union {
+                let .Some(row) = r else { fail Error.Corrupt }
+                set_emit(mut w, mut dst, mut buf, row)?
+                n += 1
+            }
+            r = set_pop(mut w, q, mut rm, mut rruns)?
+        } else {
+            if op is .Union {
+                let .Some(row) = r else { fail Error.Corrupt }
+                set_emit(mut w, mut dst, mut buf, row)?
+                n += 1
+            } else if op is .Intersect {
+                let .Some(row) = l else { fail Error.Corrupt }
+                set_emit(mut w, mut dst, mut buf, row)?
+                n += 1
+            }
+            l = set_pop(mut w, q, mut lm, mut lruns)?
+            r = set_pop(mut w, q, mut rm, mut rruns)?
+        }
+    }
+    bk_spool_flush(mut w, mut dst)?
+    let chunks: Vec<Spool> = []
+    chunks.push(move dst)
+    left.retained = 0
+    left.spooled = .Some(RelSpool { chunks: move chunks, rows: n })
+}

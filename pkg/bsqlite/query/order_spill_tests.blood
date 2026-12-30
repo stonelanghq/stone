@@ -463,3 +463,52 @@ test "UNION ALL arms in writes and correlated subqueries stay in memory" {
         assert u.rows[0].vals[0] is .Int(10004) && u.rows[0].vals[1] is .Int(50_045_012)
     }
 }
+
+test "UNION, EXCEPT and INTERSECT past the memory cap sort their arms on disk" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/set-ops.db", "/")?
+        defer Database.close(move db)
+        // 3,400 distinct 40 KiB rows; arms of up to 2,000 rows overlap, and
+        // together they pass MAX_RETAINED.
+        os_fill_blobs(mut db, 3400)?
+        let floor = db.session.pager.work.spool_top
+        let u = db.query("SELECT count(*), sum(length(x)) FROM (SELECT id, x FROM big WHERE id <= 2000 UNION SELECT id, x FROM big WHERE id > 1500)")?
+        assert u.rows[0].vals[0] is .Int(3400) && u.rows[0].vals[1] is .Int(139_264_000)
+        let e = db.query("SELECT count(*) FROM (SELECT id, x FROM big WHERE id <= 2000 EXCEPT SELECT id, x FROM big WHERE id > 1500)")?
+        assert e.rows[0].vals[0] is .Int(1500)
+        let i = db.query("SELECT count(*), min(id), max(id) FROM (SELECT id, x FROM big WHERE id <= 2000 INTERSECT SELECT id, x FROM big WHERE id > 1500)")?
+        assert i.rows[0].vals[0] is .Int(500) && i.rows[0].vals[1] is .Int(1501) && i.rows[0].vals[2] is .Int(2000)
+        // UNION returns rows in set order, here by id.
+        let o = db.query("SELECT id FROM (SELECT id, x FROM big WHERE id > 1500 UNION SELECT id, x FROM big WHERE id <= 2000) LIMIT 3")?
+        assert o.rows.len() == 3 && o.rows[0].vals[0] is .Int(1) && o.rows[2].vals[0] is .Int(3)
+        assert db.session.pager.work.spool_top == floor
+    }
+}
+
+test "spooled UNION, EXCEPT and INTERSECT give the in-memory answer and tie rule" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-set-ops")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/so.db", "")?
+        defer Database.close(move db)
+        os_fill(mut db, 7000)?
+        let qs: [str] = [
+            // 1 UNION 1.0 keeps the later arm's row; within an arm the first wins.
+            "SELECT g, pad FROM t UNION SELECT g + 0.0, pad FROM t",
+            // name is NOCASE, so upper(name) is the same row and the later arm wins.
+            "SELECT name, pad FROM t UNION SELECT upper(name), pad FROM t",
+            "SELECT id, g, pad FROM t EXCEPT SELECT id, g, pad FROM t WHERE g = 3",
+            "SELECT name, pad FROM t INTERSECT SELECT name, pad FROM t WHERE id % 2 = 0",
+            "SELECT g, pad FROM t UNION ALL SELECT g, pad FROM t UNION SELECT 99, 'z'",
+            "SELECT id % 50, pad FROM t UNION SELECT id % 70, pad FROM t EXCEPT SELECT id % 30, pad FROM t",
+            "SELECT count(*) FROM (SELECT name, pad FROM t UNION SELECT name || '', pad FROM t)",
+        ]
+        for sql in qs {
+            let _ = db.exec("PRAGMA cache_size = -2000000;")?
+            let (whole, _) = os_tsv(mut db, sql)?
+            let _ = db.exec("PRAGMA cache_size = -1024;")?
+            let (spilled, _) = os_tsv(mut db, sql)?
+            assert spilled == whole
+        }
+    }
+}
