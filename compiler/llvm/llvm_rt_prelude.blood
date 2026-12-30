@@ -357,7 +357,7 @@ priv enum TrapBodyMode { Program, Library }
 
 @derive(Copy)
 priv enum TrapCatchGuard { Always, SkipFatal }
-priv struct TrapCatchSpec { guard: TrapCatchGuard, jpa_indent: str, tcp_reg: str, code: str, longjmp: str, body: str }
+priv struct TrapCatchSpec { guard: TrapCatchGuard, jpa_indent: str, tcp_reg: str, code: str, leave: str, body: str }
 
 priv fn trap_mode_for(library: bool) -> TrapBodyMode {
     if library { TrapBodyMode.Library } else { TrapBodyMode.Program }
@@ -458,7 +458,7 @@ priv fn longjmp_sym_for(mut out: str, target: LlvmTarget) -> str {
 
 /// Emit prerequisite declarations and the `define ... entry:` prologue shared by the native trap
 /// handlers (`@__blood_trap_overflow_among`, `@__blood_trap_common[_lib]`, `@__blood_trap_bounds`).
-/// Returns the `longjmp` symbol (`@longjmp` on Windows, `@_longjmp` elsewhere).
+/// Returns the calls a caught trap leaves by ([[trap_leave_ir]]).
 priv fn push_trap_handler_head(mut out: str, decl_link: str, fn_link: str, sig: str, mode: TrapBodyMode, target: LlvmTarget) -> str {
     let win = target_is_windows(target)
     if win {
@@ -466,24 +466,31 @@ priv fn push_trap_handler_head(mut out: str, decl_link: str, fn_link: str, sig: 
         ensure_rt_decl(mut out, "@snprintf", RT_DECL_SNPRINTF)
     }
     let is_lib = mode is TrapBodyMode.Library
-    let lj = if is_lib { longjmp_sym_for(mut out, target) } else { "@_longjmp" }
+    let leave = if is_lib { trap_leave_ir(mut out, target) } else { "" }
     if is_lib { ensure_in_trap_global(mut out) }
     out.push("define ${fn_link}void ${sig} cold noreturn noinline #0 {\nentry:\n")
     if win { out.push("  %ebuf = alloca [512 x i8], align 16\n") }
     if is_lib { out.push(IN_TRAP_ENTRY_IR) }
-    lj
+    leave
+}
+
+/// How a caught trap gets back to the guard that armed `%jp`: through the landing pads of the frames
+/// it skips where there are any (`write_trap_leave`), else straight there.
+priv fn trap_leave_ir(mut out: str, target: LlvmTarget) -> str {
+    if frees_on_trap(.Library, target) { "call void @__blood_trap_leave(ptr %jp)\n" }
+    else { "call void @__blood_export_unwind(ptr %jp)\ncall void ${longjmp_sym_for(mut out, target)}(ptr %jp, i32 1)\n" }
 }
 
 /// Emit the library/host-export trap-catch branch: optional `%fatal` bypass, `@__blood_export_jmp`
 /// check, `jump:` entry (`IN_TRAP_ENTER_IR`, `@__blood_export_err`, `@__blood_trap_code`), `body`
-/// formatting into `%err`, `@__blood_export_unwind` + `longjmp`, and `die:`.
+/// formatting into `%err`, `leave`, and `die:`.
 priv fn push_trap_catch_ir(mut out: str, spec: TrapCatchSpec) {
     if spec.guard is TrapCatchGuard.SkipFatal {
         out.push("  br i1 %fatal, label %die, label %check_jmp\ncheck_jmp:\n")
     }
     out.push("${spec.jpa_indent}%jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n%jp = load ptr, ptr %jpa, align 8\n%caught = icmp ne ptr %jp, null\nbr i1 %caught, label %jump, label %die\njump:\n${IN_TRAP_ENTER_IR}%err = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)\n${spec.tcp_reg} = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\nstore i32 ${spec.code}, ptr ${spec.tcp_reg}, align 4\n")
     out.push(spec.body)
-    out.push("call void @__blood_export_unwind(ptr %jp)\ncall void ${spec.longjmp}(ptr %jp, i32 1)\nunreachable\ndie:\n  store i8 1, ptr %itp, align 1\n")
+    out.push("${spec.leave}unreachable\ndie:\n  store i8 1, ptr %itp, align 1\n")
 }
 
 /// Write a formatted diagnostic line to stderr via `@__blood_rt_write_err` on Windows or `@dprintf`.
@@ -507,7 +514,7 @@ pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64, 
     push_cstr_global(mut out, "@.trap_among_exp", "trap: %s in %.*s (expr %d")
     push_cstr_global(mut out, "@.trap_among_loc_exp", "trap: %s in %.*s (%s")
     push_weak_default_stubs(mut out, mode, target, link)
-    let lj = push_trap_handler_head(mut out, link, link, "@__blood_trap_overflow_among(ptr %sites, i32 %n)", mode, target)
+    let leave = push_trap_handler_head(mut out, link, link, "@__blood_trap_overflow_among(ptr %sites, i32 %n)", mode, target)
     out.push("%s0 = load ptr, ptr %sites, align $pal\n")
     push_site_decode_ir(mut out, "a0", "%s0")
     if mode is TrapBodyMode.Library {
@@ -515,7 +522,7 @@ pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64, 
         let jleft_ir: str = if pal == 4 { "%jleft = sub i32 ${EXPORT_ERR_BYTES}, %jpos" } else { "%jleft = sub i64 ${EXPORT_ERR_BYTES}, %jposx" }
         let jtl_ir: str = if pal == 4 { "%jtl = sub i32 ${EXPORT_ERR_BYTES}, %jend" } else { "%jtl = sub i64 ${EXPORT_ERR_BYTES}, %jendx" }
         let body = "br i1 %is_loc_a0, label %j0_loc, label %j0_exp\nj0_loc:\n%m0_l = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %err, $szt ${EXPORT_ERR_BYTES}, ptr nonnull @.trap_among_loc_exp, ptr nonnull @.trap_str_$d, i32 %fn_len_a0, ptr %fn_name_a0, ptr %loc_ptr_a0)\nbr label %j0_done\nj0_exp:\n%m0_e = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %err, $szt ${EXPORT_ERR_BYTES}, ptr nonnull @.trap_among_exp, ptr nonnull @.trap_str_$d, i32 %fn_len_a0, ptr %fn_name_a0, i32 %expr_id_a0)\nbr label %j0_done\nj0_done:\n%m0 = phi i32 [ %m0_l, %j0_loc ], [ %m0_e, %j0_exp ]\nbr label %jhead\njhead:\n%ji = phi i32 [ 1, %j0_done ], [ %ji1, %jb_done ]\n%jat = phi i32 [ %m0, %j0_done ], [ %jat1, %jb_done ]\n%jdone = icmp uge i32 %ji, %n\nbr i1 %jdone, label %jtail, label %jbody\njbody:\n%jix = zext i32 %ji to i64\n%jsp = getelementptr inbounds ptr, ptr %sites, i64 %jix\n%js = load ptr, ptr %jsp, align $pal\n%jep = getelementptr inbounds { i32, i32 }, ptr %js, i64 0, i32 1\n%je = load volatile i32, ptr %jep, align 4\n%jlow = icmp ult i32 %jat, ${EXPORT_ERR_JOIN_CAP}\n%jpos = select i1 %jlow, i32 %jat, i32 ${EXPORT_ERR_JOIN_CAP}\n%jposx = zext i32 %jpos to i64\n%jdst = getelementptr inbounds i8, ptr %err, i64 %jposx\n$jleft_ir\n%je_loc = icmp eq i32 %je, $SITE_LOCATED_EXPR\nbr i1 %je_loc, label %jb_loc, label %jb_exp\njb_loc:\n%jlp = getelementptr inbounds { i32, i32, i32 }, ptr %js, i64 0, i32 2\n%jlo = load volatile i32, ptr %jlp, align 4\n%jls = getelementptr i8, ptr %js, i32 %jlo\n%jw_l = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %jdst, $szt %jleft, ptr nonnull @.trap_among_loc_or, ptr %jls)\nbr label %jb_done\njb_exp:\n%jw_e = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %jdst, $szt %jleft, ptr nonnull @.trap_among_or, i32 %je)\nbr label %jb_done\njb_done:\n%jw = phi i32 [ %jw_l, %jb_loc ], [ %jw_e, %jb_exp ]\n%jat1 = add i32 %jpos, %jw\n%ji1 = add i32 %ji, 1\nbr label %jhead\njtail:\n%jlast = icmp ult i32 %jat, ${EXPORT_ERR_JOIN_CAP}\n%jend = select i1 %jlast, i32 %jat, i32 ${EXPORT_ERR_JOIN_CAP}\n%jendx = zext i32 %jend to i64\n%jtp = getelementptr inbounds i8, ptr %err, i64 %jendx\n$jtl_ir\n%jt = call i32 (ptr, $szt, ptr, ...) @snprintf(ptr %jtp, $szt %jtl, ptr nonnull @.trap_among_tail)\n"
-        push_trap_catch_ir(mut out, TrapCatchSpec { guard: TrapCatchGuard.Always, jpa_indent: "", tcp_reg: "%tcpa", code: "$d", longjmp: lj, body })
+        push_trap_catch_ir(mut out, TrapCatchSpec { guard: TrapCatchGuard.Always, jpa_indent: "", tcp_reg: "%tcpa", code: "$d", leave, body })
     }
     let first = if mode is TrapBodyMode.Library { "die_done" } else { "entry_done" }
     out.push("br i1 %is_loc_a0, label %p0_loc, label %p0_exp\np0_loc:\n")
@@ -542,7 +549,7 @@ priv fn trap_common_sym(mode: TrapBodyMode) -> str {
 }
 
 priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: LlvmTarget, kind: TrapBodyKind) {
-    let lj = match kind {
+    let leave = match kind {
         TrapBodyKind.Common => {
             let sym = trap_common_sym(mode)
             let sig = match mode {
@@ -572,7 +579,7 @@ priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: Llvm
             TrapBodyKind.Common => (TrapCatchGuard.SkipFatal, "%tcpl", "%code")
             TrapBodyKind.Bounds { code } => (TrapCatchGuard.Always, "%tcpb", "$code")
         }
-        push_trap_catch_ir(mut out, TrapCatchSpec { guard, jpa_indent: "  ", tcp_reg, code: code_ir, longjmp: lj, body })
+        push_trap_catch_ir(mut out, TrapCatchSpec { guard, jpa_indent: "  ", tcp_reg, code: code_ir, leave, body })
     }
     out.push("br i1 %is_loc_${t}, label %ploc, label %pexp\nploc:\n")
     push_err_fmt_ir(mut out, target, win_loc, "%wl", "ptr nonnull @.trap_${fmt_mid}loc_fmt, ${loc_args}")

@@ -1,0 +1,273 @@
+/// Cleanup blocks for a build that catches traps: each call that can trap while the body owns
+/// something becomes an `invoke`, and its landing pad frees what the body owned there.
+/// `@__blood_trap_leave` walks the skipped frames through their pads, then lands in the guard.
+namespace compiler;
+
+/// [[write_trap_personality]].
+priv const TRAP_PERSONALITY: str = "@__blood_trap_personality"
+
+/// The class of the exception `@__blood_trap_leave` raises, the bytes `VIALTRAP`.
+pub const TRAP_EXCEPTION_CLASS: i64 = 0x5649_414C_5452_4150
+
+/// Whether a build for `target` in `mode` frees what a caught trap's frames held.
+pub fn frees_on_trap(mode: RtMode, target: LlvmTarget) -> bool {
+    (mode is .Guarded | .Library | .HostExport) && !target_is_wasm(target) && !target_is_windows(target)
+}
+
+/// Body text whose calls leave through a pad: a trap helper through `trap`, any other call through
+/// `call`, which leaves out the arguments the callee took.
+@derive(Copy)
+priv struct PadSpan { start: u64, end: u64, trap: Option<u64>, call: Option<u64> }
+
+/// The pads of the body being emitted, and the owned registers live at the current instruction.
+pub struct TrapPads {
+    on: bool = false
+    /// The function that frees a buffer, or nothing in a unit without one. It never traps, so a call
+    /// to it stays a call.
+    free_sym: str = ""
+    spans: Vec<PadSpan> = Vec.new()
+    /// The pad each distinct set of owned slots and registers got.
+    ids: Map<str, u64> = Map.new<str, u64>()
+    text: str = ""
+    regs: Vec<u32> = Vec.new()
+    /// Owned registers live into each block, from the first predecessor emitted.
+    entry: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>()
+    lends: TrapLends = TrapLends {}
+}
+
+/// The pads of `f`'s body: off where a trap ends the process anyway.
+pub fn TrapPads.start(m: BirModule, memo: EmitMemo, f: BirFunction, c: FnCtx, ops: Vec<BirOp>) -> TrapPads {
+    if f.signal_safe || !frees_on_trap(c.rt_mode, c.target) { return TrapPads {} }
+    TrapPads { on: true, free_sym: rt_symbol_in(m, memo, "std.rt.buf_free_sized") ?? "", lends: TrapLends.of(m, f, ops) }
+}
+
+/// Starts block `id`: what its predecessor left owned, less what the block drops on entry.
+pub fn TrapPads.enter(mut pads: TrapPads, id: u32, dropped: Vec<u32>) {
+    if !pads.on { return }
+    pads.regs = pads.entry.get(id) ?? []
+    pads.regs.retain(|r| !dropped.contains(r))
+}
+
+/// Ends block `b`, whose terminator was written since `start`: a trap frees what the block still
+/// owns, and any other exit hands it on.
+pub fn cover_term(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, out: str, start: u64, b: u64) fails { BodyGap } {
+    if !run.pads.on { return }
+    let term = run.ctx.f.blocks[b].term
+    if term is .Trap {
+        let regs = run.pads.regs.clone()
+        let pad = pad_for(mut run, m, mut memo, [], [], regs, .None)?
+        if pad is .Some { run.pads.spans.push(PadSpan { start, end: out.len(), trap: pad, call: pad }) }
+    }
+    for to in successors(term) {
+        if !run.pads.entry.contains(to) { run.pads.entry.insert(to, run.pads.regs.clone()) }
+    }
+}
+
+/// Gives instruction `j` of block `b`, which is `ops[at]` and whose text was written since `start`, its
+/// pads, then takes its register defs and last uses into account. Runs before the slot states step
+/// past it.
+pub fn cover_inst(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, out: str, start: u64, b: u64, j: u64, at: u64) fails { BodyGap } {
+    if !run.pads.on { return }
+    let op = run.ops[at]
+    let own = run.ctx.ownership.blocks[b].insts[j]
+    if may_trap(run.pads.free_sym, out, start) {
+        let regs = run.pads.regs.clone()
+        let kept = regs.clone()
+        kept.retain(|r| !own.dead_uses.contains(r) || lent_to_call(op, own, r))
+        let lent = run.pads.lends.during(op)
+        let making: Option<InstPosition> = if op is .MakeStackFn { run.state.at } else { .None }
+        let call = pad_for(mut run, m, mut memo, own.changes, lent, kept, making)?
+        let trap = pad_for(mut run, m, mut memo, own.changes, lent, if only_reads(op) { regs } else { kept }, making)?
+        if trap is .Some { run.pads.spans.push(PadSpan { start, end: out.len(), trap, call }) }
+    }
+    run.pads.regs.retain(|r| !own.dead_uses.contains(r))
+    let (first, second) = match own_def_reg(run.ctx.f.blocks[b].insts[j].ownership) {
+        .Some(dst) => one_local_def(dst)
+        .None => op_defs(op)
+    }
+    for def in [first, second] {
+        if def is .Some(reg) && !(own.unused_def is .Some(gone) && gone == reg) && owns_reg(run, m, mut memo, reg) {
+            run.pads.regs.push(reg)
+        }
+    }
+}
+
+/// Whether `op` reads its operands and moves none of them, so that a trap check anywhere in its text
+/// finds them all still owned. Any other operation may have moved one by then, and what isn't freed
+/// for that reason leaks.
+priv fn only_reads(op: BirOp) -> bool {
+    op is .Unary | .Binary | .Cast | .MathUnary | .CarryArith | .LaneBinary | .LaneGet
+        | .CheckBounds | .BufGet { take: false, .. } | .BufLen | .BufSlice | .BufStrView | .SliceSub | .SliceLen
+        | .StrLen | .StrSlice | .StrEq | .StrByte | .LoadLe
+}
+
+/// Whether `op` only lent `reg`, whose last use it is, so that this body still drops it.
+priv fn lent_to_call(op: BirOp, own: InstOwnership, reg: u32) -> bool {
+    let args: Vec<BirCallArg> = match op {
+        .Call { args, .. } | .CallFn { args, .. } => args
+        _ => return false
+    }
+    !own.single_use_dead.contains(reg) || only_lent_by_value(args, reg)
+}
+
+priv fn owns_reg(run: FnEmit, m: BirModule, mut memo: EmitMemo, reg: u32) -> bool {
+    !run.ctx.ownership.regs[reg.to_u64()].borrowed
+        && !reg_dead(run.state, reg)
+        && !reg_is_static_str(m, run.ctx.f, run.ctx.ownership, reg)
+        && frees_after_trap(m, body_reg_ty(run.ctx, reg), mut memo)
+}
+
+/// Whether a value of `ty` owns memory that nobody can have changed through a plain borrow. A `Mutex`
+/// or another `@interior_mut` value could be half changed at any call that sees it.
+priv fn frees_after_trap(m: BirModule, ty: u32, mut memo: EmitMemo) -> bool {
+    let inner = if m.types[ty.to_u64()] is .RuntimeCell { elem, .. } { elem } else { ty }
+    owns_buf(m, ty, mut memo.abi) && !interior_mut(m, mut memo.abi, inner)
+}
+
+/// The slots owned whichever way the current instruction ends. One it fills or empties is left out:
+/// a trap may come before or after the store. So is one that's `lent` for changing ([[TrapLends]]).
+priv fn owned_slots(run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<SlotChange>, lent: Vec<u32>) -> Vec<u32> {
+    let slots: Vec<u32> = []
+    for s in run.ctx.f.slots {
+        let i = s.id.to_u64()
+        let flags = run.ctx.ownership.slots[i]
+        let held = match run.state.states[i] {
+            .Init => true
+            .Maybe => s.guarded || flags.needs_zero
+            .Uninit => false
+        }
+        if held && !flags.borrowed
+            && !(s.kind is .ParamBorrow | .ParamInout)
+            && !changes.any(|c| c.slot == s.id)
+            && !lent.contains(s.id) && !run.pads.lends.kept.contains(s.id)
+            && staged_def(run.ctx, s.id) is .None
+            && frees_after_trap(m, s.ty, mut memo)
+        {
+            slots.push(s.id)
+        }
+    }
+    slots
+}
+
+/// The pad that frees the owned slots and `regs`, or `None` when the body owns nothing.
+priv fn pad_for(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<SlotChange>, lent: Vec<u32>, regs: Vec<u32>, making: Option<InstPosition>) -> Option<u64> fails { BodyGap } {
+    let slots = owned_slots(run, m, mut memo, changes, lent)
+    let caps = run.state.stack_caps.len()
+    if slots.is_empty() && regs.is_empty() && caps == 0 { return .None }
+    let key = "$slots $regs $caps${if making is .Some(at) { " ${at.block}_${at.index}" } else { "" }}"
+    if run.pads.ids.lookup(key) is .Some(id) { return .Some(id) }
+    let id = run.pads.ids.len()
+    run.pads.ids.insert(key, id)
+    let pad = "trap_pad_$id:\n  %trap_lp_$id = landingpad { ptr, i32 } cleanup\n"
+    for r in regs { drop_reg(mut pad, mut run.state, run.ctx, m, mut memo, r)? }
+    for s in slots { free_slot(mut pad, mut run.state, run.ctx, m, mut memo, s)? }
+    drop_stack_caps(mut pad, mut run.state, run.ctx, m, mut memo, making)?
+    pad.push("  resume { ptr, i32 } %trap_lp_$id\n")
+    run.pads.text.push(pad)
+    .Some(id)
+}
+
+/// Frees slot `id`, asking its `%full_` flag when it has one.
+priv fn free_slot(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, id: u32) fails { BodyGap } {
+    let slot = c.f.slots[id.to_u64()]
+    let ptr = slot_ptr(fe, id)?
+    if !slot.guarded {
+        glue_drop(mut out, mut fe, c, m, mut memo, slot.ty, ptr)?
+        return
+    }
+    let n = fresh_tmp(mut fe)
+    push_ir_load(mut out, fe, "%occupied_$n", "i1", "%full_$id", 1)
+    push_ir_cond_br(mut out, fe, "%occupied_$n", "destroy_$n", "empty_$n")
+    push_ir_label(mut out, "destroy_$n")
+    glue_drop(mut out, mut fe, c, m, mut memo, slot.ty, ptr)?
+    push_ir_br(mut out, fe, "empty_$n")
+    push_ir_label(mut out, "empty_$n")
+}
+
+/// Which pad a line's call leaves through.
+@derive(Copy)
+priv enum PadCall { None, Trap, Call }
+
+/// What `line` calls: a trap helper, another Blood function or a closure, or nothing that traps.
+priv fn pad_call(free_sym: str, line: str) -> PadCall {
+    if line.contains("call void @__blood_trap_") { .Trap }
+    else if line.contains("call fastcc ") && !line.contains("musttail ") && (free_sym == "" || !line.contains(free_sym)) { .Call }
+    else { .None }
+}
+
+/// Whether `out` calls something that can trap after `start`.
+priv fn may_trap(free_sym: str, out: str, start: u64) -> bool {
+    out[start..].lines().any(|line| !(pad_call(free_sym, line) is .None))
+}
+
+/// Defines the personality of a body with pads: `__gcc_personality_v0` for a trap, which finds the
+/// pad, and nothing for any other exception. An Objective-C exception skips Blood's frames without
+/// joining their tasks first, so a pad could free what one still reads.
+pub fn write_trap_personality(mut out: str, link: str, target: LlvmTarget) {
+    ensure_rt_decl(mut out, "@__gcc_personality_v0", "declare i32 @__gcc_personality_v0(i32, i32, i64, ptr, ptr)${c_nonlazybind_attr(target)}")
+    out.push("define ${link}i32 $TRAP_PERSONALITY(i32 %ver, i32 %act, i64 %cls, ptr %exn, ptr %ctx) #0 {\nentry:\n  %trap = icmp eq i64 %cls, $TRAP_EXCEPTION_CLASS\n  br i1 %trap, label %pads, label %skip\npads:\n  %r = call i32 @__gcc_personality_v0(i32 %ver, i32 %act, i64 %cls, ptr %exn, ptr %ctx)\n  ret i32 %r\nskip:\n  ret i32 8\n}\n\n")
+}
+
+/// Finishes `def`: every covered call leaves through its pad, and the pads follow the last block.
+pub fn free_on_trap(mut traps: TrapSiteTable, mut def: IrFnDef, pads: TrapPads) {
+    if pads.spans.is_empty() { return }
+    def.body = invoke_covered_calls(pads, def.body)
+    def.dbg = " personality ptr $TRAP_PERSONALITY${def.dbg}"
+    traps.sites.push(decl_row(TRAP_PERSONALITY, "declare i32 $TRAP_PERSONALITY(...)"))
+}
+
+/// `body` with every covered call turned into an `invoke` and the pads after its last block.
+/// `invoke` ends a block, so a later `phi` names the block the call's continuation opened.
+priv fn invoke_covered_calls(pads: TrapPads, body: str) -> str {
+    let out = Vec.with_capacity<str>(16)
+    let moved: Map<str, str> = Map.new<str, str>()
+    let (block, at, next, count): (str, u64, u64, u64) = ("", 0, 0, 0)
+    for line in body.lines() {
+        while next < pads.spans.len() && pads.spans[next].end <= at { next += 1 }
+        let pad: Option<u64> = if next < pads.spans.len() && pads.spans[next].start <= at {
+            match pad_call(pads.free_sym, line) { .Trap => pads.spans[next].trap, .Call => pads.spans[next].call, .None => .None }
+        } else { .None }
+        at += line.len() + 1
+        if pad is .Some(id) {
+            out.push(invoke_line(line, id, count))
+            out.push("trap_ok_$count:")
+            if block != "" { moved.insert(block.clone(), "trap_ok_$count") }
+            count += 1
+            continue
+        }
+        if line.ends_with(":") && !line.starts_with(" ") { block = line[0..line.len() - 1].clone() }
+        out.push(line.clone())
+    }
+    for i in 0..out.len() {
+        if out[i].contains(" = phi ") { out[i] = follow_blocks(out[i], moved) }
+    }
+    let text = std.text.join(out, "\n")
+    // The pads go inside the function, before the brace that closes it.
+    "${text[0..text.len() - 1]}${pads.text}}\n"
+}
+
+/// `line`'s call as an `invoke` that goes on at `trap_ok_<n>`. Metadata follows the targets.
+priv fn invoke_line(line: str, pad: u64, n: u64) -> str {
+    let cut = line.find(", !") ?? line.len()
+    let at = line.find("call ") ?? cut
+    // `tail` and `notail` say how to place a call that returns here, which an `invoke` can't say.
+    let head = line[0..at].clone()
+    for word in ["notail ", "tail "] { if head.ends_with(word) { head = head[0..head.len() - word.len()].clone(); break } }
+    "${head}invoke ${line[at + 5..cut]}\n          to label %trap_ok_$n unwind label %trap_pad_$pad${line[cut..]}"
+}
+
+/// `phi` with each predecessor that a call split renamed to the block it now ends in.
+priv fn follow_blocks(phi: str, moved: Map<str, str>) -> str {
+    let parts = phi.split(", %")
+    let out = parts[0].clone()
+    for part in parts[1..] {
+        out.push(", %")
+        // The bracket after a name may come with a space or without one.
+        let end = part.find("]") ?? part.len()
+        if end != 0 && part[end - 1..end] == " " { end -= 1 }
+        let name = part[0..end]
+        if moved.get_view_str(name) is .Some(last) { out.push(last) } else { out.push(name) }
+        out.push(part[end..])
+    }
+    out
+}

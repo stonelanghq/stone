@@ -1,0 +1,80 @@
+/// What a trapped call may have left half changed. A value can be moved out of its place for a moment,
+/// and freeing both would free it twice, so a landing pad leaves such a place alone and it leaks.
+namespace compiler;
+
+/// The slots of one body that a trap may find half changed.
+pub struct TrapLends {
+    /// Slots that are never safe to free: a borrow of one outlives the operation that made it in a way
+    /// this can't follow, or a loop moves its elements out one by one.
+    kept: Vec<u32> = []
+    /// The slots that whoever holds a register can change through it: a closure's captures, a `mut`
+    /// borrow, a writable slice.
+    regs: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>()
+}
+
+/// Reads the lends off `f`'s operations. A register's borrows may be used in a block emitted before the
+/// one that makes them, so this repeats until nothing is new.
+pub fn TrapLends.of(m: BirModule, f: BirFunction, ops: Vec<BirOp>) -> TrapLends {
+    let lends = TrapLends {}
+    loop {
+        let grew = false
+        for op in ops { if lends.note(m, f, op) { grew = true } }
+        if !grew { break }
+    }
+    lends
+}
+
+/// The slots that a trap in `op` may find half changed, besides the ones [[TrapLends.kept]] names.
+pub fn TrapLends.during(lends: TrapLends, op: BirOp) -> Vec<u32> {
+    let out = lends.held_by(op)
+    if op is .Call | .CallFn | .CCall {
+        for_each_op_place(op, |place, access| { if !(access is .Call { convention: .Read }) { out.push(place.root) } })
+    }
+    out
+}
+
+/// The slots that the registers `op` reads let it change.
+priv fn TrapLends.held_by(lends: TrapLends, op: BirOp) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if lends.regs.is_empty() { return out }
+    let reads: Vec<u32> = []
+    op_push_reads(op, mut reads)
+    for r in reads { if lends.regs.get_view(r) is .Some(slots) { for slot in slots { out.push(slot) } } }
+    out
+}
+
+/// Takes in what `op` lends and passes on, and answers whether any of it is new.
+priv fn TrapLends.note(mut lends: TrapLends, m: BirModule, f: BirFunction, op: BirOp) -> bool {
+    let grew = false
+    if op is .BufGet { source: .Place { place }, take: true, .. } | .BufDropFrom { place, .. } { grew = add_new(mut lends.kept, place.root) }
+    let (def, _) = op_defs(op)
+    let lent = lends.held_by(op)
+    for_each_op_place(op, |place, access| {
+        let changes = match access {
+            .StackCapture { convention } => !(convention is .Read)
+            .BufSliceWrite | .AtomicAddr => true
+            .Lend => if def is .Some(d) { m.types[f.reg_types[d.to_u64()].to_u64()] is .Mut { .. } } else { false }
+            _ => false
+        }
+        if changes { lent.push(place.root) }
+    })
+    if lent.is_empty() { return grew }
+    let plain = if def is .Some(d) { m.types[f.reg_types[d.to_u64()].to_u64()] is .Unit | .Bool | .Scalar { .. } } else { true }
+    let ends = op is .Call | .CallFn | .CCall
+    if def is .Some(d) && !plain && !ends {
+        let held = lends.regs.get(d) ?? []
+        for slot in lent { if add_new(mut held, slot) { grew = true } }
+        lends.regs.insert(d, held)
+    } else if !plain || !ends {
+        // Stored, turned into an address, or handed to a call that may keep it in its answer.
+        for slot in lent { if add_new(mut lends.kept, slot) { grew = true } }
+    }
+    grew
+}
+
+/// Adds `slot` unless it's there, and answers whether it did.
+priv fn add_new(mut slots: Vec<u32>, slot: u32) -> bool {
+    if slots.contains(slot) { return false }
+    slots.push(slot)
+    true
+}

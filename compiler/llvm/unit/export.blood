@@ -676,12 +676,15 @@ priv struct ExportEmitCtx {
     priv plan: view ExportSigPlan
     priv syms: view ExportWrapperSyms
     priv sret: ExportSret
+    /// Whether the function needs a frame of its own: a caught trap unwinds to the wrapper's frame and
+    /// frees nothing in it, so what the function holds must not be inlined there.
+    priv apart: bool
 }
 
 /// Marshals every `@export` parameter, enforces pairwise pointer disjointness (including `%sret`),
 /// and appends deferred post-disjoint writable freeze, `bool` staging, tag-check, and cell-load IR.
 priv fn export_marshal_params(cx: ExportEmitCtx, mut e: Emit, sa: CSigAbi, pw: PtrWidth, mut t: Tramp) -> ExportMarshal fails { BodyGap } {
-    let ExportEmitCtx { m, target, f, abi, plan, syms, sret } = cx
+    let ExportEmitCtx { m, target, f, abi, plan, syms, sret, .. } = cx
     let c_name = syms.c_name
     let st = ExportMarshal {}
     let is_p32 = pw is PtrWidth.B32
@@ -843,13 +846,14 @@ priv fn export_c_ret_sig(
 /// Emits the `call`/`invoke fastcc` to `fn_sym`, writes back `bool` pointer params, and lowers the
 /// returned value into the C-ABI return SSA operand.
 priv fn export_emit_call_and_ret(cx: ExportEmitCtx, mut e: Emit, mode: ExportCallMode, mut t: Tramp, mut st: ExportMarshal) -> Option<str> fails { BodyGap } {
-    let ExportEmitCtx { m, target, f, abi, plan, syms, sret } = cx
+    let ExportEmitCtx { m, target, f, abi, plan, syms, sret, apart } = cx
     let ret = plan.ret
     let fn_sym = syms.fn_sym
     let c_sret = sret is ExportSret.InMemory
+    let attr = if apart { " noinline" } else { "" }
     let (call_kw, call_tail): (str, str) = match mode {
-        ExportCallMode.InvokeEh => ("invoke", "\n          to label %eh_ok unwind label %eh_cleanup\neh_ok:\n")
-        ExportCallMode.Call => ("call", "\n")
+        ExportCallMode.InvokeEh => ("invoke", "$attr\n          to label %eh_ok unwind label %eh_cleanup\neh_ok:\n")
+        ExportCallMode.Call => ("call", "$attr\n")
     }
     let call_val: Option<str> = match abi.ret {
         RetAbi.Scalar { value: av } => {
@@ -1187,7 +1191,6 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         Option.Some(ra) => if c_in_memory(ra) { ExportSret.InMemory } else { ExportSret.Direct }
         Option.None => ExportSret.Direct
     }
-    let emit_cx = ExportEmitCtx { m, target, f, abi, plan, syms, sret }
     let pure_leaf: bool = match ctx.leaves {
         Option.Some(leaves) => export_is_pure_leaf(m, mut e.memo.abi, leaves, f, ctx.steps)
         Option.None => {
@@ -1199,6 +1202,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
     let lean_uncounted: bool = (ctx.need is ExportFrameNeed.Lean) && (ctx.steps is StepCount.Off)
     let is_framed: bool = (bare_hook is Option.None) && !f.signal_safe && !pure_leaf && !lean_uncounted
     let firewall: bool = cdylib_firewall(ctx.rt_mode, target)
+    let emit_cx = ExportEmitCtx { m, target, f, abi, plan, syms, sret, apart: is_framed && firewall && frees_on_trap(ctx.rt_mode, target) }
     let eh: ExportEh = if !is_framed { ExportEh.None }
         else if darwin_frame_eh(target, ctx.rt_mode, ctx.apple_objc) { ExportEh.Frame }
         else if target_is_darwin(target) && ctx.apple_objc { ExportEh.MaskOnly }
