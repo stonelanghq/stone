@@ -121,6 +121,12 @@ test "a correlated subquery in WHERE runs only when the row needs it" {
         assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE d.g = 99 AND EXISTS (SELECT json(u.w) FROM u WHERE u.k < d.a)")? == "0\n"
         assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL AND d.a > 1000")? == "0\n"
         assert (try cw_tsv(mut db, "SELECT count(*) FROM t d WHERE d.a > 100 AND (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL")) is .Err(_)
+        // Below the top level, a NULL arm gates the subquery as FALSE does:
+        // d.n is NULL on every fifth row, and sqlite3 returns 0 for each.
+        let s_bad: str = "(SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1)"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE (d.n > 100 AND ${s_bad} IS NOT NULL) OR d.a < 0")? == "0\n"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE NOT (d.n < 100 OR ${s_bad} IS NOT NULL)")? == "0\n"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE d.a BETWEEN 1000 AND ${s_bad}")? == "0\n"
         // A plain conjunct still filters the scan first, and an OR's first
         // true arm skips the rest: no runs of a 216,000-row cross join.
         let (r_or, e_or, _) = run_corr_query(mut db, "SELECT count(*) FROM t d WHERE d.a < 1000 OR (SELECT count(*) FROM u x, u y, u z WHERE x.k < d.a) > 0", 0)?
@@ -155,10 +161,34 @@ test "correlated WHERE shapes per-row execution can't run yet fail cleanly, and 
         ] {
             assert (try cw_tsv(mut db, sql)) is .Err(.Unsupported)
         }
+        // An alias the subquery's own table lacks resolves to the outer one.
+        assert cw_tsv(mut db, "SELECT count(*) FROM t m WHERE EXISTS (SELECT 1 FROM u m WHERE m.k > m.a + 100)")? == "19\n"
         // UPDATE and DELETE take their own path and already match sqlite3.
         let _ = db.exec("UPDATE t SET g = 0 WHERE EXISTS (SELECT 1 FROM u WHERE u.k > t.a + 100);")?
         assert cw_tsv(mut db, "SELECT count(*), sum(g) FROM t")? == "120\t301\n"
         let _ = db.exec("DELETE FROM t WHERE (SELECT count(*) FROM u WHERE u.k < t.a) > 50;")?
         assert cw_tsv(mut db, "SELECT count(*), sum(g) FROM t")? == "102\t247\n"
+    }
+}
+
+test "a correlated write's WHERE sees the table before the statement and its SET sees earlier updates, as in SQLite" {
+    provide { std.sys.MemFs } {
+        // sqlite3 3.55.0 on the same rows: rows changed, then count and sum(g).
+        // The first WHERE never sees the 100s it writes; the second SET reads
+        // rows it already updated, so g runs 1, 2, 3, ...
+        let cases: [(str, str, str)] = [
+            ("UPDATE t SET g = 100 WHERE (SELECT max(x.g) FROM t x WHERE x.a < t.a) < 50", "119", "120\t11901\n"),
+            ("UPDATE t SET g = (SELECT max(x.g) FROM t x WHERE x.a < t.a) + 1 WHERE a > 1", "119", "120\t7260\n"),
+            ("DELETE FROM t WHERE (SELECT count(*) FROM t x WHERE x.a < t.a) % 2 = 0", "60", "60\t181\n"),
+        ]
+        for i in 0..cases.len {
+            let (sql, changed, after) = cases[i]
+            let db = Database.open_writer("/corr-write-$i.db", "/")?
+            defer Database.close(move db)
+            cw_fill(mut db)?
+            let _ = db.exec("$sql;")?
+            assert cw_tsv(mut db, "SELECT changes()")? == "$changed\n"
+            assert cw_tsv(mut db, "SELECT count(*), sum(g) FROM t")? == after
+        }
     }
 }
