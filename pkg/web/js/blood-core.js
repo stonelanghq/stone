@@ -8,7 +8,7 @@ const EMPTY = new Uint8Array(0);
 
 const ABI = {
   INIT: 0, OPEN: 1, EVENT: 2, COMMIT: 3, FRAME: 4, LAYOUT: 5,
-  ADOPT: 6, SNAPSHOT: 7, RESTORE: 8, CLOSE: 9, READ: 10,
+  ADOPT: 6, SNAPSHOT: 7, RESTORE: 8, CLOSE: 9, READ: 10, FAULT: 11,
 };
 
 const EV_NAMES = {
@@ -32,6 +32,20 @@ function loadMotionMod() {
   if (motionMod) return Promise.resolve(motionMod);
   if (!motionModP) motionModP = import("./blood-motion.js").then((m) => (motionMod = m));
   return motionModP;
+}
+
+let faultMod = null;
+let faultModP = null;
+
+function loadFaultMod() {
+  if (faultMod) return Promise.resolve(faultMod);
+  if (!faultModP) {
+    faultModP = import("./blood-fault.js").then((m) => (faultMod = m), (err) => {
+      faultModP = null; // offline, say: the next trap tries again
+      throw err;
+    });
+  }
+  return faultModP;
 }
 
 function loadNetMod() {
@@ -153,10 +167,11 @@ export async function loadWasmInstance(url, opts = {}) {
   const ex = inst.exports;
   if (typeof ex.__wasm_call_ctors === "function") ex.__wasm_call_ctors();
   if (typeof ex.bw_call !== "function") throw new Error("blood-web: missing bw_call export");
-  return createRuntime(ex, wasmBytes);
+  return createRuntime(ex, wasmBytes, mod);
 }
 
-export function createRuntime(ex, wasmBytes = 0) {
+export function createRuntime(ex, wasmBytes = 0, module = null) {
+  const rt = { poisoned: false };
   let inCap = 1024;
   let inPtr = ex.blood_alloc(inCap, 16) >>> 0;
   let outCap = 16384;
@@ -172,8 +187,17 @@ export function createRuntime(ex, wasmBytes = 0) {
           const kind = dv.getUint32(0, true);
           const exprId = dv.getInt32(4, true);
           const name = kind === 255 ? "unhandled_fail" : (TRAP_NAMES[kind] || `trap_${kind}`);
-          throw new Error(`WASM trap [${label}] ${name} (expr=${exprId})`, { cause: err });
+          rt.poisoned = true;
+          const e = new Error(`WASM trap [${label}] ${name} (expr=${exprId})`, { cause: err });
+          e.bwTrap = { name, expr: exprId };
+          throw e;
         }
+      }
+      // A Wasm stack overflow or other abort comes with no trap record; it poisons the
+      // instance all the same.
+      if (err instanceof RangeError || (typeof WebAssembly !== "undefined" && err instanceof WebAssembly.RuntimeError)) {
+        rt.poisoned = true;
+        err.bwTrap = { name: err instanceof RangeError ? "stack_overflow" : "wasm_abort", expr: -1 };
       }
       throw err;
     }
@@ -208,7 +232,35 @@ export function createRuntime(ex, wasmBytes = 0) {
     return copy ? view.slice() : view;
   }
 
-  return { ex, h, wasmBytes, call };
+  // Error boundaries: the fault-mark box (0 when the module has none, as with serve_lite),
+  // read after a trap, and the fresh instance a trapped one's islands move to.
+  let markH = 0n;
+  try { markH = BigInt(ex.bw_call(ABI.FAULT, h, 0, 0, 0, 0, 0)); } catch { markH = 0n; }
+  let next = null;
+
+  function faultMark() {
+    if (!markH) return null;
+    try {
+      const n = Number(ex.bw_call(ABI.FAULT, markH, 1, 0, 0, outPtr, outCap));
+      if (n < 4 || n > outCap) return null;
+      const r = new Reader(new Uint8Array(ex.memory.buffer, outPtr, n).slice());
+      const ids = [];
+      for (let i = r.u32(); i > 0; i--) ids.push({ id: r.u64(), key: r.str() });
+      return ids;
+    } catch {
+      return null;
+    }
+  }
+
+  function successor() {
+    if (next || !module) return next;
+    const inst = new WebAssembly.Instance(module, {});
+    if (typeof inst.exports.__wasm_call_ctors === "function") inst.exports.__wasm_call_ctors();
+    next = createRuntime(inst.exports, wasmBytes, module);
+    return next;
+  }
+
+  return Object.assign(rt, { ex, h, wasmBytes, call, faultMark, successor });
 }
 
 export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY) {
@@ -324,7 +376,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   function dispatchDom(evCode, name, e, el, id) {
     const pl = encodeDomPayload(evCode, e, el);
     const msg = new Writer(32 + pl.byteLength).u8(1).u32(epoch).u8(evCode).u64(id).bytes(pl).done();
-    const patch = rt.call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
+    const patch = call(ABI.EVENT, islandId, msg, `EVENT:${name}`);
     if (patch.byteLength) applyPatch(patch, `event:${name}`);
   }
 
@@ -426,24 +478,25 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     isCurrentGen: (g) => g === gen,
     nodeByKey: (k) => keys.get(k) || null,
     sendLayout(buf) {
-      const patch = rt.call(ABI.LAYOUT, islandId, buf, "LAYOUT");
+      const patch = call(ABI.LAYOUT, islandId, buf, "LAYOUT");
       if (patch.byteLength) applyPatch(patch, "layout", true);
     },
     sendFrame(buf) {
-      const patch = rt.call(ABI.FRAME, islandId, buf, "FRAME");
-      if (!patch.byteLength) return false;
+      const patch = call(ABI.FRAME, islandId, buf, "FRAME");
+      // While a recovery runs the frame waits in its queue: keep the animation loop going.
+      if (!patch.byteLength) return rec.recovering;
       applyPatch(patch, "frame", true);
       return true;
     },
     sendFetch(key, ok, status, body) {
       const inner = new Writer(8 + body.byteLength).u8(ok).u16(status).bytes(body).done();
       const msg = new Writer(16 + key.length + inner.byteLength).u8(2).str(key).bytes(inner).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `FETCH:${key}`);
+      const patch = call(ABI.EVENT, islandId, msg, `FETCH:${key}`);
       if (patch.byteLength) applyPatch(patch, `fetch:${key}`);
     },
     sendLoad(key, ok, status, body) {
       const msg = new Writer(16 + key.length + body.byteLength).u8(3).str(key).u8(ok).u16(status).bytes(body).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `LOAD:${key}`);
+      const patch = call(ABI.EVENT, islandId, msg, `LOAD:${key}`);
       if (patch.byteLength) applyPatch(patch, `load:${key}`);
     },
     sendSse(key, tag, id, name, data, retry = 0) {
@@ -452,23 +505,23 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       else if (tag === 2) iw.u32(retry);
       const inner = iw.done();
       const msg = new Writer(16 + key.length + inner.byteLength).u8(4).str(key).bytes(inner).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `SSE:${key}`);
+      const patch = call(ABI.EVENT, islandId, msg, `SSE:${key}`);
       if (patch.byteLength) applyPatch(patch, `sse:${name || tag}`);
     },
     sendTimer(key) {
       const msg = new Writer(16 + key.length).u8(5).str(key).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `TIMER:${key}`);
+      const patch = call(ABI.EVENT, islandId, msg, `TIMER:${key}`);
       if (patch.byteLength) applyPatch(patch, `timer:${key}`);
     },
     sendRoute(path) {
       const msg = new Writer(16 + path.length).u8(6).str(path).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, "ROUTE");
+      const patch = call(ABI.EVENT, islandId, msg, "ROUTE");
       if (patch.byteLength) applyPatch(patch, "route");
     },
     sendShortcut(id, e) {
       const pl = encodeKeyPayload(e);
       const msg = new Writer(16 + id.length + pl.byteLength).u8(8).str(id).bytes(pl).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `SHORTCUT:${id}`);
+      const patch = call(ABI.EVENT, islandId, msg, `SHORTCUT:${id}`);
       if (patch.byteLength) applyPatch(patch, `shortcut:${id}`);
     },
   };
@@ -931,7 +984,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     else if (needFrame === false && (motion || motionLoading)) withMotion(curGen, (m) => m.setNeedFrame(false));
     if (postCmds) for (const fn of postCmds) fn();
     if (needCommit && curGen === gen) {
-      const cp = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:exit");
+      const cp = call(ABI.COMMIT, islandId, EMPTY, "COMMIT:exit");
       if (cp.byteLength) applyPatch(cp, "exit-unmount", true);
     }
     if (!quiet) {
@@ -940,24 +993,143 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     return { ok: true, adopted, created, ops: count, restoreMeta };
   }
 
+  // ── Error boundaries ────────────────────────────────────────────────────────
+  // A trap ends the Wasm call and can leave the instance in any state, so the island moves
+  // to a fresh instance (blood-fault.js, loaded on the first trap): restore the last
+  // checkpoint, replay every input since, then mark the failed boundary. Islands have no
+  // imports, so their inputs are all that can differ between runs. Inputs that arrive while
+  // that runs wait in a queue.
+  const LOGGED = new Set([ABI.EVENT, ABI.COMMIT, ABI.FRAME, ABI.LAYOUT, ABI.ADOPT]);
+  const rec = {
+    checkpoint: null, log: [], logBytes: 0, faults: [], recovering: false, dead: false, due: false, queue: null,
+    noSnap: false, snapTrap: null,
+  };
+
+  function call(op, arg, input = EMPTY, label = `op_${op}`, copy = false) {
+    if (rec.dead) return EMPTY;
+    if (!rec.recovering && rt.poisoned) startRecovery(null);
+    if (rec.recovering) {
+      if (LOGGED.has(op)) rec.queue.push([op, input.slice(), label]);
+      return EMPTY;
+    }
+    // A due checkpoint waits for the next call: SNAPSHOT reuses the output buffer that the
+    // previous call's patch still sits in.
+    if (rec.due) {
+      rec.due = false;
+      checkpoint();
+      if (rt.poisoned) {
+        // The SNAPSHOT itself trapped: recover first, and run this input after.
+        if (LOGGED.has(op)) rec.queue.push([op, input.slice(), label]);
+        return EMPTY;
+      }
+    }
+    let out;
+    try {
+      out = rt.call(op, arg, input, label, copy);
+    } catch (err) {
+      if (!err.bwTrap) throw err;
+      startRecovery({ op, input: input.slice(), label, trap: err.bwTrap });
+      return EMPTY;
+    }
+    if (LOGGED.has(op)) note(op, input);
+    return out;
+  }
+
+  // Past 32 inputs or 64 KB, the next call takes a new checkpoint and the log starts over.
+  // Without SNAPSHOT (serve_lite, or after one trapped) the log runs from the last checkpoint
+  // or OPEN up to 1 MB; past that it goes, and a recovery starts the island from its props.
+  function note(op, input) {
+    if (rec.log === null) return;
+    rec.log.push([op, input.slice()]);
+    rec.logBytes += input.byteLength + 16;
+    if (rec.noSnap) {
+      if (rec.logBytes > 1 << 20) rec.log = null;
+    } else if (rec.log.length >= 32 || rec.logBytes >= 65536) {
+      rec.due = true;
+    }
+  }
+
+  // A SNAPSHOT that traps poisons the instance: start recovery, counted as a fault, and stop
+  // taking snapshots, since the same state would trap again.
+  function checkpoint() {
+    let snap = EMPTY;
+    try {
+      snap = rt.call(ABI.SNAPSHOT, islandId, EMPTY, "SNAPSHOT", true);
+    } catch (err) {
+      if (!err.bwTrap) throw err;
+      rec.noSnap = true;
+      startRecovery({ op: null, input: EMPTY, label: "SNAPSHOT", trap: err.bwTrap });
+      return;
+    }
+    if (snap.byteLength) {
+      rec.checkpoint = snap;
+      rec.log = [];
+      rec.logBytes = 0;
+    } else {
+      rec.noSnap = true;
+    }
+  }
+
+  const fctx = {
+    rec, islandId, partName, root, propBytes, reduced, Writer, note, checkpoint,
+    get rt() { return rt; },
+    set rt(next) { rt = next; },
+    get openIn() { return openIn; },
+    apply(patch, why) { if (patch.byteLength) applyPatch(patch, why); },
+    // Replies and frames meant for the island as it was are dropped from here on.
+    stopEffects() {
+      gen += 1;
+      motionQ = [];
+      netQ = [];
+      motion?.stop();
+      net?.stopAll();
+    },
+    die(why) {
+      fctx.stopEffects();
+      rec.dead = true;
+      root.setAttribute("data-bw-faulted", why);
+      root.inert = true;
+    },
+  };
+
+  function startRecovery(fault) {
+    if (rec.recovering) return;
+    rec.recovering = true;
+    rec.queue = [];
+    loadFaultMod()
+      .then((m) => m.recover(fctx, fault))
+      .catch(() => fctx.die(fault ? fault.trap.name : "lost"))
+      .finally(() => {
+        rec.recovering = false;
+        const queued = rec.queue;
+        rec.queue = null;
+        for (const [op, input, label] of queued) fctx.apply(call(op, islandId, input, label), "queued");
+      });
+  }
+
+  root.addEventListener("click", (e) => {
+    if (faultMod && e.target?.closest?.("[data-bw-remount]")) faultMod.remount(fctx);
+  });
+
   // Open + adopt SSR HTML (falling back to clean remount on mismatch).
   const openIn = new Writer(32 + propBytes.byteLength).str(partName).u8(reduced).bytes(propBytes).done();
-  rt.call(ABI.OPEN, islandId, openIn, "OPEN");
+  call(ABI.OPEN, islandId, openIn, "OPEN");
   const hasSsr = root.childNodes.length > 0;
   let bootRes;
   if (hasSsr) {
-    const adoptPatch = rt.call(ABI.ADOPT, islandId, EMPTY, "ADOPT");
+    const adoptPatch = call(ABI.ADOPT, islandId, EMPTY, "ADOPT");
     bootRes = applyPatch(adoptPatch, "adopt");
     if (!bootRes.ok) {
       console.warn("blood-web: SSR mismatch; remounting island", partName);
-      const remount = rt.call(ABI.COMMIT, islandId, new Uint8Array([1]), "COMMIT:remount");
+      const remount = call(ABI.COMMIT, islandId, new Uint8Array([1]), "COMMIT:remount");
       bootRes = applyPatch(remount, "remount");
     }
   } else {
-    const mountPatch = rt.call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
+    const mountPatch = call(ABI.COMMIT, islandId, EMPTY, "COMMIT:mount");
     bootRes = applyPatch(mountPatch, "mount");
   }
   root.setAttribute("data-bw-hydrated", "1");
+  checkpoint();
   emitTrace("hydrated", () => ({
     part: partName, adopted: bootRes.adopted, created: bootRes.created, wasmBytes: rt.wasmBytes,
   }));
@@ -1002,6 +1174,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     try { oldRt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
 
     const res = applyPatch(commitPatch, "hmr-swap");
+    // The new instance is the old snapshot restored and committed: make that the checkpoint,
+    // so a recovery before the next snapshot rebuilds this, not the island before the swap.
+    rec.checkpoint = snap;
+    rec.log = [[ABI.COMMIT, EMPTY]];
+    rec.logBytes = 16;
+    checkpoint();
     if (focusKey) {
       const target = keys.get(focusKey);
       if (target && typeof target.focus === "function") {
@@ -1021,7 +1199,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   function refreshLoads() {
-    const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([7]), "REFRESH_ALL");
+    const patch = call(ABI.EVENT, islandId, new Uint8Array([7]), "REFRESH_ALL");
     if (patch.byteLength) applyPatch(patch, "refresh-all");
   }
 
@@ -1039,5 +1217,12 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     root.removeAttribute("data-bw-hydrated");
   }
 
-  return { partName, root, swap, refreshLoads, unmount };
+  function recoveryStats() {
+    return {
+      logInputs: rec.log ? rec.log.length : -1, logBytes: rec.logBytes, checkpoint: !!rec.checkpoint,
+      dead: rec.dead, recovering: rec.recovering,
+    };
+  }
+
+  return { partName, root, swap, refreshLoads, unmount, recoveryStats };
 }

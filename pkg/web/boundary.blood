@@ -1,0 +1,267 @@
+/// Error boundaries. Blood can't catch a trap in-program, so a trap in Wasm ends the call
+/// and blood-core.js recovers: it asks the trapped instance for its fault mark (the
+/// boundaries whose bodies were drawing when it trapped), starts a fresh instance, restores
+/// the last checkpoint, replays the inputs since, and sends `IN_FAIL` for the innermost
+/// boundary. That boundary then draws its fallback. With no boundary open, as for a trap in
+/// `on` or outside every boundary, the island fails and draws `Part.fallback` if it has one.
+namespace web
+
+pub const ABI_FAULT: u32 = 11u32
+pub const IN_FAIL: u8 = 10u8
+
+priv const FAULT_SNAP_TAG: u32 = 0x5346_5742u32 // "BWFS" LE
+
+/// The boundaries whose bodies are drawing, innermost last, kept in their own `std.hot` box
+/// so the stack survives a trap that loses the island's state. Read with `ABI_FAULT`. It's
+/// empty between draws, so islands without boundaries never touch it.
+pub struct FaultMark {
+    pub ids: Vec<u64>
+    pub keys: Vec<str>
+}
+
+pub fn FaultMark.new() -> FaultMark {
+    FaultMark { ids: [], keys: [] }
+}
+
+/// A boundary (or, with the island id, the whole island) that trapped and now draws its
+/// fallback. `locked` keeps it down after repeated traps, so retry does nothing. `fresh`
+/// holds it down until the next commit, so the input that blood-core.js sends again after a
+/// trap can't clear it on its way through.
+pub struct FailedBoundary {
+    pub id: u64
+    pub fault: Fault
+    pub locked: bool
+    pub fresh: bool
+}
+
+/// The id `IN_FAIL` uses for the island itself.
+pub fn island_boundary_id() -> u64 { Id.root().child("boundary:").raw() }
+
+/// `ABI_FAULT` with `arg == 1`: writes the mark in box `mark` into `out` and returns its length.
+pub fn read_fault_mark(mark: u64, mut out: [u8]) -> u64 {
+    let .Some(m) = std.hot.try_box_take<FaultMark>(mark) else { return 0u64 }
+    let w = WireOut.new()
+    w.u32(m.ids.len().to_u32())
+    for i in 0..m.ids.len() {
+        w.u64(m.ids[i])
+        w.str(m.keys[i])
+    }
+    let _ = std.hot.try_box_put<FaultMark>(mark, move m)
+    copy_last_out(w.into_vec(), mut out)
+}
+
+pub fn Store.failure(s: Store, id: u64) -> Option<Fault> {
+    for i in 0..s.failed.len() {
+        if s.failed[i].id == id { return .Some(s.failed[i].fault.clone()) }
+    }
+    .None
+}
+
+pub fn Store.mark_failed(mut s: Store, id: u64, move fault: Fault, locked: bool) {
+    for i in 0..s.failed.len() {
+        if s.failed[i].id == id {
+            s.failed[i].fault = move fault
+            s.failed[i].locked = s.failed[i].locked || locked
+            return
+        }
+    }
+    s.failed.push(FailedBoundary { id, fault: move fault, locked, fresh: false })
+}
+
+/// Clears a failure so the body draws again. Returns false when it's locked or absent.
+pub fn Store.clear_failed(mut s: Store, id: u64) -> bool {
+    for i in 0..s.failed.len() {
+        if s.failed[i].id == id {
+            if s.failed[i].locked || s.failed[i].fresh { return false }
+            return (try { s.failed.remove(i)? }) is .Ok(_)
+        }
+    }
+    false
+}
+
+/// Draws `body`, or `fallback` once `body` has trapped (in Wasm, under blood-core.js).
+/// `key` names the boundary among its siblings. The body adds no scope, so wrapping a
+/// subtree in a boundary doesn't change its ids. The fallback gets the `Fault` (trap name in
+/// `what`, the boundary key in `path`, the island in `part`) and can offer `View.retry`.
+/// On the server a trap still ends the request.
+pub fn View.boundary<M>(
+    mut v: View<M>,
+    key: str,
+    fallback: (move Fault, mut View<M>) -> (),
+    body: (mut View<M>) -> (),
+) {
+    if v.route_done() { return }
+    let scope_key = "boundary:${key}"
+    let id = v.core.scope_id().child(scope_key).raw()
+    if !v.core.store.fail_keys.is_empty() {
+        for i in 0..v.core.store.fail_keys.len() {
+            if v.core.store.fail_keys[i] == key {
+                v.core.store.mark_failed(id, Fault { what: "test", path: key.clone(), part: "" }, false)
+            }
+        }
+    }
+    if v.core.store.failure(id) is .Some(f) {
+        let _ = v.core.push_scope(scope_key)
+        fallback(move f, mut v)
+        v.core.pop_scope()
+        return
+    }
+    let mark = v.core.mark
+    if mark != 0u64 {
+        if std.hot.try_box_take<FaultMark>(mark) is .Some(m) {
+            m.ids.push(id)
+            m.keys.push(key.clone())
+            let _ = std.hot.try_box_put<FaultMark>(mark, move m)
+        }
+    }
+    body(mut v)
+    if mark != 0u64 {
+        if std.hot.try_box_take<FaultMark>(mark) is .Some(m) {
+            let _ = m.ids.pop() ?? 0u64
+            let _ = m.keys.pop() ?? ""
+            let _ = std.hot.try_box_put<FaultMark>(mark, move m)
+        }
+    }
+}
+
+/// Inside a fallback: a button that clears the failure and draws the body again. If the
+/// body traps again it falls back again; after three traps in ten seconds it stays down.
+pub fn View.retry<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
+    if v.route_done() { return }
+    let id = v.core.scope_id().raw()
+    let had_key = v.core.open_el("button", Attrs { key: "retry", class: a.class, label: a.label, disabled: a.disabled })
+    v.core.set_attr_known("type", "button")
+    if v.core.register_handler(EV_CLICK, 0u8) {
+        if v.core.store.clear_failed(id) { v.core.local_dirty = true }
+    }
+    v.core.push_text(label)
+    v.core.close_el(had_key)
+}
+
+/// Inside an island's fallback: a button that starts the island again from its props, in a
+/// fresh instance. blood-core.js handles the click, with no Wasm involved.
+pub fn View.remount<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
+    if v.route_done() { return }
+    let had_key = v.core.open_el("button", Attrs { key: "remount", class: a.class, label: a.label })
+    v.core.set_attr_known("type", "button")
+    v.core.set_attr_known("data-bw-remount", "")
+    v.core.push_text(label)
+    v.core.close_el(had_key)
+}
+
+/// What the island draws once it has failed: a trap outside any boundary, or in `on`.
+pub fn Part.fallback<S, M, P>(move p: Part<S, M, P>, f: fn(Fault, mut View<M>) -> ()) -> Part<S, M, P> {
+    p.fallback_fn = .Some(f)
+    p
+}
+
+/// Draws `part` into `v`, or its fallback when the island has failed.
+pub fn draw_part<S, M: Storable, P>(part: Part<S, M, P>, state: S, mut v: View<M>) {
+    let failed: Option<Fault> = if v.core.store.failed.is_empty() { .None } else { v.core.store.failure(island_boundary_id()) }
+    if failed is .Some(f) {
+        if part.fallback_fn is .Some(fb) {
+            let _ = v.core.push_scope("boundary:")
+            fb(f, mut v)
+            v.core.pop_scope()
+            return
+        }
+    }
+    let draw_fn = part.draw
+    draw_fn(state, mut v)
+}
+
+/// Reads an `IN_FAIL` frame body (after the kind byte) into the store.
+pub fn apply_in_fail(mut s: Store, mut r: WireIn, part_name: str) {
+    let raw = r.u64() ?? 0u64
+    let what = r.str() ?? "trap"
+    let path = r.str() ?? ""
+    let locked = (r.u8() ?? 0u8) == 1u8
+    let id = if raw == 0u64 { island_boundary_id() } else { raw }
+    s.mark_failed(id, Fault { what, path, part: part_name.clone() }, locked)
+    for i in 0..s.failed.len() {
+        if s.failed[i].id == id { s.failed[i].fresh = true }
+    }
+}
+
+/// After a commit, failures may be retried again.
+pub fn Store.settle_failed(mut s: Store) {
+    for i in 0..s.failed.len() { s.failed[i].fresh = false }
+}
+
+/// Appended after the tree in a snapshot: the failed set, then the live subscriptions.
+/// Readers that stop after the tree ignore it.
+pub fn write_fault_snap(s: Store, mut out: WireOut) {
+    out.u32(FAULT_SNAP_TAG)
+    out.u32(s.failed.len().to_u32())
+    for i in 0..s.failed.len() {
+        out.u64(s.failed[i].id)
+        out.str(s.failed[i].fault.what)
+        out.str(s.failed[i].fault.path)
+        out.str(s.failed[i].fault.part)
+        out.bool(s.failed[i].locked)
+    }
+    out.u32(s.active_sse.len().to_u32())
+    for i in 0..s.active_sse.len() {
+        out.str(s.active_sse[i].key)
+        out.str(s.active_sse[i].url)
+        out.u32(s.active_sse[i].events.len().to_u32())
+        for j in 0..s.active_sse[i].events.len() { out.str(s.active_sse[i].events[j]) }
+    }
+    out.u32(s.active_timers.len().to_u32())
+    for i in 0..s.active_timers.len() {
+        out.str(s.active_timers[i].key)
+        out.u32(s.active_timers[i].ms)
+    }
+    out.u32(s.active_shortcuts.len().to_u32())
+    for i in 0..s.active_shortcuts.len() {
+        out.str(s.active_shortcuts[i].id)
+        out.str(s.active_shortcuts[i].key)
+        out.u8(s.active_shortcuts[i].flags)
+    }
+    out.bool(s.active_route)
+}
+
+/// Reads what `write_fault_snap` wrote, if anything follows the tree. The failed set always
+/// comes back. The live subscriptions come back only for a recovery restore, where the page
+/// still has them open; a dev reload closes them and lets the new instance open them again.
+pub fn read_fault_snap(mut src: WireIn, mut s: Store, with_effects: bool) {
+    if src.remaining() < 8u64 { return }
+    let r: Result<(), WireError> = try {
+        if src.u32()? != FAULT_SNAP_TAG { fail WireError.BadData }
+        let nf = src.u32()?.to_u64()
+        for _i in 0..nf {
+            let id = src.u64()?
+            let what = src.str()?
+            let path = src.str()?
+            let part = src.str()?
+            let locked = src.bool()?
+            s.failed.push(FailedBoundary { id, fault: Fault { what, path, part }, locked, fresh: false })
+        }
+        if with_effects {
+            let ns = src.u32()?.to_u64()
+            for _i in 0..ns {
+                let key = src.str()?
+                let url = src.str()?
+                let ne = src.u32()?.to_u64()
+                let events: Vec<str> = []
+                for _j in 0..ne { events.push(src.str()?) }
+                s.active_sse.push(SseDecl { key, url, events: move events })
+            }
+            let nt = src.u32()?.to_u64()
+            for _i in 0..nt {
+                let key = src.str()?
+                let ms = src.u32()?
+                s.active_timers.push(TimerDecl { key, ms })
+            }
+            let nk = src.u32()?.to_u64()
+            for _i in 0..nk {
+                let id = src.str()?
+                let key = src.str()?
+                let flags = src.u8()?
+                s.active_shortcuts.push(ShortcutDecl { id, key, flags })
+            }
+            s.active_route = src.bool()?
+        }
+    }
+    let _ = r
+}

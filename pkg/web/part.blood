@@ -34,6 +34,7 @@ pub struct Part<S, M, P = Empty> {
     pub on: fn(mut S, move M, mut Cmds<M>) -> ()
     pub mount_fn: Option<fn(mut S, Env, mut Cmds<M>) -> ()>
     pub migrate_fn: Option<fn(u32, move Vec<u8>) -> Option<S>>
+    pub fallback_fn: Option<fn(Fault, mut View<M>) -> ()>
 }
 
 pub fn Part.new<S: Default, M>(
@@ -51,6 +52,7 @@ pub fn Part.new<S: Default, M>(
         on,
         mount_fn: .None,
         migrate_fn: .None,
+        fallback_fn: .None,
     }
 }
 
@@ -70,6 +72,7 @@ pub fn Part.from<S, M, P>(
         on,
         mount_fn: .None,
         migrate_fn: .None,
+        fallback_fn: .None,
     }
 }
 
@@ -172,16 +175,19 @@ pub struct IslandEntry {
     pub pending_cmds: Vec<HostCmd>
     pub dirty: bool
     pub restore_status: Option<(u8, str)>
+    /// This module's fault-mark box, shared by its islands.
+    pub mark: u64
 }
 
 /// Single `std.hot` box per WASM module holding every island and the last reply for `ABI_READ`.
 pub struct InstanceTable {
     pub islands: Vec<IslandEntry>
     pub last_out: Vec<u8>
+    pub mark: u64
 }
 
 pub fn InstanceTable.new() -> InstanceTable {
-    InstanceTable { islands: [], last_out: [] }
+    InstanceTable { islands: [], last_out: [], mark: 0u64 }
 }
 
 priv fn find_island(t: InstanceTable, id: u32) -> Option<u64> {
@@ -201,7 +207,7 @@ pub struct Bundle {
     pub handled: bool
 }
 
-priv fn run_commit_with_state<S, M, P>(
+priv fn run_commit_with_state<S, M: Storable, P>(
     mut entry: IslandEntry,
     part: Part<S, M, P>,
     state: S,
@@ -212,8 +218,9 @@ priv fn run_commit_with_state<S, M, P>(
     let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
     let memo_ok = !adopt && entry.rec.mounted && !entry.rec.force_clear
     let v = View.from_core<M>(ViewCore.new_render_with(move store, move spare, move memos, memo_ok))
-    let draw_fn = part.draw
-    draw_fn(state, mut v)
+    v.core.mark = entry.mark
+    draw_part(part, state, mut v)
+    if !v.core.store.failed.is_empty() { v.core.store.settle_failed() }
     let View { core, routed: _ } = v
     let ViewCore {
         tree, store: next_store, memos: next_memos, memo_subs,
@@ -241,7 +248,7 @@ priv fn run_commit_with_state<S, M, P>(
     encoded
 }
 
-priv fn run_commit<S: Storable, M, P>(
+priv fn run_commit<S: Storable, M: Storable, P>(
     mut entry: IslandEntry,
     part: Part<S, M, P>,
     adopt: bool,
@@ -259,6 +266,11 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
 ) -> Vec<u8> {
     let r = WireIn.new(input)
     let kind = r.u8() ?? 0u8
+    if kind == IN_FAIL {
+        apply_in_fail(mut entry.store, mut r, entry.part_name)
+        entry.dirty = true
+        return []
+    }
     if kind == IN_LOAD {
         let key = r.str() ?? ""
         let ok = (r.u8() ?? 0u8) == 1u8
@@ -311,8 +323,8 @@ priv fn run_event<S: Wire + Storable, M: Storable, P>(
     let store = std.mem.replace(mut entry.store, Store.new())
     let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
     let v = View.from_core<M>(ViewCore.new_route_with(move store, move memos, move target, move payload))
-    let draw_fn = part.draw
-    draw_fn(state, mut v)
+    v.core.mark = entry.mark
+    draw_part(part, state, mut v)
     let View { core, routed } = v
     let ViewCore { store: r_store, memos: r_memos, local_dirty, .. } = core
     entry.store = move r_store
@@ -395,6 +407,7 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
             pending_cmds: move pending,
             dirty: true,
             restore_status: .None,
+            mark: b.table.mark,
         }
         b.table.islands.push(move entry)
         b.table.last_out = [1u8]
@@ -407,6 +420,7 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
         let reduced = (r.u8() ?? 0u8) == 1u8
         let fallback_props = r.bytes() ?? []
         let snap = r.bytes() ?? []
+        let recovering = (r.u8() ?? 0u8) == 1u8
         let sr = WireIn.new(snap)
         let magic = sr.u32() ?? 0u32
         let sver = sr.u32() ?? 0u32
@@ -460,6 +474,7 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
                 },
                 .None => (),
             }
+            read_fault_snap(mut sr, mut store, recovering)
         }
         store.reduced_motion = reduced
         let state: S = match move state_opt {
@@ -480,6 +495,7 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
             pending_cmds: [],
             dirty: true,
             restore_status: .Some((status, note.clone())),
+            mark: b.table.mark,
         }
         b.table.islands.push(move entry)
         let out = WireOut.new()
@@ -523,6 +539,7 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
         out.bytes(sbytes)
         write_store_snap(b.table.islands[idx].store, mut out)
         write_tree_snap(b.table.islands[idx].rec.current, b.table.islands[idx].rec.next_dom_id, mut out)
+        write_fault_snap(b.table.islands[idx].store, mut out)
         b.table.last_out = out.into_vec()
     }
 }
