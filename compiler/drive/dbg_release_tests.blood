@@ -60,6 +60,42 @@ test "native_simulation: warn on a reachable deterministic race and replay on a 
     }
 }
 
+test "inline_always: a release build warns once about calls that stayed calls, and again on a warm build" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let dir = std.os.temp_dir(sse_tmp(), "inline-always")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/app"
+        let db = "$dir/db"
+        b2b_put(root, "package.blood", "Package { name: \"app\", src: \"src\" }\n")
+        // Past the size limit, and big enough that its callers get shards of their own.
+        let rounds = "    x = (x ^ (x >> 7)).wrapping_mul(0x9E3779B97F4A7C15)\n".repeat(900)
+        b2b_put(root, "src/mix.blood", "namespace app.mix\n@inline(always)\npub fn blend(a: u64) -> u64 {\n    let x = a\n${rounds}    x\n}\n")
+        for user in ["one", "two", "three"] {
+            b2b_put(root, "src/$user.blood", "namespace app.$user\n@inline(never)\npub fn run(a: u64) -> u64 { app.mix.blend(a) }\n")
+        }
+        b2b_put(root, "src/main.blood", """
+            namespace app
+            pub fn main() -> u8 { ((app.one.run(1) ^ app.two.run(2) ^ app.three.run(3)) & 1).to_u8() }
+            """)
+        let (lib, id, mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if mounted { "Workspace { members: [\".\"] }" } else { "Workspace { members: [\".\", \"std\"] }" })
+        let cmd = Command.Build { entry: "app.main", out: "$dir/out/app" }
+        let (cold, warning) = build_capture_with_std(mut lib, id, db, root, .Json, cmd, "$dir/cold")?
+        assert cold.code == 0
+        assert warning.starts_with("warning[inline_always]: `app.mix.blend` is marked `@inline(always)`, but 3 calls to it weren't inlined: it compiles to ")
+        assert warning.ends_with(" operations, and the limit is 2048\n")
+        assert std.text.count(warning, "inline_always") == 1
+        let (warm, replay) = build_capture_with_std(mut lib, id, db, root, .Json, cmd, "$dir/warm")?
+        assert warm.code == 0 && replay == warning
+        let dev = Command.Build { entry: "app.main", out: "$dir/out/dev", dev: true }
+        let (quick, none) = build_capture_with_std(mut lib, id, db, root, .Json, dev, "$dir/dev")?
+        assert quick.code == 0 && none == ""
+    }
+}
+
 test "dbg_in_release: strips dbg output in release, keeps side effects and return values, warns and replays on warm and second-chance hits" {
     assert BUILD_PRODUCT_TAG == "blood.drive.artifact.v17"
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
