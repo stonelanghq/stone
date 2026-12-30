@@ -1812,3 +1812,63 @@ test "K2 dirty cohort: multi-error shared refusals stay at one wave with singlet
         )?
     }
 }
+
+/// `n` tests of each kind. They reach a refused helper through two functions that call each other, by
+/// either of the two, by both of two such pairs, or through one more function. The last kind passes.
+priv fn ring_suite(n: u64) -> (str, Vec<str>) {
+    let src = """
+namespace app
+fn ok() -> u64 { 1 }
+fn bad_a() -> u64 { false }
+fn ring_a(n: u64) -> u64 { if n == 0 { bad_a() } else { ring_b(n - 1) } }
+fn ring_b(n: u64) -> u64 { if n == 0 { 0 } else { ring_a(n - 1) } }
+fn bad_c() -> u64 { true }
+fn ring_c(n: u64) -> u64 { if n == 0 { bad_c() } else { ring_d(n - 1) } }
+fn ring_d(n: u64) -> u64 { if n == 0 { 0 } else { ring_c(n - 1) } }
+fn mid() -> u64 { ring_c(1) }
+
+"""
+    let kinds: Vec<(str, str)> = [
+        ("a", "ring_a(1)"), ("b", "ring_b(1)"), ("c", "ring_c(1)"), ("ac", "ring_a(1) + ring_c(1)"),
+        ("ca", "ring_c(1) + ring_a(1)"), ("mid", "mid()"), ("ok", "ok()"),
+    ]
+    let refused: Vec<str> = []
+    for i in 0..n {
+        for (kind, body) in kinds {
+            src.push("test \"t_${kind}_$i\" { assert $body == 1 }\n")
+            if kind != "ok" { refused.push("app.t_${kind}_$i") }
+        }
+    }
+    (src, refused)
+}
+
+test "K2 dirty cohort: tests refused through functions that call each other take as many rounds for any number of them" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved = bp_save_env(["BLOOD_TEST_COHORT", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        let dir = std.os.temp_dir(sse_tmp(), "k2-dirty-rings")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(94), "")?
+        let targets: Vec<str> = ["src/suite_tests.blood"]
+        let rounds: Vec<u64> = []
+        for n in [2u64, 6u64] {
+            let (src, names) = ring_suite(n)
+            let case_dir = "$dir/n$n"
+            std.os.mkdir_all(case_dir)?
+            let root = kdc_write_suite(case_dir, src)?
+            let (r, waves) = kdc_run(mut disk, case_dir, root, "db-on", id, targets, "", "")?
+            assert r.passed == n && r.refused == names.len()
+            // The first of each kind against a round of its own, and the others against the first.
+            let kinds = names.len() / n
+            kdc_assert_singleton_oracle(mut disk, case_dir, root, id, targets, r, names[0..kinds])?
+            let why = Map.new<str, str>()
+            for c in r.choices { if c.refusal is .Some(text) { why.insert(c.name.clone(), text.clone()) } }
+            for i in 0..names.len() { assert why.get_cloned(names[i]) == why.get_cloned(names[i % kinds]) }
+            rounds.push(waves)
+        }
+        assert rounds == [9, 9]
+    }
+}
