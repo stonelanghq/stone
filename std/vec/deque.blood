@@ -320,23 +320,136 @@ pub fn std.VecDeque.into_vec<T: std.Storable>(move d: std.VecDeque<T>) -> Vec<T>
     Vec<T> { items: std.mem.replace(mut d.ends[1], std.buf.new<T>()) }
 }
 
+/// Reverses `s` in place. Natively it goes by 8-byte words from both ends: LLVM turns that into vector moves,
+/// which it won't do for whole items, or within one slice, where it can't tell that the ends never meet.
+@inline(never)
+@overflow(wrap)
+priv fn vd_reverse<T>(mut s: [T]) {
+    let size: u64 = std.mem.size_of<T>()
+    let half: u64 = s.len >> 1
+    if size == 0 || half == 0 { return }
+    if std.perf.steps() != 0 { vd_reverse_slice<T>(mut s); return }
+    let low: u64 = sl_slice_ptr<T>(s)
+    let high: u64 = low + (s.len - half) * size
+    if size & 7 == 0 {
+        for i in 0..half {
+            for word in 0..size >> 3 {
+                let (at, to): (u64, u64) = (i * size + word * 8, (half - 1 - i) * size + word * 8)
+                let x: u64 = sl_load_u64(low, at)
+                sl_store_u64(low, at, sl_load_u64(high, to))
+                sl_store_u64(high, to, x)
+            }
+        }
+    } else if size == 1 || size == 2 || size == 4 {
+        let words: u64 = (half * size) >> 3
+        let end: u64 = low + s.len * size - words * 8
+        for i in 0..words {
+            let to: u64 = (words - 1 - i) * 8
+            let x: u64 = sl_load_u64(low, i * 8)
+            sl_store_u64(low, i * 8, vd_flip(sl_load_u64(end, to), size))
+            sl_store_u64(end, to, vd_flip(x, size))
+        }
+        for i in words * 8 / size..half { s.swap(i, s.len - 1 - i) }
+    } else if size == 12 {
+        for i in 0..half {
+            let (at, to): (u64, u64) = (i * 12, (half - 1 - i) * 12)
+            // The two words of an item overlap, so both ends are read before either is written.
+            let (a, b): (u64, u64) = (sl_load_u64(low, at), sl_load_u64(low, at + 4))
+            let (c, d): (u64, u64) = (sl_load_u64(high, to), sl_load_u64(high, to + 4))
+            sl_store_u64(low, at, c)
+            sl_store_u64(low, at + 4, d)
+            sl_store_u64(high, to, a)
+            sl_store_u64(high, to + 4, b)
+        }
+    } else {
+        vd_reverse_slice<T>(mut s)
+    }
+}
+
+/// The word `x` with its items of `size` 1, 2 or 4 bytes the other way round.
+@inline(always)
+@overflow(wrap)
+priv fn vd_flip(x: u64, size: u64) -> u64 {
+    let y: u64 = (x >> 32) | (x << 32)
+    if size == 4 { return y }
+    let z: u64 = ((y >> 16) & 0x0000_ffff_0000_ffff) | ((y & 0x0000_ffff_0000_ffff) << 16)
+    if size == 2 { return z }
+    ((z >> 8) & 0x00ff_00ff_00ff_00ff) | ((z & 0x00ff_00ff_00ff_00ff) << 8)
+}
+
+/// Takes `b` out and leaves an empty buffer. A loop over a local buffer keeps its length in a register,
+/// where one over a field goes through memory for each item.
+@inline(always)
+priv fn vd_take<T>(mut b: buf<T>) -> buf<T> {
+    let old: buf<T> = move b
+    b = std.buf.new<T>()
+    old
+}
+
+/// A buffer whose header is reached by address in [[vd_append_all]], so LLVM has to expect it to change.
+@interior_mut
+priv struct VdBufSlot<T> { items: buf<T> }
+priv fn vd_slot_addr<T>(slot: VdBufSlot<T>) -> u64 = @intrinsic("atomic_addr")
+
+/// [[vd_append_all]] over plain blocks `W` the size of an item: copies `from`'s blocks to the end of `to`,
+/// which has room for them, and empties `from`. Copying an item's bytes and forgetting where they were is what a move does, and `W` has no
+/// drop to run, so that's all that happens.
+@inline(always)
+priv fn vd_append_blocks<W: std.Copy>(to: u64, from: u64) {
+    let a: buf<W> = std.rt.cell_load_at<buf<W>>(to)
+    let b: buf<W> = std.rt.cell_load_at<buf<W>>(from)
+    let n: u64 = b.len()
+    a.copy_from_slice(a.len(), b.slice(0, n), 0, n)
+    b.truncate(0)
+    std.rt.cell_store_at<buf<W>>(to, move a)
+    std.rt.cell_store_at<buf<W>>(from, move b)
+}
+
+/// Moves every item of `from` to the end of `to`, in order, and returns both. `from` keeps its storage.
+@overflow(wrap)
+priv fn vd_append_all<T>(move to: buf<T>, move from: buf<T>) -> (buf<T>, buf<T>) {
+    let n: u64 = from.len()
+    if n == 0 { return (move to, move from) }
+    // Here and not on blocks, which may need less alignment than `T`.
+    to.reserve(n)
+    let size: u64 = std.mem.size_of<T>()
+    if std.perf.steps() == 0 && (size == 1 || size == 2 || size == 4 || size == 12 || (size & 7 == 0 && size <= 48 && size != 0)) {
+        let a: VdBufSlot<T> = VdBufSlot<T> { items: move to }
+        let b: VdBufSlot<T> = VdBufSlot<T> { items: move from }
+        let (at, of): (u64, u64) = (vd_slot_addr<T>(a), vd_slot_addr<T>(b))
+        if size == 1 { vd_append_blocks<u8>(at, of) }
+        else if size == 2 { vd_append_blocks<u16>(at, of) }
+        else if size == 4 { vd_append_blocks<u32>(at, of) }
+        else if size == 8 { vd_append_blocks<u64>(at, of) }
+        else if size == 12 { vd_append_blocks<(u32, u32, u32)>(at, of) }
+        else if size == 16 { vd_append_blocks<(u64, u64)>(at, of) }
+        else if size == 24 { vd_append_blocks<(u64, u64, u64)>(at, of) }
+        else if size == 32 { vd_append_blocks<(u64, u64, u64, u64)>(at, of) }
+        else if size == 40 { vd_append_blocks<(u64, u64, u64, u64, u64)>(at, of) }
+        else { vd_append_blocks<(u64, u64, u64, u64, u64, u64)>(at, of) }
+        return (move a.items, move b.items)
+    }
+    let rest: [T] = from.slice_mut(0, n)
+    vd_reverse<T>(mut rest)
+    for _ in 0..n {
+        let x: T = from.pop()
+        to.push(move x)
+    }
+    (move to, move from)
+}
+
 /// Moves every item to the back stack, in order.
+@overflow(wrap)
 priv fn vd_gather<T>(mut d: std.VecDeque<T>) {
     let fl: u64 = d.ends[0].len()
     if fl == 0 { return }
-    let front: [T] = d.ends[0].slice_mut(0, fl)
-    vd_reverse_slice<T>(mut front)
-    let bl: u64 = d.ends[1].len()
-    if bl > 0 {
-        let back: [T] = d.ends[1].slice_mut(0, bl)
-        vd_reverse_slice<T>(mut back)
-        d.ends[0].reserve(bl)
-        for _ in 0..bl {
-            let x: T = d.ends[1].pop()
-            d.ends[0].push(move x)
-        }
-    }
-    std.slice.swap<buf<T>>(mut d.ends, 0, 1)
+    let all: buf<T> = vd_take<T>(mut d.ends[0])
+    let front: [T] = all.slice_mut(0, fl)
+    vd_reverse<T>(mut front)
+    let back: buf<T> = vd_take<T>(mut d.ends[1])
+    let (whole, spare): (buf<T>, buf<T>) = vd_append_all<T>(move all, move back)
+    d.ends[0] = move spare
+    d.ends[1] = move whole
 }
 
 /// Lends the items as one slice, front to back, to loop over, sort or change in place:
