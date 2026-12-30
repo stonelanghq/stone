@@ -1178,3 +1178,40 @@ test "BIR VM eval_lane_op Bitcast preserves exact LE bits in functions and const
     assert try { eval_lane_op(m, .Some(1), 3u32, .Bitcast, [0u32], .None, .Proved, mut f_oob, mut h, mut clk)?; false } catch { Gap { .. } => true, Trap { .. } => false }
     assert h.cells.len() == cells0 && clk.steps == steps0 && clk.allocs == allocs0 && clk.bytes == bytes0 && clk.heap_bytes == hbytes0
 }
+
+test "BIR VM eval_lane_op MulHi keeps each lane's high product half for u16 and u32 and refuses other lanes" {
+    let m = compiler.empty_module()
+    m.types = [
+        .Simd { lane: .U16, width: 4 },         // 0: u16x4
+        .Simd { lane: .U32, width: 2 },         // 1: u32x2
+        .Simd { lane: .I16, width: 4 },         // 2: i16x4
+        .Simd { lane: .U8, width: 8 },          // 3: u8x8
+    ]
+    m.functions = [interp_function(0, [], [0, 0, 0, 1, 1, 1, 2, 3], [], [])]
+    let h = heap_new()
+    let clk = t_clk()
+    let regs: Vec<Val> = Vec.filled(8u64, Val.Unit)
+    let f = eval_frame_with(regs, move [], 0, 0)
+
+    // 0xffff^2 = 0xfffe_0001, 0x8000 * 2 = 0x1_0000, x * 0 = 0, 0xabcd * 0x1234 = 0x0c37_4fa4;
+    // bits above each lane are ignored.
+    let a16: Vec<u64> = [0xffff, 0x8000, 1234, 0xabcd]
+    let b16: Vec<u64> = [0xffff, 2, 0, 0x1234]
+    eval_set(mut f, 0, heap_put(mut h, .Record([.Bits(a | 0xdead_0000_0000_0000u64) for a in a16])))?
+    eval_set(mut f, 1, heap_put(mut h, .Record([.Bits(b | 0x0000_beef_0000_0000u64) for b in b16])))?
+    eval_lane_op(m, .Some(2), 0, .MulHi, [0, 1], .None, .Proved, mut f, mut h, mut clk)?
+    let want16: Vec<u64> = [0xfffe, 1, 0, 0x0c37]
+    let r16 = lane_fields(eval_reg(f, 2)?, 4, h)?
+    for i in 0..4 { assert eval_bits(r16[i])? == want16[i] }
+
+    // 0xffff_ffff^2 >> 32 = 0xffff_fffe and 0x8000_0000 * 3 >> 32 = 1.
+    eval_set(mut f, 3, heap_put(mut h, .Record([.Bits(0xffff_ffffu64), .Bits(0x8000_0000u64 | 0x7_0000_0000u64)])))?
+    eval_set(mut f, 4, heap_put(mut h, .Record([.Bits(0xffff_ffffu64), .Bits(3u64)])))?
+    eval_lane_op(m, .Some(5), 1, .MulHi, [3, 4], .None, .Proved, mut f, mut h, mut clk)?
+    let r32 = lane_fields(eval_reg(f, 5)?, 2, h)?
+    assert eval_bits(r32[0])? == 0xffff_fffeu64 && eval_bits(r32[1])? == 1u64
+
+    for (ty, d) in [(2u32, 6u32), (3u32, 7u32)] {
+        assert try { eval_lane_op(m, .Some(d), ty, .MulHi, [0, 1], .None, .Proved, mut f, mut h, mut clk)?; false } catch { Gap { .. } => true, Trap { .. } => false }
+    }
+}

@@ -5202,3 +5202,46 @@ test "LaneOpKind.Bitcast emits aligned IR, skips redundant same-type casts, stay
         }
     }
 }
+
+/// `fn f(a: simd<sc, w>, b: simd<sc, w>) -> simd<sc, w>` whose body is one `LaneOp.MulHi`.
+priv fn mulhi_wire(sc: BirScalar, w: u32, triple: str, sym_id: u64) -> BirWire {
+    let m = empty_module()
+    m.types = [.Simd { lane: sc, width: w }]
+    m.refs = [tcallee(sym_id)]
+    let params: Vec<BirParam> = [BirParam { name: "a", slot: 0, ty: 0, convention: .Read }, BirParam { name: "b", slot: 1, ty: 0, convention: .Read }]
+    let slots: Vec<BirSlot> = [BirSlot { id: 0, name: "a", ty: 0, kind: .ParamBorrow }, BirSlot { id: 1, name: "b", ty: 0, kind: .ParamBorrow }]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.LaneOp { dst: .Some(2), ty: 0, kind: .MulHi, args: [0, 1], place: .None, bounds: .Proved }),
+    ]
+    let f = ir_probe_fn(0, params, slots, 0, [0, 0, 0], insts, 2)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    BirWire { target: triple.clone(), entry_abi: .Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: .None }
+}
+
+test "LaneOpKind.MulHi emits zext-mul-lshr-trunc, stays pure, and clang-23 selects pmulhuw for u16 lanes" {
+    let x64 = "x86_64-unknown-linux-gnu"
+    let op = BirOp.LaneOp { dst: .Some(2), ty: 0, kind: .MulHi, args: [0, 1], place: .None, bounds: .Proved }
+    assert export_op_is_trap_free(op)
+    assert lane_ssa_producer(op)
+    for (sc, w, sid, lane, wide, shift) in [
+        (BirScalar.U16, 8u32, 0x9f00u64, "<8 x i16>", "<8 x i32>", "i32 16"),
+        (.U16, 16u32, 0x9f01u64, "<16 x i16>", "<16 x i32>", "i32 16"),
+        (.U32, 4u32, 0x9f02u64, "<4 x i32>", "<4 x i64>", "i64 32"),
+    ] {
+        let ir = emit_fn_unit(ir_probe_unit(mulhi_wire(sc, w, x64, sid), [])?)?
+        assert ir.contains("= zext ${lane} ")
+        assert ir.contains("= mul ${wide} %lmh_a_")
+        assert ir.contains("= lshr ${wide} %lmh_p_")
+        assert ir.contains(shift)
+        assert ir.contains("= trunc ${wide} %lmh_h_")
+    }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let asm = simd_compile_asm(cc, "simd_mul_hi", x64, ["-O3", "-march=x86-64-v3"], emit_fn_unit(ir_probe_unit(mulhi_wire(.U16, 8, x64, 0x9f03), [])?)?)?
+        assert asm.contains("vpmulhuw")
+        assert !asm.contains("vpmulld")
+    }
+}
