@@ -14,11 +14,12 @@ pub fn SourceSpan.new(path: str, start: u64, end: u64) -> SourceSpan {
     SourceSpan { path: path.clone(), start, end: hi }
 }
 
-/// A diagnostic site resolved onto concrete source text together with its starting position.
+/// A diagnostic site resolved onto concrete source text together with its starting position. The text
+/// itself is the context's ([[DiagSpanContext.source]]): a copy in each place would make a file with
+/// thousands of errors cost its size for every one.
 @derive(Eq)
 pub struct ResolvedSpan {
     pub span: SourceSpan
-    pub source: str
     pub loc: blood.drive_core.LineCol
     pub start_line: u64 = 1
     pub start_col: u64 = 1
@@ -49,9 +50,9 @@ pub fn span_text(source: str, start: u64, end: u64) -> str {
     source[lo..hi].clone()
 }
 
-/// Render a caret snippet for a resolved span honoring its `start_line`/`start_col` anchor.
-pub fn render_resolved_snippet(r: ResolvedSpan, label: str) -> str {
-    render_span_snippet_at(r.span.path, r.source, r.span.start, r.span.end, r.start_line, r.start_col, label)
+/// Render a caret snippet for a resolved span of `source`, honoring its `start_line`/`start_col` anchor.
+pub fn render_resolved_snippet(source: str, r: ResolvedSpan, label: str) -> str {
+    render_span_snippet_at(r.span.path, source, r.span.start, r.span.end, r.start_line, r.start_col, label, .Some(r.loc))
 }
 
 /// Underline policy for a snippet: every span line (driver diagnostics) or the span's first
@@ -109,27 +110,67 @@ priv fn append_caret_span(mut out: str, pad: str, indent: str, col0: u64, col1: 
     out.push("$indent$pad | $lead$carets$tail")
 }
 
+/// The lines of a snippet, and which of them hold the first and the last byte of the span.
+priv struct NearLines { priv lines: Vec<LineSlice>, priv first: u64, priv last: u64 }
+
+/// The lines of `source` that hold `[lo, hi)`, with `before` and `after` more around them. `num` is the
+/// number of the line `lo` is on. It looks at these lines only, so that thousands of errors in one file
+/// don't each cost the file's size.
+priv fn near_lines(source: str, lo: u64, hi: u64, num: u64, before: u64, after: u64, skip_bom: bool) -> NearLines {
+    let top: u64 = if skip_bom && blood.drive_core.has_leading_utf8_bom(source) { 3 } else { 0 }
+    let first: u64 = 0
+    let at = line_start_before(source, std.num.max(lo, top), top)
+    while first < before && at > top {
+        at = line_start_before(source, at - 1, top)
+        first += 1
+    }
+    let last_byte = if hi > lo { hi - 1 } else { lo }
+    let lines: Vec<LineSlice> = []
+    let last: u64 = 0
+    loop {
+        let end = at
+        while end < source.len() && source.byte(end) != '\n' { end += 1 }
+        let shown_end = if end > at && source.byte(end - 1) == '\r' { end - 1 } else { end }
+        lines.push(LineSlice { num: num - first + lines.len(), lo: at, hi: shown_end })
+        let i = lines.len() - 1
+        if at <= last_byte { last = i }
+        let span_end = std.num.max(first, last)
+        if end == source.len() || (end >= last_byte && i >= span_end && i - span_end >= after) { break }
+        at = end + 1
+    }
+    NearLines { lines, first, last: std.num.max(first, last) }
+}
+
+/// Where the line that holds byte `at` starts, `top` at the earliest.
+priv fn line_start_before(source: str, at: u64, top: u64) -> u64 {
+    let start = at
+    while start > top && source.byte(start - 1) != '\n' { start -= 1 }
+    start
+}
+
 /// Render half-open byte span `[start, end)` of `source` as a `path:line:col` header, numbered
 /// lines and `^^^` carets: the one snippet renderer the driver and `@derive` faults share.
 /// `layout` adds surrounding context, elides a span past its cap (first and last two lines
-/// around `...`), indents the block and picks the caret policy.
-pub fn render_snippet_lines(path: str, source: str, start: u64, end: u64, base_line: u64, base_col: u64, label: str, layout: SnippetLayout) -> str {
+/// around `...`), indents the block and picks the caret policy. `known` is where `start` is, for a
+/// caller that worked it out already.
+pub fn render_snippet_lines(
+    path: str, source: str, start: u64, end: u64, base_line: u64, base_col: u64, label: str, layout: SnippetLayout,
+    known: Option<blood.drive_core.LineCol> = .None,
+) -> str {
     let indent = layout.indent.clone()
     let (lo, hi) = blood.drive_core.clamp_span(source, start, end)
-    let lines = collect_lines(source, base_line, base_line == 1u64 && base_col == 1u64)
-    let first_idx = line_index_for(lines, lo)
-    let last_raw = if hi > lo { line_index_for(lines, hi - 1) } else { first_idx }
-    let last_idx = if last_raw < first_idx { first_idx } else { last_raw }
-    let ctx_lo = if first_idx >= layout.before { first_idx - layout.before } else { 0 }
-    let rem = lines.len() - 1 - last_idx
-    let ctx_hi = if layout.after < rem { last_idx + layout.after } else { lines.len() - 1 }
-    let gutter = std.text.decimal_len(lines[ctx_hi].num)
+    // A span cut back to fit the text or a character no longer starts where it did.
+    let at = if known is .Some(place) && lo == start { place } else { blood.drive_core.byte_to_line_col_at(source, lo, base_line, base_col) }
+    let near = near_lines(source, lo, hi, at.line, layout.before, layout.after, base_line == 1u64 && base_col == 1u64)
+    let lines = near.lines
+    let (first_idx, last_idx) = (near.first, near.last)
+    let gutter = std.text.decimal_len(lines[lines.len() - 1].num)
     let pad = std.text.repeat(" ", gutter)
-    let loc = blood.drive_core.format_location(path, blood.drive_core.byte_to_line_col_at(source, lo, base_line, base_col))
+    let loc = blood.drive_core.format_location(path, at)
     let out = "$indent$pad--> $loc\n$indent$pad |\n"
     let first_only = layout.carets is SpanCarets.FirstLine
     let elide = last_idx - first_idx + 1 > layout.max_lines && last_idx >= first_idx + 4
-    for idx in ctx_lo..(ctx_hi + 1) {
+    for idx in 0..lines.len() {
         let ln = lines[idx]
         let in_span = idx >= first_idx && idx <= last_idx
         let shown = !in_span || !elide || idx == first_idx || idx == first_idx + 1 || idx == last_idx - 1 || idx == last_idx
@@ -147,7 +188,7 @@ pub fn render_snippet_lines(path: str, source: str, start: u64, end: u64, base_l
                     if ind < hi_col { ind } else { 0 }
                 }
                 append_caret_span(mut out, pad, indent, lo_col, hi_col, if first_only || idx == last_idx { label } else { "" })
-                if idx < ctx_hi { out.push("\n") }
+                if idx + 1 < lines.len() { out.push("\n") }
             }
         }
     }
@@ -155,12 +196,12 @@ pub fn render_snippet_lines(path: str, source: str, start: u64, end: u64, base_l
 }
 
 /// Render a caret snippet for `[start, end)` in a slice beginning at 1-based `(base_line, base_col)`.
-priv fn render_span_snippet_at(path: str, source: str, start: u64, end: u64, base_line: u64, base_col: u64, label: str) -> str {
+priv fn render_span_snippet_at(path: str, source: str, start: u64, end: u64, base_line: u64, base_col: u64, label: str, known: Option<blood.drive_core.LineCol> = .None) -> str {
     let cap = std.u64.MAX - source.len()
     let safe_line = if base_line > cap { cap } else { base_line }
     let safe_col = if base_col > cap { cap } else { base_col }
     let layout = SnippetLayout { before: 0, after: 0, max_lines: blood.drive_core.MAX_MULTILINE_SNIPPET_LINES, indent: "", carets: SpanCarets.EveryLine }
-    render_snippet_lines(path, source, start, end, safe_line, safe_col, label, layout)
+    render_snippet_lines(path, source, start, end, safe_line, safe_col, label, layout, known)
 }
 
 priv fn first_line_bounds(text: str) -> (u64, u64) {
@@ -311,10 +352,10 @@ priv fn parse_surface_for_path(path: str, source: str, default_ns: str = "") -> 
     }
 }
 
-priv fn resolved_span_at(path: str, source: str, lo: u64, hi: u64) -> ResolvedSpan {
+priv fn resolved_span_at(path: str, source: str, lo: u64, hi: u64, lines: blood.drive_core.LineStarts = blood.drive_core.LineStarts {}) -> ResolvedSpan {
     let span = SourceSpan.new(path, lo, hi)
-    let loc = blood.drive_core.byte_to_line_col(source, span.start)
-    ResolvedSpan { span, source: source.clone(), loc }
+    let loc = lines.line_col(source, span.start)
+    ResolvedSpan { span, loc }
 }
 
 /// Resolve a `[sig]` declaration site in full file `source`, honoring an optional `default_ns`
@@ -355,11 +396,14 @@ priv fn resolve_site_in_sourcemap(path: str, item_text: str, smap: blood.ingest.
         }
         blood.Site.Whole => return Option<ResolvedSpan>.None
     }
-    let body = item_text[body_lo..item_text.len].clone()
+    let body: view str = item_text[body_lo..item_text.len]
     let span = SourceSpan.new(path, rel_lo, rel_hi)
     let loc = blood.drive_core.byte_to_line_col_at(body, span.start, base_line, base_col)
-    Option<ResolvedSpan>.Some(ResolvedSpan { span, source: body, loc, start_line: base_line, start_col: base_col })
+    Option<ResolvedSpan>.Some(ResolvedSpan { span, loc, start_line: base_line, start_col: base_col })
 }
+/// The text that places in `ctx` point into: the stored item without its prefix.
+pub fn StoreSpanContext.source(ctx: StoreSpanContext) -> view str from { ctx } { ctx.item_text[store_body_lo(ctx.item_text, ctx.smap)..] }
+
 pub fn resolve_store_site(ctx: StoreSpanContext, site: blood.Site) -> Option<ResolvedSpan> { resolve_site_in_sourcemap(ctx.path, ctx.item_text, ctx.smap, ctx.anchor, site) }
 
 /// Resolve `site` directly into original file `source` using `blood.resolve.Presented`'s

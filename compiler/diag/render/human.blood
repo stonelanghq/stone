@@ -1573,7 +1573,6 @@ priv struct LineSlice {
 }
 
 priv struct IndexedSource {
-    priv source: str
     priv lines: Vec<LineSlice>
     priv hl: Vec<StyledLine>
 }
@@ -1611,6 +1610,8 @@ priv struct PlacedSpan {
     priv res: ResolvedSpan
     priv label: str
     priv primary: bool
+    /// The other file it's in, as `peers` names it, when it isn't in the error's own.
+    priv peer: Option<str> = .None
 }
 
 /// Build one sanitized `SourceRow` for line `idx` from pre-indexed source and highlighting.
@@ -1705,33 +1706,33 @@ priv fn build_rows_from_indexed(
     out
 }
 
-/// Build `SourceRow` entries for `placed`, indexing and highlighting `anchor`'s source buffer
-/// once per distinct buffer in `cache`.
+/// Build `SourceRow` entries for `placed`, which are all in the file of the error or all in the one
+/// `peer` names. Each text is indexed and highlighted once in `cache`, which tells texts apart by
+/// `owner` and the anchor's place: comparing them would read the whole file for every error.
 priv fn build_rows_cached(
     mut cache: Map<str, IndexedSource>,
+    owner: str,
+    peer: Option<str>,
+    ctx: DiagSpanContext,
+    peers: Map<str, DiagSpanContext>,
     anchor: ResolvedSpan,
     placed: Vec<PlacedSpan>,
 ) -> Vec<SourceRow> {
+    let source: view str = source_at(peer, ctx, peers)
     let skip_bom = anchor.start_line == 1 && anchor.start_col == 1
-    let buf_key = "${anchor.span.path}\x00${anchor.start_line}\x00${anchor.start_col}"
-    let cache_hit = cache.get_view(buf_key) is .Some(entry) && entry.source == anchor.source
-    if !cache_hit {
-        let lines = collect_lines(anchor.source, anchor.start_line, skip_bom)
-        let hl = highlight_blood_with_bom(anchor.source, skip_bom)
+    let buf_key = "$owner\x00${anchor.span.path}\x00${anchor.start_line}\x00${anchor.start_col}"
+    if !cache.contains(buf_key) {
+        let lines = collect_lines(source, anchor.start_line, skip_bom)
+        let hl = highlight_blood_with_bom(source, skip_bom)
         let _ = cache.insert(buf_key.clone(), IndexedSource {
-            source: anchor.source.clone(),
             lines,
             hl,
         })
     }
     match cache.get_view(buf_key) {
-        .Some(entry) => build_rows_from_indexed(anchor.source, entry.lines, entry.hl, placed)
+        .Some(entry) => build_rows_from_indexed(source, entry.lines, entry.hl, placed)
         .None => []
     }
-}
-
-priv fn same_source_buffer(a: ResolvedSpan, b: ResolvedSpan) -> bool {
-    a.span.path == b.span.path && a.start_line == b.start_line && a.source == b.source
 }
 
 /// Build the cut-wire nodes for `service_wiring`, `missing_provider`, and `provider_cycle`
@@ -1916,16 +1917,9 @@ priv fn build_service_wire(d: blood.Diag, item_name: str, names: blood.drive_cor
     }
 }
 
-/// Build a Scalpel `DiagFrame` from a compiler `Fault` using existing `blood.diag` helpers.
-pub fn build_fault_frame(
-    f: blood.drive_core.Fault,
-    ctx: Option<DiagSpanContext>,
-    peers: Map<str, DiagSpanContext>,
-) -> DiagFrame {
-    let cache = Map.new<str, IndexedSource>()
-    let names = ctx_names(ctx)
-    build_fault_frame_cached(f, ctx, names, peers, mut cache)
-}
+/// The line index and highlighting of each source text already shown. Frames that share one don't
+/// index a file again for every error in it, so their contexts must agree on the text of a path.
+pub struct FrameCache { texts: Map<str, IndexedSource> = Map.new() }
 
 /// Build Scalpel `DiagFrame`s for faults sharing one definition context, caching each source
 /// buffer's line index, syntax highlighting, and slot names across the batch.
@@ -1934,22 +1928,33 @@ pub fn build_fault_frames(
     ctx: Option<DiagSpanContext>,
     peers: Map<str, DiagSpanContext>,
 ) -> Vec<DiagFrame> {
-    let cache = Map.new<str, IndexedSource>()
+    let cache = FrameCache {}
     let names = ctx_names(ctx)
     let out: Vec<DiagFrame> = Vec.with_capacity(faults.len())
     for f in faults {
-        out.push(build_fault_frame_cached(f, ctx, names, peers, mut cache))
+        out.push(build_fault_frame_named(f, ctx, names, peers, mut cache))
     }
     out
 }
 
-/// Build one `DiagFrame` while reusing `names` and `cache` across a batch.
-priv fn build_fault_frame_cached(
+/// Build one `DiagFrame` while reusing `cache` for line indexing and syntax highlighting.
+pub fn build_fault_frame(
+    f: blood.drive_core.Fault,
+    ctx: Option<DiagSpanContext>,
+    peers: Map<str, DiagSpanContext>,
+    mut cache: FrameCache,
+) -> DiagFrame {
+    let names = ctx_names(ctx)
+    build_fault_frame_named(f, ctx, names, peers, mut cache)
+}
+
+/// [[build_fault_frame]] with the slot names of `ctx`, which a batch works out once.
+priv fn build_fault_frame_named(
     f: blood.drive_core.Fault,
     ctx: Option<DiagSpanContext>,
     names: blood.drive_core.SlotNames,
     peers: Map<str, DiagSpanContext>,
-    mut cache: Map<str, IndexedSource>,
+    mut cache: FrameCache,
 ) -> DiagFrame {
     let r = if is_typed_hole_why(f.why) {
         blood.drive_core.diag_row(hole_render_why(match ctx { .Some(v) => hole_located_in(f.why, v), .None => f.why.clone() }, names), names)
@@ -2002,7 +2007,7 @@ priv fn build_fault_frame_cached(
         (.Some(c), .Some(site)) => resolve_site_ctx_item(c, site, f.item)
         _ => Option.None
     }
-    let hint = combine_fix_hint(fault_hint_resolved(f.why, names, primary_opt), move fix_extra)
+    let hint = combine_fix_hint(fault_hint_resolved(f.why, names, opt_ctx_source(ctx), primary_opt), move fix_extra)
     let base_fix = match r.fix { Option.Some(v) => v.clone(), Option.None => "" }
     let full_fix = combine_fix_hint(move base_fix, move hint)
     let fix: Option<FixBlock> = if full_fix.len() > 0u64 && full_fix != head && full_fix != base_head {
@@ -2028,7 +2033,8 @@ priv fn build_fault_frame_cached(
         all_placed.push(PlacedSpan { res: pres.clone(), label: move plabel, primary: true })
         for cs in fault_causal_spans(f.why, names.pres) {
             if resolve_site_ctx(c, cs.site) is Option.Some(cres) {
-                if same_source_buffer(pres, cres) && cres.loc.line < pres.loc.line && pres.loc.line - cres.loc.line <= 16u64 {
+                // Both places were found through `c`, so they're lines of the same text.
+                if cres.loc.line < pres.loc.line && pres.loc.line - cres.loc.line <= 16u64 {
                     if flow_from is Option.None {
                         flow_from = Option.Some(cres.loc.line)
                         flow_to = Option.Some(pres.loc.line)
@@ -2053,7 +2059,7 @@ priv fn build_fault_frame_cached(
     let dup_prim_zero = match dup_primary_site(f.why) { Option.Some(s) => is_prim_zero_site(s), Option.None => false }
     let dup_label = if dup_prim_zero && dup_priors.len() >= 2u64 { "declared here" } else { "first declared here" }
     for dp in move dup_priors {
-        all_placed.push(PlacedSpan { res: move dp, label: dup_label.clone(), primary: false })
+        all_placed.push(PlacedSpan { res: dp.res.clone(), label: dup_label.clone(), primary: false, peer: dp.peer.clone() })
     }
 
     if all_placed.len() == 0u64 {
@@ -2063,19 +2069,20 @@ priv fn build_fault_frame_cached(
     }
 
     let anchor = all_placed[0].res.clone()
+    let peer = all_placed[0].peer.clone()
     if loc.len() == 0u64 { loc = format_resolved_location(anchor) }
     let same_buf: Vec<PlacedSpan> = []
     let others: Vec<PlacedSpan> = []
     for ps in move all_placed {
-        if same_source_buffer(anchor, ps.res) { same_buf.push(move ps) }
+        if anchor.span.path == ps.res.span.path && anchor.start_line == ps.res.start_line && peer == ps.peer { same_buf.push(move ps) }
         else { others.push(move ps) }
     }
-    let rows = build_rows_cached(mut cache, anchor, same_buf)
+    let rows = build_rows_cached(mut cache.texts, peer ?? "", peer, c, peers, anchor, same_buf)
     let extra_sections: Vec<SecondarySection> = []
     for other in move others {
         let o_loc = format_resolved_location(other.res)
         let o_anchor = other.res.clone()
-        let o_rows = build_rows_cached(mut cache, o_anchor, [move other])
+        let o_rows = build_rows_cached(mut cache.texts, other.peer ?? "", other.peer, c, peers, o_anchor, [other.clone()])
         extra_sections.push(SecondarySection { loc: move o_loc, rows: move o_rows })
     }
     DiagFrame {
@@ -2120,7 +2127,7 @@ pub fn build_lint_doc(report: blood.lint.LintReport, contexts: Map<str, DiagSpan
                 let placed: Vec<PlacedSpan> = [
                     PlacedSpan { res: move res, label: "", primary: true },
                 ]
-                rows = build_rows_cached(mut cache, placed[0].res, placed)
+                rows = build_rows_cached(mut cache, f.def_name, .None, ctx, Map.new(), placed[0].res, placed)
             }
         }
         let fix: Option<FixBlock> = match f.suggestion {
