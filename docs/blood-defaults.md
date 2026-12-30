@@ -45,7 +45,9 @@ Each thread reuses small freed blocks:
   ones for reuse, which a buffer of 64 KiB or more takes first. Sanitizers, `BLOOD_RT_NOCACHE=1`,
   `BLOOD_RT_SCRUB=1`, `BLOOD_RT_GUARD=1` and the allocation profiler keep the system allocator, and so do macOS, Windows
   and Wasm.
-- A thread gives everything back when it exits.
+- A thread gives everything back when it exits. The process's main thread, and a library host's
+  main thread that leaves the runtime, can keep up to 64 MiB of freed mappings until the process
+  ends.
 
 Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 
