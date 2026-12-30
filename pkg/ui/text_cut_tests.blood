@@ -1,0 +1,231 @@
+namespace ui.text_cut_tests
+
+struct CutApp {
+    text: str = "The quick brown fox jumps over the dog"
+    cut: ui.TextCut = .End
+    w: f32 = 80.0
+}
+
+priv fn cut_draw(s: CutApp, mut v: ui.View<u64>) {
+    let st = v.style(ui.Style { text_cut: s.cut })
+    v.col("root", ui.Box {}, |mut v| {
+        v.text_box("label", s.text, .Fixed(s.w), .Hug, st)
+    })
+}
+
+priv fn label() -> ui.Id { ui.key("root").child("label") }
+
+priv fn open_cut(app: CutApp) -> (ui.Scene<u64>, ui.Window) {
+    let w = ui.Scene.open<u64>(16u64, 400.0, 200.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, cut_draw)
+    (w, sh)
+}
+
+priv fn node_of(w: ui.Scene<u64>) -> u64 {
+    let .Some(i) = w.slab.shown.find(label()) else { assert false; return 0u64 }
+    i
+}
+
+/// Whether `k` bytes into node `i`'s text is a grapheme cluster boundary.
+priv fn on_boundary(d: ui.engine.Decl, i: u64, k: u64) -> bool {
+    let at = d.text_at[i].to_u64()
+    let end = at + d.text_len[i].to_u64()
+    let bytes: [u8] = d.bytes.view_of()
+    loop (p: u64 = at) {
+        if p == at + k { break true }
+        if p >= end || p > at + k { break false }
+        continue(ui.next_utf8_cluster(bytes, p, end))
+    }
+}
+
+/// The runs that draw node `i`: those whose bytes lie in its text or its `…`.
+priv fn runs_of(w: ui.Scene<u64>, sh: ui.Window, i: u64) -> Vec<ui.engine.TextRun> {
+    let at = w.slab.v.decl.text_at[i]
+    let end = at + w.slab.v.decl.text_len[i] + ui.engine.CUT_DOTS.len().to_u32()
+    let out: Vec<ui.engine.TextRun> = []
+    for r in sh.core.fb.runs {
+        if r.byte_off >= at && r.byte_off + r.byte_len <= end && r.size_milli != 0u16 { out.push(r) }
+    }
+    out
+}
+
+priv fn x_of(r: ui.engine.TextRun) -> f32 { std.simd.f32x4.to_array(r.rect)[0u64] }
+priv fn w_of(r: ui.engine.TextRun) -> f32 { std.simd.f32x4.to_array(r.rect)[2u64] }
+
+test "a label wider than its box keeps the start that fits and ends with an ellipsis" {
+    let (w, sh) = open_cut(CutApp {})
+    let i = node_of(w)
+    let .Some(c) = w.slab.shown.cut_of(i) else { assert false; return }
+    assert c.head > 0u32 && c.tail == 0u32 && !c.rtl
+    assert on_boundary(w.slab.v.decl, i, c.head.to_u64())
+    assert c.head_w + c.dot_w <= 80.0
+    let runs = runs_of(w, sh, i)
+    assert runs.len() == 2u64
+    let at = w.slab.v.decl.text_at[i]
+    assert runs[0u64].byte_off == at && runs[0u64].byte_len == c.head
+    assert runs[1u64].byte_off == at + w.slab.v.decl.text_len[i] && runs[1u64].byte_len == 3u32
+    assert x_of(runs[1u64]) == x_of(runs[0u64]) + w_of(runs[0u64])
+    // One more character wouldn't have fit.
+    let (wm, _shm) = open_cut(CutApp { text: "The quick brown fox jumps over the dog"[0u64..c.head.to_u64() + 1u64], cut: .Wrap, w: 400.0 })
+    assert wm.slab.laid.line[node_of(wm)] + c.dot_w > 80.0
+}
+
+test "start and middle cuts keep the end, or both ends, in reading order" {
+    let (ws, shs) = open_cut(CutApp { cut: .Start })
+    let i = node_of(ws)
+    let .Some(s) = ws.slab.shown.cut_of(i) else { assert false; return }
+    assert s.head == 0u32 && s.tail > 0u32 && s.dot_w + s.tail_w <= 80.0
+    assert on_boundary(ws.slab.v.decl, i, (ws.slab.v.decl.text_len[i] - s.tail).to_u64())
+    let rs = runs_of(ws, shs, i)
+    // `…` first, then the kept end of the text.
+    let tail_run = rs[rs.len() - 1u64]
+    assert tail_run.byte_len == s.tail && tail_run.byte_off + s.tail == ws.slab.v.decl.text_at[i] + ws.slab.v.decl.text_len[i]
+
+    let (wm, shm) = open_cut(CutApp { cut: .Middle })
+    let j = node_of(wm)
+    let .Some(m) = wm.slab.shown.cut_of(j) else { assert false; return }
+    assert m.head > 0u32 && m.tail > 0u32 && m.head_w + m.dot_w + m.tail_w <= 80.0
+    assert on_boundary(wm.slab.v.decl, j, m.head.to_u64())
+    assert on_boundary(wm.slab.v.decl, j, (wm.slab.v.decl.text_len[j] - m.tail).to_u64())
+    let rm = runs_of(wm, shm, j)
+    assert rm.len() == 3u64 && x_of(rm[0u64]) < x_of(rm[1u64]) && x_of(rm[1u64]) < x_of(rm[2u64])
+}
+
+test "a label that fits is drawn whole, and Clip keeps one line without an ellipsis" {
+    let (w, sh) = open_cut(CutApp { text: "Short" })
+    let i = node_of(w)
+    assert w.slab.shown.cut_of(i) is .None
+    let runs = runs_of(w, sh, i)
+    assert runs.len() == 1u64 && runs[0u64].byte_len == 5u32
+
+    let (wc, shc) = open_cut(CutApp { cut: .Clip })
+    let k = node_of(wc)
+    assert wc.slab.shown.cut_of(k) is .None
+    let rc = runs_of(wc, shc, k)
+    assert rc.len() == 1u64
+    // The run is clipped to the label's own box, though no parent clips.
+    let clip = std.simd.f32x4.to_array(rc[0u64].clip)
+    let box = wc.slab.laid.target[k]
+    assert clip[0u64] == box.x && clip[2u64] == box.w
+    let (ww, _shw) = open_cut(CutApp { cut: .Wrap })
+    // Wrapped, the same text takes several lines; clipped, one.
+    assert wc.slab.laid.target[k].h < ww.slab.laid.target[node_of(ww)].h
+}
+
+test "right-to-left text is cut at its logical end, which is drawn on the left" {
+    let (w, sh) = open_cut(CutApp { text: "שלום עולם זה טקסט ארוך מאוד" })
+    let i = node_of(w)
+    let .Some(c) = w.slab.shown.cut_of(i) else { assert false; return }
+    assert c.rtl && c.head > 0u32 && on_boundary(w.slab.v.decl, i, c.head.to_u64())
+    let runs = runs_of(w, sh, i)
+    let box = w.slab.laid.target[i]
+    // The kept start sits against the right edge; `…` is to its left.
+    assert x_of(runs[0u64]) + w_of(runs[0u64]) == box.x + box.w
+    assert x_of(runs[1u64]) + w_of(runs[1u64]) == x_of(runs[0u64])
+
+    // A left-to-right label with right-to-left words in it reads left to right, so `…` goes on the right.
+    let (wm, shm) = open_cut(CutApp { text: "Re: שלום עולם זה טקסט ארוך מאוד" })
+    let j = node_of(wm)
+    let .Some(m) = wm.slab.shown.cut_of(j) else { assert false; return }
+    assert !m.rtl
+    let rm = runs_of(wm, shm, j)
+    assert x_of(rm[1u64]) == x_of(rm[0u64]) + w_of(rm[0u64])
+}
+
+/// `text`'s one-line width.
+priv fn line_w(text: str) -> f32 {
+    let (w, _sh) = open_cut(CutApp { text: text.clone(), cut: .Wrap, w: 4000.0 })
+    w.slab.laid.line[node_of(w)]
+}
+
+/// Checks the label's cut lands on cluster boundaries and keeps as much as fits: one more cluster
+/// at either kept end of the text it shows would not fit in a box `room` wide.
+priv fn assert_cut_tight(w: ui.Scene<u64>, cut: ui.TextCut, room: f32) {
+    let i = node_of(w)
+    let d = w.slab.v.decl
+    // Text that fits isn't cut.
+    if line_w(std.text.from_utf8_lossy(d.bytes.view_of()[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()])) <= room {
+        assert w.slab.shown.cut_of(i) is .None
+        return
+    }
+    let .Some(c) = w.slab.shown.cut_of(i) else { assert false; return }
+    let at = d.text_at[i].to_u64()
+    let n = d.text_len[i].to_u64()
+    let head = c.head.to_u64()
+    let tail = c.tail.to_u64()
+    let bytes: [u8] = d.bytes.view_of()
+    assert on_boundary(d, i, head) && on_boundary(d, i, n - tail) && head + tail < n
+    assert c.head_w + c.dot_w + c.tail_w <= room
+    let left = room - c.dot_w
+    if !(cut is .Start) {
+        let more = ui.next_utf8_cluster(bytes, at + head, at + n) - at
+        let more_w = line_w(std.text.from_utf8_lossy(bytes[at..at + more]))
+        if cut is .End { assert more_w > left } else { assert more_w > left * 0.5 }
+    }
+    if !(cut is .End) {
+        let more = n - (ui.prev_utf8_cluster(bytes, at, at + n - tail) - at)
+        assert line_w(std.text.from_utf8_lossy(bytes[at + n - more..at + n])) > left - c.head_w
+    }
+}
+
+test "cuts land between grapheme clusters and keep as much as fits" {
+    let texts: [str; 5] = [
+        "שלום עולם זה טקסט ארוך מאוד שלא נכנס בשורה אחת בכלל ובכלל לא",
+        "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧",
+        "e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}e\u{301}",
+        "🇯🇵🇫🇷🇧🇷🇨🇦🇳🇿🇰🇪🇮🇳🇩🇪🇲🇽🇸🇪",
+        "one\r\ntwo\nthree\rfour\u{2028}five\u{85}six\u{2029}seven",
+    ]
+    for t in texts {
+        for cut in [ui.TextCut.End, ui.TextCut.Start, ui.TextCut.Middle] {
+            for room in [30.0f32, 61.0f32, 97.0f32] {
+                let (w, _sh) = open_cut(CutApp { text: t.clone(), cut, w: room })
+                assert_cut_tight(w, cut, room)
+            }
+        }
+    }
+}
+
+test "one-line labels show line breaks as spaces, and a screen reader gets them as written" {
+    // `©` shares NEL's lead byte (0xC2) and isn't a break.
+    let t = "© one\r\ntwo\nthree\rfour\u{2028}five\u{85}six\u{2029}seven"
+    // Wrapped text keeps its breaks, for layout and for a screen reader.
+    let (ww, _shw) = open_cut(CutApp { text: t.clone(), cut: .Wrap, w: 400.0 })
+    assert ww.slab.v.decl.text_len[node_of(ww)] == t.len().to_u32()
+    let written = ww.a11y.speak(label())
+    for cut in [ui.TextCut.Clip, ui.TextCut.End] {
+        let (w, _sh) = open_cut(CutApp { text: t.clone(), cut, w: 400.0 })
+        let d = w.slab.v.decl
+        let i = node_of(w)
+        let shown = std.text.from_utf8_lossy(d.bytes.view_of()[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()])
+        assert shown == "© one two three four five six seven"
+        assert w.slab.shown.cut_of(i) is .None
+        assert w.a11y.speak(label()) == written
+    }
+}
+
+test "an ellipsis wider than its box is clipped to the box" {
+    let (w, sh) = open_cut(CutApp { w: 3.0 })
+    let i = node_of(w)
+    let .Some(c) = w.slab.shown.cut_of(i) else { assert false; return }
+    assert c.head == 0u32 && c.dot_w > 3.0
+    let box = w.slab.laid.target[i]
+    for r in runs_of(w, sh, i) {
+        let cl = std.simd.f32x4.to_array(r.clip)
+        // No parent clips, so each piece's clip is the label's box.
+        assert cl[0u64] == box.x && cl[2u64] == box.w
+    }
+}
+
+test "a screen reader hears the whole label, and warm frames with a cut allocate nothing" {
+    let app = CutApp {}
+    let (w, sh) = open_cut(app)
+    assert w.a11y.speak(label()) == "The quick brown fox jumps over the dog, text"
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, cut_draw)
+    let before = std.perf.heap_allocs()
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, cut_draw)
+    assert std.perf.heap_allocs() == before
+}

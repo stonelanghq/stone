@@ -458,11 +458,83 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.styles.push(ui.Style.plain())
 }
 
+/// Where layout cut a too-wide label (`Style.text_cut` `End`, `Start` or `Middle`): node `node`
+/// shows the first `head` and the last `tail` bytes of its text with `…` between them; the three
+/// pieces are `head_w`, `dot_w` and `tail_w` wide. `rtl` lays them out right to left.
+@derive(Eq, Show, Copy)
+pub struct NodeCut {
+    node: u32
+    head: u32
+    tail: u32
+    head_w: f32
+    dot_w: f32
+    tail_w: f32
+    rtl: bool
+}
+
+/// Live row `node`'s cut, if layout cut its label.
+@budget(max_heap_allocs: 0)
+pub fn Shown.cut_of(s: ui.engine.Shown, node: u64) -> Option<ui.engine.NodeCut> {
+    loop (lo: u64 = 0u64, hi: u64 = s.cuts.len()) {
+        if lo >= hi { break .None }
+        let mid = lo + (hi - lo) / 2u64
+        let n = s.cuts[mid].node.to_u64()
+        if n == node { break .Some(s.cuts[mid]) }
+        if n < node { continue(mid + 1u64, hi) } else { continue(lo, mid) }
+    }
+}
+
+/// Nibble classes for `breaks_to_spaces`: a byte can start a line break when
+/// `BREAK_LO[b & 15] & BREAK_HI[b >> 4]` isn't 0 (1: 0x0A..0x0D, 2: 0xC2, 4: 0xE2).
+priv const BREAK_LO: [u8; 16] = [0u8, 0u8, 6u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8]
+priv const BREAK_HI: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 4u8, 0u8]
+
+/// Rewrites `b[from..]`, one label's text, so each line break (CR, LF, CRLF, VT, FF, NEL,
+/// U+2028, U+2029) is one space, as one-line text shows it. Returns the new length and whether
+/// there was a break.
+@budget(max_heap_allocs: 0)
+pub fn breaks_to_spaces(mut b: buf<u8>, from: u64) -> (u64, bool) {
+    let end = b.len()
+    // Skip, a SIMD step at a time, to the first byte that can start a break: 0x0A..0x0D, or the
+    // lead byte 0xC2 (NEL) or 0xE2 (U+2028, U+2029).
+    let first = std.bytes.find_stop_nibble(b.view_of(), from, end, BREAK_LO, BREAK_HI)
+    if first == end { return (end - from, false) }
+    let (w, found) = loop (r: u64 = first, w: u64 = first, found: bool = false) {
+        if r >= end { break (w, found) }
+        let c = b[r]
+        let n: u64 = if c == 0x0Du8 && r + 1u64 < end && b[r + 1u64] == 0x0Au8 { 2u64 }
+            else if c == 0x0Au8 || c == 0x0Bu8 || c == 0x0Cu8 || c == 0x0Du8 { 1u64 }
+            else if c == 0xC2u8 && r + 1u64 < end && b[r + 1u64] == 0x85u8 { 2u64 }
+            else if c == 0xE2u8 && r + 2u64 < end && b[r + 1u64] == 0x80u8 && (b[r + 2u64] == 0xA8u8 || b[r + 2u64] == 0xA9u8) { 3u64 }
+            else { 0u64 }
+        if n == 0u64 {
+            b[w] = c
+            continue(r + 1u64, w + 1u64, found)
+        }
+        b[w] = 0x20u8
+        continue(r + n, w + 1u64, true)
+    }
+    b.truncate(w)
+    (w - from, found)
+}
+
+/// The `…` a cut label shows, stored after its text in `Decl.bytes`.
+pub const CUT_DOTS: str = "…"
+
+/// Whether text in `cut` mode keeps `CUT_DOTS` after it.
+@inline(always)
+@budget(max_heap_allocs: 0)
+pub fn cuts_with_dots(cut: ui.TextCut) -> bool {
+    cut is .End || cut is .Start || cut is .Middle
+}
+
 /// Phase 2: each node's natural size, the rect layout gave it, and its first baseline below its
 /// top. `line` is a text's one-line width, `probes` how often layout called the text system for each node
 /// (never more than 2), and `track_w` each grid column's width, beside `Decl.tracks`.
 pub struct Laid {
     nat: Vec<ui.Size>
+    /// The labels layout cut this frame, in node order.
+    cuts: Vec<ui.engine.NodeCut> = []
     target: Vec<ui.Rect>
     base: Vec<f32>
     line: Vec<f32>
@@ -487,6 +559,7 @@ pub fn Laid.new(cap: u64) -> ui.engine.Laid {
         cap: Vec.with_capacity<f32>(cap)
         line_h: Vec.with_capacity<f32>(cap)
         track_w: Vec.with_capacity<f32>(sub_cap(cap, 16u64, cap))
+        cuts: Vec.with_capacity<ui.engine.NodeCut>(cap)
         cell_medium: false
     }
 }
@@ -706,6 +779,8 @@ pub struct Shown {
     /// `tri_nodes` or pointing out of range are skipped rather than emitted unshifted.
     tri_nodes: Vec<u32> = []
     field_slides: Vec<ui.engine.TextSlide> = []
+    /// The cut labels of this frame's live rows (`Laid.cuts`), in node order.
+    cuts: Vec<ui.engine.NodeCut> = []
     field_paints: Vec<ui.engine.PaintAt> = []
     field_text: Vec<u8> = []
     field_preedit_node: u32 = ui.NO_NODE
@@ -787,6 +862,7 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         tris: Vec.new<ui.engine.TriInst>()
         tri_nodes: Vec.new<u32>()
         field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(cap, 8u64, cap))
+        cuts: Vec.with_capacity<ui.engine.NodeCut>(cap)
         field_paints: Vec.with_capacity<ui.engine.PaintAt>(sub_cap(cap, 16u64, cap * 2u64))
         field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
         exiting_from: 0u32
@@ -907,6 +983,7 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.tris.clear()
     s.tri_nodes.clear()
     s.field_slides.clear()
+    s.cuts.clear()
     s.field_paints.clear()
     s.field_text.clear()
     s.fade_texts.clear()

@@ -687,6 +687,7 @@ fn text_probes_wrap(decl: ui.engine.Decl, w: ui.Sizing, h: ui.Sizing, laid: Laid
 priv fn text_wraps(decl: ui.engine.Decl, width: ui.Sizing, laid: ui.engine.Laid, i: u64, assigned_w: f32) -> bool {
     let (_, max_w) = effective_bounds_axis(decl, i, true)
     decl.styles[decl.style[i].to_u64()].text_trim != ui.TextTrim.Cap
+        && decl.styles[decl.style[i].to_u64()].text_cut is ui.TextCut.Wrap
         && !unnarrowed_w(width, assigned_w, laid.nat[i].w, max_w)
         && ui.nonneg_f32(assigned_w - pad_x(pad_of(decl, i))) < laid.line[i]
 }
@@ -710,6 +711,8 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             if text_probes_wrap(decl, widths[i], heights[i], laid, i, r.w) {
                 let ink = probe(decl, i, t, mut laid, Option<f32>.Some { value: inner_w })
                 laid.nat[i].h = clamp_h(decl, i, fixed_or(heights[i], ink.h + pad_y(pad)))
+            } else if laid.line[i] > inner_w && cuts_with_dots(decl.styles[decl.style[i].to_u64()].text_cut) {
+                cut_label(decl, i, t, inner_w, mut laid)
             }
         }
         ui.engine.Kind.Row { align: _ } => {
@@ -899,6 +902,100 @@ priv fn grow_w<T: ui.engine.TextSystem>(decl: ui.engine.Decl, widths: Vec<ui.Siz
             continue(decl.end[j].to_u64())
         }
     }
+}
+
+/// Width of `len` bytes of `decl.bytes` from `at` on one line in node `i`'s font.
+priv fn run_w<T: TextSystem>(decl: Decl, i: u64, t: T, at: u64, len: u64) -> f32 needs { HostTextOps } {
+    if len == 0u64 { return 0.0 }
+    ui.nonneg_f32(text_line(t, layout_font(decl, i), decl.bytes, at.to_u32(), len.to_u32()).w)
+}
+
+/// The most bytes of node `i`'s text, from its start (`from_end` false) or its end, that fit in
+/// `room` and end on a grapheme cluster boundary; the whole text is `full_w` wide. Steps alternate
+/// between a guess from the widths so far (text is close to evenly wide, so this lands near the
+/// answer) and halving, so it never takes more than about `2 log n` measurements.
+priv fn fit_bytes<T: TextSystem>(decl: Decl, i: u64, t: T, room: f32, full_w: f32, from_end: bool) -> (u64, f32) needs { HostTextOps } {
+    let at = decl.text_at[i].to_u64()
+    let len = decl.text_len[i].to_u64()
+    let bytes: [u8] = decl.bytes.view_of()
+    // `lo` bytes are known to fit and `hi` known not to; boundaries are counted from the kept end.
+    loop (lo: u64 = 0u64, hi: u64 = len, lo_w: f32 = 0.0, hi_w: f32 = full_w, guess: bool = true) {
+        if hi - lo <= 1u64 { break (lo, lo_w) }
+        let span = hi - lo
+        let off = if guess && hi_w > lo_w {
+            (span.to_f32() * ((room - lo_w) / (hi_w - lo_w))).to_u64()
+        } else { span / 2u64 }
+        let mid = lo + (if off < 1u64 { 1u64 } else if off >= span { span - 1u64 } else { off })
+        let k = if from_end {
+            len - (ui.snap_utf8_cluster(bytes, at, at + len, at + len - mid) - at)
+        } else {
+            ui.snap_utf8_cluster(bytes, at, at + len, at + mid) - at
+        }
+        // Snapping moves toward the start of the text, so from the start it can land on `lo` and
+        // from the end on `hi`. Step to the boundary just inside instead; when there is none, `lo`
+        // and `hi` are neighbouring boundaries and `lo` is the answer.
+        let kept = if k > lo && k < hi { k } else if from_end {
+            len - (ui.next_utf8_cluster(bytes, at + len - hi, at + len) - at)
+        } else {
+            ui.next_utf8_cluster(bytes, at + lo, at + len) - at
+        }
+        if kept <= lo || kept >= hi { break (lo, lo_w) }
+        let w = if from_end { run_w(decl, i, t, at + len - kept, kept) } else { run_w(decl, i, t, at, kept) }
+        if w <= room { continue(kept, hi, w, hi_w, !guess) } else { continue(lo, kept, lo_w, w, !guess) }
+    }
+}
+
+/// Whether node `i`'s text reads right to left: its first strong character, or the node's
+/// direction when it has none.
+priv fn label_rtl(decl: Decl, i: u64) -> bool {
+    let at = decl.text_at[i].to_u64()
+    let end = at + decl.text_len[i].to_u64()
+    let bytes: [u8] = decl.bytes.view_of()
+    // The text came from a `str`, so each lead byte gives its scalar's length.
+    let found = loop (p: u64 = at) {
+        if p >= end { break 0u8 }
+        let b0 = bytes[p].to_u32()
+        let n: u64 = if b0 < 0x80u32 { 1u64 } else if b0 < 0xE0u32 { 2u64 } else if b0 < 0xF0u32 { 3u64 } else { 4u64 }
+        if p + n > end { break 0u8 }
+        let cp: u32 = if n == 1u64 { b0 } else {
+            let lead = if n == 2u64 { b0 & 0x1Fu32 } else if n == 3u64 { b0 & 0x0Fu32 } else { b0 & 0x07u32 }
+            loop (k: u64 = 1u64, acc: u32 = lead) {
+                if k >= n { break acc }
+                continue(k + 1u64, (acc << 6u32) | (bytes[p + k].to_u32() & 0x3Fu32))
+            }
+        }
+        let cls = ui.tokens.bidi_class(cp)
+        if cls == ui.tokens.BIDI_L { break 1u8 }
+        if cls == ui.tokens.BIDI_R || cls == ui.tokens.BIDI_AL { break 2u8 }
+        continue(p + n)
+    }
+    if found == 0u8 { decl.styles[decl.style[i].to_u64()].direction == .RightToLeft } else { found == 2u8 }
+}
+
+/// Cuts node `i`'s one-line text, wider than `room`, to its `text_cut` mode and records the cut.
+priv fn cut_label<T: TextSystem>(decl: Decl, i: u64, t: T, room: f32, mut laid: Laid) needs { HostTextOps } {
+    let at = decl.text_at[i].to_u64()
+    let len = decl.text_len[i].to_u64()
+    let dots = CUT_DOTS.len()
+    if at + len + dots > decl.bytes.len() { return }
+    let dot_w = run_w(decl, i, t, at + len, dots)
+    let left = ui.nonneg_f32(room - dot_w)
+    let cut = decl.styles[decl.style[i].to_u64()].text_cut
+    let full_w = laid.line[i]
+    let none: (u64, f32) = (0u64, 0.0)
+    let (head, head_w) = match cut {
+        .End => fit_bytes(decl, i, t, left, full_w, false)
+        .Middle => fit_bytes(decl, i, t, left * 0.5, full_w, false)
+        _ => none
+    }
+    let (tail, tail_w) = match cut {
+        .Start => fit_bytes(decl, i, t, left, full_w, true)
+        .Middle => fit_bytes(decl, i, t, ui.nonneg_f32(left - head_w), full_w, true)
+        _ => none
+    }
+    laid.cuts.push(NodeCut {
+        node: i.to_u32(), head: head.to_u32(), tail: tail.to_u32(), head_w, dot_w, tail_w, rtl: label_rtl(decl, i),
+    })
 }
 
 /// Children across a column (or over a stack): each at its parent's inner x, as wide as `across_len` says.
@@ -1273,6 +1370,7 @@ fn place_frame_host_text(d: Decl, vw: f32, vh: f32, text: HostText,
 
 fn init_axes(decl: Decl, mut laid: Laid) {
     let n = decl.len()
+    laid.cuts.clear()
     laid.nat.clear()
     laid.target.clear()
     laid.base.clear()
