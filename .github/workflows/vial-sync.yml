@@ -1,0 +1,162 @@
+name: vial-sync
+
+# Keeps Vial on Anomaly's work: mirrors their dev, and moves it towards main through a pull request.
+# docs/vial/sync.md says what to do when a run fails.
+#
+# Nothing of Anomaly's runs here except the released compiler pinned below, which builds vial-ci from
+# main. seed.sh and seed.json are theirs and arrive with syncs, so this file doesn't use them: only a
+# reviewed change to it moves the pin. `vial-ci sync` also stops before any commit that touches our
+# workflows, actions, release scripts or tools.
+
+on:
+  schedule:
+    - cron: '7 * * * *'
+    # Mondays, for the week's numbers.
+    - cron: '37 12 * * 1'
+  # The next sync starts as soon as one lands.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vial-sync
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CURL_HOME: ${{ github.workspace }}/tools/vial/ci
+  SEED_VERSION: 0.0.26
+  SEED_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+  # gh would otherwise have to guess between this repository and the one it was forked from.
+  GH_REPO: ${{ github.repository }}
+  GIT_AUTHOR_NAME: Vial
+  GIT_AUTHOR_EMAIL: 374520112+vial-lang@users.noreply.github.com
+  GIT_COMMITTER_NAME: Vial
+  GIT_COMMITTER_EMAIL: 374520112+vial-lang@users.noreply.github.com
+
+jobs:
+  # Apart from the sync, so that the compiler never runs where the app's token can be had.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      # With its own std too. The checkout's std/ is Anomaly's.
+      - name: Build vial-ci with the pinned compiler
+        env:
+          BLOOD_STD_STORE: ${{ runner.temp }}/seed/std-store
+        run: |
+          mkdir "$RUNNER_TEMP/seed"
+          curl -fsSL -o "$RUNNER_TEMP/seed.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$SEED_VERSION/blood-$SEED_VERSION-linux-x86_64.tar.gz"
+          echo "$SEED_SHA256  $RUNNER_TEMP/seed.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/seed.tar.gz" -C "$RUNNER_TEMP/seed"
+          cd tools/vial/ci && "$RUNNER_TEMP/seed/blood" build -o "$RUNNER_TEMP/vial-ci"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vial-ci
+          path: ${{ runner.temp }}/vial-ci
+          if-no-files-found: error
+          retention-days: 7
+
+  sync:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Traded for one-hour tokens of the vialhq app, which trusts this file on main. GitHub's own token
+      # can't push their workflow files, and starts no checks on the pull requests it opens.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vial-ci
+          path: ${{ runner.temp }}
+      - name: Make vial-ci executable
+        run: chmod +x "$RUNNER_TEMP/vial-ci"
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: vial
+        with:
+          client-id: Iv23li4aQ8CU3wNNGV7K
+          repositories: vial
+          permission-actions: write
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-workflows: write
+      # A push to a branch starts the workflows in what it pushes, and Anomaly's would run as ours. No
+      # workflow can listen to a ref outside refs/heads and refs/tags. Without --force, GitHub refuses the
+      # push if Anomaly rewrote their history.
+      - name: Mirror Anomaly's dev
+        id: mirror
+        env:
+          GH_TOKEN: ${{ steps.vial.outputs.token }}
+        run: |
+          gh auth setup-git
+          git fetch --quiet --no-tags https://github.com/anomalyco/blood.git dev:refs/remotes/anomaly/dev
+          git push origin refs/remotes/anomaly/dev:refs/mirror/dev
+      # By name, because Anomaly could add a file that is called like one of ours. `gh workflow list` leaves
+      # out what is off already.
+      - name: Keep Anomaly's workflows off
+        id: workflows
+        env:
+          GH_TOKEN: ${{ steps.vial.outputs.token }}
+          THEIRS: >-
+            bconform.yml bench-receipts.yml bsqlite-trust.yml ci.yml compiler-release.yml crypto-binsec.yml
+            crypto-ctgrind.yml crypto-limbo.yml crypto-wycheproof.yml deploy-site.yml nightly.yml
+            ratchet-diff.yml release-tool.yml sync-tree-sitter.yml tool-windows-release.yml ui-dxil.yml
+            windows.yml
+        run: |
+          active=$(gh workflow list --limit 200 --json path --jq '.[].path')
+          for name in $THEIRS; do
+            if grep -qxF ".github/workflows/$name" <<< "$active"; then gh workflow disable "$name"; fi
+          done
+      - name: Look for a release we haven't adopted
+        env:
+          GH_TOKEN: ${{ steps.vial.outputs.token }}
+        run: '"$RUNNER_TEMP/vial-ci" release --now "$(date +%s)"'
+      - name: Measure the week
+        id: pace
+        if: ${{ !cancelled() && steps.mirror.outcome == 'success' && github.event.schedule == '37 12 * * 1' }}
+        env:
+          GH_TOKEN: ${{ steps.vial.outputs.token }}
+        run: '"$RUNNER_TEMP/vial-ci" pace origin/main anomaly/dev --now "$(date +%s)" --day "$(date -u +%F)" --header | tee "$RUNNER_TEMP/pace.md" "$GITHUB_STEP_SUMMARY"'
+      - name: Move Anomaly's commits towards main
+        if: ${{ !cancelled() && steps.mirror.outcome == 'success' && steps.workflows.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.vial.outputs.token }}
+        run: '"$RUNNER_TEMP/vial-ci" sync origin/main anomaly/dev --branch "sync/$(date -u +%Y-%m-%d-%H%M)" --now "$(date +%s)"'
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: notes
+        if: ${{ !cancelled() && steps.pace.outcome == 'success' }}
+        with:
+          client-id: Iv23li4aQ8CU3wNNGV7K
+          repositories: vial-notes
+          permission-contents: write
+      - name: Write down the week's numbers
+        if: ${{ !cancelled() && steps.notes.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ steps.notes.outputs.token }}
+        run: |
+          notes="$RUNNER_TEMP/notes"
+          gh auth setup-git
+          git clone --quiet --depth 1 https://github.com/vial-lang/vial-notes.git "$notes"
+          mkdir -p "$notes/upstream"
+          if [ -s "$notes/upstream/pace.md" ]; then tail -n 1 "$RUNNER_TEMP/pace.md"; else cat "$RUNNER_TEMP/pace.md"; fi >> "$notes/upstream/pace.md"
+          git -C "$notes" add upstream/pace.md
+          git -C "$notes" commit --quiet --message "docs(upstream): add the week's pace"
+          git -C "$notes" push --quiet

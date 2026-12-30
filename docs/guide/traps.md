@@ -16,8 +16,8 @@
 
 ## Runtime traps
 A trap prints `blood trap: <code>` and exits 101 (native `blood test`: 1); an uncaught failure exits 1.
-- `std.catch_trap(x, { mut x => ... })` answers `.Err(Trapped {})` after a trap. See its doc comment.
-- Checked: `+ - *` and unary `-` (`integer_overflow`), shift counts (`shift_out_of_bounds`), division (`division_by_zero`). `@overflow(wrap)` wraps arithmetic and masks shift counts; `/ 0` and signed `MIN / -1` still trap.
+- `std.catch_trap(x, { mut x => ... })` gives `.Err(Trapped {})` after a trap. See its doc comment.
+- Checked: `+ - *` and unary `-` (`integer_overflow`), shifts (`shift_out_of_bounds`), `/ 0` (`division_by_zero`). `@overflow(wrap)` wraps and masks shifts; `/ 0` and `MIN / -1` still trap. Literals that always trap don't compile.
 - Int conversions wrap; clamp first (`std.num.max`/`clamp`). Float-to-int saturates; NaN gives 0.
 - `utf8_boundary`: `s[a..b]` on a `str` cuts a character in two. `s.push_byte(b)` takes only ASCII (`requires_violation`). Collect outside text in a `std.bytes.Bytes`, then `bytes.to_str()?`.
 - `bounds_check` (`v[i]`, `std.buf.get`; `Vec.get` fails `NotFound`); `requires_violation`/`ensures_violation`; `assertion_failed`; `use_after_free`, `double_free`.
