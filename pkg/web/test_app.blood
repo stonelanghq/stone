@@ -162,58 +162,76 @@ priv fn test_app_route<S: Storable, M: Storable>(mut t: TestApp<S, M>, handler_i
 }
 
 /// Fires `ev_code` at `el` and bubbles it to the island root, as blood-core.js does: every
-/// matching handler on an element runs, then its parent's, until an element with a `stop`
-/// handler. Each handler is its own dispatch, followed by a render.
+/// matching handler on an element runs, each as its own dispatch followed by a render, then
+/// the bubbling moves to that element's parent in the DOM as it is now. An element with a
+/// `stop` handler ends it, and so does an element a render removed.
 priv fn test_app_fire<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El, ev_code: u8, payload: [u8]) -> bool {
-    let chain: Vec<HandlerSpec> = []
+    let ran = false
     let cur = el.idx
-    let stopped = false
-    while cur != NO_NODE && !stopped {
-        let n = t.dom[cur.to_u64()]
-        for i in 0..n.handlers.len() {
-            if n.handlers[i].ev_code == ev_code {
-                chain.push(n.handlers[i])
-                if (n.handlers[i].flags & 2u8) != 0u8 { stopped = true }
+    while cur != NO_NODE {
+        let id = ident_of(t, cur)
+        let hs: Vec<HandlerSpec> = []
+        let stop = false
+        for i in 0..t.dom[cur.to_u64()].handlers.len() {
+            let h = t.dom[cur.to_u64()].handlers[i]
+            if h.ev_code == ev_code {
+                hs.push(h)
+                if (h.flags & 2u8) != 0u8 { stop = true }
             }
         }
-        cur = n.parent
+        for i in 0..hs.len() {
+            test_app_route(mut t, hs[i].id, ev_code, payload.to_vec())
+            test_app_render(mut t)
+            ran = true
+        }
+        if stop { break }
+        if hs.is_empty() {
+            cur = t.dom[cur.to_u64()].parent
+        } else {
+            let .Some(now) = refind(t, id) else { break }
+            cur = t.dom[now.idx.to_u64()].parent
+        }
     }
-    for i in 0..chain.len() {
-        test_app_route(mut t, chain[i].id, ev_code, payload.to_vec())
-        test_app_render(mut t)
-    }
-    !chain.is_empty()
+    ran
 }
 
 // Re-finding an element after a render: by its key id when it has one, otherwise by tag,
-// role and name when exactly one element matches.
+// role and name, taking the same place among the elements that share them.
 
 priv struct Ident {
     pub key: u64
     pub tag: str
     pub role: str
     pub name: str
+    pub nth: u64
+}
+
+priv fn ident_hit<S: Storable, M: Storable>(t: TestApp<S, M>, i: u64, key: u64, tag: str, role: str, name: str) -> bool {
+    if key != 0u64 { return t.dom[i].key == key }
+    t.dom[i].key == 0u64 && t.dom[i].tag == tag && role_of(t, i.to_u32()) == role && name_of(t, i.to_u32()) == name
 }
 
 priv fn ident_of<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32) -> Ident {
-    Ident { key: t.dom[idx.to_u64()].key, tag: t.dom[idx.to_u64()].tag.clone(), role: role_of(t, idx), name: name_of(t, idx) }
+    let key = t.dom[idx.to_u64()].key
+    let tag = t.dom[idx.to_u64()].tag.clone()
+    let role = role_of(t, idx)
+    let name = name_of(t, idx)
+    let nth: u64 = 0u64
+    for i in 0..idx.to_u64() {
+        if ident_hit(t, i, key, tag, role, name) { nth += 1u64 }
+    }
+    Ident { key, tag, role, name, nth }
 }
 
 priv fn refind<S: Storable, M: Storable>(t: TestApp<S, M>, id: Ident) -> Option<El> {
-    let found: Option<El> = .None
+    let seen: u64 = 0u64
     for i in 0..t.dom.len() {
-        let idx = i.to_u32()
-        let hit = if id.key != 0u64 {
-            t.dom[i].key == id.key
-        } else {
-            t.dom[i].tag == id.tag && role_of(t, idx) == id.role && name_of(t, idx) == id.name
-        }
-        if hit {
-            if found is .Some(_) { return .None }
-            found = .Some(El { idx })
+        if ident_hit(t, i, id.key, id.tag, id.role, id.name) {
+            if seen == id.nth { return .Some(El { idx: i.to_u32() }) }
+            seen += 1u64
         }
     }
-    found
+    .None
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -566,7 +584,7 @@ priv fn fields_into<S: Storable, M: Storable>(t: TestApp<S, M>, idx: u32, mut ou
     if n.tag == "input" || n.tag == "textarea" || n.tag == "select" {
         let name = dom_attr(n, "name") ?? ""
         let ty = input_type(n)
-        let skip = name.is_empty() || dom_attr(n, "disabled") is .Some(_)
+        let skip = name.is_empty() || t.is_disabled(El { idx })
             || ((ty == "checkbox" || ty == "radio") && !(n.checked ?? false))
             || ty == "submit" || ty == "button"
         if !skip {
@@ -592,20 +610,41 @@ pub fn TestApp.click<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El) -> 
         || (n.tag == "input" && input_type(n) == "submit")
     let form = if is_submit { form_of(t, el.idx) } else { NO_NODE }
     let form_id: Option<Ident> = if form != NO_NODE { .Some(ident_of(t, form)) } else { .None }
+    let btn_id = ident_of(t, el.idx)
     let ran = test_app_fire(mut t, el, EV_CLICK, pw.into_vec())
     if form_id is .Some(fid) {
-        // The click may have re-rendered: find the form again, and skip the submit if it's gone.
-        if refind(t, fid) is .Some(f) { return t.submit(f) || ran }
+        // A click that ran a handler re-rendered: find the form and button again, and skip
+        // the submit if the form is gone. One that ran nothing left the model as it was.
+        if !ran { return submit_with(mut t, El { idx: form }, el.idx) || ran }
+        let .Some(f) = refind(t, fid) else { return ran }
+        let sb = if refind(t, btn_id) is .Some(b) { b.idx } else { NO_NODE }
+        return submit_with(mut t, f, sb) || ran
     }
     ran
 }
 
 /// Submits the form `el` (or the form `el` sits in) with its current field values.
 pub fn TestApp.submit<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El) -> bool {
+    submit_with(mut t, el, NO_NODE)
+}
+
+/// Submits like FormData(form, submitter): enabled named fields, plus the submitter's own
+/// name and value when it has a name.
+priv fn submit_with<S: Storable, M: Storable>(mut t: TestApp<S, M>, el: El, submitter: u32) -> bool {
     let f = form_of(t, el.idx)
     if f == NO_NODE { return false }
     let out = std.bytes.Bytes.new()
     fields_into(t, f, mut out)
+    if submitter != NO_NODE {
+        let sb = t.dom[submitter.to_u64()]
+        let name = dom_attr(sb, "name") ?? ""
+        if !name.is_empty() {
+            if out.len() > 0u64 { out.push_byte(38u8) }
+            pct_encode(name, mut out)
+            out.push_byte(61u8)
+            pct_encode(dom_attr(sb, "value") ?? "", mut out)
+        }
+    }
     test_app_fire(mut t, El { idx: f }, EV_SUBMIT, out.view_of())
 }
 
