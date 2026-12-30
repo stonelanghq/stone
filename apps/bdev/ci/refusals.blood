@@ -3,7 +3,7 @@
 /// and reason, and without BIR traps, eval gaps, or compiler crashes.
 namespace bdev;
 
-priv const CI_REFUSALS_USAGE: str = "usage: blood-dev ci refusals [--root DIR] [--blood PATH] [--db DIR] [--suite http|watch|all] [--] [fixture ...]\n\nChecks unloaded pkg/*/refusals/*.blood fixtures against isolated workspaces.\nEvery fixture must fail with exit status 1 and a single matching `[stage] rejected <kind>`\ndiagnostic, with no BIR trap names from compiler/bir/types.blood or unprefixed errors.\n\nOptions:\n  --root DIR              Repository root (default: .)\n  --blood PATH            blood executable path or PATH name (default: blood)\n  --db DIR                Pre-built Blood store containing k2/ (--suite http only)\n  --suite http|watch|all  Refusal suite to run (default: all)\n  -h, --help              Show this help\n\nPositional fixtures require --suite http or --suite watch.\n"
+priv const CI_REFUSALS_USAGE: str = "usage: blood-dev ci refusals [--root DIR] [--blood PATH] [--db DIR] [--suite http|watch|gpu|all] [--] [fixture ...]\n\nChecks unloaded pkg/*/refusals/*.blood fixtures against isolated workspaces.\nEvery fixture must fail with exit status 1 and a single matching `[stage] rejected <kind>`\ndiagnostic, with no BIR trap names from compiler/bir/types.blood or unprefixed errors.\n\nOptions:\n  --root DIR              Repository root (default: .)\n  --blood PATH            blood executable path or PATH name (default: blood)\n  --db DIR                Pre-built Blood store containing k2/ (--suite http only)\n  --suite http|watch|gpu|all  Refusal suite to run (default: all)\n  -h, --help              Show this help\n\nPositional fixtures require --suite http, watch or gpu.\n"
 
 priv const REFUSAL_TRAPS_REL: str = "compiler/bir/types.blood"
 priv const REFUSAL_TRAPS_MAX_BYTES: u64 = 16_777_216u64
@@ -17,6 +17,7 @@ priv const REFUSAL_SUMMARY_LINE: str = "error: 1 definition(s) refused"
 priv enum RefusalSuite {
     Http,
     Watch,
+    Gpu,
     All,
 }
 
@@ -515,8 +516,9 @@ priv fn refusal_parse_args(args: [str]) -> Result<RefusalArgs, str> {
         else if flag == "--db" { db = .Some(val) }
         else if val == "http" { suite = .Http }
         else if val == "watch" { suite = .Watch }
+        else if val == "gpu" { suite = .Gpu }
         else if val == "all" { suite = .All }
-        else { return .Err("unknown --suite '${val}' (expected http, watch, or all)") }
+        else { return .Err("unknown --suite '${val}' (expected http, watch, gpu, or all)") }
         i += 1u64
     }
     while i < args.len() {
@@ -527,7 +529,7 @@ priv fn refusal_parse_args(args: [str]) -> Result<RefusalArgs, str> {
         return .Err("--db requires --suite http")
     }
     if fixtures.len() > 0u64 && suite == .All {
-        return .Err("positional fixtures require --suite http or --suite watch")
+        return .Err("positional fixtures require --suite http, watch or gpu")
     }
     .Ok(.Run(RefusalOpts { root, blood, db, suite, fixtures }))
 }
@@ -537,7 +539,8 @@ priv fn refusal_require_real_dir(path: str, label: str) -> Result<str, str> need
     ci_resolve_canonical(path)
 }
 
-/// Fails closed if any `pkg/*/refusals` entry exists outside the known `http` and `watch` suites.
+/// Fails closed if any `pkg/*/refusals` entry exists outside the known `http`, `watch` and `gpu`
+/// suites.
 priv fn refusal_check_known_suites(root: str, flavor: std.path.PathFlavor) -> Result<(), str> needs { std.sys.Fs } {
     let pkg_dir: str = std.path.join_in(flavor, root, "pkg")
     let listing: std.os.DirListing = try { std.sys.Fs.list_lossless(pkg_dir)? } catch {
@@ -556,7 +559,7 @@ priv fn refusal_check_known_suites(root: str, flavor: std.path.PathFlavor) -> Re
         match kz_lstat(ref_dir) {
             .Ok(.None) => {},
             .Ok(.Some(st)) => {
-                if name != "http" && name != "watch" {
+                if name != "http" && name != "watch" && name != "gpu" {
                     return .Err("unmapped refusal suite directory: pkg/${name}/refusals")
                 }
                 if st.kind != std.sys.FileKind.Dir {
@@ -959,15 +962,66 @@ priv fn refusal_run_http(
     if failed { 1u8 } else { 0u8 }
 }
 
-priv fn refusal_run_watch(
+/// Copies `src`'s non-test `.blood` sources into `dst`, recursing into subfolders other than
+/// `refusals`, and leaving out `package.blood` so the fixture's staged package declares itself.
+priv fn refusal_copy_pkg_sources(src: str, dst: str, flavor: std.path.PathFlavor) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for e in std.sys.Fs.list(src)? {
+        if e.name == ".blood" || e.name == ".git" || e.name == "refusals" || e.name == "package.blood" || e.name.ends_with("_tests.blood") {
+            continue
+        }
+        let sp: str = std.path.join_in(flavor, src, e.name)
+        let st: std.sys.Stat = std.sys.Fs.lstat(sp)?
+        match st.kind {
+            std.sys.FileKind.Dir => refusal_copy_pkg_sources(sp, std.path.join_in(flavor, dst, e.name), flavor)?,
+            std.sys.FileKind.File => if e.name.ends_with(".blood") { let _ = std.sys.Fs.copy_file(sp, std.path.join_in(flavor, dst, e.name))? },
+            _ => fail std.sys.io(std.sys.IoKind.Invalid, sp),
+        }
+    }
+}
+
+/// How a package's refusal suite stages and judges its fixtures.
+priv struct RefusalPkgSuite {
+    pkg: str
+    /// Stage the package's non-test sources beside each fixture, for fixtures that call it.
+    with_sources: bool
+    /// Each fixture also names its diagnostic (`/// expect:`, which may start with the stage) and
+    /// where it points (`/// anchor:`, such as `name.blood:7:13`).
+    pinned: bool
+}
+
+priv const REFUSAL_WATCH_SUITE: RefusalPkgSuite = RefusalPkgSuite { pkg: "watch", with_sources: false, pinned: false }
+priv const REFUSAL_GPU_SUITE: RefusalPkgSuite = RefusalPkgSuite { pkg: "gpu", with_sources: true, pinned: true }
+
+/// What a pinned fixture expects: its kind, plus the required `/// expect:` and `/// anchor:`.
+priv fn refusal_pinned_expect(text: str) -> Result<RefusalExpect, str> {
+    let .Some(kind) = refusal_parse_header_kind(text) else { return .Err("first line names no refusal kind") }
+    let lines: Vec<str> = kaizen_raw_lines(text)
+    let reason: str = match refusal_parse_header_field(lines.view_of(), "/// expect:") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err("missing expected diagnostic (add /// expect: header)"),
+        .Err(e) => return .Err(e),
+    }
+    let anchor: str = match refusal_parse_header_field(lines.view_of(), "/// anchor:") {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err("missing anchor (add /// anchor: header)"),
+        .Err(e) => return .Err(e),
+    }
+    .Ok(RefusalExpect { kind, anchor, reason })
+}
+
+/// Checks `pkg/<suite.pkg>/refusals` fixtures, each in its own package named after the suite.
+priv fn refusal_run_pkg(
     root: str,
     blood: str,
     requested: [str],
     traps: [str],
     tmp: str,
     flavor: std.path.PathFlavor,
+    suite: RefusalPkgSuite,
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let here: str = match refusal_require_real_dir(join_rel_in(flavor, root, "pkg/watch/refusals"), "watch refusals dir") {
+    let pkg: str = suite.pkg
+    let here: str = match refusal_require_real_dir(join_rel_in(flavor, root, "pkg/${pkg}/refusals"), "${pkg} refusals dir") {
         .Ok(d) => d,
         .Err(e) => { std.sys.Stdio.eprintln("FAIL: ${e}"); return 1u8 },
     }
@@ -977,7 +1031,8 @@ priv fn refusal_run_watch(
     }
     let base_env: Vec<str> = bdev_inherited_env()
     let env: Vec<str> = refusal_child_env_from(base_env.view_of(), .Inherit, host_env_case())
-    let watch_tmp: str = std.path.join_in(flavor, tmp, "watch")
+    let pkg_tmp: str = std.path.join_in(flavor, tmp, pkg)
+    let pkg_src: str = join_rel_in(flavor, root, "pkg/${pkg}")
     let failed: bool = false
     for (name, path) in fixtures.view_of() {
         let text: str = match refusal_read_regular_text(path, REFUSAL_FIXTURE_MAX_BYTES) {
@@ -994,10 +1049,11 @@ priv fn refusal_run_watch(
             failed = true
             continue
         }
-        let pkg_dir: str = std.path.join_in(flavor, watch_tmp, name)
+        let pkg_dir: str = std.path.join_in(flavor, pkg_tmp, name)
         let staged: Result<(), str> = try {
+            if suite.with_sources { refusal_copy_pkg_sources(pkg_src, pkg_dir, flavor)? }
             std.sys.Fs.make_dir_all(pkg_dir)?
-            std.sys.Fs.write(std.path.join_in(flavor, pkg_dir, "package.blood"), std.bytes.of_str("Package {\n    name: \"watch\"\n}\n"))?
+            std.sys.Fs.write(std.path.join_in(flavor, pkg_dir, "package.blood"), std.bytes.of_str("Package {\n    name: \"${pkg}\"\n}\n"))?
             let _ = std.sys.Fs.copy_file(path, std.path.join_in(flavor, pkg_dir, "${name}.blood"))?
             .Ok(())
         } catch {
@@ -1009,7 +1065,12 @@ priv fn refusal_run_watch(
             continue
         }
         let run: CiRun = ci_exec(blood, ["--color", "never", "check"], pkg_dir, .Some(env.view_of()))
-        let expect: RefusalExpect = RefusalExpect { kind, anchor: "", reason: "" }
+        let expect: RefusalExpect = if !suite.pinned { RefusalExpect { kind, anchor: "", reason: "" } } else {
+            match refusal_pinned_expect(text) {
+                .Ok(v) => v,
+                .Err(e) => { let _ = ci_write_out("FAIL ${name}: ${e}\n"); failed = true; continue },
+            }
+        }
         match refusal_check_verdict(name, run.code, refusal_combine_output(run), expect, traps) {
             .Ok(msg) => { let _ = ci_write_out(msg) },
             .Err(msg) => { let _ = ci_write_out(msg); failed = true },
@@ -1055,11 +1116,14 @@ pub fn run_ci_refusals(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.s
     }
     let rc: u8 = match opts.suite {
         .Http => refusal_run_http(root, blood, opts.db, opts.fixtures.view_of(), traps.view_of(), tmp, flavor),
-        .Watch => refusal_run_watch(root, blood, opts.fixtures.view_of(), traps.view_of(), tmp, flavor),
+        .Watch => refusal_run_pkg(root, blood, opts.fixtures.view_of(), traps.view_of(), tmp, flavor, REFUSAL_WATCH_SUITE),
+        .Gpu => refusal_run_pkg(root, blood, opts.fixtures.view_of(), traps.view_of(), tmp, flavor, REFUSAL_GPU_SUITE),
         .All => {
             let r_http: u8 = refusal_run_http(root, blood, .None, [], traps.view_of(), tmp, flavor)
-            let r_watch: u8 = refusal_run_watch(root, blood, [], traps.view_of(), tmp, flavor)
-            if r_http == 2u8 || r_watch == 2u8 { 2u8 } else if r_http != 0u8 || r_watch != 0u8 { 1u8 } else { 0u8 }
+            let r_watch: u8 = refusal_run_pkg(root, blood, [], traps.view_of(), tmp, flavor, REFUSAL_WATCH_SUITE)
+            let r_gpu: u8 = refusal_run_pkg(root, blood, [], traps.view_of(), tmp, flavor, REFUSAL_GPU_SUITE)
+            // Suites exit 0, 1 (a fixture failed) or 2 (bad setup); the worst one wins.
+            std.num.max<u8>(r_http, std.num.max<u8>(r_watch, r_gpu))
         },
     }
     ci_remove_tree_quiet(tmp)
