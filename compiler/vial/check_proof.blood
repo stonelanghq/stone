@@ -1,22 +1,34 @@
 /// The command line side of `blood check --proof`: its flag, and the closed programs it counts.
 namespace blood.drive
 
-/// The goal `--proof=N` names: 0 for a bare `--proof`, or `None` without the flag.
-priv fn proof_goal(verb: str, split: SplitFlags) -> Option<u64> fails { CliError } {
+/// What `check --proof` was asked for.
+@derive(Copy)
+pub struct ProofAsk {
+    /// The percentage to reach, or 0 for none.
+    pub goal: u64
+    /// Whether to search from scratch, without the last run's proofs.
+    pub fresh: bool = false
+}
+
+/// What `--proof`, `--proof=N` and `--fresh` ask for, or `None` without `--proof`.
+priv fn proof_ask(verb: str, split: SplitFlags) -> Option<ProofAsk> fails { CliError } {
+    let fresh = split.switches.contains("--fresh")
     let .Some(word) = split.values.lookup("--proof") else {
-        return if split.switches.contains("--proof") { .Some(0) } else { .None }
+        if split.switches.contains("--proof") { return .Some(ProofAsk { goal: 0, fresh }) }
+        if fresh { fail CliError.BadOperand { verb: verb.clone(), arg: "--fresh", want: "--fresh requires --proof", refusal: true } }
+        return .None
     }
     let goal = std.num.parse_u64(word) ?? 0
     if goal == 0 || goal > 100 {
         fail CliError.BadOperand { verb: verb.clone(), arg: word, want: "a percentage from 1 to 100 for --proof" }
     }
-    .Some(goal)
+    .Some(ProofAsk { goal, fresh })
 }
 
 /// `check --proof` closes its targets the way `profile --prove` does. No targets means the checkout.
-priv fn proof_request(names: Vec<str>, goal: u64) -> ProfileRequest {
+priv fn proof_request(names: Vec<str>, ask: ProofAsk) -> ProfileRequest {
     let targets: Vec<str> = if names.is_empty() { ["."] } else { names.clone() }
-    ProfileRequest { entry: targets[0].clone(), mode: .Prove { targets }, proof: .Some(goal) }
+    ProfileRequest { entry: targets[0].clone(), mode: .Prove { targets }, proof: .Some(ask) }
 }
 
 /// Where the definitions behind a program's names are.
@@ -39,6 +51,8 @@ priv struct Gathered {
     parent: Option<blood.Hash> = .None
     /// The function, constant or type that each `def` names.
     refs: Vec<Option<blood.Hash>> = []
+    /// A digest of its code. Code outside a function has none, and no proofs to keep.
+    code: blood.Hash = blood.Hash { a: 0, b: 0, c: 0, d: 0 }
 }
 
 /// The functions gathered from closed programs, each once.
@@ -271,6 +285,7 @@ priv fn ProofInput.add_unit(
     input.bodies.push(Gathered {
         subject: blood.vial.Subject { name: label, member, written, named }
         name: name.clone(), unit: .Some(unit.id), parent: parent_of(unit), refs: unit.refs.clone()
+        code: blood.query.raw_unit_content_digest(unit.unit)
     })
     .None
 }
@@ -337,17 +352,31 @@ pub fn ProofInput.link(mut input: ProofInput) {
     input.add_outside()
 }
 
-pub fn ProofInput.report(move input: ProofInput, sites: ImportSites, goal: u64, format: blood.diag.RenderFormat) -> blood.diag.Rendered {
+/// Proves what it can, starting from the proofs the last run kept, and keeps the new ones.
+pub fn ProofInput.report(
+    move input: ProofInput, inv: CliInvocation, compiler: blood.Hash, targets: Vec<str>, ask: ProofAsk, sites: ImportSites,
+) -> blood.diag.Rendered needs { std.os.Libc } {
     input.link()
     let names = [body.name.clone() for body in input.bodies]
+    let codes = [body.code for body in input.bodies]
     let program: Vec<blood.vial.Subject> = []
     for body in move input.bodies { program.push(move body.subject) }
-    let report = blood.vial.proof_report(program, { i, promise =>
+    let labels = [s.name.clone() for s in program]
+    let store = blood.emit.ObjectReceipts.at("${inv.db}/k2-objects")
+    let key = blood.emit.kept_proofs_key(compiler, targets)
+    let raw: Vec<u8> = if ask.fresh { [] } else { store.read_proofs(key) ?? [] }
+    let last: Vec<Option<blood.vial.LastProof>> = try { blood_core.unpacked<blood.vial.KeptProofs>(raw)?.of(key, labels, codes) } catch {
+        std.Malformed { .. } => [.None for _ in labels]
+    }
+    let (report, certificates) = blood.vial.proof_report(program, last, { i, promise =>
         let name = names[i]
         let (file, line, col, _) = prove_site_loc(prof_k2_site_path(sites, name), promise.origin, sites.context(name))
         (file, line, col)
     })
+    if !inv.frozen && !inv.read_only_store {
+        let _ = store.publish_proofs(key, blood_core.packed(blood.vial.kept_proofs(key, labels, codes, certificates)).view_of())
+    }
     report.not_counted = [label.clone() for (label, bodies) in input.wanted if !bodies.any({ b => input.found.contains(b) })]
     report.tests = input.tests
-    report.render(if goal == 0 { .None } else { .Some(goal) }, format)
+    report.render(if ask.goal == 0 { .None } else { .Some(ask.goal) }, inv.format)
 }
