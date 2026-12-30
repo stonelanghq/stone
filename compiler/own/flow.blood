@@ -106,7 +106,10 @@ pub struct LoanTable {
     copy_loans: Vec<blood.cfg.LoanId> = []
     metas: Vec<LoanMeta>
     lender_pool: Vec<OwnPathId>
-    parent_words: Vec<u64>
+    /// Per loan, its parents closed over: every loan it borrows through, ascending, never itself.
+    parent_ids: Vec<Vec<u32>> = []
+    /// Per loan `p`, the loans whose `parent_ids` hold `p`, in the order they gained it.
+    parent_of: Vec<Vec<u32>> = []
     entry_param_loans: Vec<Option<blood.cfg.LoanId>>
     use_loan: Vec<Option<blood.cfg.LoanId>>
     read_loan: Vec<Option<blood.cfg.LoanId>>
@@ -248,9 +251,18 @@ pub struct FlowSlabs {
 }
 pub struct OriginScratch {
     word_stride: u32
+    /// Per slot, its row in `rows`, or `u32::MAX` while untouched. Rows are handed out in touch
+    /// order, so a larger row index means a later touch.
     slot_off: Vec<u32>
     touched: Vec<ViewSlotId>
-    words: Vec<u64>
+    /// Per touched slot, the loans it holds, ascending. Only the first `nrows` are in use: the
+    /// rest are kept for reuse, so a block reload or a touch allocates only the first time.
+    rows: Vec<Vec<u32>>
+    priv nrows: u64 = 0
+    /// While set, every loan a row gains or loses is logged in `journal` as
+    /// `(row << 33) | (loan << 1) | gained`, for `solve_live`'s counted active set.
+    priv journal_on: bool = false
+    priv journal: Vec<u64> = []
     /// Loans stored where no slot tracks them (an owned `str` inside a struct, tuple, enum or
     /// buffer has none): a `CopiedStrParam` among them means its parameter is kept.
     lost: Vec<u64> = []
@@ -387,14 +399,16 @@ priv fn flow_push_parent_edge(mut cur: StateCursor, loans: LoanTable, lid: blood
     }
 }
 priv fn origin_scratch_new(num_slots: u32, word_stride: u32) -> OriginScratch {
-    OriginScratch { word_stride, slot_off: Vec.filled(num_slots.to_u64(), std.u32.MAX), touched: [], words: [] }
+    OriginScratch { word_stride, slot_off: Vec.filled(num_slots.to_u64(), std.u32.MAX), touched: [], rows: [] }
 }
 priv fn flow_origin_touch(mut sc: OriginScratch, slot: ViewSlotId) -> u64 {
     let i = blood.Ordinal.index(slot)
     if sc.slot_off[i] == std.u32.MAX {
-        sc.slot_off[i] = sc.words.len().to_u32()
+        let r = sc.nrows
+        sc.slot_off[i] = r.to_u32()
         sc.touched.push(slot)
-        for w in 0..sc.word_stride.to_u64() { sc.words.push(0u64) }
+        if r < sc.rows.len() { sc.rows[r].truncate(0) } else { sc.rows.push(Vec.new<u32>()) }
+        sc.nrows = r + 1u64
     }
     sc.slot_off[i].to_u64()
 }
@@ -403,14 +417,24 @@ priv fn origin_scratch_load_block(mut sc: OriginScratch, slabs: FlowSlabs, block
         let v = sc.touched.pop() ?? break
         sc.slot_off[blood.Ordinal.index(v)] = std.u32.MAX
     }
-    sc.words.truncate(0)
+    sc.nrows = 0u64
     let w = sc.word_stride.to_u64()
     if sc.slot_off.len() == 0 || w == 0 { return }
     for row in slabs.block_origins[blood.Ordinal.index(block)] {
-        sc.slot_off[blood.Ordinal.index(row.slot)] = sc.words.len().to_u32()
+        let r = sc.nrows
+        sc.slot_off[blood.Ordinal.index(row.slot)] = r.to_u32()
         sc.touched.push(row.slot)
-        if w == 1 { sc.words.push(row.inline_bits) }
-        else { for k in 0..w { sc.words.push(slabs.origin_word_pool[row.word_off.to_u64() + k]) } }
+        if r < sc.rows.len() { sc.rows[r].truncate(0) } else { sc.rows.push(Vec.new<u32>()) }
+        sc.nrows = r + 1u64
+        if w == 1 {
+            let word = row.inline_bits
+            while word != 0u64 { sc.rows[r].push(word.trailing_zeros().to_u32()); word = word & (word - 1u64) }
+        } else {
+            for k in 0..w {
+                let word = slabs.origin_word_pool[row.word_off.to_u64() + k]
+                while word != 0u64 { sc.rows[r].push((k * 64u64 + word.trailing_zeros()).to_u32()); word = word & (word - 1u64) }
+            }
+        }
     }
 }
 /// The interned tree path of formal `input`'s `steps`, when the tree holds it.

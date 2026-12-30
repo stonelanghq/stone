@@ -19,15 +19,12 @@ priv fn flow_parents(mut loans: LoanTable, loan: blood.cfg.LoanId, bits: Vec<u64
     let n = loans.metas.len()
     let w = (n + 63) / 64
     let li = blood.Ordinal.index(loan)
-    let (li_w, li_mask, base) = (li / 64, ~(1u64 << (li % 64)), li * w)
+    let (li_w, li_mask) = (li / 64, ~(1u64 << (li % 64)))
     let changed = false
     let count: u32 = 0
     let only: Option<u32> = Option.None
     for wi in 0..w {
         let word = if wi == li_w { bits[boff + wi] & li_mask } else { bits[boff + wi] }
-        let old = loans.parent_words[base + wi]
-        let next = old | word
-        if old != next { changed = true; loans.parent_words[base + wi] = next }
         while word != 0 {
             let p = wi * 64 + word.trailing_zeros()
             word = word & (word - 1)
@@ -35,103 +32,53 @@ priv fn flow_parents(mut loans: LoanTable, loan: blood.cfg.LoanId, bits: Vec<u64
             count = count + 1
             only = Option.Some(p.to_u32())
             if !loans.metas[li].parents.contains(blood.Ordinal.of(p)) { loans.metas[li].parents.push(blood.Ordinal.of(p)); changed = true }
-            let pbase = p * w
-            for k in 0..w {
-                let po = loans.parent_words[base + k]
-                let m = if k == li_w { li_mask } else { std.u64.MAX }
-                let pn = po | (loans.parent_words[pbase + k] & m)
-                if po != pn { changed = true; loans.parent_words[base + k] = pn }
+            if loan_add_parent(mut loans, li, p) { changed = true }
+            for k in 0..loans.parent_ids[p].len() {
+                let q = loans.parent_ids[p][k].to_u64()
+                if q != li && loan_add_parent(mut loans, li, q) { changed = true }
             }
         }
     }
-    own_clear(mut loans.parent_words, base, li)
     loans.metas[li].direct_parent = if count == 1 { only } else { Option<u32>.None }
     changed
 }
-/// Closes `loans.parent_words` over rows reachable from `seeds` (assuming rows outside `seeds`
-/// were already transitively closed, as after `flow_parents`), skipping untouched rows and zero
-/// words. Returns the rows that gained at least one bit, ascending.
+/// Closes `loans.parent_ids` over rows reachable from `seeds` (assuming rows outside `seeds`
+/// were already transitively closed, as after `flow_parents`): a row that grows passes its new
+/// parents to every row holding it (`parent_of`), until none grows. Returns the rows that gained
+/// at least one parent, ascending.
 priv fn flow_close_parents_from(mut loans: LoanTable, seeds: Vec<blood.cfg.LoanId>) -> Vec<blood.cfg.LoanId> {
     let n = loans.metas.len()
-    let w = (n + 63) / 64
-    if n <= 1 || w == 0 || seeds.len() == 0 { return [] }
-    let row_changed = Vec.filled(n, false)
-    let any_changed = false
-    if w == 1 {
-        let dirty = 0u64
-        for s in seeds {
-            let si = blood.Ordinal.index(s)
-            if si < n { dirty = dirty | (1u64 << si) }
-        }
-        while dirty != 0 {
-            let next_dirty = 0u64
-            for l in 0..n {
-                let row = loans.parent_words[l]
-                let hit = row & dirty
-                if hit == 0 { continue }
-                let updated = row
-                let lmask = ~(1u64 << l)
-                while hit != 0 {
-                    let p = hit.trailing_zeros()
-                    hit = hit & (hit - 1)
-                    if p >= n || p == l { continue }
-                    updated = updated | (loans.parent_words[p] & lmask)
-                }
-                if updated != row {
-                    loans.parent_words[l] = updated
-                    row_changed[l] = true
-                    next_dirty = next_dirty | (1u64 << l)
-                    any_changed = true
-                }
+    if n <= 1 || seeds.len() == 0 { return [] }
+    let changed: Vec<u32> = []
+    let row_changed: Set<u32> = Set.new()
+    let queued: Set<u32> = Set.new()
+    let work: Vec<u32> = []
+    for s in seeds {
+        let si = blood.Ordinal.index(s)
+        if si < n && queued.insert(si.to_u32()) { work.push(si.to_u32()) }
+    }
+    let qi: u64 = 0u64
+    while qi < work.len() {
+        let p = work[qi].to_u64()
+        qi += 1u64
+        let _ = queued.remove(p.to_u32())
+        for ci in 0..loans.parent_of[p].len() {
+            let l = loans.parent_of[p][ci].to_u64()
+            if l == p { continue }
+            let grew = false
+            for k in 0..loans.parent_ids[p].len() {
+                let q = loans.parent_ids[p][k].to_u64()
+                if q != l && loan_add_parent(mut loans, l, q) { grew = true }
             }
-            dirty = next_dirty
-        }
-    } else {
-        let dirty = Vec.filled(w, 0u64)
-        let next_dirty = Vec.filled(w, 0u64)
-        let has_dirty = false
-        for s in seeds {
-            let si = blood.Ordinal.index(s)
-            if si < n {
-                own_set(mut dirty, 0, si)
-                has_dirty = true
+            if grew {
+                if row_changed.insert(l.to_u32()) { changed.push(l.to_u32()) }
+                if queued.insert(l.to_u32()) { work.push(l.to_u32()) }
             }
-        }
-        while has_dirty {
-            has_dirty = false
-            for k in 0..w { next_dirty[k] = 0u64 }
-            for l in 0..n {
-                let base = l * w
-                let lw = l >> 6
-                let lmask = ~(1u64 << (l & 63))
-                let grew = false
-                for wi in 0..w {
-                    let hit = loans.parent_words[base + wi] & dirty[wi]
-                    while hit != 0 {
-                        let p = (wi << 6) + hit.trailing_zeros()
-                        hit = hit & (hit - 1)
-                        if p >= n || p == l { continue }
-                        let pbase = p * w
-                        for k in 0..w {
-                            let old = loans.parent_words[base + k]
-                            let add = if k == lw { loans.parent_words[pbase + k] & lmask } else { loans.parent_words[pbase + k] }
-                            let next = old | add
-                            if next != old { loans.parent_words[base + k] = next; grew = true }
-                        }
-                    }
-                }
-                if grew {
-                    row_changed[l] = true
-                    next_dirty[lw] = next_dirty[lw] | (1u64 << (l & 63))
-                    has_dirty = true
-                    any_changed = true
-                }
-            }
-            for k in 0..w { dirty[k] = next_dirty[k] }
         }
     }
-    if !any_changed { return [] }
-    [blood.Ordinal.of(l) for l in 0..n if row_changed[l]]
+    if changed.len() == 0 { return [] }
+    changed.sort()
+    [blood.Ordinal.of(l.to_u64()) for l in changed]
 }
 @inline
 priv fn flow_has_summary(oracle: CalleeOracle, op: blood.cfg.OpId) -> bool {
@@ -1222,7 +1169,7 @@ priv fn flow_sig_dst_only(sig: blood.FactsSig) -> bool {
 }
 
 priv fn flow_loans(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, m: ModeResult, oracle: CalleeOracle) -> LoanTable fails { blood.Unsupported } {
-    let loans = LoanTable { metas: [], lender_pool: [], parent_words: [], entry_param_loans: Vec.filled(g.header.param_count.to_u64(), Option<blood.cfg.LoanId>.None), use_loan: Vec.filled(g.uses.rows.len(), Option<blood.cfg.LoanId>.None), read_loan: Vec.filled(g.temps.rows.len(), Option<blood.cfg.LoanId>.None) }
+    let loans = LoanTable { metas: [], lender_pool: [], entry_param_loans: Vec.filled(g.header.param_count.to_u64(), Option<blood.cfg.LoanId>.None), use_loan: Vec.filled(g.uses.rows.len(), Option<blood.cfg.LoanId>.None), read_loan: Vec.filled(g.temps.rows.len(), Option<blood.cfg.LoanId>.None) }
     // Skip the take, summary, and moved-source `sg_ty_may_borrow` scans without a `Storable` grant
     // so bodies carrying only unrelated bounds (such as `Eq` or `Ord`) pay nothing.
     let has_storable = g.evidence.len() > 0 && flow_has_storable_grant(g, env)
@@ -1351,6 +1298,6 @@ priv fn flow_loans(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, m: ModeRes
         if !(meta.starts is blood.cfg.Point.BlockEntry) { loans.op_loans[blood.Ordinal.index(meta.site)].push(blood.Ordinal.of(li)) }
     }
     loans.join_jobs = flow_join_jobs(g, d, m, oracle, loans)
-    loans.parent_words = Vec.filled(loans.metas.len() * ((loans.metas.len() + 63) / 64), 0u64)
+    loan_parent_rows_reset(mut loans, loans.metas.len())
     loans
 }

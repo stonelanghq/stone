@@ -370,19 +370,6 @@ priv const LIVE_FLIP_HOLDER: u64 = 0u64
 priv const LIVE_FLIP_VALUE: u64 = 1u64
 priv const LIVE_FLIP_PENDING: u64 = 2u64
 
-/// Turns the rows before op `i` of the traced block into the rows after it.
-priv fn live_replay_flips(mut sc: LiveLoanScratch, i: u64) {
-    for k in sc.flip_start[i]..sc.flip_start[i + 1] {
-        let e = sc.flips[k]
-        let bit = e & ((1u64 << 62) - 1u64)
-        let mask = 1u64 << (bit & 63u64)
-        match e >> 62 {
-            0u64 => sc.holders.bits[bit >> 6] = sc.holders.bits[bit >> 6] ^ mask
-            1u64 => sc.values[bit >> 6] = sc.values[bit >> 6] ^ mask
-            _ => sc.pending.bits[bit >> 6] = sc.pending.bits[bit >> 6] ^ mask
-        }
-    }
-}
 priv struct LiveOwnerTables { priv loan_owners: LiveRows, priv term_owner: Vec<u64>, priv mut_param_mask: Vec<u64>, priv obuf: Vec<u64> }
 priv struct LiveDropCtx {
     priv groups: view Vec<Option<OwnPathId>>
@@ -453,7 +440,7 @@ priv fn live_solve_holder_reserved(ctx: LiveSolveCtx, eligible: Vec<bool>, frame
     LiveHolderSolved { reserved_exit, hbuf, rbuf }
 }
 /// Solves backward holder, value, and reserved-loan rows through block `b`, leaving the rows at
-/// block entry in `sc` and each op's flips for `live_replay_flips`.
+/// block entry in `sc` and each op's flips for `lc_replay_flips`.
 priv fn live_trace_block_loans(ctx: LiveSolveCtx, b: u64, eligible: Vec<bool>, frame_keep: LiveFrameKeep, frame_mask: Vec<u64>, holder_exit: Vec<u64>, reserved_exit: Vec<u64>, mut sc: LiveLoanScratch) {
     let vw = ctx.mode.live_val.word_stride.to_u64()
     let n = ctx.g.blocks.rows[b].ops.len()
@@ -504,6 +491,145 @@ priv fn live_trace_block_loans(ctx: LiveSolveCtx, b: u64, eligible: Vec<bool>, f
     sc.flips_v = move vs.flips
     sc.flips_r = move ps.flips
 }
+/// The active loans at one point of `live_record_loan_ends`' walk, kept by counting what holds
+/// each loan: a live holder slot whose row has it, a live `read_loan` temp, a pending reservation,
+/// a vacancy. A loan with a count is active, and so is every parent of one (`parent_ids` is final
+/// by now, and closed, so one level of parents is the whole expansion). An op then costs the
+/// sources it changes, not a row of words.
+priv struct LiveCounted {
+    priv count: Vec<u32>
+    /// Per loan, how many counted loans have it among their parents.
+    priv anc: Vec<u32>
+    /// The active loans, ascending.
+    priv active: Vec<u32> = []
+    /// Loans that left `active` during the current op, in the order they left.
+    priv gone: Vec<u32> = []
+    /// The pending (reserved) loans, ascending.
+    priv pend: Vec<u32> = []
+}
+@inline
+priv fn lc_member(lc: LiveCounted, li: u64) -> bool { lc.count[li] > 0u32 || lc.anc[li] > 0u32 }
+priv fn lc_sorted_insert(mut v: Vec<u32>, x: u32) {
+    let lo: u64 = 0u64
+    let hi = v.len()
+    while lo < hi { let mid = lo + (hi - lo) / 2u64; if v[mid] < x { lo = mid + 1u64 } else { hi = mid } }
+    if lo < v.len() && v[lo] == x { return }
+    v.push(x)
+    let k = v.len() - 1u64
+    while k > lo { v[k] = v[k - 1u64]; k -= 1u64 }
+    v[lo] = x
+}
+priv fn lc_sorted_remove(mut v: Vec<u32>, x: u32) {
+    let lo: u64 = 0u64
+    let hi = v.len()
+    while lo < hi { let mid = lo + (hi - lo) / 2u64; if v[mid] < x { lo = mid + 1u64 } else { hi = mid } }
+    if lo >= v.len() || v[lo] != x { return }
+    let n = v.len()
+    let k = lo
+    while k + 1u64 < n { v[k] = v[k + 1u64]; k += 1u64 }
+    v.truncate(n - 1u64)
+}
+@inline
+priv fn lc_settle(mut lc: LiveCounted, li: u64, was: bool) {
+    let now = lc_member(lc, li)
+    if was == now { return }
+    if now { lc_sorted_insert(mut lc.active, li.to_u32()) } else { lc_sorted_remove(mut lc.active, li.to_u32()); lc.gone.push(li.to_u32()) }
+}
+/// One source of loan `li` gained (`up`) or lost.
+priv fn lc_bump(mut lc: LiveCounted, loans: LoanTable, li: u64, up: bool) {
+    if li >= lc.count.len() { return }
+    if !up && lc.count[li] == 0u32 { return }
+    let was = lc_member(lc, li)
+    let was_counted = lc.count[li] > 0u32
+    if up { lc.count[li] += 1u32 } else { lc.count[li] -= 1u32 }
+    let now_counted = lc.count[li] > 0u32
+    lc_settle(mut lc, li, was)
+    if was_counted == now_counted || li >= loans.parent_ids.len() { return }
+    for k in 0..loans.parent_ids[li].len() {
+        let p = loans.parent_ids[li][k].to_u64()
+        let pwas = lc_member(lc, p)
+        if now_counted { lc.anc[p] += 1u32 } else { lc.anc[p] -= 1u32 }
+        lc_settle(mut lc, p, pwas)
+    }
+}
+/// Counts the sources live at the entry of the traced block from scratch.
+priv fn lc_load_block(mut lc: LiveCounted, ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, cur: StateCursor, sc: LiveLoanScratch) {
+    for li in lc.active { lc.count[li.to_u64()] = 0u32; lc.anc[li.to_u64()] = 0u32 }
+    lc.active.truncate(0)
+    lc.gone.truncate(0)
+    lc.pend.truncate(0)
+    let loans = ctx.flow.loans
+    let hw = live_holder_words(cur, sc.holders.bits, 0u64)
+    for wi in 0..hw {
+        let word = sc.holders.bits[wi]
+        while word != 0u64 {
+            let si = wi * 64u64 + word.trailing_zeros()
+            word = word & (word - 1u64)
+            let off = cur.origins.slot_off[si]
+            if off == std.u32.MAX { continue }
+            for li in cur.origins.rows[off.to_u64()] { lc_bump(mut lc, loans, li.to_u64(), true) }
+        }
+    }
+    for wi in 0..ctx.lw {
+        let word = sc.pending.bits[wi]
+        while word != 0u64 {
+            let li = wi * 64u64 + word.trailing_zeros()
+            word = word & (word - 1u64)
+            lc.pend.push(li.to_u32())
+            lc_bump(mut lc, loans, li, true)
+        }
+    }
+    let nloc = ctx.flow.slabs.num_locals.to_u64()
+    for rw in read_words {
+        let rem = sc.values[rw.vword.to_u64()] & rw.mask
+        let base = rw.vword.to_u64() << 6
+        while rem != 0u64 {
+            let b = rem.trailing_zeros()
+            if loans.read_loan[base + b - nloc] is .Some(loan) { lc_bump(mut lc, loans, blood.Ordinal.index(loan), true) }
+            rem = rem & (rem - 1u64)
+        }
+    }
+    for v in cur.vacancies { lc_bump(mut lc, loans, blood.Ordinal.index(v.guard_loan), true) }
+}
+/// Replays op `i`'s recorded flips into `sc` and moves the counts with them: a holder slot that
+/// turns live or dead adds or drops its row, a `read_loan` temp its loan, a reservation itself.
+priv fn lc_replay_flips(mut lc: LiveCounted, ctx: LiveSolveCtx, cur: StateCursor, mut sc: LiveLoanScratch, i: u64) {
+    let loans = ctx.flow.loans
+    let nloc = ctx.flow.slabs.num_locals.to_u64()
+    for k in sc.flip_start[i]..sc.flip_start[i + 1] {
+        let e = sc.flips[k]
+        let bit = e & ((1u64 << 62) - 1u64)
+        let mask = 1u64 << (bit & 63u64)
+        match e >> 62 {
+            0u64 => {
+                let was = (sc.holders.bits[bit >> 6] & mask) != 0u64
+                sc.holders.bits[bit >> 6] = sc.holders.bits[bit >> 6] ^ mask
+                if bit < cur.origins.slot_off.len() {
+                    let off = cur.origins.slot_off[bit]
+                    if off != std.u32.MAX { for li in cur.origins.rows[off.to_u64()] { lc_bump(mut lc, loans, li.to_u64(), !was) } }
+                }
+            }
+            1u64 => {
+                let was = (sc.values[bit >> 6] & mask) != 0u64
+                sc.values[bit >> 6] = sc.values[bit >> 6] ^ mask
+                if bit >= nloc && bit - nloc < loans.read_loan.len() && loans.read_loan[bit - nloc] is .Some(loan) {
+                    lc_bump(mut lc, loans, blood.Ordinal.index(loan), !was)
+                }
+            }
+            _ => {
+                let was = (sc.pending.bits[bit >> 6] & mask) != 0u64
+                sc.pending.bits[bit >> 6] = sc.pending.bits[bit >> 6] ^ mask
+                if was { lc_sorted_remove(mut lc.pend, bit.to_u32()) } else { lc_sorted_insert(mut lc.pend, bit.to_u32()) }
+                lc_bump(mut lc, loans, bit, !was)
+            }
+        }
+    }
+}
+/// The active loans as `w` dense words.
+priv fn lc_dense(lc: LiveCounted, mut out: Vec<u64>) {
+    for k in 0..out.len() { out[k] = 0u64 }
+    for li in lc.active { own_set(mut out, 0u64, li.to_u64()) }
+}
 /// Populates active/reserved loan bitsets per op and terminator, and records all loan-end points.
 priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, eligible: Vec<bool>, frame_can_exit: Vec<bool>, frame_mask: Vec<u64>, move solved: LiveHolderSolved, mut cur: StateCursor, mut result: LiveResult) {
     let LiveHolderSolved { reserved_exit, hbuf, rbuf } = move solved
@@ -513,55 +639,75 @@ priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, 
     let entry_active = Vec.filled(bcount * ctx.lw, 0u64)
     // The terminator rows dense, for diffing against each successor's entry row below.
     let term_dense = Vec.filled(bcount * ctx.lw, 0u64)
-    let before = Vec.filled(ctx.lw, 0u64)
-    let after = Vec.filled(ctx.lw, 0u64)
+    let dense = Vec.filled(ctx.lw, 0u64)
     let sc = LiveLoanScratch { holders: LiveBits { bits: move hbuf }, pending: LiveBits { bits: move rbuf }, values: Vec.filled(vw, 0u64) }
+    let lc = LiveCounted { count: Vec.filled(nloans, 0u32), anc: Vec.filled(nloans, 0u32) }
     let entry_loans = live_index_entry_loans(ctx.flow.loans.metas, bcount)
     for bid in ctx.mode.rpo.order {
         let b = blood.Ordinal.index(bid)
         let n = ctx.g.blocks.rows[b].ops.len()
         live_trace_block_loans(ctx, b, eligible, live_frame_keep_at(frame_can_exit, b), frame_mask, result.holder_exit, reserved_exit, mut sc)
         flow_load_cursor(mut cur, ctx.flow.slabs, bid)
-        live_active_bucketed_into(ctx.flow, read_words, cur, sc.holders.bits, 0, sc.values, 0, sc.pending.bits, 0, mut before)
-        live_save(mut entry_active, b * ctx.lw, before)
+        lc_load_block(mut lc, ctx, read_words, cur, sc)
+        lc_dense(lc, mut dense)
+        live_save(mut entry_active, b * ctx.lw, dense)
         match entry_loans {
             EntryLoans.Empty => ()
             EntryLoans.Single { block, ids } => {
                 if b == block {
                     for raw in ids {
                         let li = raw.to_u64()
-                        if !own_bit(before, 0, li) { live_note_end(mut result, li, blood.cfg.Point.BlockEntry { block: bid }) }
+                        if !lc_member(lc, li) { live_note_end(mut result, li, blood.cfg.Point.BlockEntry { block: bid }) }
                     }
                 }
             }
             EntryLoans.Multi { off, ids } => {
                 for ek in off[b].to_u64()..off[b + 1].to_u64() {
                     let li = ids[ek].to_u64()
-                    if !own_bit(before, 0, li) { live_note_end(mut result, li, blood.cfg.Point.BlockEntry { block: bid }) }
+                    if !lc_member(lc, li) { live_note_end(mut result, li, blood.cfg.Point.BlockEntry { block: bid }) }
                 }
             }
         }
-        // Carry `before` from block entry and each previous `after` into the next op and term:
-        // nothing between `live_active_into` calls mutates `cur`, `hp`, `vp`, `rp`, or `before`.
         for i in 0..n {
             let id = ctx.g.blocks.rows[b].ops[i]
             let oi = blood.Ordinal.index(id)
-            live_rows_set(mut result.before_op_active, oi, before)
-            live_rows_set(mut result.before_op_reserved, oi, sc.pending.bits)
+            live_rows_set_ids32(mut result.before_op_active, oi, lc.active)
+            live_rows_set_ids32(mut result.before_op_reserved, oi, lc.pend)
+            lc.gone.truncate(0)
+            for v in cur.vacancies { lc_bump(mut lc, ctx.flow.loans, blood.Ordinal.index(v.guard_loan), false) }
+            cur.origins.journal.truncate(0)
+            cur.origins.journal_on = true
             flow_step(ctx.g, ctx.domains, ctx.mode, ctx.oracle, ctx.flow.loans, mut cur, id)
-            live_replay_flips(mut sc, i)
-            live_active_bucketed_into(ctx.flow, read_words, cur, sc.holders.bits, 0, sc.values, 0, sc.pending.bits, 0, mut after)
-            live_rows_set(mut result.after_op_active, oi, after)
+            cur.origins.journal_on = false
+            // Row changes count under the holders before the op; the holder flips then count
+            // under the rows after it.
+            for e in cur.origins.journal {
+                let r = e >> 33
+                let li = (e >> 1) & 0xFFFF_FFFFu64
+                let si = blood.Ordinal.index(cur.origins.touched[r])
+                if (si >> 6) < sc.holders.bits.len() && own_bit(sc.holders.bits, 0u64, si) { lc_bump(mut lc, ctx.flow.loans, li, (e & 1u64) == 1u64) }
+            }
+            lc_replay_flips(mut lc, ctx, cur, mut sc, i)
+            for v in cur.vacancies { lc_bump(mut lc, ctx.flow.loans, blood.Ordinal.index(v.guard_loan), true) }
+            live_rows_set_ids32(mut result.after_op_active, oi, lc.active)
             let pt = blood.cfg.Point.AfterOp { op: id }
-            live_end_diff(before, 0, after, 0, ctx.lw, nloans, pt, mut result)
+            // A loan ends after the op when it was active before it and is not now.
+            lc.gone.sort()
+            let last: u64 = std.u64.MAX
+            for g in lc.gone {
+                let li = g.to_u64()
+                if li == last { continue }
+                last = li
+                if li < nloans && !lc_member(lc, li) && live_row_has(result.before_op_active, oi, li) { live_note_end(mut result, li, pt) }
+            }
             for lid in ctx.flow.loans.op_loans[oi] {
                 let li = blood.Ordinal.index(lid)
-                if !own_bit(after, 0, li) { live_note_end(mut result, li, pt) }
+                if !lc_member(lc, li) { live_note_end(mut result, li, pt) }
             }
-            if ctx.lw == 1 { before[0] = after[0] } else { std.mem.swap(mut before, mut after) }
         }
-        live_save(mut term_dense, b * ctx.lw, before)
-        live_rows_set(mut result.term_active, b, before)
+        lc_dense(lc, mut dense)
+        live_save(mut term_dense, b * ctx.lw, dense)
+        live_rows_set_ids32(mut result.term_active, b, lc.active)
     }
     for bid in ctx.mode.rpo.order {
         let b = blood.Ordinal.index(bid)

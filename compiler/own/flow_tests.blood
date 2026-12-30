@@ -3,7 +3,7 @@ namespace blood.own;
 priv fn flow_copy_taint_reference(loans: LoanTable, move source: Vec<u64>) -> Vec<u64> {
     let w = source.len()
     for si in 0..loans.metas.len() {
-        if own_bit(source, 0, si) { live_or(mut source, 0, loans.parent_words, si * w, w) }
+        if own_bit(source, 0, si) { loan_parents_or(loans, si, mut source, 0u64) }
     }
     let out = Vec.filled(w, 0u64)
     for copy in loans.copy_loans {
@@ -35,7 +35,7 @@ test "flow copy taint matches scalar scan across words and keeps pre-expansion d
         path_view_slot: [Option.Some(blood.Ordinal.of(0)), Option.None, Option.Some(blood.Ordinal.of(1))],
         body_has_str_param: true, blocks_count: 0, ops_count: 0, has_element_take: false,
     }
-    let loans = LoanTable { metas: [], lender_pool: [], parent_words: Vec.filled(142 * 3, 0u64), entry_param_loans: [], use_loan: [], read_loan: [] }
+    let loans = LoanTable { metas: [], lender_pool: [], parent_ids: loan_test_rows(Vec.filled(142 * 3, 0u64), 3u64), parent_of: loan_test_of(Vec.filled(142 * 3, 0u64), 3u64), entry_param_loans: [], use_loan: [], read_loan: [] }
     for li in 0..142 {
         let param = (li % 70).to_u32()
         let source = if li >= 140 { LoanSource.Static }
@@ -45,9 +45,9 @@ test "flow copy taint matches scalar scan across words and keeps pre-expansion d
         loans.metas.push(LoanMeta { holder: Option.None, lender_off: 0, lender_len: 0, kind: blood.LoanKind.View, site: blood.Ordinal.of(0), starts: blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0) }, source, direct_parent: Option.None })
         if li >= 70 && li < 140 { loans.copy_loans.push(blood.Ordinal.of(li)) }
     }
-    own_set(mut loans.parent_words, 0, 141)
-    own_set(mut loans.parent_words, 141 * 3, 66)
-    own_set(mut loans.parent_words, 140 * 3, 3)
+    loan_test_add_parent(mut loans, 0u64, 141)
+    loan_test_add_parent(mut loans, 141, 66)
+    loan_test_add_parent(mut loans, 140, 3)
     for seed in 0..12 {
         let inherited = Vec.filled(3, 0u64)
         let direct = Vec.filled(3, 0u64)
@@ -84,11 +84,11 @@ test "flow scratch reload clears old multiword slots and preserves lost taint" {
         origin_word_pool: [16u64, 32u64, 64u64], block_vacancies: [],
     }
     origin_scratch_load_block(mut sc, slabs, blood.Ordinal.of(0))
-    assert sc.words == [16u64, 32u64, 64u64]
+    assert sc.rows == [[4u32, 69u32, 134u32]]
     assert sc.slot_off[0] == std.u32.MAX
     assert sc.slot_off[1] == 0
     origin_scratch_load_block(mut sc, slabs, blood.Ordinal.of(1))
-    assert sc.words.len() == 0
+    assert sc.nrows == 0u64
     assert sc.touched.len() == 0
     assert sc.slot_off[1] == std.u32.MAX
     assert sc.lost == [8u64, 0u64, 0u64]
@@ -311,6 +311,9 @@ test "flow_move_origin matches op scan for multi-read, non-read, and missing tem
 priv fn ft_ref_close_parents(mut loans: LoanTable) -> Vec<blood.cfg.LoanId> {
     let n = loans.metas.len()
     let w = (n + 63) / 64
+    // Closes a dense copy of the rows, one word per 64 loans, the way `parent_words` was closed.
+    let words = loan_parent_rows_words(loans, w)
+    compiler.grow_to(mut words, n * w, 0u64)
     let row_changed = Vec.filled(n, false)
     let changed = true
     while changed {
@@ -318,17 +321,18 @@ priv fn ft_ref_close_parents(mut loans: LoanTable) -> Vec<blood.cfg.LoanId> {
         for l in 0..n {
             let base = l * w
             for p in 0..n {
-                if p == l || !own_bit(loans.parent_words, base, p) { continue }
+                if p == l || !own_bit(words, base, p) { continue }
                 for k in 0..w {
-                    let old = loans.parent_words[base + k]
+                    let old = words[base + k]
                     let mask = if k == l / 64 { ~(1u64 << (l % 64)) } else { std.u64.MAX }
-                    let next = (old | loans.parent_words[p * w + k]) & mask
-                    if old != next { loans.parent_words[base + k] = next; changed = true; row_changed[l] = true }
+                    let next = (old | words[p * w + k]) & mask
+                    if old != next { words[base + k] = next; changed = true; row_changed[l] = true }
                 }
             }
-            own_clear(mut loans.parent_words, base, l)
+            own_clear(mut words, base, l)
         }
     }
+    loan_parent_rows_from_words(mut loans, words, w)
     [blood.Ordinal.of(l) for l in 0..n if row_changed[l]]
 }
 
@@ -364,11 +368,13 @@ priv fn ft_ref_join(
         let next = old | leaves[k]
         if old != next { slabs.block_leaves[b * fw + k] = next; changed = true }
     }
+    // The scratch rows as dense words, as the reference joins them.
+    let pool = origin_scratch_dense(cur.origins, w)
     for slot in cur.origins.touched {
         let vi = blood.Ordinal.index(slot)
         if !d.view_slot_cross_block[vi] { continue }
         if narrow is .Some((path, tag)) && ft_ref_inactive_variant(g, d, d.view_slots[vi], path, tag) { continue }
-        let src = cur.origins.slot_off[vi].to_u64()
+        let src = cur.origins.slot_off[vi].to_u64() * w
         let found: Option<u64> = .None
         for i in 0..slabs.block_origins[b].len() {
             if slabs.block_origins[b][i].slot == slot { found = .Some(i); break }
@@ -376,27 +382,27 @@ priv fn ft_ref_join(
         if found is .Some(at) {
             if w == 1 {
                 let old = slabs.block_origins[b][at].inline_bits
-                let bits = old | cur.origins.words[src]
+                let bits = old | pool[src]
                 if old != bits { slabs.block_origins[b][at].inline_bits = bits; changed = true }
             } else {
                 let off = slabs.block_origins[b][at].word_off.to_u64()
                 for k in 0..w {
                     let old = slabs.origin_word_pool[off + k]
-                    let bits = old | cur.origins.words[src + k]
+                    let bits = old | pool[src + k]
                     if old != bits { slabs.origin_word_pool[off + k] = bits; changed = true }
                 }
             }
             continue
         }
         let nz = false
-        for k in 0..w { if cur.origins.words[src + k] != 0u64 { nz = true; break } }
+        for k in 0..w { if pool[src + k] != 0u64 { nz = true; break } }
         if !nz { continue }
         let off = std.u32.MAX
         let word = 0u64
-        if w == 1 { word = cur.origins.words[src] }
+        if w == 1 { word = pool[src] }
         else {
             off = slabs.origin_word_pool.len().to_u32()
-            for k in 0..w { slabs.origin_word_pool.push(cur.origins.words[src + k]) }
+            for k in 0..w { slabs.origin_word_pool.push(pool[src + k]) }
         }
         slabs.block_origins[b].push(SlotOrigin { slot, inline_bits: word, word_off: off })
         slabs.block_origins[b].sort_unstable_by(|a: SlotOrigin, c: SlotOrigin| -> std.Ordering { a.slot.cmp(c.slot) })
@@ -491,7 +497,7 @@ priv fn ft_assert_flow_parity(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDo
     assert got.slabs.loan_words_stride == ref_slabs.loan_words_stride
     assert got.slabs.block_leaves == ref_slabs.block_leaves
     assert got.loans.metas.len() == ref_loans.metas.len()
-    assert got.loans.parent_words == ref_loans.parent_words
+    assert got.loans.parent_ids == ref_loans.parent_ids
     for li in 0..got.loans.metas.len() {
         assert got.loans.metas[li].direct_parent == ref_loans.metas[li].direct_parent
         assert got.loans.metas[li].parents == ref_loans.metas[li].parents
@@ -570,8 +576,8 @@ test "FlowWorklist handles 0, inline 64/128, and multi-word >128 boundaries in a
 test "flow_close_parents_from matches full closure on chains, diamonds, cycles, and >128 loans" {
     for n in [0u64, 1u64, 8u64, 64u64, 65u64, 130u64] {
         let w = (n + 63u64) / 64u64
-        let inc = LoanTable { metas: [], lender_pool: [], parent_words: Vec.filled(n * w, 0u64), entry_param_loans: [], use_loan: [], read_loan: [] }
-        let full = LoanTable { metas: [], lender_pool: [], parent_words: Vec.filled(n * w, 0u64), entry_param_loans: [], use_loan: [], read_loan: [] }
+        let inc = LoanTable { metas: [], lender_pool: [], parent_ids: loan_test_rows(Vec.filled(n * w, 0u64), w), parent_of: loan_test_of(Vec.filled(n * w, 0u64), w), entry_param_loans: [], use_loan: [], read_loan: [] }
+        let full = LoanTable { metas: [], lender_pool: [], parent_ids: loan_test_rows(Vec.filled(n * w, 0u64), w), parent_of: loan_test_of(Vec.filled(n * w, 0u64), w), entry_param_loans: [], use_loan: [], read_loan: [] }
         for _ in 0u64..n {
             let meta = LoanMeta { holder: .None, lender_off: 0u32, lender_len: 0u16, kind: blood.LoanKind.View, site: blood.Ordinal.of(0u64), starts: blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0u64) }, source: LoanSource.Static, direct_parent: .None }
             inc.metas.push(meta.clone())
@@ -598,7 +604,7 @@ test "flow_close_parents_from matches full closure on chains, diamonds, cycles, 
             let got_rows = flow_close_parents_from(mut inc, seeds)
             let ref_rows = ft_ref_close_parents(mut full)
             assert got_rows == ref_rows
-            assert inc.parent_words == full.parent_words
+            assert inc.parent_ids == full.parent_ids
         }
     }
 }
@@ -606,15 +612,15 @@ test "flow_close_parents_from matches full closure on chains, diamonds, cycles, 
 test "flow_expand_bits discover mode matches scalar scan across multi-word parent rows" {
     let n: u64 = 142u64
     let w: u64 = 3u64
-    let loans = LoanTable { metas: [], lender_pool: [], parent_words: Vec.filled(n * w, 0u64), entry_param_loans: [], use_loan: [], read_loan: [] }
+    let loans = LoanTable { metas: [], lender_pool: [], parent_ids: loan_test_rows(Vec.filled(n * w, 0u64), w), parent_of: loan_test_of(Vec.filled(n * w, 0u64), w), entry_param_loans: [], use_loan: [], read_loan: [] }
     for _ in 0u64..n {
         loans.metas.push(LoanMeta { holder: .None, lender_off: 0u32, lender_len: 0u16, kind: blood.LoanKind.View, site: blood.Ordinal.of(0u64), starts: blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0u64) }, source: LoanSource.Static, direct_parent: .None })
     }
     // Lower bit sets a higher bit in the same word (1 -> 5) and a higher word (5 -> 130), and a lower bit (130 -> 0) that must NOT be revisited.
-    own_set(mut loans.parent_words, 1u64 * w, 5u64)
-    own_set(mut loans.parent_words, 5u64 * w, 130u64)
-    own_set(mut loans.parent_words, 130u64 * w, 0u64)
-    own_set(mut loans.parent_words, 130u64 * w, 141u64)
+    loan_test_add_parent(mut loans, 1u64, 5u64)
+    loan_test_add_parent(mut loans, 5u64, 130u64)
+    loan_test_add_parent(mut loans, 130u64, 0u64)
+    loan_test_add_parent(mut loans, 130u64, 141u64)
     let got = Vec.filled(w, 0u64)
     own_set(mut got, 0u64, 1u64)
     let ref_h = got.clone()
@@ -624,7 +630,7 @@ test "flow_expand_bits discover mode matches scalar scan across multi-word paren
     for li in 0u64..n {
         if own_bit(ref_h, 0u64, li) {
             ref_reads.push(blood.Ordinal.of(li))
-            for k in 0u64..w { ref_h[k] = ref_h[k] | loans.parent_words[li * w + k] }
+            loan_parents_or(loans, li, mut ref_h, 0u64)
         }
     }
     assert got == ref_h
@@ -1302,7 +1308,7 @@ test "flow_extend_lender preserves nested-container store-backing across duplica
             LoanMeta { holder: Option.None, lender_off: 0u32, lender_len: 1u16, kind: blood.LoanKind.Mut, site: blood.Ordinal.of(0u64), starts: blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0u64) }, source: LoanSource.Static, direct_parent: Option.None },
             LoanMeta { holder: Option.None, lender_off: 0u32, lender_len: 1u16, kind: blood.LoanKind.Mut, site: blood.Ordinal.of(0u64), starts: blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0u64) }, source: LoanSource.Static, direct_parent: Option.None, lender_truncated: true },
         ],
-        lender_pool: [p_oe], parent_words: [0u64, 0u64], entry_param_loans: [], use_loan: [], read_loan: [],
+        lender_pool: [p_oe], parent_ids: loan_test_rows([0u64, 0u64], 1u64), parent_of: loan_test_of([0u64, 0u64], 1u64), entry_param_loans: [], use_loan: [], read_loan: [],
     }
     let elem = blood.PathStep.Element
     let deref = blood.PathStep.Deref
@@ -1359,7 +1365,7 @@ test "flow_peel_borrowed_fd records parent_reads when reading parent_words durin
     // 68 loans (2 words) so both low-word (0, 1) and high-word (65) parent_words reads are exercised.
     let n: u64 = 68u64
     let w: u64 = 2u64
-    let loans = LoanTable { metas: [], lender_pool: [p_t0, p_t1], parent_words: Vec.filled(n * w, 0u64), entry_param_loans: [], use_loan: [], read_loan: [] }
+    let loans = LoanTable { metas: [], lender_pool: [p_t0, p_t1], parent_ids: loan_test_rows(Vec.filled(n * w, 0u64), w), parent_of: loan_test_of(Vec.filled(n * w, 0u64), w), entry_param_loans: [], use_loan: [], read_loan: [] }
     for li in 0u64..n {
         if li == 0u64 {
             loans.metas.push(LoanMeta { role: LoanRole.Result, holder: .None, lender_off: 0u32, lender_len: 1u16, kind: blood.LoanKind.View, site: op_lend0, starts: blood.cfg.Point.AfterOp { op: op_lend0 }, source: LoanSource.FrameLocal { root: blood.cfg.Root.Temp { temp: t0 } }, direct_parent: .None })
@@ -1417,7 +1423,7 @@ test "flow_peel_borrowed_fd records parent_reads when reading parent_words durin
     assert cur_hi.parent_reads.len() == 1u64 && cur_hi.parent_reads[0] == blood.Ordinal.of(65u64)
 
     // 6. Short parent_words skips the read and records no dependency.
-    loans.parent_words = []
+    loan_parent_rows_from_words(mut loans, [], loan_test_w(loans))
     let cur_short = StateCursor { discover: true, leaves: [], origins: origin_scratch_new(2u32, 2u32), vacancies: [] }
     let bits_short: Vec<u64> = [1u64, 0u64]
     flow_peel_borrowed_fd(g, d, m, loans, mut cur_short, mut bits_short)
@@ -1531,7 +1537,7 @@ test "flow_solve_origins re-queues BorrowedFd peel block when peeled loan gains 
             LoanMeta { role: LoanRole.Entry, holder: .None, lender_off: 0u32, lender_len: 0u16, kind: blood.LoanKind.View, site: op_lit, starts: blood.cfg.Point.BlockEntry { block: sg.entry }, source: LoanSource.Static, direct_parent: .None },
         ],
         lender_pool: [p_stage],
-        parent_words: [1u64 << 1, 0u64, 0u64],
+        parent_ids: loan_test_rows([1u64 << 1, 0u64, 0u64], 1u64), parent_of: loan_test_of([1u64 << 1, 0u64, 0u64], 1u64),
         entry_param_loans: Vec.filled(2u64, Option<blood.cfg.LoanId>.None),
         use_loan: Vec.filled(sg.uses.rows.len(), Option<blood.cfg.LoanId>.None),
         read_loan: Vec.filled(sg.temps.rows.len(), Option<blood.cfg.LoanId>.None),
@@ -1562,7 +1568,7 @@ test "flow_solve_origins re-queues BorrowedFd peel block when peeled loan gains 
     for row in slabs.block_origins[3] {
         if row.slot == s_out { out_bits = row.inline_bits }
     }
-    assert loans.parent_words[0] == ((1u64 << 1) | (1u64 << 2))
+    assert loans.parent_ids[0] == [1u32, 2u32]
     assert out_bits == ((1u64 << 1) | (1u64 << 2))
 }
 
@@ -1644,7 +1650,7 @@ test "flow_resolve_frame_paths deduplicates in first-seen order across multi-wor
     let pwords = Vec.filled(nloans * w, 0u64)
     own_set(mut pwords, 0u64, 1u64)
     own_set(mut pwords, 0u64, 65u64)
-    let loans = LoanTable { metas, lender_pool: pool, parent_words: pwords, entry_param_loans: [], use_loan: [], read_loan: [] }
+    let loans = LoanTable { metas, lender_pool: pool, parent_ids: loan_test_rows(pwords, w), parent_of: loan_test_of(pwords, w), entry_param_loans: [], use_loan: [], read_loan: [] }
     let sc = origin_scratch_new(n.to_u32(), w.to_u32())
     let reads_one: Vec<blood.cfg.LoanId> = []
     let got_one = flow_resolve_frame_paths(g, d, loans, sc, true, mut reads_one, sf[5])
@@ -1759,7 +1765,7 @@ test "flow_push_store and flow_plan_store_backing deduplicate in first-seen orde
             LoanMeta { role: LoanRole.Use, holder: .None, lender_off: 8u32, lender_len: 1u16, kind: blood.LoanKind.Mut, site: op0, starts: blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0u64) }, source: LoanSource.Static, direct_parent: .None },
             LoanMeta { role: LoanRole.Use, holder: .None, lender_off: 0u32, lender_len: 0u16, kind: blood.LoanKind.View, site: op0, starts: blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0u64) }, source: LoanSource.Static, direct_parent: .None },
         ],
-        lender_pool: pool, parent_words: Vec.filled(4u64, 0u64), entry_param_loans: [], use_loan: [], read_loan: [],
+        lender_pool: pool, parent_ids: loan_test_rows(Vec.filled(4u64, 0u64), 1u64), parent_of: loan_test_of(Vec.filled(4u64, 0u64), 1u64), entry_param_loans: [], use_loan: [], read_loan: [],
     }
     let sc = origin_scratch_new(nslots.to_u32(), 1u32)
     flow_path_add_bit(d, mut sc, h[0], 0u64)
@@ -2085,7 +2091,7 @@ test "flow_record_call_effects caches non-open Element writes but reruns open an
     let Option.Some { value: origin0 } = flow_arg_path(p.cfg, d, args0[0]) else { assert false; return }
     assert flow_arg_path(p.cfg, d, args1[0]) == Option.Some(origin0)
     let key = FlowSigWriteKey { si: 0u32, arg: 0u32, origin: blood.Ordinal.index(origin0).to_u32() }
-    let loans = LoanTable { metas: [], lender_pool: [], parent_words: [], entry_param_loans: [], use_loan: [], read_loan: [] }
+    let loans = LoanTable { metas: [], lender_pool: [], entry_param_loans: [], use_loan: [], read_loan: [] }
     let cur = StateCursor { discover: false, leaves: [], origins: origin_scratch_new(d.view_slots.len().to_u32(), 1u32), vacancies: [] }
     let ctx = FlowSolveCtx { g: p.cfg, env: p.env, domains: d, mode: m, oracle }
     let poly_cw = FlowCallWriteCache { done: Map.new(), open: Map.new() }
@@ -2161,7 +2167,7 @@ test "flow_record_call_effects non-exact fallbacks do not populate call_writes.d
     assert args.len() == 1u64
     let Option.Some { value: origin_a } = flow_arg_path(p.cfg, d, args[0]) else { assert false; return }
     let key = FlowSigWriteKey { si: 0u32, arg: 0u32, origin: blood.Ordinal.index(origin_a).to_u32() }
-    let loans = LoanTable { metas: [], lender_pool: [], parent_words: [], entry_param_loans: [], use_loan: [], read_loan: [] }
+    let loans = LoanTable { metas: [], lender_pool: [], entry_param_loans: [], use_loan: [], read_loan: [] }
     let cur = StateCursor { discover: false, leaves: [], origins: origin_scratch_new(d.view_slots.len().to_u32(), 1u32), vacancies: [] }
     let nparams = p.cfg.header.param_count.to_u64()
     let cases: Vec<(u32, Vec<blood.PathStep>)> = []
@@ -2248,7 +2254,7 @@ test "flow_escape_source records parent_reads for CopyHeld held sources during d
     let lid_hi: blood.cfg.LoanId = blood.Ordinal.of(65)
     let loans = LoanTable {
         op_loans: [[lid_copy]], metas: [], lender_pool: [p_t0],
-        parent_words: Vec.filled(n * w, 0), entry_param_loans: [], use_loan: [], read_loan: [],
+        parent_ids: loan_test_rows(Vec.filled(n * w, 0), w), parent_of: loan_test_of(Vec.filled(n * w, 0), w), entry_param_loans: [], use_loan: [], read_loan: [],
     }
     for li in 0..n {
         let role: LoanRole = if li == 2 { .Copy } else if li == 0 || li == 1 || li == 65 { .Result } else { .Entry }
@@ -2273,7 +2279,7 @@ test "flow_escape_source records parent_reads for CopyHeld held sources during d
     cur.parent_reads.clear()
     let out3 = flow_escape_source(ctx, mut cur, 0, src, .View, false, .Borrow)
     assert cur.parent_reads.len() == 0 && own_bit(out3, 0, 0) && own_bit(out3, 0, 65) && !own_bit(out3, 0, 2)
-    own_set(mut loans.parent_words, 0, 1)
+    loan_test_add_parent(mut loans, 0u64, 1)
     let ctx4 = FlowEscapeCtx { g, d, oracle, loans, args, id: op0 }
     cur.parent_reads.clear()
     let out4 = flow_escape_source(ctx4, mut cur, 0, src, .View, false, .CopyHeld)
@@ -2333,3 +2339,41 @@ test "flow_touched_walk and flow_lends_held match the scans they replace on ever
     assert walked > 0 && walked_many > 0
 }
 
+/// Loads `loans`' parent rows from a dense table of `w` words per loan, as tests write them; a
+/// short table gives fewer rows, which readers treat as missing.
+priv fn loan_parent_rows_from_words(mut loans: LoanTable, words: Vec<u64>, w: u64) {
+    let rows = if w == 0u64 { 0u64 } else { words.len() / w }
+    let n = if rows > loans.metas.len() { rows } else { loans.metas.len() }
+    loans.parent_of = Vec.filled(n, Vec.new<u32>())
+    loans.parent_ids = Vec.filled(rows, Vec.new<u32>())
+    for l in 0u64..rows {
+        for p in own_bits([words[l * w + k] for k in 0u64..w], w * 64u64) { loan_add_parent(mut loans, l, p) }
+    }
+}
+/// The word stride tests give a loan table's dense parent rows.
+priv fn loan_test_w(loans: LoanTable) -> u64 { let w = (loans.metas.len() + 63u64) / 64u64; if w == 0u64 { 1u64 } else { w } }
+/// Adds `p` to loan `l`'s parent row, growing the rows to fit, without closing over `p`'s parents.
+priv fn loan_test_add_parent(mut loans: LoanTable, l: u64, p: u64) {
+    let need = if l > p { l + 1u64 } else { p + 1u64 }
+    while loans.parent_ids.len() < need { loans.parent_ids.push(Vec.new<u32>()) }
+    while loans.parent_of.len() < need { loans.parent_of.push(Vec.new<u32>()) }
+    let _ = loan_add_parent(mut loans, l, p)
+}
+/// The parent rows as a dense table, `w` words per loan.
+priv fn loan_parent_rows_words(loans: LoanTable, w: u64) -> Vec<u64> {
+    let out = Vec.filled(loans.parent_ids.len() * w, 0u64)
+    for l in 0u64..loans.parent_ids.len() { loan_parents_or(loans, l, mut out, l * w) }
+    out
+}
+/// Parent rows read off a dense table of `w` words per loan, for a `LoanTable` literal.
+priv fn loan_test_rows(words: Vec<u64>, w: u64) -> Vec<Vec<u32>> {
+    let t = LoanTable { metas: [], lender_pool: [], entry_param_loans: [], use_loan: [], read_loan: [] }
+    loan_parent_rows_from_words(mut t, words, w)
+    t.parent_ids
+}
+/// The `parent_of` index matching `loan_test_rows(words, w)`.
+priv fn loan_test_of(words: Vec<u64>, w: u64) -> Vec<Vec<u32>> {
+    let t = LoanTable { metas: [], lender_pool: [], entry_param_loans: [], use_loan: [], read_loan: [] }
+    loan_parent_rows_from_words(mut t, words, w)
+    t.parent_of
+}

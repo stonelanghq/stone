@@ -28,7 +28,7 @@ priv fn check_block_live_holders(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowRes
     ctx.hbuf = move holders.bits
     true
 }
-/// True when `li` (directly, or through a descendant loan in `loans.parent_words`) is held in
+/// True when `li` (directly, or through a descendant loan in `loans.parent_ids`) is held in
 /// `cur.origins` by at least one live slot (when `has_hp`, per `hp[ho .. ho + hw]`) whose root is
 /// `Root.Arena` or has a borrow-capable type (`flow_may_borrow` or `kind_refused`). When no live
 /// slot records `li`, returns `fail_closed` (`true` for post-call drops and non-reserved refills,
@@ -40,9 +40,8 @@ priv fn check_loan_held_by_borrow(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanT
     let w = cur.origins.word_stride.to_u64()
     if w == 0 || li >= n || li >= w * 64 { return true }
     let pw = (n + 63) / 64
-    let has_pw = w == pw && pw > 0 && n <= loans.parent_words.len() / pw
+    let has_pw = w == pw && pw > 0 && n <= loans.parent_ids.len()
     let hp_ok = has_hp && hw > 0 && hp.len() >= hw && ho <= hp.len() - hw
-    let words_len = cur.origins.words.len()
     for ti in 0..cur.origins.touched.len() {
         let si = blood.Ordinal.index(cur.origins.touched[ti])
         if si >= cur.origins.slot_off.len() || si >= d.view_slots.len() { continue }
@@ -54,18 +53,12 @@ priv fn check_loan_held_by_borrow(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanT
         let off = cur.origins.slot_off[si]
         if off == std.u32.MAX { continue }
         let base = off.to_u64()
-        if words_len < w || base > words_len - w { return true }
-        let holds = own_bit(cur.origins.words, base, li)
+        if base >= origin_rows_live(cur.origins) { return true }
+        let holds = origin_row_has(cur.origins, base, li)
         if !holds && has_pw {
-            for wi in 0..w {
-                let word = cur.origins.words[base + wi]
-                while word != 0u64 {
-                    let lj = wi * 64 + word.trailing_zeros()
-                    word = word & (word - 1u64)
-                    if lj >= n { break }
-                    if own_bit(loans.parent_words, lj * pw, li) { holds = true; break }
-                }
-                if holds { break }
+            for lj in cur.origins.rows[base] {
+                if lj.to_u64() >= n { break }
+                if loan_has_parent(loans, lj.to_u64(), li) { holds = true; break }
             }
         }
         if !holds { continue }
@@ -409,11 +402,11 @@ priv fn check_escape_loan(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, sc
     if flow.loans.metas[li].role is LoanRole.FrameAlias { return false }
     let w = flow.slabs.loan_words_stride.to_u64()
     for p in 0..flow.loans.metas.len() {
-        if p != li && !own_bit(flow.loans.parent_words, li * w, p) { continue }
+        if p != li && !loan_has_parent(flow.loans, li, p) { continue }
         if p < scope_escaped.len() && scope_escaped[p] { continue }
         // Ignore only the copied place. Its captures and any reborrows are still checked.
         if check_callable_place_marker(g, d, flow.loans, p) { continue }
-        let parented = for k in 0..w { if flow.loans.parent_words[p * w + k] != 0 { break true } } else { false }
+        let parented = loan_has_parents(flow.loans, p)
         match flow.loans.metas[p].source {
             LoanSource.External | LoanSource.Static | LoanSource.CopiedStrParam => ()
             LoanSource.FrameLocal => if !(p < lent_copies.len() && lent_copies[p]) || !parented { return true }
@@ -521,18 +514,16 @@ priv fn check_package_loans(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, 
                     for word in other.1 { expanded.push(word) }
                     flow_expand_handed_out(flow.loans, mut expanded, .Some(child), .MutFromAny)
                 }
-                for wi in 0..w {
-                    let ow = if use_exp { expanded[wi] } else { other.1[wi] }
-                    let word = ow & flow.loans.parent_words[child * w + wi]
-                    while word != 0 {
-                        let parent = wi * 64 + word.trailing_zeros()
-                        word = word & (word - 1)
-                        if parent == child || flow.loans.metas[parent].kind != blood.LoanKind.Mut || !flow_opaque_loan(d, flow.loans, parent) { continue }
-                        let local = check_path_local(d, d.view_slots[blood.Ordinal.index(other.0)])
-                        let why = Why.Loan { local, lender: check_loan_lender(d, flow.loans, parent), view_holder: check_path_local(d, child_path), borrow_op: .Some(flow.loans.metas[child].site) }
-                        out.diags.push(CheckDiag { code: blood.Code.LiveView, site: g.op_site(id), why })
-                        return
-                    }
+                for pk in 0..flow.loans.parent_ids[child].len() {
+                    let parent = flow.loans.parent_ids[child][pk].to_u64()
+                    if (parent >> 6) >= w { break }
+                    let ow = if use_exp { expanded[parent >> 6] } else { other.1[parent >> 6] }
+                    if (ow & (1u64 << (parent & 63u64))) == 0u64 { continue }
+                    if parent == child || flow.loans.metas[parent].kind != blood.LoanKind.Mut || !flow_opaque_loan(d, flow.loans, parent) { continue }
+                    let local = check_path_local(d, d.view_slots[blood.Ordinal.index(other.0)])
+                    let why = Why.Loan { local, lender: check_loan_lender(d, flow.loans, parent), view_holder: check_path_local(d, child_path), borrow_op: .Some(flow.loans.metas[child].site) }
+                    out.diags.push(CheckDiag { code: blood.Code.LiveView, site: g.op_site(id), why })
+                    return
                 }
             }
         }

@@ -1,5 +1,5 @@
-/// Dense bitset primitives for `compiler/own`: bit words, CSR packing, ascending `parent_words`
-/// expansion, and backward liveness. General 2D matrices and epoch stamps are `std.BitMatrix` and `compiler.StampBuf`.
+/// Dense bitset primitives for `compiler/own`: bit words, CSR packing, loan parent rows and their
+/// ascending expansion, and backward liveness. General 2D matrices and epoch stamps are `std.BitMatrix` and `compiler.StampBuf`.
 namespace blood.own;
 
 @inline
@@ -44,10 +44,67 @@ priv fn live_shell_pack_csr(n_slots: u64, mut counts: Vec<u32>, pairs: Vec<(u32,
     }
     (off, ids)
 }
+/// Whether loan `p` is among loan `l`'s closed parents (`LoanTable.parent_ids`).
+priv fn loan_has_parent(loans: LoanTable, l: u64, p: u64) -> bool {
+    if l >= loans.parent_ids.len() { return false }
+    let lo: u64 = 0u64
+    let hi = loans.parent_ids[l].len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = loans.parent_ids[l][mid].to_u64()
+        if v == p { return true }
+        if v < p { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+/// Whether loan `l` has any parent.
+@inline
+priv fn loan_has_parents(loans: LoanTable, l: u64) -> bool { l < loans.parent_ids.len() && loans.parent_ids[l].len() > 0 }
+/// Whether any of loan `l`'s closed parents is set in `mask`.
+priv fn loan_parents_hit(loans: LoanTable, l: u64, mask: Vec<u64>) -> bool {
+    if l >= loans.parent_ids.len() { return false }
+    for p in loans.parent_ids[l] {
+        let pi = p.to_u64()
+        if (pi >> 6) < mask.len() && own_bit(mask, 0, pi) { return true }
+    }
+    false
+}
+/// Sets in `bits`, at word `off`, every closed parent of loan `l`.
+priv fn loan_parents_or(loans: LoanTable, l: u64, mut bits: Vec<u64>, off: u64) {
+    if l >= loans.parent_ids.len() { return }
+    for p in loans.parent_ids[l] { own_set(mut bits, off, p.to_u64()) }
+}
+/// Rows for `n` loans with no parents yet.
+priv fn loan_parent_rows_reset(mut loans: LoanTable, n: u64) {
+    loans.parent_ids = Vec.filled(n, Vec.new<u32>())
+    loans.parent_of = Vec.filled(n, Vec.new<u32>())
+}
+/// Adds `p` to loan `l`'s closed parents, keeping the row ascending and `parent_of` in step.
+/// Returns whether it was new.
+priv fn loan_add_parent(mut loans: LoanTable, l: u64, p: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = loans.parent_ids[l].len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = loans.parent_ids[l][mid].to_u64()
+        if v == p { return false }
+        if v < p { lo = mid + 1u64 } else { hi = mid }
+    }
+    loans.parent_ids[l].push(p.to_u32())
+    let k = loans.parent_ids[l].len() - 1u64
+    while k > lo {
+        loans.parent_ids[l][k] = loans.parent_ids[l][k - 1u64]
+        k -= 1u64
+    }
+    loans.parent_ids[l][lo] = p.to_u32()
+    while loans.parent_of.len() <= p { loans.parent_of.push(Vec.new<u32>()) }
+    loans.parent_of[p].push(l.to_u32())
+    true
+}
 @derive(Copy)
 priv enum ParentExpandMode { Quiet, Record }
 /// Ascending pass over `bits`, one word at a time: a parent bit set above the loan being expanded
-/// is expanded in turn, one below it is not. `Record` logs each loan id before ORing its `parent_words` row.
+/// is expanded in turn, one below it is not. `Record` logs each loan id before ORing in its parents.
 @inline
 priv fn expand_parent_bits_into(loans: LoanTable, mode: ParentExpandMode, mut parent_reads: Vec<blood.cfg.LoanId>, mut bits: Vec<u64>) {
     let w = bits.len()
@@ -63,8 +120,7 @@ priv fn expand_parent_bits_into(loans: LoanTable, mode: ParentExpandMode, mut pa
             let li = (wi << 6) + b
             if li >= n { break }
             if mode is ParentExpandMode.Record { parent_reads.push(blood.Ordinal.of(li)) }
-            let base = li * w
-            for k in 0..w { bits[k] = bits[k] | loans.parent_words[base + k] }
+            loan_parents_or(loans, li, mut bits, 0u64)
             pos = b + 1
         }
     }
@@ -80,13 +136,13 @@ priv fn live_expand_w1(loans: LoanTable, seed: u64) -> u64 {
             if rem == 0 { break }
             let b = pos + rem.trailing_zeros()
             if b >= n { break }
-            acc = acc | loans.parent_words[b]
+            if b < loans.parent_ids.len() { for p in loans.parent_ids[b] { acc = acc | (1u64 << p.to_u64()) } }
             pos = b + 1
         }
     }
     acc
 }
-/// Expands `bits` through `loans.parent_words` without recording parent reads.
+/// Expands `bits` through `loans.parent_ids` without recording parent reads.
 priv fn live_expand(loans: LoanTable, mut bits: Vec<u64>) {
     let w = bits.len()
     let n = loans.metas.len()
