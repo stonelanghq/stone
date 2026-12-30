@@ -2,7 +2,7 @@
 namespace blood.vial
 
 /// A claim that would have let a goal through, and where to make it.
-@derive(Eq)
+@derive(Eq, std.Hash)
 pub struct Want { pub at: Assumed, pub claim: Claimed }
 
 priv fn want_at(at: Assumed, sum: Sum, when: Option<(u32, i64)>) -> Want { Want { at, claim: Claimed { fact: Fact { sum: sum.clone() }, when } } }
@@ -25,7 +25,7 @@ pub struct Use { pub by: Asked, pub at: Assumed, pub nth: u32 }
 /// What a finder worked out during one walk.
 pub struct Findings {
     pub answers: Vec<Option<Derivation>> = []
-    pub wants: Vec<Want> = []
+    pub wants: Set<Want> = Set.new()
     pub uses: Vec<Use> = []
     /// How many of the function's own promises nothing shows.
     pub open: u64 = 0
@@ -64,34 +64,37 @@ priv fn Frame.is_result(f: Frame, name: u32) -> bool { f.names[name.to_u64()].ro
 /// `sum` about the names in `f`, if it speaks of nothing else.
 priv fn Frame.in_names(f: Frame, sum: Sum) -> Option<Sum> {
     let out = Sum.number(sum.constant)
-    let about_call = !(f.at is .Call)
+    // What a call's arguments have in common isn't the callee's to say.
+    let is_theirs = !(f.at is .Call)
     for (value, times) in sum.parts {
         let name = f.name_of(value)?
-        about_call = about_call || f.is_result(name)
+        is_theirs = is_theirs || f.is_result(name)
         out = sum_of(out, times, Sum.of(name))?
     }
-    // What a call's arguments have in common isn't the callee's to say.
-    if about_call { .Some(out) } else { .None }
+    if is_theirs { .Some(out) } else { .None }
 }
 
-/// The conditions on `f`'s names that the walk has gone through: numbers they're known to have.
-priv fn Frame.conditions(f: Frame, facts: Vec<Fact>) -> Vec<(u32, i64)> {
+/// The values that are known to be one number, because the walk went through a condition.
+priv fn known_numbers(facts: Vec<Fact>) -> Vec<(u32, i64)> {
     let out: Vec<(u32, i64)> = []
     for i in 1..facts.len() {
         let low = facts[i - 1]
         let high = facts[i]
         if !(low.claim is .AtLeastZero && high.claim is .AtLeastZero) || low.sum.parts.len() != 1 || low.sum.parts[0].1 != 1 { continue }
-        if sum_of(low.sum, 1, high.sum) is .Some(both) && both == Sum.number(0) && f.name_of(low.sum.parts[0].0) is .Some(name) {
-            if f.at is .Entry || f.is_result(name) { out.push((name, high.sum.constant)) }
-        }
+        if sum_of(low.sum, 1, high.sum) is .Some(both) && both == Sum.number(0) { out.push((low.sum.parts[0].0, high.sum.constant)) }
     }
     out
 }
 
-/// What's worth asking for so that `sum` is zero or more. Lengths and most numbers are never below
-/// zero, so nothing but them taken away from too little can't be. And no length reaches a constant
-/// far past the longest one, except to rule out an overflow. There, one round limit serves many
-/// checks, but the exact one is sometimes all that's known.
+/// The conditions on `f`'s names, given the `known` numbers.
+priv fn Frame.conditions(f: Frame, known: Vec<(u32, i64)>) -> Vec<(u32, i64)> {
+    [(name, n) for (value, n) in known if f.name_of(value) is .Some(name) && (f.at is .Entry || f.is_result(name))]
+}
+
+/// What's worth asking for so that `about` is zero or more. Lengths and most numbers are never below zero, so
+/// a sum that only takes them away from a constant needs that constant to be more than zero. A constant far past
+/// the longest length only comes from ruling out an overflow. There, one round limit serves many checks, but
+/// the exact one is sometimes all that's known.
 priv fn worth_asking(about: Sum) -> Vec<Sum> {
     let .Ok(sum) = try tightened(about.clone()) else { return [] }
     let far = sum.constant <= -LENGTH_LIMIT || sum.constant >= LENGTH_LIMIT
@@ -176,47 +179,52 @@ priv fn Finder.last_place(guide: Finder, sum: Sum) -> Option<(Assumed, Sum)> {
 /// Two claims that would do together, when `sum` compares a number that the call at `f` gave back with
 /// something the callee never saw. With each number the callee was given in between: that the result is
 /// within that number, and that the number is within the rest.
-priv fn Finder.halves(guide: Finder, f: Frame, sum: Sum, facts: Vec<Fact>, values: Values) -> Vec<Want> {
-    let out: Vec<Want> = []
+priv fn Finder.add_halves(guide: Finder, f: Frame, sum: Sum, conditions: Vec<(u32, i64)>, values: Values, mut out: Set<Want>) {
     let (back, rest) = f.split(sum)
-    if back.parts.len() != 1 || rest.parts.is_empty() { return [] }
+    if back.parts.len() != 1 || rest.parts.is_empty() { return }
     let (result, times) = back.parts[0]
     let sign: i64 = if times < 0 { -1 } else { 1 }
-    let conditions = f.conditions(facts)
-    for given in 0..f.names.len() {
-        if !(f.names[given].root is .Param) { continue }
-        let .Some(id) = f.values[given] else { continue }
-        // `sum` has `result` in it `times` over, so `given` stands in for it that often.
+    for name in 0..f.names.len() {
+        if !(f.names[name].root is .Param) { continue }
+        let .Some(id) = f.values[name] else { continue }
+        // `sum` has `result` in it `times` over, so the parameter stands in for it that often.
         let .Some(outer) = sum_of(rest, times, values.list[id.to_u64()].size) else { continue }
         let .Some((at, there)) = guide.last_place(outer) else { continue }
-        let .Some(inner) = sum_of(Sum { parts: [(given.to_u32(), -sign)] }, sign, Sum.of(result)) else { continue }
-        for want in worth_asking(there) { out.push(want_at(at, want, .None)) }
-        out.push(want_at(f.at, inner, .None))
-        for when in conditions { out.push(want_at(f.at, inner, .Some(when))) }
+        let .Some(inner) = sum_of(Sum { parts: [(name.to_u32(), -sign)] }, sign, Sum.of(result)) else { continue }
+        for want in worth_asking(there) { let _ = out.insert(want_at(at, want, .None)) }
+        add_wants(f.at, inner, conditions, mut out)
     }
-    out
+}
+
+/// Adds that `sum` is zero or more at `at`: always, and under each condition known there.
+priv fn add_wants(at: Assumed, sum: Sum, conditions: Vec<(u32, i64)>, mut out: Set<Want>) {
+    let _ = out.insert(want_at(at, sum, .None))
+    for when in conditions { let _ = out.insert(want_at(at, sum, .Some(when))) }
 }
 
 /// How many of the nearest sums are looked at for a way to split them.
 priv const HALVED: u64 = 4
+/// What one goal may ask for. The nearest sums come first, and what helps is almost always among those.
+priv const WANTS_LIMIT: u64 = 1000
 
 /// The claims that would show `goal`, each at a place that has names for all of it.
-priv fn Finder.what_would_help(guide: Finder, goal: Fact, facts: Vec<Fact>, values: Values) -> Vec<Want> {
-    let out: Vec<Want> = []
+priv fn Finder.what_would_help(guide: Finder, goal: Fact, facts: Vec<Fact>, values: Values) -> Set<Want> {
+    let out: Set<Want> = Set.new()
     let sums = nearest(goal, facts, values, guide.known)
-    let conditions = [f.conditions(facts) for f in guide.frames]
+    let known = known_numbers(facts)
+    let conditions = [f.conditions(known) for f in guide.frames]
     for sum in sums {
-        for i in 0..guide.frames.len() {
-            let f = guide.frames[i]
-            let .Some(about) = f.in_names(sum) else { continue }
-            for want in worth_asking(about) {
-                out.push(want_at(f.at, want, .None))
-                for when in conditions[i] { out.push(want_at(f.at, want, .Some(when))) }
-            }
+        for at in 0..guide.frames.len() {
+            if out.len() >= WANTS_LIMIT { return out }
+            let .Some(about) = guide.frames[at].in_names(sum) else { continue }
+            for want in worth_asking(about) { add_wants(guide.frames[at].at, want, conditions[at], mut out) }
         }
     }
     for i in 0..std.num.min(sums.len(), HALVED) {
-        for f in guide.frames { if f.at is .Call { out.append_move(guide.halves(f, sums[i], facts, values)) } }
+        for at in 0..guide.frames.len() {
+            if out.len() >= WANTS_LIMIT { return out }
+            if guide.frames[at].at is .Call { guide.add_halves(guide.frames[at], sums[i], conditions[at], values, mut out) }
+        }
     }
     out
 }
@@ -229,12 +237,12 @@ impl Guide for Finder {
         if found is .Some(by) { guide.note_uses(by, facts, asked); return found }
         if !guide.asks && !(asked is .Promise) { let _ = guide.failed.insert(asked) }
         if asked is .Promise { guide.found.open += 1 }
-        if guide.asks { guide.found.wants.append_move(guide.what_would_help(goal, facts, values)) }
+        if guide.asks { for want in guide.what_would_help(goal, facts, values).items_view() { let _ = guide.found.wants.insert(want.clone()) } }
         .None
     }
 
     fn named(mut guide: Finder, at: Assumed, names: Vec<Name>, values: Vec<Option<u32>>, known: Values) {
-        let sizes: Vec<Option<Sum>> = [match value { .Some(id) => .Some(known.list[id.to_u64()].size.clone()), .None => .None } for value in values]
+        let sizes = known.sizes(values)
         let made: Vec<Option<Fact>> = match claims_at(guide.given, at) {
             .Some(claims) => [(try renamed(claim.fact, sizes)).ok() for claim in claims.list]
             .None => []
