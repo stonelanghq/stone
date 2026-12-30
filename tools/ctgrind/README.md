@@ -141,7 +141,7 @@ manifest's compiler flags (no ARM64 sysroot or linker required), disassembles ev
 - **`BLOOD_CPU=generic` (SSE2-only):** The `SimdIsa.Generic` `emit_lane_swizzle`
   stack-spill/indexed-load issue was fixed on `main`, so all 13 fail-closed suites at the time
   passed on `--cpu generic` with the updated shipping compiler (`lto=off` and `lto=full`, included
-  in `v0.0.9+`); the fail-closed set was later expanded to 35 suites.
+  in `v0.0.9+`); the fail-closed set was later expanded to 36 suites.
   `crypto-ctgrind.yml` runs fast `x86-64-v3` / `lto=off` by default (with `workflow_dispatch`
   selectable CPU/LTO), while `compiler-release.yml` gates both `x86-64-v3` and `generic` against
   the newly built compiler.
