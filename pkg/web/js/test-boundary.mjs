@@ -107,6 +107,9 @@ globalThis.document = {
 const faults = [];
 let fetches = 0;
 globalThis.window = {
+  scrollX: 0,
+  scrollY: 0,
+  scrollTo() {},
   addEventListener() {},
   removeEventListener() {},
   dispatchEvent() {},
@@ -246,4 +249,39 @@ assert(!hc.recoveryStats().dead);
 click(c, byText(c, "Add"));
 assert(has(c, "count 1"));
 
-console.log("ok: test-boundary.mjs (8/8 groups passed)");
+// 9. After a dev hot swap the swap is the checkpoint: a SNAPSHOT that traps right after it
+//    recovers to the swapped island, with every input before the swap.
+const inst3 = await WebAssembly.instantiate(mod, {});
+const rtd = createRuntime(inst3.exports, bytes.byteLength, mod);
+const d = new FakeNode("div");
+const hd = mountIsland(d, rtd, 1, "bnd-demo");
+for (let i = 0; i < 10; i++) click(d, byText(d, "Add"));
+assert(has(d, "count 10"));
+const realFetch = globalThis.fetch;
+const realInstantiate = WebAssembly.instantiate;
+globalThis.fetch = async () => ({ ok: true, status: 200, headers: { get: () => "" }, arrayBuffer: async () => bytes });
+// The swapped-in instance traps on its first SNAPSHOT, the one swap() takes as a checkpoint.
+WebAssembly.instantiate = async (m, imp) => {
+  const real = await realInstantiate(m, imp);
+  const ex = real.exports;
+  let armed = true;
+  const wrapped = { ...ex, bw_call: (op, ...rest) => {
+    if (op === 7 && armed) { armed = false; throw new WebAssembly.RuntimeError("unreachable"); }
+    return ex.bw_call(op, ...rest);
+  } };
+  return { exports: wrapped }; // instantiate(Module) resolves to an Instance
+};
+try {
+  await hd.swap("/bnd-demo.wasm");
+} finally {
+  WebAssembly.instantiate = realInstantiate;
+  globalThis.fetch = realFetch;
+}
+await (async () => { for (let i = 0; i < 100 && hd.recoveryStats().recovering; i++) await tick(); })();
+assert(has(d, "count 10"), "the swap kept the count");
+click(d, byText(d, "Add"));
+await (async () => { for (let i = 0; i < 100 && hd.recoveryStats().recovering; i++) await tick(); })();
+assert(has(d, "count 11"), "recovery after the swap kept every input");
+assert(!hd.recoveryStats().dead);
+
+console.log("ok: test-boundary.mjs (9/9 groups passed)");

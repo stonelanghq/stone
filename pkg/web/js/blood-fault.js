@@ -6,7 +6,7 @@
 // trapping input again. That boundary draws its fallback. With no boundary open (a trap in
 // `on`, or outside every boundary) the island fails and draws its Part.fallback instead.
 const EVENT = 2, COMMIT = 3, OPEN = 1, RESTORE = 8, CLOSE = 9;
-const IN_FAIL = 9;
+const IN_FAIL = 10;
 const EMPTY = new Uint8Array(0);
 const FORCE = new Uint8Array([1]);
 
@@ -51,7 +51,10 @@ function run(ctx, next, op, input, label) {
   try {
     out = next.call(op, ctx.islandId, input, label, true);
   } catch (err) {
-    if (!err.bwTrap) throw err;
+    if (!err.bwTrap) {
+      ctx.die("error");
+      return null;
+    }
     recover(ctx, { op, input, label, trap: err.bwTrap });
     return null;
   }
@@ -76,12 +79,14 @@ export function recover(ctx, fault) {
     report(ctx, fault.trap, bnd);
     if (rec.faults.length > 3) return ctx.die(fault.trap.name);
   }
-  const next = old.successor();
+  let next = null;
+  try { next = old.successor(); } catch {}
   const how = next ? rebuild(ctx, next) : "";
   if (!how) return ctx.die(fault ? fault.trap.name : "lost");
   ctx.rt = next;
   if (how === "props") {
-    // Nothing of the old state survives: draw the island from scratch.
+    // Nothing of the old state survives: draw the island from scratch. No boundary fallback
+    // shows, and the trapping input is dropped with the rest.
     ctx.stopEffects();
     const out = run(ctx, next, COMMIT, FORCE, "COMMIT:props");
     if (out) ctx.apply(out, "props");

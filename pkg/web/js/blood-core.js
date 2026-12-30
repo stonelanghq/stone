@@ -1097,7 +1097,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     rec.recovering = true;
     rec.queue = [];
     loadFaultMod()
-      .then((m) => m.recover(fctx, fault), () => fctx.die(fault ? fault.trap.name : "lost"))
+      .then((m) => m.recover(fctx, fault))
+      .catch(() => fctx.die(fault ? fault.trap.name : "lost"))
       .finally(() => {
         rec.recovering = false;
         const queued = rec.queue;
@@ -1173,8 +1174,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     try { oldRt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
 
     const res = applyPatch(commitPatch, "hmr-swap");
-    rec.log = [];
-    rec.logBytes = 0;
+    // The new instance is the old snapshot restored and committed: make that the checkpoint,
+    // so a recovery before the next snapshot rebuilds this, not the island before the swap.
+    rec.checkpoint = snap;
+    rec.log = [[ABI.COMMIT, EMPTY]];
+    rec.logBytes = 16;
     checkpoint();
     if (focusKey) {
       const target = keys.get(focusKey);
