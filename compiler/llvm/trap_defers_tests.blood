@@ -1,0 +1,77 @@
+/// What a landing pad may do while a trap is on its way to the guard that catches it.
+namespace compiler;
+
+/// `with_defer` stands in for a function with a `defer`: it runs `body`, and a landing pad runs `action`.
+priv const DEFER_FRAME_DRV_C: str = """
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+extern void c_set_jmp(void *p);
+extern uint64_t c_depth(void);
+extern void with_defer(void (*body)(void), void (*action)(void));
+extern void __blood_export_enter(uint64_t *f, void *owned, uint64_t wm);
+extern void __blood_defer_enter(uint64_t *f);
+extern void __blood_defer_leave(uint64_t *f);
+extern void __blood_rt_trap(uint8_t kind, uint64_t site);
+static int g_inner, g_outer, g_scopes, g_traps_inside;
+__attribute__((visibility("hidden"))) void blood_rt_scope_unwind(uint64_t stop) { (void)stop; g_scopes++; }
+static void outer_defer(void) { uint64_t f[12]; __blood_defer_enter(f); g_outer++; __blood_defer_leave(f); }
+static void inner_defer(void) {
+  uint64_t f[12];
+  __blood_defer_enter(f);
+  g_inner++;
+  if (g_traps_inside) __blood_rt_trap(4, 0);
+  __blood_defer_leave(f);
+}
+static void work(void) { __blood_rt_trap(4, 0); }
+static void inner(void) { with_defer(work, inner_defer); }
+int main(void) {
+  // The last round shows that the thread catches as before once a `defer` has trapped.
+  for (int round = 0; round < 3; round++) {
+    jmp_buf jb;
+    uint64_t f[12];
+    g_inner = g_outer = g_scopes = 0;
+    g_traps_inside = round == 1;
+    if (_setjmp(jb) == 0) { c_set_jmp(&jb); __blood_export_enter(f, NULL, 0); with_defer(inner, outer_defer); return 1; }
+    printf("%d %d %d %d\\n", g_inner, g_outer, g_scopes, (int)c_depth());
+  }
+  return 0;
+}
+"""
+
+test "a defer that traps on the way to a guard is caught there too, and the frames further out still run theirs" {
+    if !std.os.linux() || !(std.os.host_cpu() is .X86_64) { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let rt_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: .Library })?
+        let bridge = std.text.join([
+            DECL_TLS_ADDR,
+            "@__blood_export_jmp = external hidden thread_local global ptr, align 8",
+            "@__blood_rt_tls = external hidden thread_local global [512 x i8], align 16",
+            "define void @c_set_jmp(ptr %v) nounwind { %p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n store ptr %v, ptr %p, align 8\n ret void }",
+            "define i64 @c_depth() nounwind { %t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n %p = getelementptr i8, ptr %t, i64 ${std.sync.TLS_EXPORT_DEPTH}\n %v = load i64, ptr %p, align 8\n ret i64 %v }",
+            "define void @blood_restore_abnormal_exit() nounwind { ret void }",
+            "declare i32 @__gcc_personality_v0(...)",
+            "define void @with_defer(ptr %body, ptr %action) noinline uwtable personality ptr @__gcc_personality_v0 {\n  invoke void %body()\n          to label %ok unwind label %pad\nok:\n  ret void\npad:\n  %l = landingpad { ptr, i32 } cleanup\n  call void %action()\n  resume { ptr, i32 } %l\n}",
+            "",
+        ], "\n")
+        let dir = std.os.temp_dir("/tmp", "blood-defer-frame")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/rt.ll", rt_ir)?
+        shard_test_write("$dir/bridge.ll", bridge)?
+        shard_test_write("$dir/main.c", DEFER_FRAME_DRV_C)?
+        let build = std.sys.command(cc)
+        for a in ["-O2", "-fPIC", "-Wno-override-module", "$dir/rt.ll", "$dir/bridge.ll", "$dir/main.c", "-o", "$dir/run"] { std.sys.arg(mut build, a) }
+        provide { std.sys.SystemProcess } {
+            let built = std.sys.Process.run_status(build)?
+            if !(built.status is .Code { code: 0 }) { std.os.print(built.stderr)? }
+            assert built.status is .Code { code: 0 }
+            let ran = std.sys.Process.run_status(std.sys.command("$dir/run"))?
+            // Runs of the inner and the outer defer, frames undone, frames left open. The trap inside a
+            // defer has a frame of its own to undo.
+            assert ran.stdout == "1 1 1 0\n1 1 2 0\n1 1 1 0\n"
+            assert ran.status is .Code { code: 0 }
+        }
+    }
+}
