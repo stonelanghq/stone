@@ -4,9 +4,12 @@
 ///
 /// The list must be made empty on the straight path into the loop and touched by nothing else until
 /// it: reserving an exact length for a list that already grows (one filled by an outer loop) would
-/// copy it on every pass. The one push must run on every pass, and only running out of items may
-/// leave the loop, so the room reserved is the room used. Capacity is all that changes, so a wrong
-/// guess could cost memory but never a different result.
+/// copy it on every pass. The loop must count from 0 to the source's length by ones, push exactly
+/// once on every pass, and end only when the items do, so the room reserved is the room used.
+///
+/// The items come out the same, with one difference in when memory runs out: a source too long for
+/// the new list to fit now traps before the loop starts, where it used to trap partway, after the
+/// first passes' effects or a trap of the body's own. It's the same trap a push would raise.
 namespace blood.cfg;
 
 /// A loop that pushes one item a pass onto a list its entry made.
@@ -95,6 +98,81 @@ priv fn rl_is_length(g: Cfg, pre: u64, local: blood.LocalId) -> bool {
     g.op(ops[d]) is .Intrinsic { row: .BufLen | .SliceLen, .. }
 }
 
+/// Whether every use of `local` in the whole graph reads its value or stores to all of it, so no
+/// borrow or closure can change it out of sight.
+priv fn rl_plain(g: Cfg, local: blood.LocalId) -> bool {
+    for op in g.ops.rows {
+        let n = rl_uses(g, op, local)
+        if n == 0 { continue }
+        let plain = match op {
+            .Read { site, .. } => g.use_site(site).how is .Value | .Copy
+            .Fill { dst, .. } => rl_whole(g, dst) == .Some(local)
+            _ => false
+        }
+        if !plain || n != 1 { return false }
+    }
+    true
+}
+
+/// The block and result of the only store to `local` in the loop, when there is just one.
+priv fn rl_one_fill(g: Cfg, inside: Vec<bool>, local: blood.LocalId) -> Option<(u64, u64, TempId)> {
+    let found: Option<(u64, u64, TempId)> = .None
+    for b in 0..inside.len() {
+        if !inside[b] { continue }
+        for k in 0..g.blocks.rows[b].ops.len() {
+            if g.op(g.blocks.rows[b].ops[k]) is .Fill { dst, src } && rl_root(g, dst) == .Some(local) {
+                if found is .Some { return .None }
+                found = .Some((b, k, src))
+            }
+        }
+    }
+    found
+}
+
+/// Whether `t`, computed in block `b` before op `end`, is the counter plus one.
+priv fn rl_plus_one(g: Cfg, b: u64, end: u64, t: TempId, counter: blood.LocalId) -> bool {
+    let ops = g.blocks.rows[b].ops
+    let .Some(d) = rl_def(g, ops, end, t) else { return false }
+    let .Pure { scalar: .Binary { op: .Add }, args, .. } = g.op(ops[d]) else { return false }
+    let counted: u64 = 0
+    let ones: u64 = 0
+    for a in args {
+        let .Temp { temp } = a else { return false }
+        let .Some(k) = rl_def(g, ops, d, temp) else { return false }
+        match g.op(ops[k]) {
+            .Read { site, .. } if rl_whole(g, g.use_site(site).place) == .Some(counter) => { counted += 1 }
+            .Pure { scalar: .Lit { bits: 1 }, .. } => { ones += 1 }
+            _ => return false
+        }
+    }
+    counted == 1 && ones == 1
+}
+
+/// Whether `counter` starts at 0 in the block before the loop and rises by exactly 1 on the way back
+/// to the header. `for` works out the next position at the top of the pass, in a local of its own.
+priv fn rl_counts_by_one(g: Cfg, inside: Vec<bool>, pre: u64, body: u64, latch: u64, counter: blood.LocalId) -> bool {
+    let .Some((at, first)) = rl_last_fill(g, pre, counter) else { return false }
+    let before = g.blocks.rows[pre].ops
+    if !(rl_def(g, before, at, first) is .Some(d) && g.op(before[d]) is .Pure { scalar: .Lit { bits: 0 }, .. }) { return false }
+    let .Some((b, k, step)) = rl_one_fill(g, inside, counter) else { return false }
+    if b != latch || !rl_plain(g, counter) { return false }
+    if rl_plus_one(g, latch, k, step, counter) { return true }
+    let ops = g.blocks.rows[latch].ops
+    let .Some(r) = rl_def(g, ops, k, step) else { return false }
+    let .Read { site, .. } = g.op(ops[r]) else { return false }
+    let .Some(next) = rl_whole(g, g.use_site(site).place) else { return false }
+    let .Some((nb, nk, sum)) = rl_one_fill(g, inside, next) else { return false }
+    // A position worked out after the store would be the last pass's.
+    if nb == latch && nk > r { return false }
+    rl_plain(g, next) && !rl_reach(g, body, nb)[latch] && rl_plus_one(g, nb, nk, sum, counter)
+}
+
+/// Whether block `b` runs exactly once between the header and `latch`: on every way there, and never
+/// twice through a loop inside.
+priv fn rl_once_a_pass(g: Cfg, head: u64, body: u64, latch: u64, b: u64) -> bool {
+    !rl_reach(g, body, b)[latch] && !term_targets(g.blocks.rows[b].term).any(|to| rl_reach(g, blood.Ordinal.index(to), head)[b])
+}
+
 /// Whether `callee` is the `std` function `name`. `env.names` only names functions of the trusted
 /// `std` package.
 priv fn rl_is_std(env: blood.Sigs, callee: blood.Callee, name: str) -> bool {
@@ -113,7 +191,8 @@ priv fn rl_makes_empty(env: blood.Sigs, op: Op) -> bool {
 }
 
 /// The local list `op` pushes onto, and the type of the push's empty result. The checker writes a
-/// push of a known type as the buffer's own, and leaves the call in a generic body.
+/// push of a known type as the buffer's own, and leaves the call in a generic body. Field 0 is
+/// `std.Vec`'s buffer, its only field.
 priv fn rl_pushes(g: Cfg, env: blood.Sigs, op: Op) -> Option<(blood.LocalId, blood.TyId)> {
     let (dst, first, steps): (TempId, Arg, Vec<Step>) = match op {
         .Intrinsic { row: .BufPush, dst, args, .. } => (dst, args[0], [.Field { index: 0 }])
@@ -146,7 +225,7 @@ priv fn rl_match(g: Cfg, env: blood.Sigs, preds: Vec<Vec<u64>>, head: u64) -> Op
     let h = g.blocks.rows[head]
     if h.loop_head is .None || h.ops.len() != 3 || preds[head].len() != 2 { return .None }
     let .Branch { cond, yes, no } = h.term else { return .None }
-    let .Read { dst: at, .. } = g.op(h.ops[0]) else { return .None }
+    let .Read { dst: at, site: position } = g.op(h.ops[0]) else { return .None }
     let .Read { dst: end, site: bound } = g.op(h.ops[1]) else { return .None }
     let .Pure { dst: less, scalar: .Binary { op: .Lt }, args, .. } = g.op(h.ops[2]) else { return .None }
     if less != cond || args.len() != 2 || args[0] != (Arg.Temp { temp: at }) || args[1] != (Arg.Temp { temp: end }) { return .None }
@@ -155,7 +234,8 @@ priv fn rl_match(g: Cfg, env: blood.Sigs, preds: Vec<Vec<u64>>, head: u64) -> Op
     let inside = rl_reach(g, body, head)
     let (pre, latch) = if inside[preds[head][1]] { (preds[head][0], preds[head][1]) } else { (preds[head][1], preds[head][0]) }
     if !inside[latch] || inside[pre] || inside[blood.Ordinal.index(no)] || !(g.blocks.rows[pre].term is .Goto) { return .None }
-    if !rl_is_length(g, pre, limit) { return .None }
+    let counter = rl_whole(g, g.use_site(position).place) ?? return .None
+    if !rl_is_length(g, pre, limit) || !rl_plain(g, limit) || !rl_counts_by_one(g, inside, pre, body, latch, counter) { return .None }
     let found: Option<(blood.LocalId, blood.TyId)> = .None
     for b in 0..inside.len() {
         if !inside[b] { continue }
@@ -167,7 +247,7 @@ priv fn rl_match(g: Cfg, env: blood.Sigs, preds: Vec<Vec<u64>>, head: u64) -> Op
         for o in g.blocks.rows[b].ops {
             let op = g.op(o)
             if rl_uses(g, op, limit) != 0 { return .None }
-            if found is .None && rl_pushes(g, env, op) is .Some(push) && !rl_reach(g, body, b)[latch] { found = .Some(push) }
+            if found is .None && rl_pushes(g, env, op) is .Some(push) && rl_once_a_pass(g, head, body, latch, b) { found = .Some(push) }
         }
     }
     let (list, unit) = found ?? return .None
@@ -202,6 +282,7 @@ pub fn reserve_push_loops(mut g: Cfg, env: blood.Sigs) -> u64 {
     for l in loops {
         let whole = ix.root(mut g, .Local { local: l.list }, blood.at(g.locals, l.list).ty)
         let buffer = cfg_intern_ty_into(mut g.types, mut tx, .Buf { elem: l.elem })
+        // `std.Vec` has one field, its buffer (`struct std.Vec<T> { items: buf<T> }`).
         let items = ix.step(mut g, whole, .Field { index: 0 }, buffer)
         let bound = g.use_site(l.bound)
         let word = g.place_view(bound.place).ty
