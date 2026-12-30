@@ -1,0 +1,159 @@
+/// LLVM lowering and clang tests for `BirOp.Crc32c` (`crc32c_update`): which helpers each target
+/// gets, cross-target assembly, and host runs against a bitwise reference and the `crc32c` crate.
+namespace compiler;
+
+priv fn crc32c_probe_unit(target: str, attrs: TargetCpuAttrs, isa: SimdIsa, sym_id: u64) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    // 0: u32, 1: u8, 2: [u8]
+    m.types = [ty_scalar(BirScalar.U32), ty_scalar(BirScalar.U8), BirTypeNode.Slice { elem: 1 }]
+    let params: Vec<BirParam> = [
+        BirParam { name: "crc", slot: 0, ty: 0, convention: ParamConvention.Read },
+        BirParam { name: "data", slot: 1, ty: 2, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "crc", ty: 0, kind: BirSlotKind.ParamValue },
+        BirSlot { id: 1, name: "data", ty: 2, kind: BirSlotKind.ParamValue },
+    ]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(BirOp.Crc32c { dst: 2, crc: 0, data: 1 }),
+    ]
+    m.refs = [tcallee(sym_id)]
+    m.functions.push(BirFunctionEntry { def: 0, function: ir_probe_fn(0, params, slots, 0, [0, 2, 0], insts, 2) })
+    let w = BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let u = ir_probe_unit(w, [])?
+    u.target_attrs = attrs.clone()
+    u.simd_isa = isa
+    u
+}
+
+priv fn crc32c_attr_line(ir: str, group: u64) -> str {
+    for line in ir.split("\n") {
+        if line.starts_with("attributes #${group} =") { break line.clone() }
+    } else { "" }
+}
+
+test "Crc32c picks static, probed, or software helpers per target and clang lowers each" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let lx = "x86_64-unknown-linux-gnu"
+        let q = "@llvm.x86.sse42.crc32.64.64"
+
+        // The x86-64-v3 default has `crc32`: the hardware helper on #0, no probe, no fallback.
+        let v3 = TargetCpuAttrs { cpu: "x86-64-v3", features: "" }
+        let ir_v3 = emit_fn_unit(crc32c_probe_unit(lx, v3, simd_isa_for(LlvmTarget.X86_64Linux, ["-march=x86-64-v3"]), 0xC3E8u64)?)?
+        assert ir_v3.contains("define internal fastcc i32 @__blood_crc32c_hw(i32 %crc, ptr %p, i64 %len) nofree nosync nounwind memory(read) #0 {")
+        assert ir_v3.contains("call fastcc i32 @__blood_crc32c_hw(") && std.text.count(ir_v3, "declare i64 ${q}(i64, i64)") == 1u64
+        assert ir_v3.contains("declare i32 @llvm.x86.sse42.crc32.32.8(i32, i8)")
+        assert !ir_v3.contains("@__blood_crc32c_dispatch") && !ir_v3.contains("@__blood_crc32c_sw") && !ir_v3.contains("@__blood_cpu_features")
+        assert crc32c_attr_line(ir_v3, 7u64) == ""
+        let asm_v3 = simd_compile_asm(cc, "crc32c_v3", lx, ["-O3", "-march=x86-64-v3"], ir_v3)?
+        assert std.text.count(asm_v3, "crc32q") >= 4u64 && asm_v3.contains("crc32b") && !asm_v3.contains("cpuid")
+
+        // The x86-64 baseline: the cached feature probe picks the #7 (`+crc32`) helper or the
+        // slicing-by-8 fallback.
+        let base = TargetCpuAttrs { cpu: "x86-64", features: "" }
+        let ir_b = emit_fn_unit(crc32c_probe_unit(lx, base, simd_isa_for(LlvmTarget.X86_64Linux, ["-march=x86-64"]), 0xC3E9u64)?)?
+        assert ir_b.contains("call fastcc i32 @__blood_crc32c_dispatch(") && ir_b.contains("call fastcc i32 @__blood_cpu_features()")
+        assert ir_b.contains("and i32 %f, 128") && ir_b.contains("nofree nosync nounwind memory(read) #7 {")
+        let a7 = crc32c_attr_line(ir_b, 7u64)
+        assert a7.contains("\"target-cpu\"=\"x86-64\"") && a7.contains("+crc32")
+        assert ir_b.contains("define internal fastcc i32 @__blood_crc32c_sw(") && ir_b.contains("@__blood_crc32c_t8 = internal unnamed_addr constant [2048 x i32]")
+        let asm_b = simd_compile_asm(cc, "crc32c_base", lx, ["-O3", "-march=x86-64"], ir_b)?
+        assert std.text.count(asm_b, "crc32q") >= 4u64 && asm_b.contains("cpuid")
+
+        // `-crc32` and Wasm keep the fallback alone.
+        let off = TargetCpuAttrs { cpu: "x86-64", features: "-crc32" }
+        let ir_off = emit_fn_unit(crc32c_probe_unit(lx, off, SimdIsa.Generic, 0xC3E1u64)?)?
+        assert ir_off.contains("call fastcc i32 @__blood_crc32c_sw(") && !ir_off.contains(q) && !ir_off.contains("@__blood_crc32c_hw") && crc32c_attr_line(ir_off, 7u64) == ""
+        let ir_wasm = emit_fn_unit(crc32c_probe_unit("wasm32-unknown-unknown", TargetCpuAttrs { cpu: "generic", features: "" }, SimdIsa.WasmSimd128, 0xC3E2u64)?)?
+        assert ir_wasm.contains("call fastcc i32 @__blood_crc32c_sw(") && !ir_wasm.contains("@__blood_crc32c_hw")
+
+        // AArch64: static with `crc` (`+crc`, `apple-m1`), else a getauxval or
+        // IsProcessorFeaturePresent(31) probe; `-crc` keeps the fallback.
+        let al = "aarch64-unknown-linux-gnu"
+        let ir_acrc = emit_fn_unit(crc32c_probe_unit(al, TargetCpuAttrs { cpu: "generic", features: "+crc" }, SimdIsa.Neon, 0xC3E3u64)?)?
+        assert ir_acrc.contains("call i32 @llvm.aarch64.crc32cx(") && !ir_acrc.contains("@__blood_crc32c_dispatch") && !ir_acrc.contains("getauxval")
+        let asm_acrc = simd_compile_asm(cc, "crc32c_arm_crc", al, ["-O3", "-march=armv8-a+crc"], ir_acrc)?
+        assert std.text.count(asm_acrc, "crc32cx") >= 4u64 && asm_acrc.contains("crc32cb")
+        let ir_m1 = emit_fn_unit(crc32c_probe_unit("aarch64-apple-darwin", TargetCpuAttrs { cpu: "apple-m1", features: "" }, SimdIsa.NeonCrypto, 0xC3E4u64)?)?
+        assert ir_m1.contains("call i32 @llvm.aarch64.crc32cx(") && !ir_m1.contains("@__blood_crc32c_dispatch")
+        let ir_agen = emit_fn_unit(crc32c_probe_unit(al, TargetCpuAttrs { cpu: "generic", features: "" }, SimdIsa.Neon, 0xC3E5u64)?)?
+        assert ir_agen.contains("call i64 @getauxval(i64 16)") && ir_agen.contains("and i64 %hwcap, 128") && ir_agen.contains("@__blood_hwcap_crc32 = internal global i8 0")
+        assert crc32c_attr_line(ir_agen, 7u64).contains("+crc") && ir_agen.contains("@__blood_crc32c_sw(")
+        let asm_agen = simd_compile_asm(cc, "crc32c_arm_probe", al, ["-O3"], ir_agen)?
+        assert std.text.count(asm_agen, "crc32cx") >= 4u64
+        let ir_awin = emit_fn_unit(crc32c_probe_unit("aarch64-pc-windows-msvc", TargetCpuAttrs { cpu: "generic", features: "" }, SimdIsa.Neon, 0xC3E6u64)?)?
+        assert ir_awin.contains("call i32 @IsProcessorFeaturePresent(i32 31)") && ir_awin.contains("@__blood_win_crc32 = internal global i8 0")
+        let ir_aoff = emit_fn_unit(crc32c_probe_unit(al, TargetCpuAttrs { cpu: "generic", features: "-crc" }, SimdIsa.Neon, 0xC3E7u64)?)?
+        assert !ir_aoff.contains("crc32cx") && !ir_aoff.contains("getauxval") && ir_aoff.contains("@__blood_crc32c_sw(")
+    }
+}
+
+/// The host driver: xorshift64 bytes, a bitwise reference, the fold over every `(offset, length)`
+/// pair, and every split of 4,096 bytes. The constants come from the `crc32c` crate 0.6.8 over the
+/// same bytes: fold `0x45430c6642592974`, whole `0xdc28a655`.
+priv fn crc32c_c_driver() -> str {
+    let s: str = "#include <stdint.h>\n#include <stddef.h>\nextern uint32_t c_hw(uint32_t, const uint8_t*, uint64_t);\nextern uint32_t c_sw(uint32_t, const uint8_t*, uint64_t);\n"
+    s.push("static uint32_t ref(uint32_t c, const uint8_t *p, uint64_t n) {\n  c = ~c;\n  for (uint64_t i = 0; i < n; i++) { c ^= p[i]; for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0x82f63b78u & -(c & 1u)); }\n  return ~c;\n}\n")
+    s.push("static uint64_t rotl5(uint64_t x) { return (x << 5) | (x >> 59); }\n")
+    s.push("int main(void) {\n  static uint8_t b[4096 + 8];\n  uint64_t x = 0x9E3779B97F4A7C15ull;\n")
+    s.push("  for (int i = 0; i < 4096 + 8; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = (uint8_t)(x >> 56); }\n")
+    s.push("  if (c_hw(0, (const uint8_t*)\"123456789\", 9) != 0xe3069283u || c_sw(0, (const uint8_t*)\"123456789\", 9) != 0xe3069283u) return 1;\n")
+    s.push("  if (c_hw(0x1234u, b, 0) != 0x1234u || c_sw(0x1234u, b, 0) != 0x1234u) return 2;\n")
+    s.push("  uint64_t fh = 0, fs = 0;\n")
+    s.push("  for (int o = 0; o < 8; o++) for (uint64_t n = 0; n <= 4096; n++) {\n")
+    s.push("    uint32_t h = c_hw(0, b + o, n), w = c_sw(0, b + o, n);\n")
+    s.push("    if ((n & 63) == 0 || n < 200 || (n > 3000 && n < 3300)) { if (h != ref(0, b + o, n)) return 3; }\n")
+    s.push("    fh = rotl5(fh) ^ h; fs = rotl5(fs) ^ w;\n  }\n")
+    s.push("  if (fh != 0x45430c6642592974ull) return 4;\n  if (fs != 0x45430c6642592974ull) return 5;\n")
+    s.push("  for (uint64_t k = 0; k <= 4096; k++) { if (c_hw(c_hw(0, b, k), b + k, 4096 - k) != 0xdc28a655u) return 6; if (c_sw(c_sw(0, b, k), b + k, 4096 - k) != 0xdc28a655u) return 7; }\n")
+    s.push("  return 0;\n}\n")
+    s
+}
+
+/// `unit`'s IR made linkable, with `@wrapper(i32, ptr, i64)` calling `callee`.
+priv fn crc32c_host_ir(unit: UnitInput, wrapper: str, callee: str) -> str fails { Malformed, BodyGap } {
+    let ir = std.text.replace(emit_fn_unit(unit)?, " = external hidden constant i8", " = internal constant i8 0")
+    ir.push("\ndefine i32 ${wrapper}(i32 %c, ptr %p, i64 %l) nounwind {\nentry:\n  %r = call fastcc i32 ${callee}(i32 %c, ptr %p, i64 %l)\n  ret i32 %r\n}\n")
+    ir
+}
+
+priv fn crc32c_run_cc(cc: str, args: Vec<str>) needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command(cc)
+    for a in args { std.sys.arg(mut c, a) }
+    let o = provide { std.sys.SystemProcess } { std.sys.Process.run_status(c)? }
+    if !(o.status is std.sys.Exit.Code { code: 0 }) { std.os.print("clang err: ${o.stderr}\n")?; fail std.sys.Nonzero { output: o } }
+}
+
+test "Crc32c helpers match the crc32c crate on every length 0..4096 at offsets 0..7, and splits" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        if !(std.os.linux() && (std.os.host_cpu() is std.os.CpuArch.X86_64)) { return }
+        let lx = "x86_64-unknown-linux-gnu"
+        let dir = std.os.temp_dir("/tmp", "blood-crc32c-run")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/main.c", crc32c_c_driver())?
+        // `c_sw` is the fallback from a `-crc32` unit; `c_hw` is the v3 build's static helper, then
+        // the baseline build's probe.
+        let sw_unit = crc32c_probe_unit(lx, TargetCpuAttrs { cpu: "x86-64", features: "-crc32" }, SimdIsa.Generic, 0xC3D0u64)?
+        shard_test_write("$dir/sw.ll", crc32c_host_ir(sw_unit, "@c_sw", "@__blood_crc32c_sw")?)?
+        let cpus: [str; 2] = ["x86-64-v3", "x86-64"]
+        let callees: [str; 2] = ["@__blood_crc32c_hw", "@__blood_crc32c_dispatch"]
+        for ci in 0u64..2u64 {
+            let march = "-march=${cpus[ci]}"
+            let u = crc32c_probe_unit(lx, TargetCpuAttrs { cpu: cpus[ci].clone(), features: "" }, simd_isa_for(LlvmTarget.X86_64Linux, [march.clone()]), 0xC3D1u64 + ci)?
+            shard_test_write("$dir/hw${ci}.ll", crc32c_host_ir(u, "@c_hw", callees[ci])?)?
+            for opt: str in ["-O0", "-O3"] {
+                crc32c_run_cc(cc, [opt.clone(), march.clone(), "-Wno-override-module", "-c", "$dir/hw${ci}.ll", "-o", "$dir/hw${ci}${opt}.o"])?
+                crc32c_run_cc(cc, [opt.clone(), "-Wno-override-module", "-c", "$dir/sw.ll", "-o", "$dir/sw${opt}.o"])?
+                crc32c_run_cc(cc, [opt.clone(), "$dir/main.c", "$dir/hw${ci}${opt}.o", "$dir/sw${opt}.o", "-o", "$dir/run${ci}${opt}"])?
+                let r = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run${ci}${opt}"))? }
+                assert r.status is std.sys.Exit.Code { code: 0 }
+            }
+        }
+    }
+}
