@@ -369,6 +369,7 @@ priv fn origin_prepare_out_rows_into(
     mut out: Vec<OriginOutRow>,
 ) {
     out.truncate(0)
+    let pool = origin_scratch_dense(sc, w)
     let b_len = slabs.block_origins[src_b].len()
     for ti in 0..sc.touched.len() {
         let slot = sc.touched[ti]
@@ -379,10 +380,10 @@ priv fn origin_prepare_out_rows_into(
         }
         if ti < b_len && slabs.block_origins[src_b][ti].slot == slot {
             let stored_off = slabs.block_origins[src_b][ti].word_off
-            let soff = sc.slot_off[vi].to_u64()
+            let soff = sc.slot_off[vi].to_u64() * w
             let any_bits = 0u64
             let same = for k in 0..w {
-                let sw = sc.words[soff + k]
+                let sw = pool[soff + k]
                 if sw != slabs.origin_word_pool[stored_off.to_u64() + k] { break false }
                 any_bits = any_bits | sw
             } else { true }
@@ -418,13 +419,15 @@ priv fn flow_join_origins_cursor_shared(
     let prior = slabs.block_origins[b].len()
     origin_index_fill(slabs, b, mut index, prior)
     let ordered = true
+    // The scratch rows as dense words, each at its row index times `w`, for the slab join.
+    let pool = origin_scratch_dense(sc, w)
     if w == 1 {
         for slot in sc.touched {
             let vi = blood.Ordinal.index(slot)
             if !cross_block[vi] || flow_slot_narrowed(slot_kill_off, narrow_slot_kill, vi) { continue }
             let src = sc.slot_off[vi].to_u64()
-            let row = SlotOrigin { slot, inline_bits: sc.words[src], word_off: src.to_u32() }
-            match origin_join_row(mut slabs, b, row, w, .Scratch, sc.words, .Skip, index, prior, mut refs) {
+            let row = SlotOrigin { slot, inline_bits: pool[src], word_off: src.to_u32() }
+            match origin_join_row(mut slabs, b, row, w, .Scratch, pool, .Skip, index, prior, mut refs) {
                 .Merged => changed = true
                 .Inserted { ordered: row_ordered, .. } => {
                     changed = true
@@ -447,9 +450,9 @@ priv fn flow_join_origins_cursor_shared(
                     origin_join_row(mut slabs, b, row, w, .Pool, empty_words, .Keep, index, prior, mut refs)
                 }
                 .Scratch => {
-                    let src = sc.slot_off[vi]
+                    let src = (sc.slot_off[vi].to_u64() * w).to_u32()
                     let row = SlotOrigin { slot, inline_bits: 0u64, word_off: src }
-                    origin_join_row(mut slabs, b, row, w, .Scratch, sc.words, .Skip, index, prior, mut refs)
+                    origin_join_row(mut slabs, b, row, w, .Scratch, pool, .Skip, index, prior, mut refs)
                 }
             }
             match outcome {
@@ -621,8 +624,6 @@ priv struct FlowOriginCtx {
 @derive(Copy, Eq)
 priv enum CandState { Absent, Present, Promoted }
 
-@derive(Copy, Eq)
-priv enum TlMask { Reaches, Cand }
 
 /// Non-cross-block `Root.Temp` view slots borrowed by non-`handed_out` `Mut` loans, forwarded
 /// across block edges only while an outgoing cross-block slot still reaches a loan borrowing that
@@ -774,18 +775,14 @@ priv fn flow_tl_sync_parents(mut tl: TempLenderCross, loans: LoanTable, changed:
     }
 }
 
-priv fn flow_tl_push_masked(mut tl: TempLenderCross, words: Vec<u64>, off: u64, which: TlMask, w: u64, n_loans: u64) {
-    for k in 0..w {
-        let mask = if which is .Cand { tl.cand_loans[k] } else { tl.reaches_cand[k] }
-        let fresh = words[off + k] & mask & ~tl.seen[k]
-        if fresh == 0u64 { continue }
-        tl.seen[k] = tl.seen[k] | fresh
-        let rem = fresh
-        while rem != 0u64 {
-            let li = (k << 6) + rem.trailing_zeros()
-            rem = rem & (rem - 1u64)
-            if li >= n_loans { break }
-            tl.work.push(li.to_u32())
+/// Queues the loans of scratch row `r` that reach a candidate and are not yet seen, ascending.
+priv fn flow_tl_push_row(mut tl: TempLenderCross, sc: OriginScratch, r: u64, n_loans: u64) {
+    for lid in sc.rows[r] {
+        let li = lid.to_u64()
+        if li >= n_loans { break }
+        if own_bit(tl.reaches_cand, 0, li) && !own_bit(tl.seen, 0, li) {
+            own_set(mut tl.seen, 0, li)
+            tl.work.push(lid)
         }
     }
 }
@@ -814,7 +811,7 @@ priv fn flow_tl_mark_outgoing(
         let vi = blood.Ordinal.index(slot)
         if !d.view_slot_cross_block[vi] { continue }
         let raw = sc.slot_off[vi]
-        if raw != std.u32.MAX { flow_tl_push_masked(mut tl, sc.words, raw.to_u64(), .Reaches, w, n_loans) }
+        if raw != std.u32.MAX { flow_tl_push_row(mut tl, sc, raw.to_u64(), n_loans) }
     }
     let qi: u64 = 0
     while qi < tl.work.len() && remaining > 0 {
@@ -836,7 +833,7 @@ priv fn flow_tl_mark_outgoing(
                     tl.promoted_slots.push(vi.to_u32())
                     if remaining > 0 {
                         let raw = sc.slot_off[vi]
-                        if raw != std.u32.MAX { flow_tl_push_masked(mut tl, sc.words, raw.to_u64(), .Reaches, w, n_loans) }
+                        if raw != std.u32.MAX { flow_tl_push_row(mut tl, sc, raw.to_u64(), n_loans) }
                     }
                 }
                 if remaining == 0 { break }
@@ -935,8 +932,7 @@ priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, bid: blood.cf
             if !tl.cross[vi] { continue }
             let raw = sc.slot_off[vi]
             if raw == std.u32.MAX { continue }
-            let soff = raw.to_u64()
-            for k in 0..w { tl.waiter_loans[k] = tl.waiter_loans[k] | sc.words[soff + k] }
+            origin_row_or_into(sc, raw.to_u64(), mut tl.waiter_loans, 0u64)
         }
     }
     for raw in tl.work { tl.seen[raw.to_u64() >> 6] = 0u64 }

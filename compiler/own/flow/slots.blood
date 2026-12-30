@@ -2,33 +2,101 @@
 /// `flow_copy_slots`), 2-bit leaf standing, `flow_cursor`, and `flow_sigma` for `flow.blood`.
 namespace blood.own;
 
+/// Whether row `r` of `sc` holds loan `li`.
+priv fn origin_row_has(sc: OriginScratch, r: u64, li: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = sc.rows[r].len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = sc.rows[r][mid].to_u64()
+        if v == li { return true }
+        if v < li { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+/// Adds loan `li` to row `r`, keeping it ascending; returns whether it was new.
+priv fn origin_row_insert(mut sc: OriginScratch, r: u64, li: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi = sc.rows[r].len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = sc.rows[r][mid].to_u64()
+        if v == li { return false }
+        if v < li { lo = mid + 1u64 } else { hi = mid }
+    }
+    sc.rows[r].push(li.to_u32())
+    let k = sc.rows[r].len() - 1u64
+    while k > lo {
+        sc.rows[r][k] = sc.rows[r][k - 1u64]
+        k -= 1u64
+    }
+    sc.rows[r][lo] = li.to_u32()
+    true
+}
+/// Removes loan `li` from row `r`, when it holds it.
+priv fn origin_row_remove(mut sc: OriginScratch, r: u64, li: u64) {
+    let n = sc.rows[r].len()
+    let k: u64 = 0u64
+    while k < n && sc.rows[r][k].to_u64() < li { k += 1u64 }
+    if k == n || sc.rows[r][k].to_u64() != li { return }
+    while k + 1u64 < n { sc.rows[r][k] = sc.rows[r][k + 1u64]; k += 1u64 }
+    sc.rows[r].truncate(n - 1u64)
+}
+/// Adds the ascending loan ids `ids[lo..hi]` to row `r`.
+priv fn origin_row_union(mut sc: OriginScratch, r: u64, ids: Vec<u32>, lo: u64, hi: u64) {
+    if lo == hi { return }
+    if sc.rows[r].len() == 0 {
+        for k in lo..hi { sc.rows[r].push(ids[k]) }
+        return
+    }
+    for k in lo..hi { let _ = origin_row_insert(mut sc, r, ids[k].to_u64()) }
+}
+/// Adds to row `r` every loan set in the first `w` words of `bits`.
+priv fn origin_row_add_words(mut sc: OriginScratch, r: u64, bits: Vec<u64>, w: u64) {
+    for k in 0..w {
+        let word = bits[k]
+        while word != 0u64 {
+            let _ = origin_row_insert(mut sc, r, k * 64u64 + word.trailing_zeros())
+            word = word & (word - 1u64)
+        }
+    }
+}
+/// Sets in `out`, at word `off`, every loan row `r` holds.
+@inline
+priv fn origin_row_or_into(sc: OriginScratch, r: u64, mut out: Vec<u64>, off: u64) {
+    for li in sc.rows[r] { own_set(mut out, off, li.to_u64()) }
+}
+/// The scratch rows as one dense table: row `r` at words `r * w`.
+priv fn origin_scratch_dense(sc: OriginScratch, w: u64) -> Vec<u64> {
+    let out = Vec.filled(sc.rows.len() * w, 0u64)
+    for r in 0..sc.rows.len() { origin_row_or_into(sc, r, mut out, r * w) }
+    out
+}
+/// Loan ids as `w` dense words.
+priv fn origin_ids_words(ids: Vec<u32>, lo: u64, hi: u64, w: u64) -> Vec<u64> {
+    let out = Vec.filled(w, 0u64)
+    for k in lo..hi { own_set(mut out, 0u64, ids[k].to_u64()) }
+    out
+}
 @inline
 priv fn flow_slot_words(sc: OriginScratch, slot: ViewSlotId, mut out: Vec<u64>) {
     let off = sc.slot_off[blood.Ordinal.index(slot)]
     if off == std.u32.MAX { return }
-    if sc.word_stride == 1 { out[0] = out[0] | sc.words[off.to_u64()]; return }
-    for k in 0..sc.word_stride.to_u64() { out[k] = out[k] | sc.words[off.to_u64() + k] }
+    origin_row_or_into(sc, off.to_u64(), mut out, 0u64)
 }
 priv fn flow_slot_add(mut sc: OriginScratch, slot: ViewSlotId, bits: Vec<u64>, record: OpenStoreMode = .Slot) {
     let ws = sc.word_stride.to_u64()
-    if ws == 1 {
-        if bits[0] == 0 { return }
-        let off = flow_origin_touch(mut sc, slot)
-        sc.words[off] = sc.words[off] | bits[0]
-        if record is .Behind { flow_mark_behind_slot(mut sc, slot) }
-        return
-    }
     let nz = false
     for k in 0..bits.len() { if bits[k] != 0 { nz = true; break } }
     if !nz { return }
     let off = flow_origin_touch(mut sc, slot)
-    for k in 0..ws { sc.words[off + k] = sc.words[off + k] | bits[k] }
+    origin_row_add_words(mut sc, off, bits, ws)
     if record is .Behind { flow_mark_behind_slot(mut sc, slot) }
 }
 @inline
 priv fn flow_slot_add_bit(mut sc: OriginScratch, slot: ViewSlotId, li: u64) {
     let off = flow_origin_touch(mut sc, slot)
-    sc.words[off + (li >> 6)] = sc.words[off + (li >> 6)] | (1u64 << (li & 63))
+    let _ = origin_row_insert(mut sc, off, li)
 }
 priv fn flow_lose_bit(mut sc: OriginScratch, li: u64) {
     let wi = li >> 6
@@ -64,9 +132,7 @@ priv fn flow_add_storage_tree_loans(d: BodyDomains, loans: LoanTable, mut cur: S
 priv fn flow_slot_clear(mut sc: OriginScratch, slot: ViewSlotId) {
     let off = sc.slot_off[blood.Ordinal.index(slot)]
     if off == std.u32.MAX { return }
-    let ws = sc.word_stride.to_u64()
-    if ws == 1 { sc.words[off.to_u64()] = 0; return }
-    for k in 0..ws { sc.words[off.to_u64() + k] = 0 }
+    sc.rows[off.to_u64()].truncate(0)
 }
 @inline
 priv fn flow_path(g: blood.cfg.Cfg, d: BodyDomains, p: blood.cfg.PlaceId) -> OwnPathId {
@@ -367,7 +433,7 @@ priv fn flow_path_or_into(d: BodyDomains, sc: OriginScratch, path: OwnPathId, su
 priv fn flow_slot_has_bit(sc: OriginScratch, slot: ViewSlotId, li: u64) -> bool {
     let off = sc.slot_off[blood.Ordinal.index(slot)]
     if off == std.u32.MAX || (li >> 6) >= sc.word_stride.to_u64() { return false }
-    (sc.words[off.to_u64() + (li >> 6)] & (1u64 << (li & 63))) != 0
+    origin_row_has(sc, off.to_u64(), li)
 }
 priv fn flow_path_has_bit_sub(d: BodyDomains, sc: OriginScratch, pi: u64, li: u64) -> bool {
     if d.path_view_slot[pi] is Option.Some(slot) && flow_slot_has_bit(sc, slot, li) { return true }
@@ -397,8 +463,7 @@ priv fn flow_path_has_bit(d: BodyDomains, sc: OriginScratch, path: OwnPathId, su
 priv fn flow_slot_any(sc: OriginScratch, slot: ViewSlotId) -> bool {
     let off = sc.slot_off[blood.Ordinal.index(slot)]
     if off == std.u32.MAX { return false }
-    for k in 0..sc.word_stride.to_u64() { if sc.words[off.to_u64() + k] != 0 { return true } }
-    false
+    sc.rows[off.to_u64()].len() > 0
 }
 priv fn flow_path_any_sub(d: BodyDomains, sc: OriginScratch, pi: u64) -> bool {
     if d.path_view_slot[pi] is Option.Some(slot) && flow_slot_any(sc, slot) { return true }
@@ -636,33 +701,18 @@ priv fn flow_folded_rows(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, sc:
     }
     rows
 }
-priv fn flow_copy_collect_w1(d: BodyDomains, sc: OriginScratch, pi: u64, into: OwnPathId, src_len: u64, mut dsts: Vec<OwnPathId>, mut vals: Vec<u64>) {
+/// The slots at or under path `pi` that hold loans: each one's destination under `into` and its
+/// loans, as runs of `flat` ending at `ends`.
+priv fn flow_copy_collect(d: BodyDomains, sc: OriginScratch, pi: u64, into: OwnPathId, src_len: u64, mut dsts: Vec<OwnPathId>, mut flat: Vec<u32>, mut ends: Vec<u64>) {
     if d.path_view_slot[pi] is Option.Some(v) {
         let soff = sc.slot_off[blood.Ordinal.index(v)]
-        if soff != std.u32.MAX {
-            let word = sc.words[soff.to_u64()]
-            if word != 0 {
-                dsts.push(flow_extend_catch(d, into, d.tree.paths[pi].steps, src_len))
-                vals.push(word)
-            }
+        if soff != std.u32.MAX && sc.rows[soff.to_u64()].len() > 0 {
+            dsts.push(flow_extend_catch(d, into, d.tree.paths[pi].steps, src_len))
+            for li in sc.rows[soff.to_u64()] { flat.push(li) }
+            ends.push(flat.len())
         }
     }
-    for ch in d.tree.child_lists[pi] { flow_copy_collect_w1(d, sc, blood.Ordinal.index(ch), into, src_len, mut dsts, mut vals) }
-}
-priv fn flow_copy_collect_wn(d: BodyDomains, sc: OriginScratch, pi: u64, into: OwnPathId, src_len: u64, ws: u64, mut dsts: Vec<OwnPathId>, mut flat_words: Vec<u64>) {
-    if d.path_view_slot[pi] is Option.Some(v) {
-        let soff = sc.slot_off[blood.Ordinal.index(v)]
-        if soff != std.u32.MAX {
-            let so = soff.to_u64()
-            let nz = false
-            for k in 0..ws { if sc.words[so + k] != 0 { nz = true; break } }
-            if nz {
-                dsts.push(flow_extend_catch(d, into, d.tree.paths[pi].steps, src_len))
-                for k in 0..ws { flat_words.push(sc.words[so + k]) }
-            }
-        }
-    }
-    for ch in d.tree.child_lists[pi] { flow_copy_collect_wn(d, sc, blood.Ordinal.index(ch), into, src_len, ws, mut dsts, mut flat_words) }
+    for ch in d.tree.child_lists[pi] { flow_copy_collect(d, sc, blood.Ordinal.index(ch), into, src_len, mut dsts, mut flat, mut ends) }
 }
 /// `flow_copy_paths`' slot-by-slot copy: each slot at or under `from` lands on its position under
 /// `into` (`flow_extend_catch`).
@@ -678,41 +728,20 @@ priv fn flow_copy_slots(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, 
             Option.None => { if strong { flow_path_clear(d, mut sc, into) }; return }
             Option.Some(v) => {
                 let soff = sc.slot_off[blood.Ordinal.index(v)]
-                if soff == std.u32.MAX { if strong { flow_path_clear(d, mut sc, into) }; return }
-                let so = soff.to_u64()
-                if ws == 1 {
-                    let word = sc.words[so]
-                    if strong { flow_path_clear(d, mut sc, into) }
-                    if word != 0 {
-                        match d.path_view_slot[blood.Ordinal.index(into)] {
-                            Option.Some(dv) => {
-                                let doff = flow_origin_touch(mut sc, dv)
-                                sc.words[doff] = sc.words[doff] | word
-                            }
-                            Option.None => flow_path_add_tree(d, mut sc, into, [word])
-                        }
-                    }
-                    return
-                }
-                let nz = false
-                for k in 0..ws { if sc.words[so + k] != 0 { nz = true; break } }
-                if !nz { if strong { flow_path_clear(d, mut sc, into) }; return }
+                if soff == std.u32.MAX || sc.rows[soff.to_u64()].len() == 0 { if strong { flow_path_clear(d, mut sc, into) }; return }
+                let saved = sc.rows[soff.to_u64()].clone()
                 if strong && own_path_covers(d.tree, into, from) {
-                    let saved = [sc.words[so + k] for k in 0..ws]
                     flow_path_clear(d, mut sc, into)
-                    flow_path_add(d, mut sc, into, saved)
+                    flow_path_add(d, mut sc, into, origin_ids_words(saved, 0u64, saved.len(), ws))
                     return
                 }
                 if strong { flow_path_clear(d, mut sc, into) }
                 match d.path_view_slot[blood.Ordinal.index(into)] {
                     Option.Some(dv) => {
                         let doff = flow_origin_touch(mut sc, dv)
-                        for k in 0..ws {
-                            let sw = sc.words[so + k]
-                            sc.words[doff + k] = sc.words[doff + k] | sw
-                        }
+                        origin_row_union(mut sc, doff, saved, 0u64, saved.len())
                     }
-                    Option.None => flow_path_add_tree(d, mut sc, into, [sc.words[so + k] for k in 0..ws])
+                    Option.None => flow_path_add_tree(d, mut sc, into, origin_ids_words(saved, 0u64, saved.len(), ws))
                 }
                 return
             }
@@ -720,64 +749,33 @@ priv fn flow_copy_slots(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, 
     }
     let src_len = d.tree.paths[fi].steps.len()
     let walk_sub = tout > tin + 1u64 && ((tout - tin + 1u64) >> 1) < sc.touched.len()
-    if ws == 1 {
-        let dsts: Vec<OwnPathId> = []
-        let vals: Vec<u64> = []
-        if walk_sub {
-            flow_copy_collect_w1(d, sc, fi, into, src_len, mut dsts, mut vals)
-        } else {
-            for ti in 0..sc.touched.len() {
-                let v = sc.touched[ti]
-                let path = d.view_slots[blood.Ordinal.index(v)]
-                if !own_path_covers(d.tree, from, path) { continue }
-                let soff = sc.slot_off[blood.Ordinal.index(v)]
-                let word = if soff != std.u32.MAX { sc.words[soff.to_u64()] } else { 0u64 }
-                if word == 0 { continue }
-                dsts.push(flow_extend_catch(d, into, d.tree.paths[blood.Ordinal.index(path)].steps, src_len)); vals.push(word)
-            }
-        }
-        if strong { flow_path_clear(d, mut sc, into) }
-        for ri in 0..dsts.len() {
-            let di = blood.Ordinal.index(dsts[ri])
-            let word = vals[ri]
-            match d.path_view_slot[di] {
-                Option.Some(dv) => {
-                    let doff = flow_origin_touch(mut sc, dv)
-                    sc.words[doff] = sc.words[doff] | word
-                }
-                Option.None => flow_path_add_tree(d, mut sc, dsts[ri], [word])
-            }
-        }
-        return
-    }
     let dsts: Vec<OwnPathId> = []
-    let flat_words: Vec<u64> = []
+    let flat: Vec<u32> = []
+    let ends: Vec<u64> = []
     if walk_sub {
-        flow_copy_collect_wn(d, sc, fi, into, src_len, ws, mut dsts, mut flat_words)
+        flow_copy_collect(d, sc, fi, into, src_len, mut dsts, mut flat, mut ends)
     } else {
         for ti in 0..sc.touched.len() {
             let v = sc.touched[ti]
             let path = d.view_slots[blood.Ordinal.index(v)]
             if !own_path_covers(d.tree, from, path) { continue }
             let soff = sc.slot_off[blood.Ordinal.index(v)]
-            if soff == std.u32.MAX { continue }
-            let so = soff.to_u64()
+            if soff == std.u32.MAX || sc.rows[soff.to_u64()].len() == 0 { continue }
             dsts.push(flow_extend_catch(d, into, d.tree.paths[blood.Ordinal.index(path)].steps, src_len))
-            for k in 0..ws { flat_words.push(sc.words[so + k]) }
+            for li in sc.rows[soff.to_u64()] { flat.push(li) }
+            ends.push(flat.len())
         }
     }
     if strong { flow_path_clear(d, mut sc, into) }
     for ri in 0..dsts.len() {
-        let base = ri * ws
-        let nz = false
-        for k in 0..ws { if flat_words[base + k] != 0 { nz = true; break } }
-        if !nz { continue }
+        let lo = if ri == 0 { 0u64 } else { ends[ri - 1] }
+        let hi = ends[ri]
         match d.path_view_slot[blood.Ordinal.index(dsts[ri])] {
             Option.Some(dv) => {
                 let doff = flow_origin_touch(mut sc, dv)
-                for k in 0..ws { sc.words[doff + k] = sc.words[doff + k] | flat_words[base + k] }
+                origin_row_union(mut sc, doff, flat, lo, hi)
             }
-            Option.None => flow_path_add_tree(d, mut sc, dsts[ri], [flat_words[base + k] for k in 0..ws])
+            Option.None => flow_path_add_tree(d, mut sc, dsts[ri], origin_ids_words(flat, lo, hi, ws))
         }
     }
 }
