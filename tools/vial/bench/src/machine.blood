@@ -1,21 +1,51 @@
-/// The Mac the scoreboard runs on.
+/// The machine the scoreboard runs on, and what its counters say about a program.
 namespace vial_bench
 
-/// Its chip and macOS version.
-priv fn machine_name() -> str needs { std.sys.Process } fails { Error } {
+@derive(Copy, Eq)
+priv enum System { Linux, MacOs }
+
+priv struct Machine {
+    priv system: System,
+    /// As `uname -m` spells it, the way `builds.tsv` does.
+    priv processor: str,
+    /// Its chip and system version.
+    priv name: str,
+}
+
+priv fn open_machine() -> Machine needs { std.sys.Process } fails { Error } {
+    let words = run_checked(command_of(["uname", "-s", "-m", "-r"]))?.stdout.split_whitespace()
+    if words.len() != 3 { fail Error { code: 2, message: "uname gave no system, release and processor" } }
+    if words[0] == "Linux" {
+        return Machine { system: .Linux, processor: words[2].clone(), name: "${linux_chip()?}, Linux ${words[1]}" }
+    }
     let text = run_checked(command_of(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string", "kern.osproductversion"]))?.stdout
-    text.trim().replace("\n", ", macOS ")
+    Machine { system: .MacOs, processor: words[2].clone(), name: text.trim().replace("\n", ", macOS ") }
+}
+
+/// The chip's name, with the family and model that a cloud machine's generic name leaves out.
+priv fn linux_chip() -> str needs { std.sys.Process } fails { Error } {
+    let report = run_checked(command_of(["env", "LC_ALL=C", "lscpu"]))?.stdout
+    "${field(report, "Model name:")} family ${field(report, "CPU family:")} model ${field(report, "Model:")}"
+}
+
+/// What follows `label` on its line in `report`, or a question mark without one.
+priv fn field(report: str, label: str) -> str {
+    for line in report.lines() {
+        let text = line.trim()
+        if text.starts_with(label) { return text[label.len()..].trim().clone() }
+    }
+    "?"
 }
 
 /// Its 1-minute load average.
-priv fn machine_load() -> f64 needs { std.sys.Env, std.sys.Process } fails { Error } {
-    let command = command_of(["/usr/sbin/sysctl", "-n", "vm.loadavg"])
+priv fn machine_load(machine: Machine) -> f64 needs { std.sys.Env, std.sys.Process } fails { Error } {
+    let command = command_of(match machine.system { .Linux => ["cat", "/proc/loadavg"], .MacOs => ["/usr/sbin/sysctl", "-n", "vm.loadavg"] })
     // Some languages write 0,42.
     command.env = .Some(env_with("LC_ALL", "C"))
     let text = run_checked(command)?.stdout
-    let columns = text.split_whitespace()
-    let load = if columns.len() > 1 { std.num.parse_f64(columns[1]) ?? -1.0 } else { -1.0 }
-    if !(load >= 0.0) { fail Error { code: 2, message: "sysctl gave no load average: ${text}" } }
+    let first = text.replace("{", "").split_whitespace().get_cloned(0) ?? ""
+    let load = std.num.parse_f64(first) ?? -1.0
+    if !(load >= 0.0) { fail Error { code: 2, message: "the system gave no load average: ${text}" } }
     load
 }
 
@@ -25,4 +55,67 @@ priv fn check_quiet(load: f64, limit: Option<f64>) fails { Error } {
     if load > most {
         fail Error { code: 3, message: "the machine is busy: its 1-minute load is ${load}, and ${most} is the most allowed" }
     }
+}
+
+/// The number at the start of `report`'s line that ends in `label`, as macOS's `time -l` prints it.
+priv fn counter(report: str, label: str) -> Option<u64> {
+    for line in report.lines() {
+        let text = line.trim()
+        if text.ends_with(label) { return whole_number(text[..text.len() - label.len()].trim()) }
+    }
+    .None
+}
+
+/// The number `perf stat -x,` counted for `event`. Over several starts it's their mean.
+priv fn perf_counter(report: str, event: str) -> Option<u64> {
+    for line in report.lines() {
+        let columns = line.split(",")
+        if columns.len() > 2 && columns[2] == event { return whole_number(columns[0]) }
+    }
+    .None
+}
+
+priv fn whole_number(digits: str) -> Option<u64> {
+    let value = std.num.parse_f64(digits) ?? -1.0
+    if value > 0.0 { .Some(value.to_u64()) } else { .None }
+}
+
+/// What one run of `argv` cost, or the mean of `starts` runs in a row for a program that's over at once.
+priv fn measure(system: System, argv: Vec<str>, starts: u64) -> Sample needs { std.sys.Process } fails { Error } {
+    let timed: Vec<str> = match system {
+        .Linux => ["perf", "stat", "-x,", "-e", "cycles,instructions,duration_time", "-r", "$starts", "--"],
+        .MacOs => ["/usr/bin/time", "-l"],
+    }
+    timed.append_cloned(argv)
+    let command = command_of(timed)
+    command.stdout = .Null
+    let report = run_checked(command)?.stderr
+    let (cycles, instructions, nanos): (Option<u64>, Option<u64>, Option<u64>) = match system {
+        .Linux => (perf_counter(report, "cycles"), perf_counter(report, "instructions"), perf_counter(report, "duration_time")),
+        .MacOs => (counter(report, "cycles elapsed"), counter(report, "instructions retired"), .None),
+    }
+    if system == .Linux && nanos is .None { fail no_counters(report) }
+    match (cycles, instructions) {
+        (.Some(cycles), .Some(instructions)) => Sample { cycles, instructions, nanos },
+        _ => fail no_counters(report),
+    }
+}
+
+priv fn no_counters(report: str) -> Error {
+    Error { code: 2, message: "no processor counters: the scoreboard needs `perf` with kernel.perf_event_paranoid at 1 or lower on Linux, or Apple silicon on macOS\n${report}" }
+}
+
+/// The most memory `argv` used at once, in bytes. On Linux that's resident memory, which counts the
+/// system libraries it loads; on macOS its own footprint.
+priv fn peak_memory(system: System, argv: Vec<str>) -> u64 needs { std.sys.Process } fails { Error } {
+    let timed: Vec<str> = match system { .Linux => ["/usr/bin/time", "-f", "%M KB"], .MacOs => ["/usr/bin/time", "-l"] }
+    timed.append_cloned(argv)
+    let command = command_of(timed)
+    command.stdout = .Null
+    let report = run_checked(command)?.stderr
+    let memory: Option<u64> = match system {
+        .Linux => if counter(report, "KB") is .Some(kilobytes) { .Some(kilobytes * 1024) } else { .None },
+        .MacOs => counter(report, "peak memory footprint"),
+    }
+    memory ?? { fail no_counters(report) }
 }
