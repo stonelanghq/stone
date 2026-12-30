@@ -3,7 +3,12 @@
 namespace blood.cfg;
 
 @derive(Copy)
-priv enum XTyQuery { MayHoldRef, NonPureBits, InteriorMut, InlineCell }
+priv enum XTyQuery {
+    MayHoldRef, NonPureBits, InteriorMut, InlineCell,
+    /// Whether what a value leads to may be half changed or gone once a trap was caught: a closure or
+    /// a `mut` borrow, whose target only its caller knows, and a handle into a scope that was undone.
+    UnsureAfterTrap
+}
 
 priv fn x_is_interior_mut_origin(origin: blood.NominalOrigin) -> bool {
     blood.is_interior_mut_origin(origin)
@@ -62,7 +67,7 @@ priv fn x_ty_walk(types: blood.Types, env: blood.Sigs, storable_params: Vec<bool
         .Unit | .Never | .Bool | .Int | .Float | .Fn => false
         blood.TyNode.Str => q is XTyQuery.NonPureBits
         blood.TyNode.View { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Mut { elem } =>
-            if q is XTyQuery.InteriorMut { x_ty_walk(types, env, storable_params, q, home, arg_mask, elem, mut stack, depth + 1) } else { !(q is XTyQuery.InlineCell) }
+            if q is .InteriorMut || q is .UnsureAfterTrap && !(node is .Mut) { x_ty_walk(types, env, storable_params, q, home, arg_mask, elem, mut stack, depth + 1) } else { !(q is XTyQuery.InlineCell) }
         .Closure => !(q is .InteriorMut | .InlineCell)
         blood.TyNode.Infer => !(q is XTyQuery.InlineCell)
         blood.TyNode.Param { index } =>
@@ -101,7 +106,7 @@ priv fn x_ty_walk_nominal(types: blood.Types, env: blood.Sigs, storable_params: 
     if stack.contains(key) { return q is XTyQuery.NonPureBits }
     match sig.node {
         blood.SigNode.Struct { origin, ownership, interior_mut, .. } => {
-            if (q is XTyQuery.MayHoldRef || q is XTyQuery.NonPureBits) && blood.own.is_scope_ref_origin(origin) { return true }
+            if q is .MayHoldRef | .NonPureBits | .UnsureAfterTrap && blood.own.is_scope_ref_origin(origin) { return true }
             if q is XTyQuery.NonPureBits && ownership.is_linear() { return true }
             if q is XTyQuery.InteriorMut && (interior_mut || x_is_interior_mut_origin(origin)) { return true }
             if q is XTyQuery.InlineCell && interior_mut { return true }
@@ -992,4 +997,54 @@ priv fn x_blood_needs(env: blood.Sigs, row: u64, needs: Vec<blood.SlotPath>) -> 
         if env.sig_view(r.to_u64()).takes_evidence() { out.push(p.clone()) }
     }
     out
+}
+
+/// The types of what an op's operands name, by their roots.
+priv struct TypesSink { priv types: Vec<blood.TyId> }
+
+impl RoleSink for TypesSink {
+    fn role(mut s: Self, g: Cfg, r: Role) {
+        let place: PlaceId = match r {
+            .AsWritten { site } => g.use_site(site).place
+            .Stated { touch } => match touch.operand {
+                .Site { site } => g.use_site(site).place
+                .Place { place } => place
+                .Temp { temp } => { s.types.push(g.temp_ty(temp)); return }
+                .Local { local } => { s.types.push(g.local_of(local).ty); return }
+            }
+        }
+        match g.place(place).root {
+            .Local { local } => s.types.push(g.local_of(local).ty)
+            .Temp { temp } => s.types.push(g.temp_ty(temp))
+            .Arena => ()
+        }
+    }
+}
+
+/// Forgets each copy of a `defer`'s action that touches a value nobody can vouch for after a trap
+/// ([[XTyQuery.UnsureAfterTrap]]), so that no landing pad runs it. A type parameter may be any type,
+/// so it counts too.
+pub fn Cfg.forget_unsure_runs(mut g: Cfg, env: blood.Sigs) {
+    if g.waiting.runs.len() == 0 { return }
+    // By type, whether it's unsure, once somebody asked.
+    let known: Vec<Option<bool>> = Vec.filled(g.types.nodes.len(), .None)
+    let unsure: Set<u32> = Set.new<u32>()
+    for m in g.waiting.marks {
+        let .Some(run) = m.run else { continue }
+        if unsure.contains(run) { continue }
+        let sink = TypesSink { types: [] }
+        let op = g.op(m.op)
+        if op is .Call { callee: .Local { local }, .. } { sink.types.push(g.local_of(blood.Ordinal.of(local.to_u64())).ty) }
+        Cfg.each_role<TypesSink>(g, op, mut sink)
+        for ty in sink.types {
+            let i = blood.Ordinal.index(ty)
+            let bad = known[i] ?? {
+                let stack: Vec<(u32, u32, u64)> = []
+                x_ty_walk(g.types, env, [], .UnsureAfterTrap, std.u32.MAX, 0, ty, mut stack, 0)
+            }
+            known[i] = .Some(bad)
+            if bad { unsure.insert(run); break }
+        }
+    }
+    for m in mut g.waiting.marks { if m.run is .Some(run) && unsure.contains(run) { m.run = .None } }
 }

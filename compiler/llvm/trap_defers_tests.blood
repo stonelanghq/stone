@@ -75,3 +75,92 @@ test "a defer that traps on the way to a guard is caught there too, and the fram
         }
     }
 }
+
+/// A body whose block 0 traps while a `defer` waits. Blocks 1 and 3 run it, with block 2 between them
+/// in the text.
+priv const DEFER_BODY: str = "  %slot_0 = alloca i64, align 8\n  br label %bb_0\nbb_0:\n  call fastcc void @f(ptr %slot_0)\n  br label %bb_1\nbb_1:\n  %r_1 = load i64, ptr %slot_0, align 8\n  br label %bb_3\nbb_2:\n  ret void\nbb_3:\n  call fastcc void @g(i64 %r_1)\n  br label %bb_2\n}\n"
+
+/// The offset of the line after `line` in [[DEFER_BODY]], or of `line` itself.
+priv fn after_line(line: str) -> u64 fails { NotFound } { DEFER_BODY.find(line)? + line.len() }
+priv fn at_line(line: str) -> u64 fails { NotFound } { DEFER_BODY.find(line)? }
+
+/// The `defer` of [[DEFER_BODY]], which reads slot 0, and a pad for the call in block 0, where that slot
+/// is in state `now` and slot 1 is empty.
+priv fn defer_runs(now: u8, move unsure: Vec<u32>, shared: bool) -> DeferRuns fails { NotFound } {
+    let d = DeferRuns { pads: [PadDefers { pad: 0, innermost: 0, states: [now, 0], unsure }] }
+    d.cover(0, 1, at_line("  %r_1")?, [1, 0], [0], shared)
+    d.close(0, 1, after_line("align 8\n")?, [1, 0])
+    d.end_block(1, after_line("label %bb_3\n")?, [3])
+    d.cover(0, 3, at_line("  call fastcc void @g")?, [1, 0], [0], shared)
+    d.close(0, 3, after_line("(i64 %r_1)\n")?, [1, 0])
+    d.end_block(3, after_line("(i64 %r_1)\n  br label %bb_2\n")?, [2])
+    d
+}
+
+priv fn defer_plan(d: DeferRuns, body: str) -> DeferText {
+    d.plan(BirWaiting { defers: [BirDefer { outer: .None, origin: .Some(5) }], runs: [0] }, body, Set.new<str>(), ["@site"])
+}
+
+test "a pad runs a defer through the blocks that already have its code, wherever they are" {
+    let plan = defer_plan(defer_runs(1, [], false)?, DEFER_BODY)
+    assert plan.pads.get(0)?.runs
+    assert plan.copies.len() == 1
+    // Under names of its own: the first text still uses its values after the `defer`.
+    assert plan.copies[0].text == "defer_run_0:\n  %r_1.again = load i64, ptr %slot_0, align 8\n  br label %bb_3.again\nbb_3.again:\n  call fastcc void @g(i64 %r_1.again)\n  %defer_to_0 = load i32, ptr %trap_after, align 4\n  switch i32 %defer_to_0, label %defer_lost_0 [ i32 0, label %trap_step_0 ]\ndefer_lost_0:\n  unreachable\n"
+}
+
+test "a pad leaves out a defer whose value was moved, may be half changed, or can change through any borrow" {
+    for d in [defer_runs(0, [], false)?, defer_runs(1, [0], false)?, defer_runs(1, [], true)?] {
+        let plan = defer_plan(d, DEFER_BODY)
+        assert !plan.pads.get(0)?.runs
+        assert plan.pads.get(0)?.text == "  call void @__blood_defer_skipped(ptr @site)\n"
+    }
+}
+
+test "a pad leaves out a defer that uses a value made before it" {
+    let body = std.text.replace(DEFER_BODY, "@g(i64 %r_1)", "@g(i64 %r_0)")
+    assert !defer_plan(defer_runs(1, [], false)?, body).pads.get(0)?.runs
+}
+
+/// [[DEFER_BODY]] with block 4 between blocks 1 and 3.
+priv const DEFER_GAP: str = "bb_4:\n  call void @drop_slot_1()\n  br label %bb_3\n"
+priv fn body_with_gap() -> str {
+    std.text.replace(std.text.replace(DEFER_BODY, "label %bb_3\n", "label %bb_4\n"), "}\n", "$DEFER_GAP}\n")
+}
+
+/// [[defer_runs]] for [[body_with_gap]], where block 4 goes on to `next` and drops slot 1, which is in
+/// state `held` at the trap. Block 2, behind the `defer`, goes on to a block of its own.
+priv fn defer_runs_with_gap(next: Vec<u32>, held: u8) -> DeferRuns fails { NotFound } {
+    let d = defer_runs(1, [], false)?
+    d.pads[0].states[1] = held
+    d.end_block(1, after_line("label %bb_3\n")?, [4])
+    let start = body_with_gap().find("  call void @drop_slot_1")?
+    d.cover_loose(4, start, [1], false)
+    d.gap(4, start, start + DEFER_GAP.len() - "bb_4:\n".len(), next)
+    let ret = body_with_gap().find("  ret void\n")?
+    d.gap(2, ret, ret + "  ret void\n".len(), [5])
+    d.settle()
+    d
+}
+
+test "a defer's code takes in a block between two of its own that only drops a value" {
+    let plan = defer_plan(defer_runs_with_gap([3], 0)?, body_with_gap())
+    assert plan.pads.get(0)?.runs
+    assert plan.copies[0].text.contains("\nbb_4.again:\n  call void @drop_slot_1()\n  br label %bb_3.again\n")
+    assert !plan.copies[0].text.contains("bb_2")
+}
+
+test "a pad leaves out a defer when a block between two of its own leads elsewhere or drops a value that was full at the trap" {
+    for d in [defer_runs_with_gap([3, 2], 0)?, defer_runs_with_gap([3], 1)?] {
+        assert !defer_plan(d, body_with_gap()).pads.get(0)?.runs
+    }
+}
+
+test "a pad frees what it holds after its defers ran, except what they used up" {
+    let d = defer_runs(1, [], false)?
+    for p in mut d.copies[0].pieces { p.after = [0, 0] }
+    let holds = PadBody { regs: "", slots: [PadFree { slot: 0, text: "  free slot 0\n" }, PadFree { slot: 1, text: "  free slot 1\n" }], caps: "" }
+    let text = holds.render(0, defer_plan(d, DEFER_BODY))
+    assert text.contains("  free slot 1\n")
+    assert !text.contains("  free slot 0\n")
+}
