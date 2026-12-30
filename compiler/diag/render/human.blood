@@ -1637,6 +1637,37 @@ priv fn line_from_start(src: str, ln: LineSlice) -> blood.drive_core.ShownLine {
     blood.drive_core.shown_line(src, ln.lo, ln.hi, ln.lo)
 }
 
+/// The lines of a span from line `first` to `last` that are shown: all of a short one, and the first two
+/// and last two of a long one.
+priv fn shown_span_lines(first: u64, last: u64) -> Vec<u64> {
+    if last - first + 1 > blood.drive_core.MAX_MULTILINE_SNIPPET_LINES && last >= first + 4 {
+        [first, first + 1, last - 1, last]
+    } else {
+        [idx for idx in first..last + 1]
+    }
+}
+
+/// Splits `placed` into the spans that can share rows and the others. The first span on a long line
+/// decides which part of it is shown, and one that starts outside that part has nothing to point at.
+priv fn split_unshown(src: str, lines: Vec<LineSlice>, placed: Vec<PlacedSpan>) -> (Vec<PlacedSpan>, Vec<PlacedSpan>) {
+    if lines.is_empty() { return (placed.clone(), []) }
+    let parts = Map.new<u64, blood.drive_core.ShownLine>()
+    let together: Vec<PlacedSpan> = []
+    let apart: Vec<PlacedSpan> = []
+    for ps in placed {
+        let (lo, hi) = blood.drive_core.clamp_span(src, ps.res.span.start, ps.res.span.end)
+        let first = line_index_for(lines, lo)
+        let part = parts.get_cloned(first) ?? blood.drive_core.shown_line(src, lines[first].lo, lines[first].hi, lo)
+        if (part.cut_before && lo < part.lo) || (part.cut_after && lo >= part.hi) { apart.push(ps.clone()); continue }
+        parts.insert(first, part)
+        for idx in shown_span_lines(first, std.num.max(first, line_index_for(lines, if hi > lo { hi - 1 } else { lo }))) {
+            if !parts.contains(idx) { parts.insert(idx, line_from_start(src, lines[idx])) }
+        }
+        together.push(ps.clone())
+    }
+    (together, apart)
+}
+
 /// Build `SourceRow` entries for all spans sharing one source buffer, visiting only the shown
 /// line ranges of pre-computed `lines` and `hl` with tab-aware grapheme display-cell columns.
 priv fn build_rows_from_indexed(
@@ -1647,7 +1678,6 @@ priv fn build_rows_from_indexed(
 ) -> Vec<SourceRow> {
     if lines.is_empty() || placed.is_empty() { return [] }
     let shown_lines: Vec<u64> = []
-    let span_idxs: Vec<u64> = []
     let marks_by_idx = Map.new<u64, Vec<SpanMark>>()
     // The first span on a line decides which part of a long one is shown.
     let parts = Map.new<u64, blood.drive_core.ShownLine>()
@@ -1659,18 +1689,7 @@ priv fn build_rows_from_indexed(
         let last_raw = line_index_for(lines, last_off)
         let last = if last_raw < first { first } else { last_raw }
         if first > 0 { shown_lines.push(first - 1) }
-        let elide = last - first + 1 > blood.drive_core.MAX_MULTILINE_SNIPPET_LINES
-            && last >= first + 4
-        span_idxs.clear()
-        if elide {
-            span_idxs.push(first)
-            span_idxs.push(first + 1)
-            span_idxs.push(last - 1)
-            span_idxs.push(last)
-        } else {
-            for idx in first..(last + 1) { span_idxs.push(idx) }
-        }
-        for idx in span_idxs {
+        for idx in shown_span_lines(first, last) {
             shown_lines.push(idx)
             let ln = lines[idx]
             let part = parts.get_cloned(idx) ?? blood.drive_core.shown_line(src, ln.lo, ln.hi, if idx == first { lo } else { ln.lo })
@@ -1718,7 +1737,7 @@ priv fn build_rows_from_indexed(
 }
 
 /// Build `SourceRow` entries for `placed`, which are all in the file of the error or all in the one
-/// `peer` names. Each text is indexed and highlighted once in `cache`, which tells texts apart by
+/// `peer` names, and hand back those that need rows of their own (`split_unshown`). Each text is indexed and highlighted once in `cache`, which tells texts apart by
 /// `owner` and the anchor's place: comparing them would read the whole file for every error.
 priv fn build_rows_cached(
     mut cache: Map<str, IndexedSource>,
@@ -1728,7 +1747,7 @@ priv fn build_rows_cached(
     peers: Map<str, DiagSpanContext>,
     anchor: ResolvedSpan,
     placed: Vec<PlacedSpan>,
-) -> Vec<SourceRow> {
+) -> (Vec<SourceRow>, Vec<PlacedSpan>) {
     let source: view str = source_at(peer, ctx, peers)
     let skip_bom = anchor.start_line == 1 && anchor.start_col == 1
     let buf_key = "$owner\x00${anchor.span.path}\x00${anchor.start_line}\x00${anchor.start_col}"
@@ -1741,8 +1760,11 @@ priv fn build_rows_cached(
         })
     }
     match cache.get_view(buf_key) {
-        .Some(entry) => build_rows_from_indexed(source, entry.lines, entry.hl, placed)
-        .None => []
+        .Some(entry) => {
+            let (together, apart) = split_unshown(source, entry.lines, placed)
+            (build_rows_from_indexed(source, entry.lines, entry.hl, together), apart)
+        }
+        .None => ([], [])
     }
 }
 
@@ -2085,18 +2107,16 @@ priv fn build_fault_frame_named(
     let same_buf: Vec<PlacedSpan> = []
     let others: Vec<PlacedSpan> = []
     for ps in move all_placed {
-        // Two places far apart in one long line can't share the part of it that is shown.
-        let apart = std.num.max(anchor.span.start, ps.res.span.start) - std.num.min(anchor.span.start, ps.res.span.start)
-        let beside = anchor.loc.line != ps.res.loc.line || apart <= blood.drive_core.MAX_SHOWN_LINE
-        if beside && anchor.span.path == ps.res.span.path && anchor.start_line == ps.res.start_line && peer == ps.peer { same_buf.push(move ps) }
+        if anchor.span.path == ps.res.span.path && anchor.start_line == ps.res.start_line && peer == ps.peer { same_buf.push(move ps) }
         else { others.push(move ps) }
     }
-    let rows = build_rows_cached(mut cache.texts, peer ?? "", peer, c, peers, anchor, same_buf)
+    let (rows, apart) = build_rows_cached(mut cache.texts, peer ?? "", peer, c, peers, anchor, same_buf)
+    others.append_move(move apart)
     let extra_sections: Vec<SecondarySection> = []
     for other in move others {
         let o_loc = format_resolved_location(other.res)
         let o_anchor = other.res.clone()
-        let o_rows = build_rows_cached(mut cache.texts, other.peer ?? "", other.peer, c, peers, o_anchor, [other.clone()])
+        let (o_rows, _) = build_rows_cached(mut cache.texts, other.peer ?? "", other.peer, c, peers, o_anchor, [other.clone()])
         extra_sections.push(SecondarySection { loc: move o_loc, rows: move o_rows })
     }
     DiagFrame {
@@ -2141,7 +2161,7 @@ pub fn build_lint_doc(report: blood.lint.LintReport, contexts: Map<str, DiagSpan
                 let placed: Vec<PlacedSpan> = [
                     PlacedSpan { res: move res, label: "", primary: true },
                 ]
-                rows = build_rows_cached(mut cache, f.def_name, .None, ctx, Map.new(), placed[0].res, placed)
+                rows = build_rows_cached(mut cache, f.def_name, .None, ctx, Map.new(), placed[0].res, placed).0
             }
         }
         let fix: Option<FixBlock> = match f.suggestion {
