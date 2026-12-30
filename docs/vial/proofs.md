@@ -226,6 +226,7 @@ The core imports BIR's definitions and nothing from `compiler/prove`. For scale,
 ### What you still trust
 
 - Blood's ownership checker. The core assumes two mutable places never overlap.
+- Blood's resolver: a private function is called only from its own namespace. `callers.blood` looks for other callers nowhere else.
 - Blood's verifier, about types. The core assumes that an operation's result has the type of its register, and that a call passes and returns what its callee declares. It checks that a value fits only where the value moves to another register: a copy, a load or a cast.
 - Blood's range prover, for every claim it makes. The report says how many rest on it.
 - The rest of the compiler, LLVM and `std/rt`.
@@ -294,7 +295,7 @@ Blood's gate stays as it is: `verify_direct_unit` checks the function with its r
 The decisions for a shard's functions, and for each inlined copy of a function from another shard, join its `spec_digest`. `emit_shard_digest_with_buf_facts` already does this for another whole-program fact. So a new unproven caller anywhere changes the decision, the digest and the object, even though the function itself didn't change.
 
 - With no certificate, a stale one or a refused one, the check stays. There's no flag to skip this.
-- `blood test` keeps every check. A test can call a private function in ways the program never does, and no proof has looked at those calls, because test files don't ship.
+- Any build whose program has a form with `FormBatch.Test` keeps every check, so `blood test` and `blood bench` do. A test can call a private function in ways the program never does, and no proof has looked at those calls, because tests don't ship.
 - Development builds keep their checks. Their rewrite passes run Blood's prover again, which would refuse Vial's claims.
 
 ## Counting
