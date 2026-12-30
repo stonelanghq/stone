@@ -390,57 +390,98 @@ priv fn doc_span_key_eq_fast(src: [u8], off: u64, klen: u64, key: [u8], k0: u8, 
     std.bytes.eq(src[off..off + klen], key)
 }
 
-/// Looks up `key` in `obj_idx` (last-write-wins, zero-alloc; backwards scan when `all_scalars`).
-/// Under `@overflow(wrap)`, `klen <= 2^56 - 1` guards `klen << 8`, `klen > 0` guards `klen - 1`,
-/// and `obj_idx < doc.nodes.len()` / `i < cnt` bound all sealed tape and shape indices.
-@overflow(wrap)
+/// The longest key that [[doc_key_word]] holds whole.
+priv const DOC_KEY_WORD_BYTES: u64 = 7u64
+
+/// The first 7 bytes of `key`, with its length on top (255 for any longer). Two keys of up to 7 bytes are
+/// equal exactly when their words are; longer ones with the same word still have to be compared.
+@inline(always) @overflow(wrap)
+priv fn doc_key_word(key: [u8]) -> u64 {
+    let n: u64 = key.len
+    let first: u64 = if n >= 8u64 {
+        std.bytes.load_u64_le(key, 0u64) & 0x00ff_ffff_ffff_ffffu64
+    } else if n >= 4u64 {
+        std.bytes.load_u32_le(key, 0u64).to_u64() | (std.bytes.load_u32_le(key, n - 4u64).to_u64() << ((n - 4u64) << 3u64))
+    } else if n > 0u64 {
+        let mid: u64 = n >> 1u64
+        key[0].to_u64() | (key[mid].to_u64() << (mid << 3u64)) | (key[n - 1u64].to_u64() << ((n - 1u64) << 3u64))
+    } else { 0u64 }
+    first | (std.num.min<u64>(n, 255u64) << 56u64)
+}
+
+/// The tape index of field `i`'s value in the shaped object at `obj_idx`, which has more than `i` fields.
+@inline(always) @overflow(wrap)
+priv fn doc_field_idx(doc: Doc, obj_idx: u64, i: u64) -> u64 {
+    let cur: u64 = obj_idx + 1u64
+    for _ in 0..i {
+        let nd: TapeNode = doc.nodes.get(cur)
+        cur = if (nd.tag_len & DOC_TAG_MASK) >= DOC_TAG_ARRAY { nd.payload } else { cur + 1u64 }
+    }
+    cur
+}
+
+/// Looks up `key` in the object at `obj_idx` (last-write-wins, zero-alloc). Only the choice of search is
+/// inlined: each search saves the registers it needs, and in one function every lookup would save them all.
+@inline(always) @overflow(wrap)
 priv fn doc_get_bytes(doc: Doc, obj_idx: u64, key: [u8]) -> Option<u64> {
     if obj_idx >= doc.nodes.len() { return .None }
     let tl: u64 = doc.nodes.get(obj_idx).tag_len
-    let tag: u64 = tl & DOC_TAG_MASK
+    if (tl & DOC_TAG_MASK) == DOC_TAG_SHAPED_OBJ { doc_get_in_shaped(doc, tl, obj_idx, key) }
+    else { doc_get_in_plain(doc, tl, obj_idx, key) }
+}
+
+/// [[doc_get_bytes]] for the shaped object at `obj_idx`, whose tag is `tl`.
+@inline(never)
+priv fn doc_get_in_shaped(doc: Doc, tl: u64, obj_idx: u64, key: [u8]) -> Option<u64> {
+    if key.len > DOC_KEY_WORD_BYTES { doc_get_long_in_shaped(doc, tl, obj_idx, key) }
+    else { doc_find_in_shape(doc, tl, obj_idx, key) }
+}
+
+/// [[doc_get_in_shaped]] for a key too long for its word to hold.
+@inline(never)
+priv fn doc_get_long_in_shaped(doc: Doc, tl: u64, obj_idx: u64, key: [u8]) -> Option<u64> {
+    doc_find_in_shape(doc, tl, obj_idx, key)
+}
+
+/// Finds `key` in the shape of the object at `obj_idx`. That alone says which field it is, so only the
+/// fields before it are stepped over. Inlined into a caller for short keys, it has no bytes to compare.
+@inline(always) @overflow(wrap)
+priv fn doc_find_in_shape(doc: Doc, tl: u64, obj_idx: u64, key: [u8]) -> Option<u64> {
+    let koff: u64 = doc.shapes.get(tl >> 56u64).keys_off.to_u64()
+    let i: u64 = (tl >> 8u64) & 0xffu64
+    let spans: [DocKeySpan] = doc.shape_spans.slice(koff, koff + i)
+    let word: u64 = doc_key_word(key)
+    while i > 0u64 {
+        i -= 1u64
+        let sp: DocKeySpan = spans[i]
+        if sp.word == word && (key.len <= DOC_KEY_WORD_BYTES || std.bytes.eq(doc_src(doc)[sp.off..sp.off + sp.len], key)) {
+            return .Some(if (tl & DOC_FLAG_ALL_SCALARS) != 0u64 { obj_idx + 1u64 + i } else { doc_field_idx(doc, obj_idx, i) })
+        }
+    }
+    .None
+}
+
+/// [[doc_get_bytes]] for an object that keeps its own keys, or a node that isn't an object, at `obj_idx`
+/// with the tag `tl`.
+@inline(never) @overflow(wrap)
+priv fn doc_get_in_plain(doc: Doc, tl: u64, obj_idx: u64, key: [u8]) -> Option<u64> {
     let klen: u64 = key.len
-    if klen > 0x00ff_ffff_ffff_ffffu64 { return .None }
+    if (tl & DOC_TAG_MASK) != DOC_TAG_OBJECT || (tl & DOC_FLAG_EMPTY) != 0u64 { return .None }
     let src: [u8] = doc_src(doc)
     let k0: u8 = if klen > 0u64 { key[0] } else { 0u8 }
     let klast: u8 = if klen > 0u64 { key[klen - 1u64] } else { 0u8 }
-    if tag == DOC_TAG_SHAPED_OBJ {
-        let sh: DocShape = doc.shapes.get(tl >> 56u64)
-        let cnt: u64 = (tl >> 8u64) & 0xffu64
-        let koff: u64 = sh.keys_off.to_u64()
-        if (tl & DOC_FLAG_ALL_SCALARS) != 0u64 {
-            let i: u64 = cnt
-            while i > 0u64 {
-                i -= 1u64
-                let sp: DocKeySpan = doc.shape_spans.get(koff + i)
-                if sp.len == klen && doc_span_key_eq_fast(src, sp.off, klen, key, k0, klast) { return .Some(obj_idx + 1u64 + i) }
-            }
-            return .None
-        }
-        let cur: u64 = obj_idx + 1u64
-        let found: Option<u64> = .None
-        let i: u64 = 0u64
-        while i < cnt {
-            let sp: DocKeySpan = doc.shape_spans.get(koff + i)
-            if sp.len == klen && doc_span_key_eq_fast(src, sp.off, klen, key, k0, klast) { found = .Some(cur) }
-            let vn: TapeNode = doc.nodes.get(cur)
-            cur = if (vn.tag_len & DOC_TAG_MASK) >= DOC_TAG_ARRAY { vn.payload } else { cur + 1u64 }
-            i += 1u64
-        }
-        return found
-    }
-    if tag != DOC_TAG_OBJECT || (tl & DOC_FLAG_EMPTY) != 0u64 { return .None }
     let cnt: u64 = tl >> 8u64
     let cur: u64 = obj_idx + 1u64
     let found: Option<u64> = .None
-    // DOC_TAG_STR_SPAN carries no flag bits in the low byte; escaped keys take the slow branch.
-    let want_tl: u64 = DOC_TAG_STR_SPAN | (klen << 8u64)
     let i: u64 = 0u64
     while i < cnt {
         let kn: TapeNode = doc.nodes.get(cur)
-        if kn.tag_len == want_tl {
-            if doc_span_key_eq_fast(src, kn.payload, klen, key, k0, klast) { found = .Some(cur + 1u64) }
-        } else if (kn.tag_len >> 8u64) == klen && std.bytes.eq(doc_str_slice(doc, kn), key) {
-            found = .Some(cur + 1u64)
+        if (kn.tag_len >> 8u64) == klen {
+            // A key with escapes isn't in the source as it reads, so it's compared from where it was decoded.
+            let same: bool = if (kn.tag_len & DOC_TAG_MASK) == DOC_TAG_STR_SPAN {
+                doc_span_key_eq_fast(src, kn.payload, klen, key, k0, klast)
+            } else { std.bytes.eq(doc_str_slice(doc, kn), key) }
+            if same { found = .Some(cur + 1u64) }
         }
         let vn: TapeNode = doc.nodes.get(cur + 1u64)
         cur = if (vn.tag_len & DOC_TAG_MASK) >= DOC_TAG_ARRAY { vn.payload } else { cur + 2u64 }
