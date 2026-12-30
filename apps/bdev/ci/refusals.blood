@@ -3,7 +3,7 @@
 /// and reason, and without BIR traps, eval gaps, or compiler crashes.
 namespace bdev;
 
-priv const CI_REFUSALS_USAGE: str = "usage: blood-dev ci refusals [--root DIR] [--blood PATH] [--db DIR] [--suite http|watch|gpu|all] [--] [fixture ...]\n\nChecks unloaded pkg/*/refusals/*.blood fixtures against isolated workspaces.\nEvery fixture must fail with exit status 1 and a single matching `[stage] rejected <kind>`\ndiagnostic, with no BIR trap names from compiler/bir/types.blood or unprefixed errors.\n\nOptions:\n  --root DIR              Repository root (default: .)\n  --blood PATH            blood executable path or PATH name (default: blood)\n  --db DIR                Pre-built Blood store containing k2/ (--suite http only)\n  --suite http|watch|gpu|all  Refusal suite to run (default: all)\n  -h, --help              Show this help\n\nPositional fixtures require --suite http, watch or gpu.\n"
+priv const CI_REFUSALS_USAGE: str = "usage: blood-dev ci refusals [--root DIR] [--blood PATH] [--db DIR] [--suite http|watch|gpu|all] [--] [fixture ...]\n\nChecks unloaded pkg/*/refusals/*.blood fixtures against isolated workspaces.\nEvery fixture must fail with exit status 1 and a single matching `[stage] rejected <kind>`\ndiagnostic, with no BIR trap names from compiler/bir/types.blood or unprefixed errors.\nA watch or gpu fixture runs `blood check` unless it names `/// command: test`.\n\nOptions:\n  --root DIR              Repository root (default: .)\n  --blood PATH            blood executable path or PATH name (default: blood)\n  --db DIR                Pre-built Blood store containing k2/ (--suite http only)\n  --suite http|watch|gpu|all  Refusal suite to run (default: all)\n  -h, --help              Show this help\n\nPositional fixtures require --suite http, watch or gpu.\n"
 
 priv const REFUSAL_TRAPS_REL: str = "compiler/bir/types.blood"
 priv const REFUSAL_TRAPS_MAX_BYTES: u64 = 16_777_216u64
@@ -343,9 +343,11 @@ priv fn refusal_parse_header_kind(text: str) -> Option<str> {
     if refusal_is_valid_kind(kind) { .Some(kind) } else { .None }
 }
 
+/// The value of the header field `prefix` on the three lines after the kind line (`/// expect:`,
+/// `/// anchor:` and `/// command:`, in any order), or `.None` when none of them starts with it.
 priv fn refusal_parse_header_field(lines: [str], prefix: str) -> Result<Option<str>, str> {
     let idx: u64 = 1u64
-    while idx < 3u64 && idx < lines.len() {
+    while idx < 4u64 && idx < lines.len() {
         let raw: str = lines[idx]
         let line: str = (try std.text.strip_suffix(raw, "\r")).ok() ?? raw.clone()
         if line.starts_with(prefix) {
@@ -980,9 +982,33 @@ priv fn refusal_copy_pkg_sources(src: str, dst: str, flavor: std.path.PathFlavor
     }
 }
 
+/// The `blood` command a fixture runs. `check` stops before lowering, so a refusal that only
+/// lowering finds (a kernel's GPU subset, say) needs `test`, with a test that reaches the code.
+@derive(Eq, Copy)
+priv enum RefusalCommand { Check, Test }
+
+priv fn RefusalCommand.word(c: RefusalCommand) -> str {
+    match c { .Check => "check", .Test => "test" }
+}
+
+/// The command a fixture names with `/// command: check|test`, or `default` when it names none.
+/// Any other word fails closed rather than falling back.
+priv fn refusal_fixture_command(text: str, default: RefusalCommand) -> Result<RefusalCommand, str> {
+    let lines: Vec<str> = kaizen_raw_lines(text)
+    match refusal_parse_header_field(lines.view_of(), "/// command:") {
+        .Ok(.None) => .Ok(default),
+        .Ok(.Some(w)) => if w == "check" { .Ok(.Check) } else if w == "test" { .Ok(.Test) } else {
+            .Err("unknown command '${w}' (expected check or test)")
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
 /// How a package's refusal suite stages and judges its fixtures.
 priv struct RefusalPkgSuite {
     pkg: str
+    /// The command a fixture runs unless it names one with `/// command:`.
+    command: RefusalCommand
     /// Stage the package's non-test sources beside each fixture, for fixtures that call it.
     with_sources: bool
     /// Each fixture also names its diagnostic (`/// expect:`, which may start with the stage) and
@@ -990,8 +1016,8 @@ priv struct RefusalPkgSuite {
     pinned: bool
 }
 
-priv const REFUSAL_WATCH_SUITE: RefusalPkgSuite = RefusalPkgSuite { pkg: "watch", with_sources: false, pinned: false }
-priv const REFUSAL_GPU_SUITE: RefusalPkgSuite = RefusalPkgSuite { pkg: "gpu", with_sources: true, pinned: true }
+priv const REFUSAL_WATCH_SUITE: RefusalPkgSuite = RefusalPkgSuite { pkg: "watch", command: .Check, with_sources: false, pinned: false }
+priv const REFUSAL_GPU_SUITE: RefusalPkgSuite = RefusalPkgSuite { pkg: "gpu", command: .Check, with_sources: true, pinned: true }
 
 /// What a pinned fixture expects: its kind, plus the required `/// expect:` and `/// anchor:`.
 priv fn refusal_pinned_expect(text: str) -> Result<RefusalExpect, str> {
@@ -1064,7 +1090,11 @@ priv fn refusal_run_pkg(
             failed = true
             continue
         }
-        let run: CiRun = ci_exec(blood, ["--color", "never", "check"], pkg_dir, .Some(env.view_of()))
+        let command: RefusalCommand = match refusal_fixture_command(text, suite.command) {
+            .Ok(c) => c,
+            .Err(e) => { let _ = ci_write_out("FAIL ${name}: ${e}\n"); failed = true; continue },
+        }
+        let run: CiRun = ci_exec(blood, ["--color", "never", command.word()], pkg_dir, .Some(env.view_of()))
         let expect: RefusalExpect = if !suite.pinned { RefusalExpect { kind, anchor: "", reason: "" } } else {
             match refusal_pinned_expect(text) {
                 .Ok(v) => v,
