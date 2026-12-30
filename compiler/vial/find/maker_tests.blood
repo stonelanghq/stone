@@ -61,23 +61,88 @@ priv fn Maker.condition(mut m: Maker) -> u32 {
     dst
 }
 
+/// A way around an operation, and how many numbers are set on it too.
+@derive(Copy)
+priv struct Detour { after: u32, known: u64 }
+
+/// Mostly goes on only where `lhs <op> rhs` holds, so that a run doesn't end at the first operation that can trap.
+/// Without that, what follows can count on the check having passed.
+priv fn Maker.guard(mut m: Maker, op: compiler.BirBinOp, lhs: u32, rhs: u32, mut around: Vec<Detour>) {
+    if m.dice.roll(4) == 0 { return }
+    let known = m.numbers.len()
+    around.push(Detour { after: m.only_if(op, lhs, rhs), known })
+}
+
+/// The same against a plain number.
+priv fn Maker.guard_by(mut m: Maker, op: compiler.BirBinOp, lhs: u32, limit: u64, mut around: Vec<Detour>) {
+    let rhs = m.reg(PT_U64)
+    m.add(pt_number(rhs, limit))
+    m.guard(op, lhs, rhs, mut around)
+}
+
+/// Brings every way around back together. What was set on only one of them is gone.
+priv fn Maker.meet(mut m: Maker, around: Vec<Detour>) {
+    for back in 0..around.len() {
+        let way = around[around.len() - 1 - back]
+        m.join(way.after)
+        m.numbers.truncate(way.known)
+    }
+}
+
+/// Mostly keeps `lhs op rhs` from trapping.
+priv fn Maker.guard_arithmetic(mut m: Maker, op: compiler.BirBinOp, lhs: u32, rhs: u32, mut around: Vec<Detour>) {
+    match op {
+        .IntAddChecked | .IntMulChecked => for n in [lhs, rhs] { m.guard_by(.Lt, n, 1 << 31, mut around) }
+        .IntSubChecked => m.guard(.Ge, lhs, rhs, mut around)
+        .IntDivChecked | .IntRemChecked => m.guard_by(.Ne, rhs, 0, mut around)
+        .ShrChecked | .ShlChecked => m.guard_by(.Lt, rhs, 64, mut around)
+        _ => ()
+    }
+}
+
 priv fn Maker.arithmetic(mut m: Maker) {
     let ops: Vec<compiler.BirBinOp> = [
         .IntAddChecked, .IntAddChecked, .IntSubChecked, .IntSubChecked, .IntMulChecked, .IntAddWrap, .IntSubWrap, .BitAnd,
         .BitOr, .BitXor, .ShrChecked, .IntDivChecked, .IntRemChecked,
     ]
     let (lhs, rhs) = (m.number(), m.number())
+    let op = ops[m.dice.roll(ops.len())]
+    let around: Vec<Detour> = []
+    m.guard_arithmetic(op, lhs, rhs, mut around)
     let dst = m.reg(PT_U64)
-    m.add(pt_binary(dst, ops[m.dice.roll(ops.len())], lhs, rhs))
+    m.add(pt_binary(dst, op, lhs, rhs))
     m.keep(dst)
+    m.meet(around)
+}
+
+/// Reads the buffer at any number, and keeps what's there.
+priv fn Maker.read_any(mut m: Maker) {
+    let (index, room) = (m.number(), m.length())
+    let around: Vec<Detour> = []
+    m.guard(.Lt, index, room, mut around)
+    let item = m.load(PT_U64, sites_index(RND_SLOT, index, .Checked))
+    m.keep(item)
+    m.meet(around)
+}
+
+priv fn Maker.pop(mut m: Maker) {
+    let room = m.length()
+    let around: Vec<Detour> = []
+    m.guard_by(.Gt, room, 0, mut around)
+    let dst = m.reg(PT_U64)
+    m.add(.BufPop { dst, place: pt_slot(RND_SLOT), bounds: .Checked })
+    m.keep(dst)
+    m.meet(around)
 }
 
 /// Arithmetic in 8 bits, signed or not, on what's left of two numbers.
 priv fn Maker.narrow(mut m: Maker) {
     let ty = if m.dice.roll(2) == 0 { PT_U8 } else { PT_I8 }
     let cut: Vec<u32> = []
+    let around: Vec<Detour> = []
     for _ in 0..2 {
         let src = m.number()
+        m.guard_by(.Lt, src, 12, mut around)
         let dst = m.reg(ty)
         m.add(.Cast { dst, src_ty: PT_U64, dst_ty: ty, kind: .IntTrunc, src })
         cut.push(dst)
@@ -88,10 +153,12 @@ priv fn Maker.narrow(mut m: Maker) {
     if ty == PT_U8 {
         let wide = m.reg(PT_U64)
         m.add(.Cast { dst: wide, src_ty: ty, dst_ty: PT_U64, kind: .IntExtendUnsigned, src: result })
-        return m.keep(wide)
+        m.keep(wide)
+    } else {
+        let negated = m.reg(ty)
+        m.add(.Unary { dst: negated, ty, op: .IntNegChecked, src: result })
     }
-    let negated = m.reg(ty)
-    m.add(.Unary { dst: negated, ty, op: .IntNegChecked, src: result })
+    m.meet(around)
 }
 
 /// Goes one way or the other on `cond`, with statements on both.
@@ -332,29 +399,38 @@ priv fn Maker.text(mut m: Maker) {
 
 /// Loads two numbers at once from a part of the buffer, and keeps one.
 priv fn Maker.lanes(mut m: Maker) {
-    let (start, end) = (m.number(), m.number())
+    let (start, end, room) = (m.number(), m.number(), m.length())
+    let around: Vec<Detour> = []
+    m.guard(.Le, start, end, mut around)
+    m.guard(.Le, end, room, mut around)
     let part = m.reg(PT_WORDS)
     m.add(.BufSlice { dst: part, elem_ty: PT_U64, place: pt_slot(RND_SLOT), start, end, writable: false, bounds: .Checked })
-    let at = m.number()
+    let at = m.small()
     let (both, lane, dst) = (m.reg(PT_TWO), m.reg(PT_U64), m.reg(PT_U64))
     m.add(.LaneOp { dst: .Some(both), ty: PT_TWO, kind: .LoadSlice, args: [part, at], place: .None, bounds: .Checked })
     m.add(pt_number(lane, m.dice.roll(2)))
     m.add(.LaneGet { dst, ty: PT_TWO, src: both, index: lane, bounds: .Checked })
     m.keep(dst)
+    m.meet(around)
 }
 
-/// Calls another function, which may change the buffer and the pair. Then maybe uses what it left in the pair.
-priv fn Maker.call(mut m: Maker) {
+/// Calls `callee`, which may change the buffer and the pair. Then maybe uses what it left in the pair.
+priv fn Maker.call(mut m: Maker, callee: u32) {
     let (x, y, z, w) = (m.number(), m.number(), m.number(), m.number())
     let choice = m.load(PT_ENUM, pt_slot(RND_ENUM))
     let dst = m.reg(PT_U64)
-    m.add(.Call { dst, callee: m.calls[m.dice.roll(m.calls.len())], args: [
+    m.add(.Call { dst, callee, args: [
         .ByValue { reg: x, convention: .Read }, .ByValue { reg: y, convention: .Read }, .ByPlace { place: pt_slot(RND_SLOT), convention: .Inout },
         .ByValue { reg: z, convention: .Read }, .ByValue { reg: w, convention: .Read },
         .ByPlace { place: pt_slot(RND_PAIR), convention: .Inout }, .ByValue { reg: choice, convention: .Read },
     ] })
     m.keep(dst)
-    if m.dice.roll(3) == 0 { let index = m.load(PT_U64, rnd_part(m.dice.roll(2))); m.read_at(index) }
+    if m.dice.roll(3) != 0 { return }
+    let (index, room) = (m.load(PT_U64, rnd_part(m.dice.roll(2))), m.length())
+    let around: Vec<Detour> = []
+    m.guard(.Lt, index, room, mut around)
+    m.read_at(index)
+    m.meet(around)
 }
 
 priv fn Maker.while_loop(mut m: Maker, depth: u64) {
@@ -375,16 +451,11 @@ priv fn Maker.statement(mut m: Maker, depth: u64) {
     let whole = pt_slot(RND_SLOT)
     match m.dice.roll(if depth == 0 { 20 } else { 27 }) {
         0 | 1 => m.arithmetic()
-        2 | 3 | 4 => {
-            let index = m.number()
-            let dst = m.reg(PT_U64)
-            m.add(.LoadPlace { dst, place: sites_index(RND_SLOT, index, .Checked) })
-            m.keep(dst)
-        }
+        2 | 3 | 4 => m.read_any()
         5 => { let elem = m.number(); m.add(.BufPush { place: whole, elem }) }
         6 => { let len = m.number(); m.add(.BufTruncate { place: whole, len }) }
-        7 => { let dst = m.reg(PT_U64); m.add(.BufPop { dst, place: whole, bounds: .Checked }); m.keep(dst) }
-        8 | 9 => m.call()
+        7 => m.pop()
+        8 | 9 => m.call(m.calls[m.dice.roll(m.calls.len())])
         10 => m.narrow()
         11 => m.opaque()
         12 => m.shuffle()
@@ -423,7 +494,13 @@ priv fn Maker.fill_slots(mut m: Maker) {
     m.add(pt_number(zero, 0))
     m.add(pt_store(3, zero))
     m.add(pt_store(4, zero))
-    m.add(pt_number(count, m.dice.roll(6)))
+    // Up to 7 items. Half the time that's up to what the function was given, so it differs from run to run.
+    if m.dice.roll(2) == 0 { m.add(pt_number(count, m.dice.roll(6))) } else {
+        let (given, most) = (m.reg(PT_U64), m.reg(PT_U64))
+        m.add(pt_load(given, m.dice.roll(2).to_u32()))
+        m.add(pt_number(most, 7))
+        m.add(pt_binary(count, .BitAnd, given, most))
+    }
     m.add(.BufFilled { dst: buffer, count, elem_ty: PT_U64, elem: count })
     m.add(pt_store(RND_SLOT, buffer))
     m.new_pair(zero, count)
@@ -446,7 +523,8 @@ priv fn rnd_function(mut dice: Dice, def: u32) -> compiler.BirFunction {
     if def == 0 { m.fill_slots() }
     m.new_text()
     let depth = m.dice.roll(3)
-    for _ in 0..3 { m.statements(depth) }
+    // Something has to run the other functions, or nothing says whether what's proven in them holds.
+    for part in 0u32..3 { if def == 0 && part > 0 { m.call(part) }; m.statements(depth) }
     let last = m.number()
     m.end(pt_return(last))
     dice = m.dice

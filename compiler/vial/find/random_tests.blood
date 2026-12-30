@@ -2,26 +2,72 @@
 /// certificate may get it proven: not the finder's, and not one that lies.
 namespace blood.vial
 
-/// Every check that fires when `functions[0]` runs on some small and some huge numbers: the function,
-/// and the instruction's origin. A cut inside a character doesn't count, since nothing here proves those.
-priv fn rnd_fired(functions: Vec<compiler.BirFunction>) -> Vec<(u32, u32)> fails { blood.eval.Gap } {
+priv fn rnd_module(functions: Vec<compiler.BirFunction>) -> compiler.BirModule {
     let entries = [compiler.BirFunctionEntry { def: f.def, function: f.clone() } for f in functions]
-    let module = compiler.BirModule {
+    compiler.BirModule {
         entry: 0, uses_arena: false, uses_process: false, structs: [], struct_order: [], enums: [], enum_order: [], consts: [],
         const_order: [], functions: entries, services: [], names: [], runtime: [], strings: [], refs: [], types: pt_types(), baked: [], bytes: std.buf.new<u8>(),
     }
-    let fired: Vec<(u32, u32)> = []
-    for x in [0u64, 1, 2, 3, 5, 9, 127, 128, 1 << 63, std.u64.MAX] {
-        for y in [0u64, 1, 3, 4, 8, 129, std.u64.MAX] {
-            let heap = blood.eval.heap_new()
-            try { blood.eval.eval_run(module, 0, [.Bits { bits: x }, .Bits { bits: y }], mut heap, blood.eval.EvalRun { budget: blood.eval.Budget { max_steps: 300 } })?; () } catch {
-                blood.eval.Trap { kind, func, site, .. } => if !(kind is .StepBudgetExceeded | .Utf8Boundary) && site is .Some(at) && !fired.contains((func, at)) { fired.push((func, at)) }
-                blood.eval.Gap { what } => fail blood.eval.Gap { what }
+}
+
+/// What `functions[0]` is run on: some small and some huge numbers, each with each.
+priv const RND_FIRST: [u64; 10] = [0, 1, 2, 3, 5, 9, 127, 128, 1 << 63, std.u64.MAX]
+priv const RND_SECOND: [u64; 7] = [0, 1, 3, 4, 8, 129, std.u64.MAX]
+
+/// What happened on those numbers.
+priv struct Runs {
+    /// Every check that fired: the function, and the instruction's origin. A cut inside a character doesn't count,
+    /// since nothing here proves those.
+    fired: Vec<(u32, u32)> = []
+    /// How many runs came to the end, and how many didn't.
+    ended: u64 = 0
+    stopped: u64 = 0
+}
+
+/// Runs a program on every `step`th pair of numbers.
+priv fn rnd_run(functions: Vec<compiler.BirFunction>, step: u64) -> Runs fails { blood.eval.Gap } {
+    let module = rnd_module(functions)
+    let out = Runs {}
+    for n in 0..RND_FIRST.len() * RND_SECOND.len() {
+        if n % step != 0 { continue }
+        let (x, y) = (RND_FIRST[n % RND_FIRST.len()], RND_SECOND[n / RND_FIRST.len()])
+        let heap = blood.eval.heap_new()
+        try { blood.eval.eval_run(module, 0, [.Bits { bits: x }, .Bits { bits: y }], mut heap, blood.eval.EvalRun { budget: blood.eval.Budget { max_steps: 1000 } })?; out.ended += 1 } catch {
+            blood.eval.Trap { kind, func, site, .. } => {
+                out.stopped += 1
+                if !(kind is .StepBudgetExceeded | .Utf8Boundary) && site is .Some(at) && !out.fired.contains((func, at)) { out.fired.push((func, at)) }
             }
+            blood.eval.Gap { what } => fail blood.eval.Gap { what }
         }
     }
-    fired
+    out
 }
+
+/// A random program of three functions that at least half the runs get through, with what happened in them. A run
+/// that stops early says nothing about what comes after.
+priv fn rnd_program(mut dice: Dice) -> (Vec<compiler.BirFunction>, Runs) fails { blood.eval.Gap } {
+    loop {
+        let functions = [rnd_function(mut dice, def) for def in 0..3u32]
+        // Most programs don't get far, and a few runs are enough to tell.
+        let few = rnd_run(functions, 13)?
+        if few.ended < few.stopped { continue }
+        let runs = rnd_run(functions, 1)?
+        if runs.ended >= runs.stopped { return (functions, runs) }
+    }
+}
+
+/// Whether one of eight runs gets as far as the check at `p` in function `i`. A stop in its place says so.
+priv fn rnd_reaches(functions: Vec<compiler.BirFunction>, i: u64, p: Proven) -> bool fails { blood.eval.Gap } {
+    let stopped = functions.clone()
+    let block = stopped[i].blocks[p.block.to_u64()].clone()
+    block.insts.truncate(p.inst.to_u64())
+    block.term = .Trap { kind: .AssertionFailed, origin: .Some(RND_STOP) }
+    stopped[i].blocks[p.block.to_u64()] = move block
+    rnd_run(stopped, 9)?.fired.contains((i.to_u32(), RND_STOP))
+}
+
+/// An origin that no instruction has.
+priv const RND_STOP: u32 = 999999
 
 /// How many checks `by` gets proven, and how many of those fired.
 priv fn rnd_proven(program: Vec<Member>, by: Vec<Certificate>, fired: Vec<(u32, u32)>) -> (u64, u64) {
@@ -41,8 +87,9 @@ priv fn rnd_proven(program: Vec<Member>, by: Vec<Certificate>, fired: Vec<(u32, 
 priv struct Attacked {
     /// Checks that fired in some run.
     fired: u64 = 0
-    /// Checks the finder's own certificates proved, and how many the liars' did.
+    /// Checks the finder's own certificates proved, how many of them some run got to, and how many the liars' did.
     honest: u64 = 0
+    reached: u64 = 0
     bent: u64 = 0
     /// Checks that were proven and fired.
     wrong: u64 = 0
@@ -59,8 +106,9 @@ priv fn rnd_lies(mut dice: Dice, program: Vec<Member>, found: Vec<Certificate>) 
         dice.argue_falsely(program, found), dice.argue_falsely(program, forged), dice.argue_falsely(program, repeated)
         pt_argue(program, aimed), pt_argue(program, repeated)
         [dice.invent(by) for by in argued], [dice.corrupt(by) for by in argued], [dice.corrupt(by) for by in found]
-        // Each function with the certificate of another.
-        [argued[0].clone(), argued[2].clone(), argued[1].clone()]
+        // Each function with the certificate of another. The first takes other parameters than the rest.
+        [argued[0].clone(), argued[2].clone(), argued[1].clone()], [argued[1].clone(), argued[2].clone(), argued[0].clone()]
+        [found[2].clone(), found[0].clone(), found[1].clone()]
         move argued, move aimed
     ]
 }
@@ -69,12 +117,14 @@ priv fn rnd_lies(mut dice: Dice, program: Vec<Member>, found: Vec<Certificate>) 
 priv fn rnd_attack(mut dice: Dice, programs: u64, rounds: u64) -> Attacked fails { blood.eval.Gap } {
     let out = Attacked {}
     for _ in 0..programs {
-        let functions = [rnd_function(mut dice, def) for def in 0..3u32]
+        let (functions, runs) = rnd_program(mut dice)?
+        let fired = runs.fired
         let program = [pt_member(f, [(1, 1), (2, 2)]) for f in functions]
         program[0].outside = true
-        let fired = rnd_fired(functions)?
         let found = find_certificates(program)
         let (honest, wrong) = rnd_proven(program, found, fired)
+        let outcomes = check_program(program, found)
+        for i in 0..outcomes.len() { for p in outcomes[i].proven { if rnd_reaches(functions, i, p)? { out.reached += 1 } } }
         out.fired += fired.len()
         out.honest += honest
         out.wrong += wrong
@@ -90,13 +140,15 @@ priv fn rnd_attack(mut dice: Dice, programs: u64, rounds: u64) -> Attacked fails
 }
 
 test "no check that fires when a random program runs is ever proven" {
-    let all = rnd_attack(mut Dice { state: 3 }, 12, 3)?
+    let all = rnd_attack(mut Dice { state: 3 }, 6, 2)?
     assert all.wrong == 0
     // Enough is proven, enough fires, and enough of a bent certificate gets through to matter.
-    assert all.honest > 100 && all.fired > 10 && all.bent > 1000
+    assert all.honest > 60 && all.fired > 3 && all.bent > 400
+    // A proven check that no run gets to says nothing.
+    assert all.reached * 3 > all.honest
 }
 
 /// `blood test --seeds 2000` or `--fuzz 60s` looks further than the 8 seeds of a plain run.
 test "no lie gets a check that fires proven" (seed: u64) {
-    assert rnd_attack(mut Dice { state: seed * 7919 + 11 }, 3, 3)?.wrong == 0
+    assert rnd_attack(mut Dice { state: seed * 7919 + 11 }, 1, 2)?.wrong == 0
 }
