@@ -91,34 +91,68 @@ test "an in-memory database sorts ORDER BY in memory instead of spilling" {
     }
 }
 
-test "ORDER BY spill compaction merges by level and keeps order across two levels" {
+/// `n` one-row runs added through the spill itself. Run `i` has ord `i` and
+/// key `(n - i) % modulus`, or `5000 - i` when `modulus` is 0.
+priv fn os_push_runs(mut w: Workspace, q: Query, mut s: OrderSpill, n: u64, modulus: i64) needs { std.sys.Fs } fails { Error } {
+    let r = Results { rows: [], distinct: std.SecureMap.with_key<Vec<u8>, u8>(default_hash_key()), cap: 0, win: WinBuf { hash_key: default_hash_key() } }
+    for i in 0u64..n {
+        let key: i64 = if modulus == 0 { 5000 - i.to_i64() } else { (n - i).to_i64() % modulus }
+        r.rows.push(b7_row(i.to_i64(), OwnedVal.Int(key), i))
+        order_spill_run(mut w, q, mut r, mut s)?
+        assert r.rows.len() == 0
+    }
+}
+
+test "ORDER BY spill merges by level and keeps ties in row order across levels" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/compact.db", "/")?
         defer Database.close(move db)
         let q = b7_order_query(false, .Native, .Binary, 1)
         let s = OrderSpill { on: true }
         s.floor = db.session.pager.work.spool_top
-        // 1,100 one-row runs with falling keys, so every merge reorders.
-        for i in 0u64..1100 {
-            let run = spool_new()
-            let buf = std.bytes.Bytes.new()
-            encode_out_row(b7_row(i.to_i64(), OwnedVal.Int(5000 - i.to_i64()), i), mut buf)
-            spool_row(mut db.session.pager.work, mut run, buf.view_of())?
-            bk_spool_flush(mut db.session.pager.work, mut run)?
-            s.runs.push(move run)
-            s.levels.push(0)
-            order_spill_compact(mut db.session.pager.work, q, mut s)?
-        }
+        // 1,100 one-row runs, keys falling through 0..6 so every merge reorders
+        // and every key ties across runs of each level.
+        os_push_runs(mut db.session.pager.work, q, mut s, 1100, 7)?
         // 1,100 = 1,024 (one level-2 run) + 2 x 32 (level 1) + 12 (level 0).
         assert s.levels.len() == 15 && s.levels[0] == 2 && s.levels[1] == 1 && s.levels[2] == 1 && s.levels[3] == 0 && s.levels[14] == 0
+        // Rows still in memory come after every spilled row, so they end each tie.
+        let mem: Vec<OutRow> = []
+        for k in 0i64..7 { mem.push(b7_row(2000 + k, OwnedVal.Int(k), 1100 + k.to_u64())) }
+        let m = merge_new(mut db.session.pager.work, q, mut s.runs, mut mem)?
+        let count: u64 = 0
+        let last_key: i64 = -1
+        let last_ord: u64 = 0
+        while merge_pop(mut db.session.pager.work, q, mut m, mut s.runs, mut mem)? is .Some(row) {
+            let .Int(k) = row.keys[0] else { fail Error.Mismatch }
+            assert k > last_key || (k == last_key && row.ord > last_ord)
+            last_key = k
+            last_ord = row.ord
+            count += 1
+        }
+        assert count == 1107
+        rewind_spool(mut db.session.pager.work, s.floor)
+    }
+}
+
+test "ORDER BY spill leaves full levels at the end for delivery to merge" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/deliver.db", "/")?
+        defer Database.close(move db)
+        let q = b7_order_query(false, .Native, .Binary, 1)
+        let s = OrderSpill { on: true }
+        s.floor = db.session.pager.work.spool_top
+        // 1,024 runs end on full levels: 31 level-1 runs and 32 level-0 runs stay
+        // as they are, instead of being rewritten into one level-2 run.
+        os_push_runs(mut db.session.pager.work, q, mut s, 1024, 0)?
+        assert s.levels.len() == 63 && s.levels[30] == 1 && s.levels[31] == 0 && s.levels[62] == 0
         let none: Vec<OutRow> = []
         let m = merge_new(mut db.session.pager.work, q, mut s.runs, mut none)?
         let count: i64 = 0
         while merge_pop(mut db.session.pager.work, q, mut m, mut s.runs, mut none)? is .Some(row) {
-            assert row.keys[0] is .Int(k) && k == 5000 - 1099 + count
+            assert row.keys[0] is .Int(k) && k == 5000 - 1023 + count
             count += 1
         }
-        assert count == 1100
+        assert count == 1024
         rewind_spool(mut db.session.pager.work, s.floor)
     }
 }
