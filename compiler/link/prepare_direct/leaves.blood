@@ -78,6 +78,41 @@ pub fn direct_fn_call_targets(f: compiler.BirFunction, refs: Vec<Option<DefRef>>
     out
 }
 
+/// Why a body can't be copied into another shard, as [[direct_leaf_refusal]] found it.
+@derive(Copy)
+pub enum LeafRefusal {
+    NeverInline, TargetFeature, Arena, Exported, Task, StepBudget, FnValue, CallsC, CallsItself, Other,
+    TooLarge { ops: u64, limit: u64 },
+}
+
+/// The reason in the words a build warning ends with.
+pub fn LeafRefusal.text(r: LeafRefusal) -> str {
+    match r {
+        .NeverInline => "it's also `@cold` or `@inline(never)`"
+        .TargetFeature => "it has its own `@target_feature`"
+        .Arena => "it uses the arena"
+        .Exported => "it's exported to C"
+        .Task => "it starts or runs a task"
+        .StepBudget => "it has a `max_steps` budget"
+        .FnValue => "it takes or makes a function value"
+        .CallsC => "it calls C"
+        .CallsItself => "it calls itself"
+        .Other => "it uses something only its own file can hold"
+        .TooLarge { ops, limit } => "it compiles to $ops operations, and the limit is $limit"
+    }
+}
+
+/// Which of [[compiler.leaf_body_eligible]]'s rules `f` breaks.
+priv fn leaf_body_refusal(f: compiler.BirFunction) -> LeafRefusal {
+    if f.cold || f.inline_never { .NeverInline }
+    else if f.target_features != 0u16 { .TargetFeature }
+    else if f.uses_arena { .Arena }
+    else if f.export_name is .Some(_) { .Exported }
+    else if !(f.fork_role is .Ordinary) { .Task }
+    else if compiler.leaf_budget_counts_steps(f) { .StepBudget }
+    else { .Other }
+}
+
 /// Whether `f` passes the link side's leaf rules on top of the shared body rules
 /// ([[compiler.leaf_body_eligible]], which `check_unit_leaves` enforces too): an op ceiling,
 /// no owning `Fn` types (`Closure` and `CallFn` are allowed only for explicit `@inline` or
@@ -86,29 +121,32 @@ pub fn direct_fn_call_targets(f: compiler.BirFunction, refs: Vec<Option<DefRef>>
 /// self-contained inline `asm sideeffect` with no external symbols, so it is allowed only on
 /// `@inline(always)` leaves (such as explicit `@inline(always)` barrier-based wipes or mask
 /// helpers), keeping plain and soft `@inline` `BlackBox` wrappers out of cross-shard mirroring).
-pub fn direct_leaf_eligible(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> bool {
-    if !compiler.leaf_body_eligible(f) { return false }
+pub fn direct_leaf_eligible(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> bool { direct_leaf_refusal(f, types) is .None }
+
+/// The first rule of [[direct_leaf_eligible]] that `f` breaks.
+pub fn direct_leaf_refusal(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> Option<LeafRefusal> {
+    if !compiler.leaf_body_eligible(f) { return .Some(leaf_body_refusal(f)) }
     let explicit_inline = f.always_inline || f.inline_hint
-    let cap: u64 = if f.always_inline { DIRECT_LEAF_ALWAYS_INLINE_MAX_OPS } else if f.inline_hint { DIRECT_LEAF_INLINE_HINT_MAX_OPS } else if direct_leaf_takes_array(f, types) { DIRECT_LEAF_ARRAY_MAX_OPS } else { DIRECT_LEAF_MAX_OPS }
-    if direct_leaf_op_count(f) > cap { return false }
-    for t in types { if t is compiler.BirTypeNode.Fn || (t is compiler.BirTypeNode.Closure && !explicit_inline) { return false } }
+    let limit: u64 = if f.always_inline { DIRECT_LEAF_ALWAYS_INLINE_MAX_OPS } else if f.inline_hint { DIRECT_LEAF_INLINE_HINT_MAX_OPS } else if direct_leaf_takes_array(f, types) { DIRECT_LEAF_ARRAY_MAX_OPS } else { DIRECT_LEAF_MAX_OPS }
+    let ops = direct_leaf_op_count(f)
+    if ops > limit { return .Some(.TooLarge { ops, limit }) }
+    for t in types { if t is compiler.BirTypeNode.Fn || (t is compiler.BirTypeNode.Closure && !explicit_inline) { return .Some(.FnValue) } }
     for bi in 0..f.blocks.len() {
         for ii in 0..f.blocks[bi].insts.len() {
-            let bad: bool = match f.blocks[bi].insts[ii].op {
-                compiler.BirOp.CCall { .. }
-                | compiler.BirOp.MakeFn { .. } | compiler.BirOp.MakeStackFn { .. }
-                | compiler.BirOp.TestCheck { .. }
-                | compiler.BirOp.QuoteDef { .. } | compiler.BirOp.PerfCounter { .. }
-                | compiler.BirOp.Fork { .. } => true
-                compiler.BirOp.BlackBox { .. } => !f.always_inline
-                compiler.BirOp.CallFn { .. } => !explicit_inline
-                compiler.BirOp.Call { callee, .. } => callee == f.def
-                _ => false
+            let bad: Option<LeafRefusal> = match f.blocks[bi].insts[ii].op {
+                compiler.BirOp.CCall { .. } => .Some(.CallsC)
+                compiler.BirOp.MakeFn { .. } | compiler.BirOp.MakeStackFn { .. } => .Some(.FnValue)
+                compiler.BirOp.Fork { .. } => .Some(.Task)
+                compiler.BirOp.TestCheck { .. } | compiler.BirOp.QuoteDef { .. } | compiler.BirOp.PerfCounter { .. } => .Some(.Other)
+                compiler.BirOp.BlackBox { .. } if !f.always_inline => .Some(.Other)
+                compiler.BirOp.CallFn { .. } if !explicit_inline => .Some(.FnValue)
+                compiler.BirOp.Call { callee, .. } if callee == f.def => .Some(.CallsItself)
+                _ => .None
             }
-            if bad { return false }
+            if bad is .Some(_) { return bad }
         }
     }
-    true
+    .None
 }
 
 /// Whether a caller has already filtered `leaf_idxs` against `env` for acyclicity,

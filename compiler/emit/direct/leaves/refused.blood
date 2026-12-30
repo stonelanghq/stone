@@ -1,0 +1,68 @@
+/// Build warnings for `@inline(always)` functions that a release build left as calls.
+namespace blood.emit;
+
+/// The functions marked `@inline(always)` that no leaf summary covers, so no other shard can copy
+/// them, each with its name in the source.
+priv fn emit_always_refused(prog: blood.query.ClosedBundle, inline_class: Map<blood.link.UnitId, ScanInlineClass>, leaf_cands: Vec<LeafCandSummary>) -> Vec<(blood.link.UnitId, str)> {
+    let covered = Set.new<blood.link.UnitId>()
+    for sm in leaf_cands { if sm.always_inline { let _ = covered.insert(sm.id) } }
+    let ids = inline_class.keys_view()
+    let classes = inline_class.values_view()
+    let out: Vec<(blood.link.UnitId, str)> = []
+    for i in 0..inline_class.len() {
+        if !(classes[i] is .Always) || covered.contains(ids[i]) { continue }
+        let .Some(at) = prog.unit_by_id.get_cloned(ids[i]) else { continue }
+        let .Some(symbol) = prog.units[at].unit.symbol else { continue }
+        if compiler.symbol_source_name(symbol) is .Some(name) { out.push((ids[i], name)) }
+    }
+    out
+}
+
+/// One warning for each of the program's functions in `inp.always_refused` that other shards call:
+/// how many calls stayed calls, and why. `std`'s own are left out, because nobody building a program
+/// can change them, and so are callers that count steps, which copy nothing.
+priv fn emit_direct_refused_warnings(plan: ShardPlan, inp: DirectEmitInput) -> Vec<str> fails { EmitFault } {
+    // Link-time optimization inlines across shards by itself.
+    if inp.always_refused.len() == 0 || emit_is_release_lto(inp.purpose, inp.cc) { return [] }
+    let .Some(sites) = inp.call_sites else { return [] }
+    let home = Map.new<blood.link.UnitId, (u16, blood.query.CloseNode)>()
+    for spec in plan.shards {
+        let ShardKind.FnShard { bucket } = spec.kind else { continue }
+        for node in spec.members {
+            if inp.fn_units.get_view(node) is .Some(fu) { home.insert(fu.id, (bucket.to_u16(), node)) }
+        }
+    }
+    let left = Map.new<blood.link.UnitId, u64>()
+    for (id, _) in inp.always_refused { left.insert(id, 0) }
+    let callers = sites.keys_view()
+    let callees = sites.values_view()
+    for i in 0..sites.len() {
+        let .Some((from, node)) = home.get_cloned(callers[i]) else { continue }
+        if inp.fn_units.get_view(node) is .Some(fu) && fu.counted { continue }
+        for (callee, calls, _) in callees[i] {
+            if left.get_cloned(callee) is .Some(n) && home.get_cloned(callee) is .Some((to, _)) && to != from {
+                left.insert(callee, n + calls)
+            }
+        }
+    }
+    let rt_by_name = emit_direct_rt_names(inp.table)
+    let found = Map.new<(str, str), u64>()
+    for (id, name) in inp.always_refused {
+        let calls = left.get_cloned(id) ?? 0
+        if calls == 0 || name.starts_with("std.") { continue }
+        let .Some((_, node)) = home.get_cloned(id) else { continue }
+        let .Some(fu) = inp.fn_units.get_view(node) else { continue }
+        let dec = emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+        let .Some(why) = blood.link.direct_leaf_refusal(dec.function, dec.types) else { continue }
+        let key = (name.clone(), why.text())
+        let before = found.get_cloned(key) ?? 0
+        found.insert(key, before + calls)
+    }
+    let out: Vec<str> = []
+    for ((name, why), calls) in found.entries() {
+        let times = if calls == 1 { "1 call to it wasn't" } else { "$calls calls to it weren't" }
+        out.push("warning[inline_always]: `$name` is marked `@inline(always)`, but $times inlined: $why")
+    }
+    out.sort()
+    out
+}
