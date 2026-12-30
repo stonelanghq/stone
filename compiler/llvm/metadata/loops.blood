@@ -239,6 +239,82 @@ pub fn unroll_full_headers(f: BirFunction, m: BirModule, ops: Vec<BirOp>, blocks
     headers
 }
 
+/// How many times likelier the other way out of a branch must be for this one to count as rare.
+/// Branches into traps and cold blocks are weighed 10,000 to 1.
+priv const RARE_EDGE_RATIO: u64 = 1000
+
+/// The headers of the loops that only run after a rarely taken branch, such as the original loop
+/// behind the guard of a faster copy (`blood.cfg.hoist_loop_rows`). LLVM would still vectorize and
+/// unroll them, and run the setup for that on every entry to the loop around them, whichever loop
+/// then runs.
+pub fn cold_loop_headers(f: BirFunction, blocks: Vec<DebugBlock>) -> Set<u32> {
+    let headers: Set<u32> = Set.new()
+    let edges = backedges(blocks)
+    if edges.len() == 0 { return headers }
+    let warm = std.buf.filled(f.blocks.len(), false)
+    let stack: Vec<u32> = [0]
+    loop {
+        let .Some(b) = stack.try_pop() else { break }
+        if warm.get(b.to_u64()) { continue }
+        warm.set(b.to_u64(), true)
+        if f.blocks[b.to_u64()].term is BirTerminator.Branch { then_bb, else_bb, weights: .Some(w), .. } {
+            let (yes, no) = (w.then_ppm.to_u64(), w.else_ppm.to_u64())
+            if yes * RARE_EDGE_RATIO >= no { stack.push(then_bb) }
+            if no * RARE_EDGE_RATIO >= yes { stack.push(else_bb) }
+        } else {
+            for to in blocks[b.to_u64()].edges { stack.push(to) }
+        }
+    }
+    for e in edges { if !warm.get(e.header.to_u64()) { headers.insert(e.header) } }
+    headers
+}
+
+/// The headers of the faster copies to vectorize a few vectors at a time ([[short_row_vectors]]): each
+/// the warm loop from the same source loop as one in `cold` that works out what it writes from a
+/// list. LLVM would take four vectors at a time and leave the rest to one item at a time, or to eight
+/// bytes. That is slow for rows a little short of four vectors, such as 5 to 7 `f64` on an Apple M6 or
+/// 65 to 127 bytes on x86-64. ARM64 gains from it for every type, x86-64 only for bytes.
+pub fn short_row_headers(f: BirFunction, m: BirModule, target: LlvmTarget, blocks: Vec<DebugBlock>, cold: Set<u32>) -> Set<u32> {
+    let headers: Set<u32> = Set.new()
+    let arm = target_is_arm64(target)
+    if cold.is_empty() || !(arm || is_x86_64_target(target)) { return headers }
+    let edges = backedges(blocks)
+    for e in edges {
+        if cold.contains(e.header) || headers.contains(e.header) { continue }
+        let origin = f.blocks[e.header.to_u64()].loop_origin
+        if origin is .None || !edges.any(|o| cold.contains(o.header) && f.blocks[o.header.to_u64()].loop_origin == origin) { continue }
+        let body = loop_body(blocks, e.header, [o.latch for o in edges if o.header == e.header])
+        let reads = false
+        let writes = false
+        let wider = false
+        for b in 0..f.blocks.len() {
+            if !body.get(b) { continue }
+            for inst in f.blocks[b].insts {
+                let reg = match inst.op {
+                    BirOp.BufGet { dst, .. } => { reads = true; dst }
+                    BirOp.BufSet { elem, .. } => { writes = true; elem }
+                    _ => continue
+                }
+                if !is_byte_ty(m, f.reg_types[reg.to_u64()]) { wider = true }
+            }
+        }
+        if reads && writes && (arm || !wider) { headers.insert(e.header) }
+    }
+    headers
+}
+
+/// How many vectors at a time [[short_row_headers]] ask for. A byte vector holds 32 items on x86-64,
+/// so one is enough there.
+pub fn short_row_vectors(target: LlvmTarget) -> u64 { if target_is_arm64(target) { 2 } else { 1 } }
+
+priv fn is_byte_ty(m: BirModule, ty: u32) -> bool {
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Bool => true
+        BirTypeNode.Scalar { scalar } => bit_width(scalar) == 8
+        _ => false
+    }
+}
+
 pub fn block_starts(f: BirFunction) -> buf<u64> {
     let start = std.buf.filled(f.blocks.len(), 0u64)
     let next: u64 = 0

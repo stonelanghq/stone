@@ -1,0 +1,137 @@
+namespace blood.cfg;
+
+/// How many of `f`'s element reads, element writes and adds still check, and how many reads and
+/// writes don't.
+priv struct FlatChecks { priv gets: u64, priv sets: u64, priv adds: u64, priv proved_gets: u64, priv proved_sets: u64 }
+
+priv fn fit_checks(f: compiler.BirFunction) -> FlatChecks {
+    let c = FlatChecks { gets: 0, sets: 0, adds: 0, proved_gets: 0, proved_sets: 0 }
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                compiler.BirOp.BufGet { bounds, .. } => if bounds is compiler.Bounds.Proved { c.proved_gets += 1 } else { c.gets += 1 }
+                compiler.BirOp.BufSet { bounds, .. } => if bounds is compiler.Bounds.Proved { c.proved_sets += 1 } else { c.sets += 1 }
+                compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddChecked, .. } => c.adds += 1
+                _ => ()
+            }
+        }
+    }
+    c
+}
+
+/// How many branches `f` weighs as nearly always going one way, to a block that doesn't trap.
+priv fn fit_rare_branches(f: compiler.BirFunction) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        if b.term is compiler.BirTerminator.Branch { then_bb, else_bb, weights: .Some(w), .. } {
+            let rare = if w.then_ppm < w.else_ppm { then_bb } else { else_bb }
+            if !(f.blocks[rare.to_u64()].term is compiler.BirTerminator.Trap { .. }) { n += 1 }
+        }
+    }
+    n
+}
+
+/// `body` for every `j` of row `i` of an `n`-wide list, inside a loop over the rows.
+priv fn fit_nest(params: str, body: str) -> str {
+    "fn row($params, h: u64, n: u64) { for i in 0u64..h { for j in 0u64..n { $body } } }"
+}
+
+/// `c[i * n + j] = a[i * n + j] ^ b[i * m + j]`.
+priv fn fit_row() -> str {
+    fit_nest("a: std.Vec<u64>, b: std.Vec<u64>, mut c: std.Vec<u64>, m: u64", "c[i * n + j] = a[i * n + j] ^ b[i * m + j]")
+}
+
+test "the copy of a loop over flat rows checks no index, and the original keeps its checks" {
+    // `(loop, reads, writes)`: each is proved in the copy and checked as before in the original.
+    let shapes: Vec<(str, u64, u64)> = [
+        (fit_row(), 2, 1),
+        (fit_nest("v: std.Vec<u64>, mut c: std.Vec<u64>, p: u64, q: u64", "c[q + j] = v[p + j]"), 1, 1),
+        (fit_nest("v: std.Vec<u64>, mut c: std.Vec<u64>, p: u64, q: u64", "c[j + q] = v[p - q + j]"), 1, 1),
+        (fit_nest("v: std.Vec<f64>, mut c: std.Vec<f64>, x: f64", "let y: f64 = v[i * n + j] * x; c[i * n + j] = y"), 1, 1),
+        (fit_nest("mut c: std.Vec<u64>", "c[i * n + j] = j"), 0, 1),
+        ("struct Grid { n: u64, cells: std.Vec<u64> }\nfn row(mut g: Grid, h: u64, n: u64) { for i in 0u64..h { for j in 0u64..n { g.cells[i * n + j] = j } } }", 0, 1),
+    ]
+    for (src, gets, sets) in shapes {
+        let (f, changed) = rht_plan(src, ".row", true)?
+        assert "$src: $changed" == "$src: true"
+        let c = fit_checks(f)
+        assert "$src: ${c.proved_gets} ${c.proved_sets}, ${c.gets} ${c.sets}" == "$src: $gets $sets, $gets $sets"
+    }
+}
+
+test "a flat index kept in a local is found through it" {
+    let (f, changed) = rht_plan(fit_nest("mut c: std.Vec<f64>, b: std.Vec<f64>, x: f64, m: u64", "c[i * n + j] += x * b[i * m + j]"), ".row", true)?
+    assert changed
+    let c = fit_checks(f)
+    // Only the original loop's two reads are checked. Its write goes where its read just went.
+    assert c.gets == 2 && c.sets == 0 && c.proved_gets == 2 && c.proved_sets == 2
+}
+
+test "the branches to the original loop are weighed as rare" {
+    let (before, _) = rht_plan(fit_row(), ".row", false)?
+    let (after, _) = rht_plan(fit_row(), ".row", true)?
+    // One test that the row has two items, one for each factor of `i * n` and `i * m`, one for each
+    // sum, and one for each list.
+    assert fit_rare_branches(before) == 0
+    assert fit_rare_branches(after) == 1 + 4 + 2 + 3
+    // Places worked out before the loop: two tests for each list, which measures its own length.
+    let (plain, _) = rht_plan(fit_nest("v: std.Vec<u64>, mut c: std.Vec<u64>, p: u64, q: u64", "c[q + j] = v[p + j]"), ".row", true)?
+    assert fit_rare_branches(plain) == 2 * 2
+}
+
+test "the original loop isn't called rare when a pass can skip a row the guard tests" {
+    let (every, changed) = rht_plan("fn row(g: std.Vec<std.Vec<u64>>, i: u64, n: u64) -> u64 { let t: u64 = 0u64; for j in 0u64..n { t = t ^ g[i][j] }; t }", ".row", true)?
+    assert changed && fit_rare_branches(every) == 2
+    let (some, changed_too) = rht_plan("fn row(g: std.Vec<std.Vec<u64>>, i: u64, n: u64) -> u64 { let t: u64 = 0u64; for j in 0u64..n { if j < g[i].len() { t = t ^ g[i][j] } }; t }", ".row", true)?
+    assert changed_too && fit_rare_branches(some) == 0
+}
+
+test "the body stage keeps the copy of a loop over flat rows and publishes the original's facts" {
+    let p = blood.own.compile_probe_closed(fit_row(), ".row")?
+    let .Some(h) = hoist_loop_rows(p.cfg) else { fail NotFound {} }
+    assert h.measured.len() == 3
+    let .Ok(base) = blood.query.body_solve_one(rht_group(p.cfg, p)) else { fail NotFound {} }
+    let .Some(kept) = blood.query.body_solve_rewrite(rht_group(h.graph, p), base.facts.sig, h.measured) else { fail NotFound {} }
+    assert blood_core.packed(kept.facts.sig) == blood_core.packed(base.facts.sig)
+}
+
+test "flat indexes are left alone when the guard couldn't speak for every pass" {
+    let left: Vec<str> = [
+        // The base changes.
+        "fn row(v: std.Vec<u64>, mut c: std.Vec<u64>, h: u64, n: u64) { for i in 0u64..h { let p: u64 = 0u64; for j in 0u64..n { c[p + j] = v[p + j]; p = j } } }",
+        // The index falls as the counter rises, or takes steps.
+        fit_nest("v: std.Vec<u64>, mut c: std.Vec<u64>, p: u64", "c[p - j] = v[p - j]"),
+        fit_nest("v: std.Vec<u64>, mut c: std.Vec<u64>, p: u64", "c[p + j * 2u64] = v[p + j * 2u64]"),
+        // No base, or only a literal.
+        fit_nest("v: std.Vec<u64>, mut c: std.Vec<u64>", "c[j] = v[j + 1u64]"),
+        // An index only some passes use.
+        fit_nest("mut c: std.Vec<u64>, p: u64", "if p + j < c.len() { c[p + j] = j }"),
+        // A write that drops what was there.
+        "fn row(mut v: std.Vec<std.Vec<u64>>, p: u64, h: u64, n: u64) { for i in 0u64..h { for j in 0u64..n { v[p + j] = [i + j] } } }",
+    ]
+    for src in left {
+        let (_, changed) = rht_plan(src, ".row", true)?
+        assert "$src: $changed" == "$src: false"
+    }
+}
+
+test "loops that a copy made slower are left alone" {
+    let left: Vec<str> = [
+        // Not inside another loop.
+        "fn row(v: std.Vec<u64>, mut c: std.Vec<u64>, p: u64, n: u64) { for j in 0u64..n { c[p + j] = v[p + j] } }",
+        // Writes nothing.
+        "fn row(v: std.Vec<f64>, h: u64, n: u64) -> f64 { let t: f64 = 0.0; for i in 0u64..h { for j in 0u64..n { t = t + v[i * n + j] } }; t }",
+        // Fills a row with one value, wherever it comes from.
+        fit_nest("mut c: std.Vec<u8>", "c[i * n + j] = 0u8"),
+        fit_nest("mut c: std.Vec<u64>, x: u64", "c[i * n + j] = x + i"),
+        fit_nest("v: std.Vec<u64>, mut c: std.Vec<u64>", "c[i * n + j] = v[i]"),
+        // Hands a running total to the next pass.
+        "fn row(v: std.Vec<u64>, mut c: std.Vec<u64>, h: u64, n: u64) { let t: u64 = 0u64; for i in 0u64..h { for j in 0u64..n { t = t ^ v[i * n + j]; c[i * n + j] = t } } }",
+        // Reads a row of a list of lists too.
+        fit_nest("g: std.Vec<std.Vec<u64>>, mut c: std.Vec<u64>", "c[j] = g[i][j]"),
+    ]
+    for src in left {
+        let (_, changed) = rht_plan(src, ".row", true)?
+        assert "$src: $changed" == "$src: false"
+    }
+}

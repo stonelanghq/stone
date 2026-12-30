@@ -43,7 +43,7 @@ test "only latch blocks carry the loop attachment" {
     let md = module_metadata_lines_at(LocateMode.Lines, "a.blood", "", 0)
     let sp = profile_subprogram(mut md, "a.blood", "f", 1u32)
     let no_unroll: Set<u32> = Set.new()
-    let suffix = loop_attachments(mut md, sp, blocks, no_unroll)
+    let suffix = loop_attachments(mut md, sp, blocks, unroll_asks(no_unroll))
     assert suffix.get(2).len > 0
     assert suffix.get(3) == ""
 }
@@ -282,18 +282,100 @@ test "only the latch of a fully unrolling loop carries the unroll ask" {
     let blocks = chunk_blocks()
     let unroll: Set<u32> = Set.new()
     unroll.insert(1u32)
-    let suffix = loop_attachments(mut md, 0, blocks, unroll)
+    let suffix = loop_attachments(mut md, 0, blocks, unroll_asks(unroll))
     assert suffix.get(2) == ", !llvm.loop !1"
     assert md.nodes[0] == "!{!\"llvm.loop.unroll.full\"}"
     assert md.nodes[1] == "distinct !{!1, !0}"
     assert suffix.get(1) == "" && suffix.get(3) == ""
 }
 
+/// Only full unrolls asked for.
+priv fn unroll_asks(unroll: Set<u32>) -> LoopAsks { LoopAsks { unroll: unroll.clone(), cold: Set.new(), short_rows: Set.new(), vectors: 1 } }
+
+/// A guard at block 0, a fast loop at 1 with its latch at 2 and `copy_origin` as its source loop, the
+/// original at 3 with its latch at 4 and source loop 7, and the end at 5. Each loop reads a buffer
+/// of `elem` and, with `writes`, writes it back.
+priv fn guarded_loops(elem: BirScalar, writes: bool, copy_origin: u32) -> (BirFunction, BirModule, Vec<DebugBlock>) {
+    let c = chunk_fn_scalar(BirScalar.U64, const_u64(1, 4), 4)
+    c.m.types[1] = BirTypeNode.Scalar { scalar: elem }
+    c.f.reg_types[3] = 1
+    let body: Vec<BirOp> = [BirOp.BufGet { dst: 3, source: .Place { place: BirPlace { root: 1, projections: [] } }, index: 4, bounds: Bounds.Checked, take: false }]
+    if writes { body.push(BirOp.BufSet { place: BirPlace { root: 1, projections: [] }, index: 4, elem: 3, bounds: Bounds.Checked, taken: false }) }
+    let guard: Option<BirBranchWeights> = .Some(BirBranchWeights { then_ppm: 10000, else_ppm: 1 })
+    c.f.blocks = [
+        BirBlock { id: 0, label: "guard", insts: [], term: BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 3, weights: guard }, loop_origin: .None },
+        BirBlock { id: 1, label: "copy", insts: [], term: BirTerminator.Branch { cond: 0, then_bb: 2, else_bb: 5, weights: .None }, loop_origin: .Some(copy_origin) },
+        BirBlock { id: 2, label: "copy_body", insts: insts_of(body), term: BirTerminator.Jump { target: 1 }, loop_origin: .None },
+        BirBlock { id: 3, label: "original", insts: [], term: BirTerminator.Branch { cond: 0, then_bb: 4, else_bb: 5, weights: .None }, loop_origin: .Some(7) },
+        BirBlock { id: 4, label: "original_body", insts: insts_of(body), term: BirTerminator.Jump { target: 3 }, loop_origin: .None },
+        BirBlock { id: 5, label: "exit", insts: [], term: BirTerminator.Return { value: 0, origin: .None }, loop_origin: .None },
+    ]
+    let blocks: Vec<DebugBlock> = [loop_block([1, 3], true), loop_block([2, 5], true), loop_block([1], true), loop_block([4, 5], true), loop_block([3], true), loop_block([], false)]
+    (c.f, c.m, blocks)
+}
+
+test "the fast copy of a loop that reads and writes asks for few vectors at a time" {
+    let arm = LlvmTarget.Aarch64MacOs
+    let x86 = LlvmTarget.X86_64Linux
+    let (bytes, m, blocks) = guarded_loops(BirScalar.U8, true, 7)
+    let (wide, wide_m, _) = guarded_loops(BirScalar.F64, true, 7)
+    let cold = cold_loop_headers(bytes, blocks)
+    assert cold.len() == 1 && cold.contains(3)
+    // Every type on ARM64, bytes on x86-64.
+    assert short_row_headers(bytes, m, arm, blocks, cold).contains(1)
+    assert short_row_headers(bytes, m, x86, blocks, cold).contains(1)
+    assert short_row_headers(wide, wide_m, arm, blocks, cold).contains(1)
+    assert short_row_headers(wide, wide_m, x86, blocks, cold).len() == 0
+    // Not a loop that only reads, nor one that isn't the original's copy.
+    let (reads, reads_m, _) = guarded_loops(BirScalar.U8, false, 7)
+    assert short_row_headers(reads, reads_m, arm, blocks, cold).len() == 0
+    let (other, other_m, _) = guarded_loops(BirScalar.U8, true, 8)
+    assert short_row_headers(other, other_m, arm, blocks, cold).len() == 0
+}
+
+test "a loop for short rows is unrolled once vectorized, so that long rows lose nothing" {
+    assert short_row_vectors(LlvmTarget.Aarch64MacOs) == 2 && short_row_vectors(LlvmTarget.X86_64Linux) == 1
+    let short_rows: Set<u32> = Set.new()
+    short_rows.insert(1)
+    let md = module_metadata(false)
+    let suffix = loop_attachments(mut md, 0, chunk_blocks(), LoopAsks { unroll: Set.new(), cold: Set.new(), short_rows, vectors: 2 })
+    assert suffix.get(2) == ", !llvm.loop !3"
+    assert md.nodes[0] == "!{!\"llvm.loop.interleave.count\", i32 2}"
+    assert md.nodes[1] == "!{!\"llvm.loop.unroll.count\", i32 2}"
+    assert md.nodes[2] == "!{!\"llvm.loop.vectorize.followup_vectorized\", !1}"
+    assert md.nodes[3] == "distinct !{!3, !0, !2}"
+}
+
+test "a loop behind a rarely taken branch asks LLVM to leave it alone" {
+    let f = chunk_fn_scalar(BirScalar.U64, const_u64(1, 4), 4).f
+    let blocks = chunk_blocks()
+    assert cold_loop_headers(f, blocks).len() == 0
+    blocks[0].edges = [1, 3]
+    let weights: Vec<(u32, u32, bool)> = [(1, 10000, true), (10000, 1, false), (1, 1, false), (0, 0, false)]
+    for (then_ppm, else_ppm, cold) in weights {
+        f.blocks[0].term = BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 3, weights: .Some(BirBranchWeights { then_ppm, else_ppm }) }
+        assert cold_loop_headers(f, blocks).contains(1) == cold
+    }
+    f.blocks[0].term = BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 3, weights: .None }
+    assert cold_loop_headers(f, blocks).len() == 0
+
+    let rare: Set<u32> = Set.new()
+    rare.insert(1)
+    let md = module_metadata(false)
+    let suffix = loop_attachments(mut md, 0, chunk_blocks(), LoopAsks { unroll: Set.new(), cold: rare.clone(), short_rows: Set.new(), vectors: 1 })
+    assert suffix.get(2) == ", !llvm.loop !1"
+    assert md.nodes[0] == "!{!\"llvm.loop.disable_nonforced\"}"
+    // A full unroll of a loop that rarely runs would only add code.
+    let both = module_metadata(false)
+    let _ = loop_attachments(mut both, 0, chunk_blocks(), LoopAsks { unroll: rare.clone(), cold: rare.clone(), short_rows: rare, vectors: 2 })
+    assert both.nodes[0] == "!{!\"llvm.loop.disable_nonforced\"}" && both.nodes.len() == 2
+}
+
 test "a non-debug loop without full unroll emits no loop attachment" {
     let md = module_metadata(false)
     let blocks = chunk_blocks()
     let no_unroll: Set<u32> = Set.new()
-    let suffix = loop_attachments(mut md, 0, blocks, no_unroll)
+    let suffix = loop_attachments(mut md, 0, blocks, unroll_asks(no_unroll))
     assert suffix.get(2) == "" && md.nodes.len() == 0
 }
 
@@ -323,14 +405,14 @@ test "buckets loop attachments by header in exact latch order and skips empty re
 
     let no_unroll: Set<u32> = Set.new()
     let rel_empty = module_metadata(false)
-    let rel_suffix = loop_attachments(mut rel_empty, 0, blocks, no_unroll)
+    let rel_suffix = loop_attachments(mut rel_empty, 0, blocks, unroll_asks(no_unroll))
     assert rel_empty.nodes.len() == 0 && rel_suffix.len() == blocks.len()
     for i in 0..rel_suffix.len() { assert rel_suffix.get(i) == "" }
 
     let md = module_metadata_lines_at(LocateMode.Lines, "a.blood", "", 0)
     let sp = profile_subprogram(mut md, "a.blood", "f", 1)
     let base_nodes = md.nodes.len()
-    let dbg_suffix = loop_attachments(mut md, sp, blocks, no_unroll)
+    let dbg_suffix = loop_attachments(mut md, sp, blocks, unroll_asks(no_unroll))
     assert md.nodes.len() == base_nodes + 6
     let id_h1 = base_nodes + 1
     let id_h2 = base_nodes + 3
@@ -349,7 +431,7 @@ test "buckets loop attachments by header in exact latch order and skips empty re
     unroll.insert(5)
     unroll.insert(1)
     let rel_md = module_metadata(false)
-    let sel_suffix = loop_attachments(mut rel_md, 0, blocks, unroll)
+    let sel_suffix = loop_attachments(mut rel_md, 0, blocks, unroll_asks(unroll))
     assert rel_md.nodes.len() == 3
     assert sel_suffix.get(2) == ", !llvm.loop !1" && sel_suffix.get(4) == ", !llvm.loop !1"
     assert sel_suffix.get(3) == "" && sel_suffix.get(6) == "" && sel_suffix.get(7) == ""
@@ -357,9 +439,9 @@ test "buckets loop attachments by header in exact latch order and skips empty re
 
     let empty_md = module_metadata_lines_at(LocateMode.Lines, "a.blood", "", 0)
     let empty_base = empty_md.nodes.len()
-    assert loop_attachments(mut empty_md, 0, [], no_unroll).len() == 0 && empty_md.nodes.len() == empty_base
+    assert loop_attachments(mut empty_md, 0, [], unroll_asks(no_unroll)).len() == 0 && empty_md.nodes.len() == empty_base
     let acyclic: Vec<DebugBlock> = [loop_block([1], true), loop_block([], false)]
-    let acy_suffix = loop_attachments(mut empty_md, 0, acyclic, no_unroll)
+    let acy_suffix = loop_attachments(mut empty_md, 0, acyclic, unroll_asks(no_unroll))
     assert acy_suffix.len() == 2 && acy_suffix.get(0) == "" && acy_suffix.get(1) == "" && empty_md.nodes.len() == empty_base
 }
 

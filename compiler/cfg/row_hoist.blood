@@ -4,6 +4,9 @@
 /// exists, and every `j + c` the loop will use fits its length) and runs a copy of the loop that
 /// reads through the views. When the guard fails, the original loop runs, untouched.
 ///
+/// The same guard and copy serve indexes into one flat list, `v[p + j]`, in a loop that writes one
+/// (`blood.cfg.flat_plan`).
+///
 /// Nothing is marked proved here: `Mode.Infer` proves what the guard shows, and a read it can't
 /// show keeps its check. The guard itself can't trap (every checked step in it is tested first),
 /// and it reads only values the loop never writes, so taking either loop gives the same result.
@@ -175,15 +178,35 @@ priv fn rh_root_local(g: Cfg, p: PlaceId) -> Option<blood.LocalId> {
     match g.place_view(p).root { Root.Local { local } => .Some(local), _ => .None }
 }
 
-/// Whether every op in the loop is one the copy can repeat as is, and the locals it writes.
-/// Calls, closures, arenas and element writes refuse: any of them could change the rows.
-priv fn rh_body_ok(g: Cfg, lp: RhLoop, mut written: Set<blood.LocalId>) -> bool {
+/// Whether `p` is a buffer of plain numbers or bools in a local, not inside another buffer. Writing
+/// one of its elements drops nothing and changes no length.
+priv fn rh_plain_buffer(g: Cfg, p: PlaceId) -> Option<blood.LocalId> {
+    let pl = g.place_view(p)
+    if pl.steps.any(|s| s is Step.Element) { return .None }
+    let elem = match g.types.nodes[blood.Ordinal.index(pl.ty)] {
+        blood.TyNode.Buf { elem } | blood.TyNode.Slice { elem } => elem
+        _ => return .None
+    }
+    let plain = match g.types.nodes[blood.Ordinal.index(elem)] {
+        blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Bool => true
+        _ => false
+    }
+    if plain { rh_root_local(g, p) } else { .None }
+}
+
+/// Whether every op in the loop is one the copy can repeat as is, the locals it writes, and in
+/// `stored` the locals whose buffers it writes elements of ([[rh_plain_buffer]]). Calls, closures,
+/// arenas and any other element write refuse: they could change the rows.
+priv fn rh_body_ok(g: Cfg, lp: RhLoop, mut written: Set<blood.LocalId>, mut stored: Set<blood.LocalId>) -> bool {
+    // An element write lends the buffer first, in a read nothing uses.
+    let lent: Vec<TempId> = []
     for i in 0..lp.inside.len() {
         if !lp.inside[i] { continue }
         for o in g.blocks.rows[i].ops {
             match g.op(o) {
-                Op.Read { site, .. } => {
+                Op.Read { dst, site } => {
                     let us = g.use_site(site)
+                    if us.how is Use.Mut && rh_plain_buffer(g, us.place) is .Some { lent.push(dst); continue }
                     if us.how is Use.Mut || us.how is Use.Move {
                         // A moved temp root is a value the loop made itself.
                         if !(g.place_view(us.place).root is Root.Temp) { return false }
@@ -197,6 +220,11 @@ priv fn rh_body_ok(g: Cfg, lp: RhLoop, mut written: Set<blood.LocalId>) -> bool 
                     written.insert(l)
                 }
                 Op.Pure { .. } | Op.ScopeEnd { .. } => ()
+                Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSet, args, .. } => {
+                    let Arg.Site { site } = args[0] else { return false }
+                    let .Some(l) = rh_plain_buffer(g, g.use_site(site).place) else { return false }
+                    stored.insert(l)
+                }
                 Op.Intrinsic { row, args, .. } => {
                     if !(row is blood.intrinsics.IntrinsicId.BufGet || row is blood.intrinsics.IntrinsicId.BufLen) { return false }
                     for a in args {
@@ -207,7 +235,9 @@ priv fn rh_body_ok(g: Cfg, lp: RhLoop, mut written: Set<blood.LocalId>) -> bool 
             }
         }
     }
-    true
+    if lent.len() == 0 { return true }
+    let uses = ss_uses(g, lp)
+    !lent.any(|t| uses.contains(blood.Ordinal.index(t).to_u32()))
 }
 
 /// The defining op of every temp the loop writes.
@@ -235,6 +265,7 @@ priv fn rh_tree(g: Cfg, lp: RhLoop, defs: Map<u32, OpId>, written: Set<blood.Loc
             let name = match op {
                 std.meta.BinOp.Add => "+"
                 std.meta.BinOp.Sub => "-"
+                std.meta.BinOp.Mul => "*"
                 _ => return .None
             }
             let Arg.Temp { temp: l } = args[0] else { return .None }
@@ -261,16 +292,7 @@ priv fn rh_tree(g: Cfg, lp: RhLoop, defs: Map<u32, OpId>, written: Set<blood.Loc
 /// The temps holding the counter's current value: reads of the counter outside the latch's
 /// write, and reads of locals the body's first block fills from them, once a pass.
 priv fn rh_counter_temps(g: Cfg, lp: RhLoop, defs: Map<u32, OpId>, written: Set<blood.LocalId>) -> Set<u32> {
-    let fills: Map<u32, u64> = Map.new()
-    for i in 0..lp.inside.len() {
-        if !lp.inside[i] { continue }
-        for o in g.blocks.rows[i].ops {
-            if g.op(o) is Op.Fill { dst, .. } && rh_whole_local(g, dst) is .Some(l) {
-                let k = blood.Ordinal.index(l).to_u32()
-                fills.insert(k, (fills.get_cloned(k) ?? 0u64) + 1)
-            }
-        }
-    }
+    let fills = rh_fills(g, lp)
     if fills.get_cloned(blood.Ordinal.index(lp.counter).to_u32()) != .Some(1u64) { return Set.new() }
     // Follow the body's first block, where the `for` binds the counter's value.
     let Term.Branch { yes, .. } = g.blocks.rows[blood.Ordinal.index(lp.head)].term else { return Set.new() }
@@ -393,8 +415,9 @@ priv fn rh_row_place(g: Cfg, written: Set<blood.LocalId>, p: PlaceId) -> Option<
     .Some((list, r, chain[k].1, [chain[k2] for k2 in k + 1..chain.len()]))
 }
 
-/// What [[rh_rewrite]] needs for one loop.
-priv struct RhPlan { priv lp: RhLoop, priv rows: Vec<RhRow>, priv row_of: Map<u64, u64> }
+/// What [[rh_rewrite]] needs for one loop. `rare` when every pass uses each index the guard tests,
+/// so the original loop is hardly ever the one that runs.
+priv struct RhPlan { priv lp: RhLoop, priv rows: Vec<RhRow>, priv row_of: Map<u64, u64>, priv flat: Vec<FlatBase>, priv rare: bool }
 
 /// The most ops a loop may hold for the pass to copy it.
 priv const RH_MAX_OPS: u64 = 512
@@ -406,15 +429,19 @@ priv fn rh_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<RhPlan> {
     for i in 0..lp.inside.len() { if lp.inside[i] { ops += g.blocks.rows[i].ops.len() } }
     if ops > RH_MAX_OPS { return .None }
     let written: Set<blood.LocalId> = Set.new()
-    if !rh_body_ok(g, lp, mut written) { return .None }
+    let stored: Set<blood.LocalId> = Set.new()
+    if !rh_body_ok(g, lp, mut written, mut stored) { return .None }
     if written.contains(lp.bound) { return .None }
     let defs = rh_defs(g, lp)
     let counter = rh_counter_temps(g, lp, defs, written)
     if counter.len() == 0 { return .None }
     let rows: Vec<RhRow> = []
     let row_of: Map<u64, u64> = Map.new()
+    let every_pass = rh_every_pass(g, lp, preds)
+    let rare = true
     for i in 0..lp.inside.len() {
-        if !lp.inside[i] { continue }
+        // Rows are only hoisted for loops that write no list.
+        if !lp.inside[i] || stored.len() != 0 { continue }
         for o in g.blocks.rows[i].ops {
             let Op.Intrinsic { row: id, args, .. } = g.op(o) else { continue }
             if !(id is blood.intrinsics.IntrinsicId.BufGet) || args.len() != 2 { continue }
@@ -437,17 +464,19 @@ priv fn rh_plan(g: Cfg, preds: Vec<Vec<u64>>, head: u64) -> Option<RhPlan> {
             for o in tree { if !rows[k].index_ops.contains(o) { rows[k].index_ops.push(o) } }
             if minus { if c > rows[k].below { rows[k].below = c } } else if c > rows[k].above { rows[k].above = c }
             row_of.insert(rh_key(list, r), k)
+            if !every_pass[i] { rare = false }
         }
     }
-    if rows.len() == 0 { return .None }
-    .Some(RhPlan { lp, rows, row_of })
+    let flat = flat_plan(g, lp, defs, counter, written, every_pass)
+    if rows.len() == 0 && flat.len() == 0 { return .None }
+    .Some(RhPlan { lp, rows, row_of, flat, rare })
 }
 
 /// Rewrite one planned loop on a copy of `g`, and keep the copy only when every step of the
 /// rewrite went through: a rewrite that stops partway leaves `g` as it was.
 priv fn rh_apply(mut g: Cfg, plan: RhPlan) -> bool {
     let work = g.clone()
-    if !rh_rewrite(mut work, plan.lp, plan.rows, plan.row_of) { return false }
+    if !rh_rewrite(mut work, plan) { return false }
     g = work
     true
 }
@@ -518,113 +547,147 @@ priv fn rh_test(mut g: Cfg, mut cur: BlockId, mut ops: Vec<OpId>, cond: TempId, 
 
 priv fn rh_bin(op: std.meta.BinOp) -> Scalar { Scalar.Binary { op } }
 
+/// The guard being built: its open block, that block's ops, and the types and span its ops take.
+priv struct RhGuard {
+    priv cur: BlockId
+    priv ops: Vec<OpId>
+    priv int: blood.TyId
+    priv boo: blood.TyId
+    priv bits: u64
+    priv span: Option<u32>
+}
+
+/// Test that `l + r` fits their type, going to `fail` when it doesn't.
+priv fn rh_guard_add(mut g: Cfg, mut gd: RhGuard, l: TempId, r: TempId, fail: BlockId) {
+    let max: u64 = if gd.bits >= 64 { std.u64.MAX } else { (1u64 << gd.bits) - 1 }
+    let top = rh_pure(mut g, mut gd.ops, gd.int, Scalar.Lit { bits: max }, [], false, gd.span)
+    let room = rh_pure(mut g, mut gd.ops, gd.int, rh_bin(.Sub), [Arg.Temp { temp: top }, Arg.Temp { temp: r }], true, gd.span)
+    let ok = rh_pure(mut g, mut gd.ops, gd.boo, rh_bin(.Le), [Arg.Temp { temp: l }, Arg.Temp { temp: room }], false, gd.span)
+    rh_test(mut g, mut gd.cur, mut gd.ops, ok, fail)
+}
+
+/// Compute an index's ops (from [[rh_tree]]) in the guard, testing every checked step first and
+/// going to `fail` when it would trap. `map` takes each loop temp to the guard's. Returns the index,
+/// or None when a step can't be tested.
+priv fn rh_guard_tree(mut g: Cfg, mut gd: RhGuard, tree: Vec<OpId>, fail: BlockId, mut map: Map<u32, TempId>) -> Option<TempId> {
+    for o in tree {
+        let nd = match g.op(o) {
+            Op.Pure { dst, scalar, args, traps } => {
+                let new_args: Vec<Arg> = []
+                for a in args {
+                    let Arg.Temp { temp } = a else { return .None }
+                    new_args.push(Arg.Temp { temp: map.get_cloned(blood.Ordinal.index(temp).to_u32()) ?? return .None })
+                }
+                if traps && new_args.len() == 2 && scalar is Scalar.Binary { op } {
+                    let Arg.Temp { temp: l } = new_args[0] else { return .None }
+                    let Arg.Temp { temp: r } = new_args[1] else { return .None }
+                    match op {
+                        std.meta.BinOp.Sub => {
+                            let ok = rh_pure(mut g, mut gd.ops, gd.boo, rh_bin(.Ge), [Arg.Temp { temp: l }, Arg.Temp { temp: r }], false, gd.span)
+                            rh_test(mut g, mut gd.cur, mut gd.ops, ok, fail)
+                        }
+                        std.meta.BinOp.Add => rh_guard_add(mut g, mut gd, l, r, fail)
+                        // Two factors that each fit half the bits can't overflow, and testing that
+                        // takes no division.
+                        std.meta.BinOp.Mul => for t in [l, r] {
+                            let half = rh_pure(mut g, mut gd.ops, gd.int, Scalar.Lit { bits: (1u64 << (gd.bits / 2)) - 1 }, [], false, gd.span)
+                            let ok = rh_pure(mut g, mut gd.ops, gd.boo, rh_bin(.Le), [Arg.Temp { temp: t }, Arg.Temp { temp: half }], false, gd.span)
+                            rh_test(mut g, mut gd.cur, mut gd.ops, ok, fail)
+                        }
+                        _ => return .None
+                    }
+                }
+                rh_pure(mut g, mut gd.ops, g.temp_ty(dst), scalar, new_args, traps, gd.span)
+            }
+            Op.Read { dst, site } => rh_read(mut g, mut gd.ops, g.use_site(site).place, g.temp_ty(dst), gd.span)
+            _ => return .None
+        }
+        let .Some(dst) = g.op(o).defined_temp() else { return .None }
+        map.insert(blood.Ordinal.index(dst).to_u32(), nd)
+    }
+    let .Some(top) = g.op(tree.last() ?? return .None).defined_temp() else { return .None }
+    map.get_cloned(blood.Ordinal.index(top).to_u32())
+}
+
 /// Build the guard and the copy, and send the edge into the loop through the guard.
-priv fn rh_rewrite(mut g: Cfg, lp: RhLoop, rows: Vec<RhRow>, row_of: Map<u64, u64>) -> bool {
+priv fn rh_rewrite(mut g: Cfg, plan: RhPlan) -> bool {
+    let lp = plan.lp
+    let rows = plan.rows
     let span = g.blocks.rows[blood.Ordinal.index(lp.head)].term_span
     let ix = PlaceIndex.of(g)
     let int = lp.int_ty
     let boo = lp.bool_ty
     let bits: u64 = match g.types.nodes[blood.Ordinal.index(int)] { blood.TyNode.Int { bits, .. } => bits.to_u64(), _ => 64 }
-    let max: u64 = if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
     // Failing before any row is bound goes straight to the original loop; after, it ends the
     // views' scope first. Both reach the header through one block, so it keeps two predecessors.
     let fail_free = rh_block(mut g)
-    rh_close(mut g, fail_free, [], Term.Goto { to: lp.head })
+    cfg_set_row(mut g.blocks, fail_free, Block { ops: [], term: Term.Goto { to: lp.head }, loop_head: .None, cold: plan.rare })
     let views: Vec<blood.LocalId> = []
     for r in rows { views.push(blood.push_id(mut g.locals, CfgLocal { ty: rh_view_ty(r), binder: blood.Binder.View })) }
-    let fail_bound = rh_block(mut g)
-    let end_ops: Vec<OpId> = []
-    rh_op(mut g, mut end_ops, Op.ScopeEnd { locals: views.clone() }, span)
-    rh_close(mut g, fail_bound, move end_ops, Term.Goto { to: fail_free })
+    let fail_bound = if rows.len() == 0 { fail_free } else {
+        let b = rh_block(mut g)
+        let end_ops: Vec<OpId> = []
+        rh_op(mut g, mut end_ops, Op.ScopeEnd { locals: views.clone() }, span)
+        cfg_set_row(mut g.blocks, b, Block { ops: end_ops, term: Term.Goto { to: fail_free }, loop_head: .None, cold: plan.rare })
+        b
+    }
 
-    let cur = rh_block(mut g)
-    let first = cur
-    let ops: Vec<OpId> = []
+    let first = rh_block(mut g)
+    let gd = RhGuard { cur: first, ops: [], int, boo, bits, span }
+    let bound_place = ix.root(mut g, Root.Local { local: lp.bound }, int)
+    let known: Map<u32, TempId> = Map.new()
+    if !flat_guard(mut g, mut gd, lp, plan.flat, bound_place, fail_free, mut known) { return false }
     // Each row's index, every checked step tested first, then the index against the list.
     let idx: Vec<TempId> = []
     for r in rows {
         let map: Map<u32, TempId> = Map.new()
-        for o in r.tree {
-            match g.op(o) {
-                Op.Pure { dst, scalar, args, traps } => {
-                    let new_args: Vec<Arg> = []
-                    for a in args {
-                        let Arg.Temp { temp } = a else { return false }
-                        new_args.push(Arg.Temp { temp: map.get_cloned(blood.Ordinal.index(temp).to_u32()) ?? return false })
-                    }
-                    if traps && new_args.len() == 2 && scalar is Scalar.Binary { op } {
-                        let Arg.Temp { temp: l } = new_args[0] else { return false }
-                        let Arg.Temp { temp: rr } = new_args[1] else { return false }
-                        let ok = match op {
-                            std.meta.BinOp.Sub => rh_pure(mut g, mut ops, boo, rh_bin(.Ge), [Arg.Temp { temp: l }, Arg.Temp { temp: rr }], false, span)
-                            std.meta.BinOp.Add => {
-                                let top = rh_pure(mut g, mut ops, int, Scalar.Lit { bits: max }, [], false, span)
-                                let room = rh_pure(mut g, mut ops, int, rh_bin(.Sub), [Arg.Temp { temp: top }, Arg.Temp { temp: rr }], true, span)
-                                rh_pure(mut g, mut ops, boo, rh_bin(.Le), [Arg.Temp { temp: l }, Arg.Temp { temp: room }], false, span)
-                            }
-                            _ => return false
-                        }
-                        rh_test(mut g, mut cur, mut ops, ok, fail_free)
-                    }
-                    let nd = rh_pure(mut g, mut ops, g.temp_ty(dst), scalar, new_args, traps, span)
-                    map.insert(blood.Ordinal.index(dst).to_u32(), nd)
-                }
-                Op.Read { dst, site } => {
-                    let nd = rh_read(mut g, mut ops, g.use_site(site).place, g.temp_ty(dst), span)
-                    map.insert(blood.Ordinal.index(dst).to_u32(), nd)
-                }
-                _ => return false
-            }
-        }
-        let last = r.tree[r.tree.len() - 1]
-        let .Some(top) = g.op(last).defined_temp() else { return false }
-        let i = map.get_cloned(blood.Ordinal.index(top).to_u32()) ?? return false
-        let n = rh_len(mut g, mut ops, r.list, int, span)
-        let ok = rh_pure(mut g, mut ops, boo, rh_bin(.Lt), [Arg.Temp { temp: i }, Arg.Temp { temp: n }], false, span)
-        rh_test(mut g, mut cur, mut ops, ok, fail_free)
+        let i = rh_guard_tree(mut g, mut gd, r.tree, fail_free, mut map) ?? return false
+        let n = rh_len(mut g, mut gd.ops, r.list, int, span)
+        let ok = rh_pure(mut g, mut gd.ops, boo, rh_bin(.Lt), [Arg.Temp { temp: i }, Arg.Temp { temp: n }], false, span)
+        rh_test(mut g, mut gd.cur, mut gd.ops, ok, fail_free)
         idx.push(i)
     }
     // Bind every row, then test each row's length against the counter's range.
-    let bound_place = ix.root(mut g, Root.Local { local: lp.bound }, int)
     let counter_place = ix.root(mut g, Root.Local { local: lp.counter }, int)
     for k in 0..rows.len() {
         let row_place = ix.step(mut g, rows[k].list, Step.Element { at: idx[k] }, rows[k].row_ty)
         for e in rows[k].tail { row_place = ix.step(mut g, row_place, e.0, e.1) }
         let site: UseId = blood.push_id(mut g.uses, UseSite { place: row_place, how: Use.View, op: rh_next_op(g) })
-        rh_op(mut g, mut ops, Op.Bind { local: views[k], site }, span)
+        rh_op(mut g, mut gd.ops, Op.Bind { local: views[k], site }, span)
     }
     for k in 0..rows.len() {
         let buf = ix.root(mut g, Root.Local { local: views[k] }, rh_view_ty(rows[k]))
-        let len = rh_len(mut g, mut ops, buf, int, span)
-        let n = rh_read(mut g, mut ops, bound_place, int, span)
-        let fits = rh_pure(mut g, mut ops, boo, rh_bin(if rows[k].above == 0 { .Le } else { .Lt }), [Arg.Temp { temp: n }, Arg.Temp { temp: len }], false, span)
-        rh_test(mut g, mut cur, mut ops, fits, fail_bound)
+        let len = rh_len(mut g, mut gd.ops, buf, int, span)
+        let n = rh_read(mut g, mut gd.ops, bound_place, int, span)
+        let fits = rh_pure(mut g, mut gd.ops, boo, rh_bin(if rows[k].above == 0 { .Le } else { .Lt }), [Arg.Temp { temp: n }, Arg.Temp { temp: len }], false, span)
+        rh_test(mut g, mut gd.cur, mut gd.ops, fits, fail_bound)
         if rows[k].above > 1 {
-            let room = rh_pure(mut g, mut ops, int, rh_bin(.Sub), [Arg.Temp { temp: len }, Arg.Temp { temp: n }], true, span)
-            let c = rh_pure(mut g, mut ops, int, Scalar.Lit { bits: rows[k].above }, [], false, span)
-            let ok = rh_pure(mut g, mut ops, boo, rh_bin(.Ge), [Arg.Temp { temp: room }, Arg.Temp { temp: c }], false, span)
-            rh_test(mut g, mut cur, mut ops, ok, fail_bound)
+            let room = rh_pure(mut g, mut gd.ops, int, rh_bin(.Sub), [Arg.Temp { temp: len }, Arg.Temp { temp: n }], true, span)
+            let c = rh_pure(mut g, mut gd.ops, int, Scalar.Lit { bits: rows[k].above }, [], false, span)
+            let ok = rh_pure(mut g, mut gd.ops, boo, rh_bin(.Ge), [Arg.Temp { temp: room }, Arg.Temp { temp: c }], false, span)
+            rh_test(mut g, mut gd.cur, mut gd.ops, ok, fail_bound)
         }
         if rows[k].below > 0 {
-            let start = rh_read(mut g, mut ops, counter_place, int, span)
-            let c = rh_pure(mut g, mut ops, int, Scalar.Lit { bits: rows[k].below }, [], false, span)
-            let ok = rh_pure(mut g, mut ops, boo, rh_bin(.Ge), [Arg.Temp { temp: start }, Arg.Temp { temp: c }], false, span)
-            rh_test(mut g, mut cur, mut ops, ok, fail_bound)
+            let start = rh_read(mut g, mut gd.ops, counter_place, int, span)
+            let c = rh_pure(mut g, mut gd.ops, int, Scalar.Lit { bits: rows[k].below }, [], false, span)
+            let ok = rh_pure(mut g, mut gd.ops, boo, rh_bin(.Ge), [Arg.Temp { temp: start }, Arg.Temp { temp: c }], false, span)
+            rh_test(mut g, mut gd.cur, mut gd.ops, ok, fail_bound)
         }
     }
-    let .Some(copy_head) = rh_copy_loop(mut g, mut ix, lp, rows, row_of, views, span) else { return false }
-    rh_close(mut g, cur, std.mem.take(mut ops), Term.Goto { to: copy_head })
+    let .Some(copy_head) = rh_copy_loop(mut g, mut ix, lp, rows, plan.row_of, views, known, span) else { return false }
+    rh_close(mut g, gd.cur, std.mem.take(mut gd.ops), Term.Goto { to: copy_head })
     let pre = g.block(lp.pre)
     cfg_set_row(mut g.blocks, lp.pre, Block { term: Term.Goto { to: first }, ..pre })
     true
 }
 
-/// Copy the loop's blocks with fresh temps, places and use sites. A read through a hoisted row
+/// Copy the loop's blocks with fresh temps, places and use sites. A temp in `known` takes the
+/// guard's value instead, and the op that computed it is dropped. A read through a hoisted row
 /// reads through its view instead, and the ops that only computed a row's index are dropped
 /// (the guard computed the same index from the same values, so they can't trap). The copy
 /// leaves through a block that ends the views' scope. Returns the copy's header, or None when an op
 /// can't be copied (the caller then drops the whole rewrite).
-priv fn rh_copy_loop(mut g: Cfg, mut ix: PlaceIndex, lp: RhLoop, rows: Vec<RhRow>, row_of: Map<u64, u64>, views: Vec<blood.LocalId>, span: Option<u32>) -> Option<BlockId> {
+priv fn rh_copy_loop(mut g: Cfg, mut ix: PlaceIndex, lp: RhLoop, rows: Vec<RhRow>, row_of: Map<u64, u64>, views: Vec<blood.LocalId>, known: Map<u32, TempId>, span: Option<u32>) -> Option<BlockId> {
     let n = lp.inside.len()
     let block_map: Map<u64, BlockId> = Map.new()
     for i in 0..n { if lp.inside[i] { block_map.insert(i, rh_block(mut g)) } }
@@ -635,6 +698,8 @@ priv fn rh_copy_loop(mut g: Cfg, mut ix: PlaceIndex, lp: RhLoop, rows: Vec<RhRow
             if g.op(o).defined_temp() is .Some(t) { temp_map.insert(blood.Ordinal.index(t).to_u32(), rh_temp(mut g, g.temp_ty(t))) }
         }
     }
+    // The guard has already computed what these hold.
+    known.for_each { t, value => temp_map.insert(t, value) }
     // The row-index ops a copy no longer needs.
     let drop: Set<OpId> = Set.new()
     for r in rows { for o in r.index_ops { drop.insert(o) } }
@@ -644,6 +709,7 @@ priv fn rh_copy_loop(mut g: Cfg, mut ix: PlaceIndex, lp: RhLoop, rows: Vec<RhRow
         let blk = g.blocks.rows[i].clone()
         let ops: Vec<OpId> = []
         for o in blk.ops {
+            if g.op(o).defined_temp() is .Some(t) && known.contains(blood.Ordinal.index(t).to_u32()) { continue }
             if drop.contains(o) && rh_only_row_uses(g, lp, o, row_of, rows) { continue }
             let op = rh_copy_op(mut g, mut ix, g.op(o), temp_map, row_of, views, rows, rh_next_op(g)) ?? return Option<BlockId>.None
             ops.push(cfg_append_op(mut g, op, g.op_span(o)))
@@ -716,6 +782,7 @@ priv fn rh_place_uses_plain(g: Cfg, p: PlaceId, t: TempId, row_of: Map<u64, u64>
 priv fn rh_target(mut g: Cfg, lp: RhLoop, block_map: Map<u64, BlockId>, mut exits: Map<u64, BlockId>, views: Vec<blood.LocalId>, to: BlockId, span: Option<u32>) -> BlockId {
     let ti = blood.Ordinal.index(to)
     if ti < lp.inside.len() && lp.inside[ti] { return block_map.get_cloned(ti) ?? to }
+    if views.len() == 0 { return to }
     if exits.get_cloned(ti) is .Some(b) { return b }
     let out = rh_block(mut g)
     let ops: Vec<OpId> = []
@@ -791,8 +858,8 @@ priv fn rh_copy_op(mut g: Cfg, mut ix: PlaceIndex, move op: Op, temp_map: Map<u3
     })
 }
 
-/// A graph with rows hoisted, and the lists in its parameters whose length the new guards read: all
-/// the graph reads that the original didn't.
+/// A graph with rows and flat indexes hoisted, and the lists in its parameters whose length the new
+/// guards read: all the graph reads that the original didn't.
 pub struct HoistedRows { pub graph: Cfg, pub measured: Vec<blood.ParamPath> }
 
 /// The list at `p` as callers name it, when it lies in a parameter.
@@ -813,8 +880,9 @@ priv fn rh_param_path(g: Cfg, p: PlaceId) -> Option<blood.ParamPath> {
 }
 
 /// Hoist the rows of every counted inner loop in `g` that reads a list of lists by a row the
-/// loop never changes. Returns None when nothing matched or the result doesn't hold its shape.
-/// Nothing is copied until a loop matches.
+/// loop never changes, and the flat indexes ([[flat_plan]]) of every one that has any. Returns None
+/// when nothing matched or the result doesn't hold its shape. Nothing is copied until a loop
+/// matches.
 pub fn hoist_loop_rows(g: Cfg) -> Option<HoistedRows> {
     if g.closures.rows.len() != 0 || g.block_calls.len() != 0 || g.spliced_calls.len() != 0 { return .None }
     if !g.blocks.rows.any(|b| b.loop_head is .Some) { return .None }
@@ -835,6 +903,7 @@ pub fn hoist_loop_rows(g: Cfg) -> Option<HoistedRows> {
         if rh_apply(mut out, plan) {
             changed = true
             for r in plan.rows { if rh_param_path(out, r.list) is .Some(p) { measured.push(p) } }
+            for b in plan.flat { for buffer in b.buffers { if rh_param_path(out, buffer) is .Some(p) { measured.push(p) } } }
             preds = rh_preds(out)
         }
     }

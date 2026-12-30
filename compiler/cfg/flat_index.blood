@@ -1,0 +1,254 @@
+/// Flat indexes. A counted inner loop that reads or writes `v[p + j]`, where `j` counts up to `n`
+/// and the loop never changes `p` (`c[i * n + j] += x * b[k * n + j]`), checks every sum and every
+/// index. `blood.cfg.hoist_loop_rows` runs a copy of the loop behind a guard that shows
+/// `p + n <= v.len()` once, and this file finds those indexes and builds that part of the guard.
+///
+/// Nothing is marked proved here either: `Mode.Infer` drops the checks the guard makes needless.
+namespace blood.cfg;
+
+/// One `p`, and the buffers the loop indexes by `p + j`.
+priv struct FlatBase {
+    /// The ops computing `p` at its first use, in order, ending at `p`.
+    priv tree: Vec<OpId>
+    /// The shape of `tree`, so two indexes with the same `p` share one.
+    priv key: str
+    /// The ops computing `p` at every use, each list in `tree`'s order.
+    priv uses: Vec<Vec<OpId>>
+    priv buffers: Vec<PlaceId>
+}
+
+/// The most buffers one guard tests by [[FlatBase]].
+priv const FLAT_MAX_TESTS: u64 = 8
+
+/// How many times the loop fills each local.
+priv fn rh_fills(g: Cfg, lp: RhLoop) -> Map<u32, u64> {
+    let fills: Map<u32, u64> = Map.new()
+    for i in 0..lp.inside.len() {
+        if !lp.inside[i] { continue }
+        for o in g.blocks.rows[i].ops {
+            if g.op(o) is Op.Fill { dst, .. } && rh_whole_local(g, dst) is .Some(l) {
+                let k = blood.Ordinal.index(l).to_u32()
+                fills.insert(k, (fills.get_cloned(k) ?? 0u64) + 1)
+            }
+        }
+    }
+    fills
+}
+
+/// The temp each local the loop fills once is filled from.
+priv fn flat_sources(g: Cfg, lp: RhLoop, fills: Map<u32, u64>) -> Map<u32, TempId> {
+    let out: Map<u32, TempId> = Map.new()
+    for i in 0..lp.inside.len() {
+        if !lp.inside[i] { continue }
+        for o in g.blocks.rows[i].ops {
+            if g.op(o) is Op.Fill { dst, src } && rh_whole_local(g, dst) is .Some(l) {
+                let k = blood.Ordinal.index(l).to_u32()
+                if fills.get_cloned(k) == .Some(1u64) { out.insert(k, src) }
+            }
+        }
+    }
+    out
+}
+
+/// `p` when `t` is `p + j` or `j + p` for the counter `j`, directly or through a local
+/// (`c[at] += x` keeps its index in one). A wrong guess here costs speed, never safety: the guard
+/// tests whatever it is given.
+priv fn flat_base(g: Cfg, defs: Map<u32, OpId>, counter: Set<u32>, sources: Map<u32, TempId>, t: TempId) -> Option<TempId> {
+    let sum = t
+    if rh_def(g, defs, t) is .Some(o) && g.op(o) is Op.Read { site, .. } && rh_whole_local(g, g.use_site(site).place) is .Some(l) {
+        sum = sources.get_cloned(blood.Ordinal.index(l).to_u32()) ?? return .None
+    }
+    let .Some(o) = rh_def(g, defs, sum) else { return .None }
+    let Op.Pure { scalar: Scalar.Binary { op: std.meta.BinOp.Add }, args, .. } = g.op(o) else { return .None }
+    if args.len() != 2 { return .None }
+    let Arg.Temp { temp: l } = args[0] else { return .None }
+    let Arg.Temp { temp: r } = args[1] else { return .None }
+    if counter.contains(blood.Ordinal.index(r).to_u32()) { .Some(l) }
+    else if counter.contains(blood.Ordinal.index(l).to_u32()) { .Some(r) }
+    else { .None }
+}
+
+/// Whether `p` names a buffer the guard can measure before the loop: whole, or a field of a local
+/// the loop never replaces.
+priv fn flat_buffer(g: Cfg, written: Set<blood.LocalId>, p: PlaceId) -> bool {
+    let pl = g.place_view(p)
+    let Root.Local { local } = pl.root else { return false }
+    !written.contains(local) && !pl.steps.any(|s| s is Step.Element || s is Step.VariantField || s is Step.UnionField)
+}
+
+/// The loop's blocks that every whole pass runs through.
+priv fn rh_every_pass(g: Cfg, lp: RhLoop, preds: Vec<Vec<u64>>) -> Vec<bool> {
+    let head = blood.Ordinal.index(lp.head)
+    let out: Vec<bool> = [i == head for i in 0..lp.inside.len()]
+    let Term.Branch { yes, .. } = g.blocks.rows[head].term else { return out }
+    let latch: Option<u64> = for p in preds[head] { if p < lp.inside.len() && lp.inside[p] { break .Some(p) } } else { .None }
+    let .Some(end) = latch else { return out }
+    for i in 0..lp.inside.len() {
+        if !lp.inside[i] || i == head { continue }
+        // A pass can miss block `i` when the body still reaches the latch without it.
+        let seen: Vec<bool> = [k == i || k == head for k in 0..lp.inside.len()]
+        let stack: Vec<u64> = [blood.Ordinal.index(yes)]
+        loop {
+            let .Some(b) = stack.try_pop() else { break }
+            if seen[b] { continue }
+            seen[b] = true
+            for s in rh_succs(g.blocks.rows[b].term) { stack.push(blood.Ordinal.index(s)) }
+        }
+        out[i] = i == end || !seen[end]
+    }
+    out
+}
+
+/// The flat indexes that every pass of the loop uses, when it is [[flat_worth_it]]. For those, a guard
+/// that fails means the original loop runs one pass or none, traps, or multiplies a number past half
+/// its bits, so it is right to call that loop rare. An index behind a condition gives no such promise.
+///
+/// An index by the counter alone, or by it and a literal, is left out: the bound usually comes from
+/// the buffer's own length, which already proves those.
+priv fn flat_plan(g: Cfg, lp: RhLoop, defs: Map<u32, OpId>, counter: Set<u32>, written: Set<blood.LocalId>, every_pass: Vec<bool>) -> Vec<FlatBase> {
+    let out: Vec<FlatBase> = []
+    let sources = flat_sources(g, lp, rh_fills(g, lp))
+    if !flat_worth_it(g, lp, defs, counter, sources) { return out }
+    let tests: u64 = 0
+    for i in 0..lp.inside.len() {
+        if !lp.inside[i] || !every_pass[i] { continue }
+        for o in g.blocks.rows[i].ops {
+            let Op.Intrinsic { row: id, args, .. } = g.op(o) else { continue }
+            if !(id is blood.intrinsics.IntrinsicId.BufGet || id is blood.intrinsics.IntrinsicId.BufSet) || args.len() < 2 { continue }
+            let Arg.Site { site } = args[0] else { continue }
+            let Arg.Temp { temp: at } = args[1] else { continue }
+            let buffer = g.use_site(site).place
+            if !flat_buffer(g, written, buffer) { continue }
+            let .Some(p) = flat_base(g, defs, counter, sources, at) else { continue }
+            let tree: Vec<OpId> = []
+            let .Some(key) = rh_tree(g, lp, defs, written, p, mut tree, 0) else { continue }
+            if !tree.any(|t| g.op(t) is Op.Read) { continue }
+            let found: Option<u64> = for k in 0..out.len() { if out[k].key == key { break Option<u64>.Some(k) } } else { Option<u64>.None }
+            let k = found ?? out.len()
+            if k == out.len() || !out[k].buffers.contains(buffer) {
+                if tests == FLAT_MAX_TESTS { continue }
+                tests += 1
+            }
+            if k == out.len() { out.push(FlatBase { tree: tree.clone(), key, uses: [], buffers: [] }) }
+            if !out[k].buffers.contains(buffer) { out[k].buffers.push(buffer) }
+            if !out[k].uses.contains(tree) { out[k].uses.push(tree) }
+        }
+    }
+    out
+}
+
+/// Whether `t` depends on the counter or on an item the counter picks. False when that isn't plain to
+/// see, as for a value two branches each set.
+priv fn flat_varies(g: Cfg, defs: Map<u32, OpId>, counter: Set<u32>, sources: Map<u32, TempId>, t: TempId, depth: u32) -> bool {
+    if counter.contains(blood.Ordinal.index(t).to_u32()) { return true }
+    if depth > 8 { return false }
+    let .Some(o) = rh_def(g, defs, t) else { return false }
+    match g.op(o) {
+        Op.Pure { args, .. } => args.any(|a| a is Arg.Temp { temp } && flat_varies(g, defs, counter, sources, temp, depth + 1))
+        Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufGet, args, .. } =>
+            args[1] is Arg.Temp { temp: at } && flat_varies(g, defs, counter, sources, at, depth + 1)
+        Op.Read { site, .. } => {
+            let .Some(l) = rh_whole_local(g, g.use_site(site).place) else { return false }
+            sources.get_cloned(blood.Ordinal.index(l).to_u32()) is .Some(from) && flat_varies(g, defs, counter, sources, from, depth + 1)
+        }
+        _ => false
+    }
+}
+
+/// Whether the loop is worth a copy: it runs inside another loop, writes list items it works out from
+/// others or from the counter, and hands nothing but the counter to its next pass.
+///
+/// The rest were measured slower somewhere, on x86-64 or an Apple M6. One loop on its own pays for
+/// the guard every time, where an outer loop shares most of it. A loop that only reads saves one check
+/// an item, too little for a row of three. LLVM turns a fill with one value into a call to `memset`,
+/// slow for a few bytes. A total it can vectorize waits for a second vector on the leftover items of
+/// every row.
+priv fn flat_worth_it(g: Cfg, lp: RhLoop, defs: Map<u32, OpId>, counter: Set<u32>, sources: Map<u32, TempId>) -> bool {
+    let Term.Branch { yes, no, .. } = g.blocks.rows[blood.Ordinal.index(lp.head)].term else { return false }
+    if !rh_reaches(g, blood.Ordinal.index(no), blood.Ordinal.index(lp.pre), blood.Ordinal.index(lp.head)) { return false }
+    let first = blood.Ordinal.index(yes)
+    let computes = false
+    for i in 0..lp.inside.len() {
+        if !lp.inside[i] { continue }
+        for o in g.blocks.rows[i].ops {
+            match g.op(o) {
+                Op.Intrinsic { row: blood.intrinsics.IntrinsicId.BufSet, args, .. } => {
+                    if !(args[2] is Arg.Temp { temp: value } && flat_varies(g, defs, counter, sources, value, 0)) { return false }
+                    computes = true
+                }
+                Op.Fill { dst, .. } => if rh_whole_local(g, dst) is .Some(l) && l != lp.counter && flat_read_first(g, lp, first, l) { return false }
+                _ => ()
+            }
+        }
+    }
+    computes
+}
+
+/// Whether a pass can read `l` before filling it, and so see what an earlier pass left there. `first`
+/// is the body's first block.
+priv fn flat_read_first(g: Cfg, lp: RhLoop, first: u64, l: blood.LocalId) -> bool {
+    let head = blood.Ordinal.index(lp.head)
+    let seen: Vec<bool> = [false for _ in 0..lp.inside.len()]
+    let stack: Vec<u64> = [head, first]
+    loop {
+        let .Some(b) = stack.try_pop() else { return false }
+        if seen[b] { continue }
+        seen[b] = true
+        let filled = for o in g.blocks.rows[b].ops {
+            match g.op(o) {
+                Op.Read { site, .. } => if rh_root_local(g, g.use_site(site).place) == .Some(l) { return true }
+                Op.Fill { dst, .. } => if rh_whole_local(g, dst) == .Some(l) { break true }
+                _ => ()
+            }
+        } else { false }
+        if filled || b == head { continue }
+        for s in rh_succs(g.blocks.rows[b].term) { stack.push(blood.Ordinal.index(s)) }
+    }
+}
+
+/// Whether `b` multiplies, as the start of row `i * n` does.
+priv fn flat_is_product(g: Cfg, b: FlatBase) -> bool {
+    b.tree.any(|o| g.op(o) is Op.Pure { scalar: Scalar.Binary { op: std.meta.BinOp.Mul }, .. })
+}
+
+/// Guard every base: `p` computed with each checked step tested first, then tested against each
+/// buffer's length. Records in `known` the guard's temp for every temp that computes `p` in
+/// the loop. False when a step can't be guarded.
+priv fn flat_guard(mut g: Cfg, mut gd: RhGuard, lp: RhLoop, bases: Vec<FlatBase>, bound: PlaceId, fail: BlockId, mut known: Map<u32, TempId>) -> bool {
+    if bases.any(|b| flat_is_product(g, b)) {
+        // One item can't pay for the tests of a product's factors.
+        let width = rh_read(mut g, mut gd.ops, bound, lp.int_ty, gd.span)
+        let one = rh_pure(mut g, mut gd.ops, lp.int_ty, Scalar.Lit { bits: 1 }, [], false, gd.span)
+        let several = rh_pure(mut g, mut gd.ops, gd.boo, rh_bin(.Lt), [Arg.Temp { temp: one }, Arg.Temp { temp: width }], false, gd.span)
+        rh_test(mut g, mut gd.cur, mut gd.ops, several, fail)
+    }
+    for b in bases {
+        let map: Map<u32, TempId> = Map.new()
+        let p = rh_guard_tree(mut g, mut gd, b.tree, fail, mut map) ?? return false
+        for ops in b.uses {
+            for k in 0..ops.len() {
+                let .Some(first) = g.op(b.tree[k]).defined_temp() else { return false }
+                let .Some(here) = g.op(ops[k]).defined_temp() else { return false }
+                known.insert(blood.Ordinal.index(here).to_u32(), map.get_cloned(blood.Ordinal.index(first).to_u32()) ?? return false)
+            }
+        }
+        let n = rh_read(mut g, mut gd.ops, bound, lp.int_ty, gd.span)
+        // For a row `i * n`, `p + n` is where the next row starts, which the outer loop steps to anyway.
+        // Otherwise a list's length less `n` stays the same from row to row. That form only serves
+        // one list: `Mode.Infer` follows one such length for each index.
+        let by_end = b.buffers.len() > 1 || flat_is_product(g, b)
+        if by_end { rh_guard_add(mut g, mut gd, p, n, fail) }
+        let row = if by_end { rh_pure(mut g, mut gd.ops, lp.int_ty, rh_bin(.Add), [Arg.Temp { temp: p }, Arg.Temp { temp: n }], true, gd.span) } else { p }
+        for buffer in b.buffers {
+            let limit = rh_len(mut g, mut gd.ops, buffer, lp.int_ty, gd.span)
+            if !by_end {
+                let room = rh_pure(mut g, mut gd.ops, gd.boo, rh_bin(.Le), [Arg.Temp { temp: n }, Arg.Temp { temp: limit }], false, gd.span)
+                rh_test(mut g, mut gd.cur, mut gd.ops, room, fail)
+                limit = rh_pure(mut g, mut gd.ops, lp.int_ty, rh_bin(.Sub), [Arg.Temp { temp: limit }, Arg.Temp { temp: n }], true, gd.span)
+            }
+            let fits = rh_pure(mut g, mut gd.ops, gd.boo, rh_bin(.Le), [Arg.Temp { temp: row }, Arg.Temp { temp: limit }], false, gd.span)
+            rh_test(mut g, mut gd.cur, mut gd.ops, fits, fail)
+        }
+    }
+    true
+}
