@@ -448,6 +448,13 @@ priv fn compress_core(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, 
 /// Single-block compression returning the 8-word chaining value directly without upper-half XORs.
 @overflow(wrap)
 priv fn compress_cv(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
+    compress_cv_body(cv, m, counter, block_len, flags)
+}
+
+/// The body of [[compress_cv]], for callers built with a target feature that need it inlined.
+@inline(always)
+@overflow(wrap)
+priv fn compress_cv_body(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
     cv_x4_to_words(mix_cv_x4(
         std.simd.u32x4.load_slice(cv, 0), std.simd.u32x4.load_slice(cv, 4),
         std.simd.u32x4.load_slice(m, 0), std.simd.u32x4.load_slice(m, 4),
@@ -1067,6 +1074,47 @@ priv fn compress_16chunks_x16_into(mut out: [[u32; 16]; 8], key: [u32; 8], bytes
 
 @overflow(wrap)
 priv fn compress_8chunks_x8_blocks(
+    key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32, nblocks: u64,
+) -> [simd<u32, 8>; 8]
+    requires at <= bytes.len && 8 * CHUNK_LEN <= bytes.len - at && nblocks <= CHUNK_BLOCKS {
+    compress_8chunks_x8_body(key, bytes, at, counter, flags, nblocks)
+}
+
+/// One-shot `std.hash.blake3` of exactly 8 chunks on a CPU with AVX-512: the 8-wide kernel built
+/// so its 12- and 7-bit rotates are one `vprord` each instead of two shifts and an OR, then the
+/// usual parent fold. Only unkeyed one-shot hashing reaches it, after `std.cpu.has_avx512_v4()`.
+@target_feature(x86: "avx512_v4")
+@overflow(wrap)
+priv fn hash_8chunks_v4(bytes: [u8]) -> [u8; 32]
+    requires bytes.len == 8 * CHUNK_LEN {
+    let cv: [simd<u32, 8>; 8] = compress_8chunks_x8_body(IV, bytes, 0, 0, 0, CHUNK_BLOCKS)
+    // The parent fold of [[collapse8_output_into]] and [[collapse4_output_into]], written out so
+    // all three levels are built for AVX-512 too. Unkeyed, so nothing to wipe.
+    let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let kv: [simd<u32, 4>; 8] = [z; 8]
+    let m: [simd<u32, 4>; 16] = [z; 16]
+    for wi in 0..8 {
+        let a: [u32; 8] = std.simd.u32x8.to_array(cv[wi])
+        kv[wi] = std.simd.u32x4.splat(IV[wi])
+        m[wi] = std.simd.u32x4.from_array([a[0], a[2], a[4], a[6]])
+        m[wi + 8] = std.simd.u32x4.from_array([a[1], a[3], a[5], a[7]])
+    }
+    let p: [simd<u32, 4>; 8] = mix_block_x4(kv, m, z, z, std.simd.u32x4.splat(PARENT))
+    let q: [[u32; 4]; 8] = [[0u32; 4]; 8]
+    for wi in 0..8 { q[wi] = std.simd.u32x4.to_array(p[wi]) }
+    let pl: [u32; 16] = [q[0][0], q[1][0], q[2][0], q[3][0], q[4][0], q[5][0], q[6][0], q[7][0], q[0][1], q[1][1], q[2][1], q[3][1], q[4][1], q[5][1], q[6][1], q[7][1]]
+    let pr: [u32; 16] = [q[0][2], q[1][2], q[2][2], q[3][2], q[4][2], q[5][2], q[6][2], q[7][2], q[0][3], q[1][3], q[2][3], q[3][3], q[4][3], q[5][3], q[6][3], q[7][3]]
+    let p0: [u32; 8] = compress_cv_body(IV, pl, 0, BLOCK_LEN.to_u32(), PARENT)
+    let p1: [u32; 8] = compress_cv_body(IV, pr, 0, BLOCK_LEN.to_u32(), PARENT)
+    let top: [u32; 16] = [p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7], p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7]]
+    words_to_bytes32(compress_cv_body(IV, top, 0, BLOCK_LEN.to_u32(), PARENT | ROOT))
+}
+
+/// The body of [[compress_8chunks_x8_blocks]], copied into each caller so [[hash_8chunks_v4]] gets
+/// an AVX-512 build of it.
+@inline(always)
+@overflow(wrap)
+priv fn compress_8chunks_x8_body(
     key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32, nblocks: u64,
 ) -> [simd<u32, 8>; 8]
     requires at <= bytes.len && 8 * CHUNK_LEN <= bytes.len - at && nblocks <= CHUNK_BLOCKS {
@@ -2006,6 +2054,7 @@ priv fn hash_multi_chunk(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32] {
         return h.finish()
     }
     if len == 8 * CHUNK_LEN {
+        if flags == 0u32 && std.cpu.has_avx512_v4() { return hash_8chunks_v4(bytes) }
         let g: [[u32; 8]; 8] = [[0u32; 8]; 8]
         compress_8chunks_into(mut g, key, bytes, 0, 0, flags)
         let o: Blake3Output = collapse8_to_output(g, key, flags)
