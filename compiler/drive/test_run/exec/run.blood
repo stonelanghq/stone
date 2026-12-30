@@ -1195,6 +1195,28 @@ priv struct K2DirtyCohortEnv {
     files_len: u64
 }
 
+/// Take the roots of `left` that wait on refused products out of the rounds that split in halves: the
+/// first of each set of them is a probe of its own, and the others wait in `waiting` for its reasons.
+priv fn k2_one_of_each_wait(
+    mut cs: blood.query.QuerySession,
+    left: Vec<K2CohortRoot>,
+    mut waiting: Map<blood_core.DefId, Vec<K2CohortRoot>>,
+) -> (Vec<K2CohortRoot>, Vec<Vec<K2CohortRoot>>) needs { std.sys.Fs } {
+    let first_of = Map.new<Vec<blood_core.Product>, blood_core.DefId>()
+    let kept: Vec<K2CohortRoot> = []
+    let probes: Vec<Vec<K2CohortRoot>> = []
+    for item in left {
+        let .Some(products) = cs.member_waits_on(item.id) else { kept.push(item.clone()); continue }
+        if first_of.get_cloned(products) is .Some(first) {
+            waiting.push_entry<blood_core.DefId, K2CohortRoot>(first, item.clone())
+        } else {
+            first_of.insert(products, item.id)
+            probes.push([item.clone()])
+        }
+    }
+    (kept, probes)
+}
+
 /// Isolate clean picks of a dirty cohort when the root-cause diagnostic lives in a shared helper
 /// rather than a test root. A dirty cohort can never seal its canonical full roster, so probing
 /// is restricted strictly to `g.picks`, `<= 1` picked roots go straight to `singleton_picks`,
@@ -1242,6 +1264,7 @@ fn k2_resolve_dirty_cohort(
     let clean_roots: Vec<K2CohortRoot> = []
     let clean_ids = Set.new<blood_core.DefId>()
     let handled = Set.new<u64>()
+    let waiting = Map.new<blood_core.DefId, Vec<K2CohortRoot>>()
     let ran_clean = false
     while work.len() > 0 {
         if r.stopped { return }
@@ -1272,11 +1295,15 @@ fn k2_resolve_dirty_cohort(
                 } else if slice.len() == 1 {
                     if !k2_has_group_reported_issue(probed.result.issues.view_of()) {
                         let why = k2_dirty_choice_refusal(mut disk, owner, env.pin, mut probed, mut h)
-                        if picks_by_id.get_view(slice[0].id) is .Some(idxs) {
-                            for k in 0..idxs.len() {
-                                let idx = idxs[k]
-                                r.choices[idx].refusal = .Some(why.clone())
-                                let _ = handled.insert(idx)
+                        let answered = waiting.remove(slice[0].id) ?? []
+                        answered.push(slice[0].clone())
+                        for item in answered {
+                            if picks_by_id.get_view(item.id) is .Some(idxs) {
+                                for k in 0..idxs.len() {
+                                    let idx = idxs[k]
+                                    r.choices[idx].refusal = .Some(why.clone())
+                                    let _ = handled.insert(idx)
+                                }
                             }
                         }
                     }
@@ -1301,9 +1328,11 @@ fn k2_resolve_dirty_cohort(
                             }
                         }
                     }
-                    let kept: Vec<K2CohortRoot> = [item.clone() for item in slice if !bad.contains(item.id) && !rec_ids.contains(item.id)]
+                    let left: Vec<K2CohortRoot> = [item.clone() for item in slice if !bad.contains(item.id) && !rec_ids.contains(item.id)]
+                    let (kept, probes) = k2_one_of_each_wait(mut probed, left, mut waiting)
                     if kept.len() < slice.len() {
                         if kept.len() > 0 { work.push(kept) }
+                        for probe in move probes { work.push(probe) }
                     } else {
                         let mid = slice.len() / 2
                         work.push([slice[i].clone() for i in mid..slice.len()])
