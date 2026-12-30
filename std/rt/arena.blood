@@ -135,11 +135,13 @@ priv fn arena_unpool(seg: u64) {
 }
 
 /// Whether spare `seg` (`c` bytes) may stay past [[ARENA_SPARE_MAX_BYTES]]: it already holds its
-/// share of the slab pool, or takes it now.
+/// share of the slab pool, or takes it now. A persistent pool worker never uses the pool, as
+/// `slab_keep_admit` keeps its slabs out of it.
 @overflow(trap)
 priv fn arena_pool_hold(seg: u64, c: u64) -> bool {
     let flags: u64 = rt_load_u64(seg, SLAB_OFF_FLAGS);
     if (flags & SLAB_FLAG_POOLED) != 0u64 { return true }
+    if (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) != 0u64 { return false }
     if !slab_pool_take(c, root_at(ROOT_SLAB_SHARED)) { return false }
     rt_store_u64(seg, SLAB_OFF_FLAGS, flags | SLAB_FLAG_POOLED)
     true
@@ -261,6 +263,47 @@ pub fn arena_release() {
 pub fn arena_overflow_segments() -> u64 {
     let base: u64 = rt_state_get(STATE_ARENA_BASE);
     if base == 0u64 { 0u64 } else { slab_segments(arena_chain(base, rt_state_get(STATE_ARENA_CAP))) }
+}
+
+/// Frees this thread's spares that hold a share of the slab pool ([[SLAB_FLAG_POOLED]]), keeping
+/// the rest in order, and answers whether it freed any. `slab_keep_admit` calls it when the pool
+/// turns this thread away and `slab_chunk_claim` before the thread maps more heap, so idle spares
+/// neither starve its heap caches nor add to its peak memory.
+@cold
+@overflow(trap)
+pub fn arena_spares_shed_pooled() -> bool {
+    let live: u64 = rt_state_get(STATE_ARENA_BASE);
+    let cap: u64 = rt_state_get(STATE_ARENA_CAP);
+    let sp: u64 = if live == 0u64 { 0u64 } else { arena_spares(live, cap) };
+    if sp == 0u64 { return false }
+    let (kept_head, kept_n, shed): (u64, u64, u64) = loop (
+        cur: u64 = sp,
+        kept_head: u64 = 0u64,
+        kept_tail: u64 = 0u64,
+        kept_n: u64 = 0u64,
+        shed: u64 = 0u64,
+    ) {
+        if cur == 0u64 { break (kept_head, kept_n, shed) };
+        let next: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
+        if (rt_load_u64(cur, SLAB_OFF_FLAGS) & SLAB_FLAG_POOLED) != 0u64 {
+            rt_store_u64(cur, SLAB_OFF_PREV, shed);
+            continue(next, kept_head, kept_tail, kept_n, cur)
+        };
+        rt_store_u64(cur, SLAB_OFF_PREV, 0u64);
+        if kept_tail == 0u64 {
+            continue(next, cur, cur, kept_n + 1u64, shed)
+        } else {
+            rt_store_u64(kept_tail, SLAB_OFF_PREV, cur);
+            continue(next, kept_head, cur, kept_n + 1u64, shed)
+        }
+    };
+    if shed == 0u64 { return false }
+    if kept_head != 0u64 { rt_store_u64(kept_head, SLAB_OFF_SEGS, kept_n) };
+    let head: u64 = arena_chain(live, cap);
+    rt_store_u64(live, cap - 24u64, kept_head);
+    rt_store_u64(live, cap - 16u64, if head == 0u64 && kept_head == 0u64 { 0u64 } else { live ^ ARENA_TAIL_TAG });
+    slab_free(shed);
+    true
 }
 
 /// Caps any spares parked in the block tail as [[arena_cap_spares]] does, freeing excess slabs.
