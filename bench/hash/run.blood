@@ -1,0 +1,93 @@
+/// One-shot hashing in std, timed in-process. Each row hashes a window at one of 8 offsets, `reps`
+/// times per pass, and folds every digest into a CRC-32 so no call can be skipped and the CRC
+/// checks the digests. Prints a `compress`-style TSV that vial-bench gates on retired user-space
+/// instructions (3%), falling back to median wall time when the PMU is unavailable. Run from the
+/// repo root:
+///
+///     blood build bench.hash.run.main -o /tmp/hash-bench
+///     /tmp/hash-bench
+namespace bench.hash.run
+
+/// Untimed passes, then timed passes; the row reports the median timed pass.
+priv const WARMUP: u64 = 3
+priv const SAMPLES: u64 = 9
+
+priv struct Case { name: str, size: u64, reps: u64 }
+
+priv fn mbps(plain: u64, ns: u64) -> u64 {
+    if ns == 0 { 0 } else { plain * 1000 / ns }
+}
+
+/// One pass of `c`: nanoseconds and the CRC-32 of every digest in order.
+priv fn pass(c: Case, buf: [u8]) -> (u64, u32) {
+    let t: u64 = std.perf.now_ns()
+    let crc: u32 = 0
+    for r in 0..c.reps {
+        let at: u64 = r & 7
+        let d: [u8; 32] = std.hash.blake3(buf[at..at + c.size])
+        crc = std.hash.crc32_from(crc, d)
+    }
+    (std.perf.now_ns() - t, crc)
+}
+
+/// Median pass time, retired instructions over every pass (0 without a PMU), and the CRC, which
+/// must be the same on every pass.
+priv fn measure(c: Case, buf: [u8]) -> (u64, u64, u32, bool) {
+    let times: Vec<u64> = Vec.with_capacity<u64>(SAMPLES)
+    let ic: std.perf.InstCounter = std.perf.InstCounter.open()
+    let before: u64 = ic.read()
+    let (_, want) = pass(c, buf)
+    let same: bool = true
+    for _ in 1..WARMUP {
+        let (_, crc) = pass(c, buf)
+        if crc != want { same = false }
+    }
+    for _ in 0..SAMPLES {
+        let (ns, crc) = pass(c, buf)
+        if crc != want { same = false }
+        times.push(ns)
+    }
+    let after: u64 = ic.read()
+    std.perf.InstCounter.close(move ic)
+    let k: u64 = 1
+    while k < times.len() {
+        let v: u64 = times[k]
+        let j: u64 = k
+        while j > 0 && times[j - 1] > v {
+            times[j] = times[j - 1]
+            j -= 1
+        }
+        times[j] = v
+        k += 1
+    }
+    (times[times.len() / 2], if after >= before { after - before } else { 0 }, want, same)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio } {
+        let buf: Vec<u8> = Vec.with_capacity_u8(16_392u64)
+        for i in 0..16_392u64 { buf.push(((i * 167u64 + (i >> 8) * 101u64 + 31u64) & 0xffu64).to_u8()) }
+        let cases: [Case; 4] = [
+            Case { name: "blake3 64", size: 64, reps: 8000 },
+            Case { name: "blake3 1024", size: 1024, reps: 500 },
+            Case { name: "blake3 8192", size: 8192, reps: 400 },
+            Case { name: "blake3 16384", size: 16384, reps: 300 },
+        ]
+        let out: str = "row\tplain\tcoded\tns\tMB/s\tcrc32\tinsts\n"
+        let ok: bool = true
+        for c in cases {
+            let (ns, insts, crc, same) = measure(c, buf.view_of())
+            if !same {
+                std.sys.Stdio.eprintln("hash-bench: ${c.name} gave different digests on different passes")
+                ok = false
+            }
+            out.push("${c.name}\t${c.size * c.reps}\t0\t${ns}\t${mbps(c.size * c.reps, ns)}\t${crc.to_u64()}\t${insts}\n")
+        }
+        out.push("\n")
+        let rss: u64 = std.perf.peak_rss_bytes() ?? 0
+        out.push("peak rss ${rss / 1_048_576} MiB\n")
+        let ob: Vec<u8> = std.bytes.of_str(out)
+        let wrote: bool = try { std.sys.Stdio.write_out(ob.view_of())?; true } catch { e => { let _ = e; false } }
+        if !wrote || !ok { 1u8 } else { 0u8 }
+    }
+}
