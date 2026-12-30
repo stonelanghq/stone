@@ -517,6 +517,89 @@ test "spooled UNION, EXCEPT and INTERSECT give the in-memory answer and tie rule
     }
 }
 
+test "set operations inside a derived table keep the tie rule past the memory cap" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/set-derived.db", "/")?
+        defer Database.close(move db)
+        // Arms of 139 MB: only the spilled merge (rel_set_op) can answer.
+        os_fill_blobs(mut db, 3400)?
+        let _ = db.exec("PRAGMA cache_size = -1024;")?
+        let floor = db.session.pager.work.spool_top
+        let qs: [str] = [
+            // On a tie UNION keeps the later arm's REAL, INTERSECT the left's INTEGER.
+            "SELECT typeof(id), count(*), sum(length(x)) FROM (SELECT id, x FROM big UNION SELECT id + 0.0, x FROM big) GROUP BY 1",
+            "SELECT typeof(id), count(*) FROM (SELECT id, x FROM big INTERSECT SELECT id + 0.0, x FROM big) GROUP BY 1",
+            "SELECT count(*), min(id), max(id) FROM (SELECT id, x FROM big EXCEPT SELECT id, x FROM big WHERE id % 2 = 0)",
+        ]
+        let want: [str] = [
+            "real\t3400\t139264000\n",
+            "integer\t3400\n",
+            "1700\t1\t3399\n",
+        ]
+        for qi in 0..qs.len {
+            let (got, _) = os_tsv(mut db, qs[qi])?
+            assert got == want[qi]
+        }
+        assert db.session.pager.work.spool_top == floor
+    }
+}
+
+test "set_narrow_runs merges a side's runs in order and keeps the first copy of each row" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/set-narrow.db", "/")?
+        defer Database.close(move db)
+        let q: Query = empty_query()
+        let coll: Vec<Option<Collation>> = [.None]
+        // 40 rows over 10 values: INTEGER at even positions, REAL at odd ones.
+        let rows: Vec<OutRow> = []
+        for i in 0..40u64 {
+            let v: OwnedVal = if i % 2 == 0 { .Int((i % 10).to_i64()) } else { .Real((i % 10).to_i64().to_f64()) }
+            rows.push(OutRow { vals: [v], keys: [], ord: 0, bytes: 64 })
+        }
+        // One row a run, then at most 4 runs: two narrowing passes.
+        let runs = set_side_runs(mut db.session.pager.work, move rows, .None, [], coll.view_of(), 1)?
+        assert runs.len() == 40
+        set_narrow_runs(mut db.session.pager.work, q, mut runs, coll.view_of(), 0, 4)?
+        assert runs.len() <= 4
+        let m = set_merge_start(mut db.session.pager.work, q, mut runs, coll.view_of())?
+        let got: Vec<OutRow> = []
+        while set_pop(mut db.session.pager.work, q, mut m, mut runs)? is .Some(row) { got.push(row) }
+        assert got.len() == 10
+        // Value k first appears at position k.
+        for k in 0..10u64 {
+            if k % 2 == 0 { assert got[k].vals[0] is .Int(x) && x == k.to_i64() }
+            else { assert got[k].vals[0] is .Real(_) }
+        }
+    }
+}
+
+test "a spooled IN set of REAL values keeps REAL affinity past 2^53" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let key = try { std.crypto.SipKey.random()? } catch { _ => fail Error.Io }
+        let db = Database.open_writer_with_key("/in-real.db", "/", key)?
+        defer Database.close(move db)
+        // 2^53 + 2i is exact as a double; the record stores each as an integer
+        // and REAL affinity reads it back as REAL. About 1.9 MiB of keys.
+        let _ = db.exec("CREATE TABLE r(x REAL); BEGIN;")?
+        let st = db.prepare("INSERT INTO r VALUES (?1)")?
+        let filled = try {
+            for i in 0..60_000i64 {
+                st.reset(mut db)?
+                st.bind(1, .Int(9_007_199_254_740_992 + 2 * i))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        // At cache_size = -1024 the subquery result spools, which with a
+        // seeded key takes the digest path (relation.blood, in_digest_build).
+        let _ = db.exec("COMMIT; PRAGMA cache_size = -1024;")?
+        // sqlite3 3.55.0: 0|1|1|0|59999|59999. 2^53 + 1 is no double, so it isn't in the set.
+        let (got, _) = os_tsv(mut db, "SELECT 9007199254740993 IN (SELECT x FROM r), 9007199254740994 IN (SELECT x FROM r), 9007199254740994.0 IN (SELECT x FROM r), 9007199254740991 IN (SELECT x FROM r), (SELECT count(*) FROM r WHERE x + 1 IN (SELECT x FROM r)), (SELECT count(*) FROM r WHERE CAST(x AS INTEGER) + 2 IN (SELECT x FROM r))")?
+        assert got == "0\t1\t1\t0\t59999\t59999\n"
+    }
+}
+
 test "an IN set too big for the memory cap keeps key digests and SQLite's NULL rule" {
     provide { std.sys.MemFs, std.sys.Random.Live } {
         let key = try { std.crypto.SipKey.random()? } catch { _ => fail Error.Io }
