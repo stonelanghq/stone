@@ -512,3 +512,64 @@ test "spooled UNION, EXCEPT and INTERSECT give the in-memory answer and tie rule
         }
     }
 }
+
+test "an IN set too big for the memory cap keeps key digests and SQLite's NULL rule" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let key = try { std.crypto.SipKey.random()? } catch { _ => fail Error.Io }
+        let db = Database.open_writer_with_key("/in-digest.db", "/", key)?
+        defer Database.close(move db)
+        // 1,700 keys of 40 KiB: the exact set (rows, copied keys and index) passes MAX_RETAINED.
+        os_fill_blobs(mut db, 3400)?
+        let floor = db.session.pager.work.spool_top
+        let r = db.query("SELECT count(*) FROM big WHERE x IN (SELECT x FROM big WHERE id % 2 = 0)")?
+        assert r.rows[0].vals[0] is .Int(1700)
+        let n = db.query("SELECT count(*) FROM big WHERE x NOT IN (SELECT x FROM big WHERE id % 2 = 0)")?
+        assert n.rows[0].vals[0] is .Int(1700)
+        // A miss against a set holding NULL is NULL for IN and NOT IN alike.
+        let z = db.query("SELECT count(*) FROM big WHERE x || x'01' IN (SELECT CASE WHEN id = 5 THEN NULL ELSE x END FROM big)")?
+        assert z.rows[0].vals[0] is .Int(0)
+        let zn = db.query("SELECT count(*) FROM big WHERE x || x'01' NOT IN (SELECT CASE WHEN id = 5 THEN NULL ELSE x END FROM big)")?
+        assert zn.rows[0].vals[0] is .Int(0)
+        let v = db.query("SELECT id, x || x'01' IN (SELECT CASE WHEN id = 5 THEN NULL ELSE x END FROM big), x IN (SELECT CASE WHEN id = 5 THEN NULL ELSE x END FROM big) FROM big WHERE id < 3")?
+        assert v.rows.len() == 2 && v.rows[0].vals[1] is .Null && v.rows[0].vals[2] is .Int(1)
+        assert db.session.pager.work.spool_top == floor
+    }
+}
+
+test "a spilled IN set gives the in-memory answer across affinity, collation and NULL" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-in-digest")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let key = try { std.crypto.SipKey.random()? } catch { _ => fail Error.Io }
+        let db = Database.open_writer_with_key("${std.r#test.TempDir.path(tmp)}/in.db", "", key)?
+        defer Database.close(move db)
+        os_fill(mut db, 7000)?
+        let qs: [str] = [
+            // name is NOCASE, so upper(name) is in the set.
+            "SELECT count(*) FROM t WHERE name IN (SELECT upper(name) || substr(pad, 1, 0) FROM t WHERE id % 3 = 0)",
+            "SELECT id, g IN (SELECT g + 0.0 FROM t WHERE id > 10) FROM t WHERE id < 30",
+            "SELECT count(*) FROM t WHERE CAST(id AS TEXT) IN (SELECT id FROM t WHERE id % 7 = 0)",
+            "SELECT id, (pad || 'x') IN (SELECT CASE WHEN id = 3 THEN NULL ELSE pad END FROM t), pad NOT IN (SELECT pad FROM t WHERE id > 2) FROM t WHERE id < 5",
+            "SELECT count(*) FROM t WHERE pad || name IN (SELECT pad || name FROM t WHERE g = 2)",
+        ]
+        for sql in qs {
+            let _ = db.exec("PRAGMA cache_size = -2000000;")?
+            let (whole, _) = os_tsv(mut db, sql)?
+            let _ = db.exec("PRAGMA cache_size = -1024;")?
+            let (spilled, _) = os_tsv(mut db, sql)?
+            assert spilled == whole
+        }
+    }
+}
+
+test "with the default hash key an IN set too big for the cap stays exact and stops at the limit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/in-exact.db", "/")?
+        defer Database.close(move db)
+        os_fill_blobs(mut db, 3400)?
+        assert (try db.query("SELECT count(*) FROM big WHERE x IN (SELECT x FROM big WHERE id % 2 = 0)")) is .Err(.ResourceLimit)
+        // A set that fits is exact either way.
+        let r = db.query("SELECT count(*) FROM big WHERE x IN (SELECT x FROM big WHERE id % 100 = 0)")?
+        assert r.rows[0].vals[0] is .Int(34)
+    }
+}

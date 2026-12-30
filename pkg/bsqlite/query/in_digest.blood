@@ -1,0 +1,154 @@
+namespace bsqlite
+
+// An IN (subquery) set too big for the memory cap keeps a 128-bit digest of
+// each key instead of the key: two SipHash-2-4 values under keys derived for
+// this statement from the connection's hash_key and a nonce that never
+// repeats within the connection (the pager clock). A probe hashes its key
+// bytes the same way. Distinct keys collide with probability about
+// n^2 / 2^129 for n keys. Only a connection opened with a seeded key
+// (std.crypto.SipKey.random(), as the CLI and C API do) keeps digests; with
+// the fixed default key the set stays exact, as before.
+
+@derive(Copy)
+priv struct InHash { priv hi: u64, priv lo: u64 }
+
+priv struct InDigest {
+    priv on: bool = false,
+    priv ka: std.crypto.SipKey = default_hash_key(),
+    priv kb: std.crypto.SipKey = default_hash_key(),
+    priv hashes: Vec<InHash> = [],
+}
+
+/// A key for this statement's digests: SipHash of `tag` and `nonce` under the
+/// connection's key, twice for 16 bytes.
+priv fn in_digest_key(h: std.crypto.SipKey, nonce: u64, tag: u8) -> std.crypto.SipKey {
+    let msg = std.bytes.Bytes.new()
+    msg.push_u64_le(nonce)
+    msg.push_byte(tag)
+    let a: u64 = h.hash24(msg.view_of())
+    msg.push_byte(tag)
+    let b: u64 = h.hash24(msg.view_of())
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut raw, 0, a)
+    std.bytes.store_u64_le_slice(mut raw, 8, b)
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+@inline
+priv fn in_hash(d: InDigest, bytes: [u8]) -> InHash {
+    InHash { hi: d.ka.hash24(bytes), lo: d.kb.hash24(bytes) }
+}
+
+@inline
+priv fn in_hash_cmp(a: InHash, b: InHash) -> Ordering {
+    let c: Ordering = a.hi.cmp(b.hi)
+    if c is .Equal { a.lo.cmp(b.lo) } else { c }
+}
+
+/// Fill `set` from a one-column subquery result, in memory or spooled: each
+/// key's bytes as index_set would build them (affinity and collation applied),
+/// digested, then sorted and de-duplicated. A NULL key marks the set as
+/// holding NULL.
+priv fn in_digest_build(mut w: Workspace, f: ExprFacts, mut set: Membership, src: Relation, h: std.crypto.SipKey, nonce: u64, mut retained: u64) needs { std.sys.Fs } fails { Error } {
+    let d = InDigest { on: true, ka: in_digest_key(h, nonce, 1), kb: in_digest_key(h, nonce, 2) }
+    let key_mode: KeyCoercion = coercion(set.aff, f.aff)
+    let kbytes = std.bytes.Bytes.new()
+    for row in src.rows {
+        in_digest_add(mut set, mut d, row, key_mode, mut kbytes, mut retained)?
+    }
+    if src.spooled is .Some(rs) {
+        let buf = std.bytes.Bytes.new()
+        for chunk in rs.chunks {
+            let cur = spool_cursor(chunk)
+            while spool_next(mut w, mut cur, mut buf)? {
+                let row = decode_out_row(buf.view_of())?
+                in_digest_add(mut set, mut d, row, key_mode, mut kbytes, mut retained)?
+            }
+        }
+    }
+    d.hashes.sort_by(|a: InHash, b: InHash| -> Ordering { in_hash_cmp(a, b) })
+    let kept: u64 = 0
+    for i in 0..d.hashes.len() {
+        if kept > 0 && in_hash_cmp(d.hashes[kept - 1], d.hashes[i]) is .Equal { continue }
+        d.hashes[kept] = d.hashes[i]
+        kept += 1
+    }
+    d.hashes.truncate(kept)
+    // The empty key list may have produced an empty integer set; the digests decide.
+    set.int_set = IntSet {}
+    set.digest = move d
+}
+
+priv fn in_digest_add(mut set: Membership, mut d: InDigest, row: OutRow, key_mode: KeyCoercion, mut kbytes: std.bytes.Bytes, mut retained: u64) fails { Error } {
+    if row.vals.len() == 0 { fail Error.Corrupt }
+    let v: OwnedVal = row.vals[0]
+    if v is .Null { set.has_null = true; return }
+    let lits: [u8] = match v { .Text(b) => b.view_of(), .Blob(b) => b.view_of(), _ => b"" }
+    set_key(owned_ref(v, 0, .Literals), key_mode, set.coll, Buf { row: b"", lits, agg: b"" }, mut kbytes)
+    charge(mut retained, 16)?
+    d.hashes.push(in_hash(d, kbytes.view_of()))
+}
+
+/// Where a digest set holds probe `v`: presence only, at position 0. The key
+/// bytes match lookup_set_index's, TEXT and BLOB from scratch included.
+priv fn in_digest_pos(set: Membership, v: Val, row_bytes: [u8], lits: [u8], mut tmp: std.bytes.Bytes) -> Option<u64> {
+    if v is .Null { return .None }
+    let mark: u64 = tmp.len()
+    match v {
+        .AggText { off, len } | .AggJsonText { off, len } => in_digest_tmp_key(set, off.to_u64(), len.to_u64(), true, mut tmp),
+        .AggBlob { off, len } => in_digest_tmp_key(set, off.to_u64(), len.to_u64(), false, mut tmp),
+        _ => set_key_append(v, set.probe_mode, set.coll, Buf { row: row_bytes, lits, agg: b"" }, mut tmp),
+    }
+    let h: InHash = in_hash(set.digest, tmp.view_range(mark, tmp.len()))
+    tmp.truncate(mark)
+    let lo: u64 = 0
+    let hi: u64 = set.digest.hashes.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        let c: Ordering = in_hash_cmp(set.digest.hashes[mid], h)
+        if c is .Equal { return .Some(0) }
+        if c is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// lookup_tmp_bytes's key encoding for a probe held at `tmp[lo..lo + n]`.
+priv fn in_digest_tmp_key(set: Membership, lo: u64, n: u64, is_txt: bool, mut tmp: std.bytes.Bytes) {
+    let parsed: Option<Val> = if is_txt && set.probe_mode is .Number { parse_numeric(tmp.view_range(lo, lo + n), true) } else { .None }
+    if parsed is .Some(num) {
+        push_key(num, Buf { row: b"", lits: b"", agg: b"" }, mut tmp)
+    } else {
+        append_key_within(is_txt, lo, n, set.coll, mut tmp)
+    }
+}
+
+/// After bind_query has settled each set's collation and coercion, turn every
+/// set waiting on a spooled IN result into key digests.
+priv fn in_digest_bound(mut p: Pager, mut q: Query, h: std.crypto.SipKey) needs { std.sys.Fs } fails { Error } {
+    let retained: u64 = 0
+    for i in 0..q.sets.len() {
+        if q.sets[i].digest_src is .None { continue }
+        let .Some(src) = std.mem.replace(mut q.sets[i].digest_src, .None) else { fail Error.Corrupt }
+        let probe: Option<ExprId> = for node in q.exprs {
+            if node.kind is .SetTest(st) && st.id.to_u64() == i && st.kind is .In(_) { break .Some(st.probe) }
+        } else { .None }
+        let .Some(pe) = probe else { fail Error.Corrupt }
+        // A per-connection counter: the nonce never repeats.
+        let nonce: u64 = tick(mut p.clock)?.raw
+        in_digest_build(mut p.work, q.facts[pe.raw], mut q.sets[i], src, h, nonce, mut retained)?
+    }
+}
+
+/// Whether bind_set gives `target` a plain one-key set (not a row-value set),
+/// the only shape kept as digests.
+priv fn in_digest_shape(q: Query, target: ExprId) -> bool {
+    let .Some(i) = find_sub_by_target(q, target) else { return true }
+    let sub = q.subqueries[i]
+    sub.row_count < 2 && sub.row_pair == 0
+}
+
+/// Whether the connection's hash key is seeded rather than the fixed default.
+priv fn in_digest_key_ok(h: std.crypto.SipKey) -> bool {
+    let probe: [u8] = b"bsqlite in digest key"
+    h.hash24(probe) != default_hash_key().hash24(probe)
+}
