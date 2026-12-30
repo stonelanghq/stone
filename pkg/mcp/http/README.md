@@ -93,6 +93,13 @@ layer in `provide { ... }`:
   (including incremental `POST` SSE and legacy `GET` SSE listen streams) use `to_http_response_head`
   with `http.Outcome.Pull` / `http.Outcome.Sse`, `Server.take_stream_frames`, and
   `Server.disconnect`.
+- **Session and extension bridge (`Server.with_session`, `Server.request_id`):** call
+  `Server.with_session(stream_id) { sess, call => ... }` to invoke `mcp.Session` helpers that are
+  not wrapped directly on `Server`, including `subscriptions/listen` (`ack_subscription`,
+  `notify_subscription*`, `close_subscription`), `Session.log_call`, and extension packages
+  (`mcp.tasks`, `mcp.skills`, `mcp.events`). Outbound frames are drained and routed into the stream
+  on both normal return and failure, marking the stream finished when a reply is queued.
+  `Server.request_id(stream_id)` returns the opening JSON-RPC wire `id` for an active call stream.
 
 ## Supported server protocol surface
 
