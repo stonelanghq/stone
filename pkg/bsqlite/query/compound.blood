@@ -78,6 +78,25 @@ priv fn unique_rows(set_coll: [Option<Collation>], mut rows: Vec<OutRow>, bounda
     rows.truncate(kept)
 }
 
+/// combine_rows for arms that may have spilled. A plain UNION ALL of spooled
+/// arms keeps every chunk, left's rows then right's. Any other set operation
+/// reads its arms back into memory first, under the usual limit.
+priv fn combine_rel(mut w: Workspace, mut left: Relation, move right: Relation, op: SetOp, merge_sorted: bool) needs { std.sys.Fs } fails { Error } {
+    if left.spooled is .None && right.spooled is .None {
+        combine_rows(mut left, move right, op, merge_sorted)?
+        return
+    }
+    let real_aff: bool = match left.spooled { .Some(rs) => rs.real_aff, .None => false } ||
+        match right.spooled { .Some(rs) => rs.real_aff, .None => false }
+    if op is .UnionAll && !merge_sorted && !real_aff && right.cols.len() == left.cols.len() && right.values_shape is .None {
+        rel_concat(mut w, mut left, move right, op)?
+        return
+    }
+    rel_load(mut w, mut left)?
+    rel_load(mut w, mut right)?
+    combine_rows(mut left, move right, op, merge_sorted)?
+}
+
 priv fn combine_rows(mut left: Relation, move right: Relation, op: SetOp, merge_sorted: bool) fails { Error } {
     if right.cols.len() != left.cols.len() { fail Error.Unsupported }
     for k in 0..left.cols.len() {
@@ -338,12 +357,14 @@ priv fn compound_order_keys(q: Query) -> Vec<CompoundOrderKey> {
     keys
 }
 
+/// `spill` lets the arm's rows go to the spill file (see combine_rel); the
+/// pushdown probe reads arm rows directly, so it keeps them in memory.
 priv fn run_compound_arm(
     mut p: Pager, mut q: Query, mut child: Query, schema: Schema, mut env: Scope,
-    depth: u64, exists_only: bool, mut rows: Relation,
+    depth: u64, exists_only: bool, spill: bool, mut rows: Relation,
 ) -> Outcome needs { std.sys.Fs } fails { Error } {
     let sink = Output.memory()
-    let mode = Run { destination: .Typed, depth, exists_only }
+    let mode = Run { destination: .Typed, depth, exists_only, spill_rel: spill }
     if q.outer is .None {
         return run_query(mut p, mut child, schema, mut env, mode, mut rows, mut sink)?
     }
@@ -436,7 +457,7 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
         outer_charge = ob
         let arm_exists: bool = exists_only && (all_ua || short_one) && (q.offset == 0 || !child.distinct)
         let arm_desc: bool = env.describe_only
-        let seen_total: u64 = result.rows.len() + result.skipped
+        let seen_total: u64 = rel_len(result) + result.skipped
         if !arm_desc && all_ua && q.order.len() == 0 && !q.distinct && seen_total < q.offset &&
             child.order.len() == 0 && !child.distinct && child.offset == 0 &&
             child.agg_args.len() == 0 && !has_win(child) && child.group_by.len() == 0 &&
@@ -459,7 +480,12 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
             rows.order_keys = std.mem.replace(mut keys, [])
             rows.order_wrapped_values = ai > 0 && child.value_rows.len() > 1
         }
-        let arm_out = run_compound_arm(mut p, mut q, mut child, schema, mut env, depth, arm_exists, mut rows)?
+        // The rows combined so far stay in memory while this arm runs.
+        let result_held: u64 = result.retained
+        env.spill_held = env.spill_held.saturating_add(result_held)
+        let arm_ran = try { run_compound_arm(mut p, mut q, mut child, schema, mut env, depth, arm_exists, true, mut rows)? }
+        env.spill_held -= result_held
+        let arm_out = match arm_ran { .Ok(o) => o, .Err(e) => fail e }
         child.outer = .None
         child.outer_extra = []
         env.retained -= outer_charge
@@ -495,7 +521,8 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
             arm_rels.push(move rows)
         } else if arm.op is .Start { result = move rows }
         else {
-            combine_rows(mut result, move rows, arm.op, merged_sort)?
+            combine_rel(mut p.work, mut result, move rows, arm.op, merged_sort)?
+            if result.spooled is .Some { env.rel_pin = std.num.max(env.rel_pin, p.work.spool_top) }
             if (arm.op is .Union | .Intersect | .Except) && !short_one { merged_sort = true }
         }
     }
@@ -516,7 +543,8 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
         for ai in 1..arm_rels.len() {
             let op: SetOp = q.arms[ai].op
             let rhs: Relation = std.mem.replace(mut arm_rels[ai], relation())
-            combine_rows(mut result, move rhs, op, merged_sort)?
+            combine_rel(mut p.work, mut result, move rhs, op, merged_sort)?
+            if result.spooled is .Some { env.rel_pin = std.num.max(env.rel_pin, p.work.spool_top) }
             if op is .Union | .Intersect | .Except { merged_sort = true }
         }
     }
