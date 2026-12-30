@@ -101,10 +101,10 @@ priv const KNOWN_LEAKS: [KnownLeakSpec; 4] = [
         name: "tls-record-open",
         arg: "--known-tls-record-open",
         marker: "ctgrind: known tls-record-open done",
-        max_errors: 1590,
+        max_errors: 1622,
         max_contexts: 81,
         location: "pkg/tls/record.blood (HalfConn.open for AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305); std/crypto/{aes_gcm,chacha20_poly1305}.blood via AeadKey.open; std/bytes.blood via HalfConn.open/copy_open_output",
-        root_cause: "single-bit AEAD tag checks, post-auth padding-index decode/truncation, and post-audit copy_open_output reads; 0 errors in rec_last_nonzero",
+        root_cause: "single-bit AEAD tag checks, post-auth padding-index decode/truncation (including truncate_zeroize wiping from the new length to up to 15 bytes past the old one), and post-audit copy_open_output reads; 0 errors in rec_last_nonzero",
     },
 ]
 
@@ -411,11 +411,23 @@ priv fn is_halfconn_open_frame(frame: str) -> bool {
     frame_is_canon(frame, "tls_tls.HalfConn.open", "record.blood")
 }
 
-priv fn is_record_open_memset(at_frame: str, by0: str, by1: str) -> bool {
+priv fn is_record_open_memset(at_frame: str, by0: str, by1: str, by2: str) -> bool {
     at_frame.starts_with("memset (")
-        && (frame_is_std(by0, "std.bytes.Bytes.truncate_zeroize", "bytes.blood")
+        && (((frame_is_std(by0, "std.bytes.Bytes.truncate_zeroize", "bytes.blood")
             || frame_is_inlined_in(by0, "bytes.blood"))
-        && is_halfconn_open_frame(by1)
+            && is_halfconn_open_frame(by1))
+            || (is_zero_past_frame(by0) && is_open_truncate_frames(by1, by2)))
+}
+
+/// `std.bytes_volatile_zero_past`, which `Bytes.truncate_zeroize` calls to wipe from the new length
+/// to up to 15 bytes past the old one (what `push_str_range` may have copied there).
+priv fn is_zero_past_frame(frame: str) -> bool {
+    frame_is_std(frame, "std.bytes_volatile_zero_past", "bytes.blood")
+}
+
+/// `Bytes.truncate_zeroize` called from `HalfConn.open`.
+priv fn is_open_truncate_frames(trunc: str, open: str) -> bool {
+    frame_is_std(trunc, "std.bytes.Bytes.truncate_zeroize", "bytes.blood") && is_halfconn_open_frame(open)
 }
 
 priv fn is_gcm_open_caller(by: [str], start: u64) -> bool {
@@ -485,6 +497,7 @@ priv fn match_known_rule(id: KnownSuiteId, headline: str, at_frame: str, by: [st
     let is_use8 = headline == VG_USE_UNINIT8
     let by0 = if by.len() > 0 { by[0] } else { "" }
     let by1 = if by.len() > 1 { by[1] } else { "" }
+    let by2 = if by.len() > 2 { by[2] } else { "" }
     match id {
         .TlsEcMul => {
             if !is_cond || !is_ec_scalar_accepted_frame(at_frame) { return .None }
@@ -589,7 +602,10 @@ priv fn match_known_rule(id: KnownSuiteId, headline: str, at_frame: str, by: [st
             // lto=full; copy_open_output (rules #9-#12) splits per call site at lto=full and generic.
             // At lto=off (in-process libLLVM -O1 default), post-auth RecordKind.from_code also emits
             // an 8-byte jump-table index use (rule #13, 1 per suite) and Bytes.truncate_zeroize keeps
-            // both the length guard and slice/zeroize branch distinct (rule #6, 2 per suite).
+            // both the length guard and slice/zeroize branch distinct (rule #6, 2 per suite). Its wipe from the
+            // new length to up to 15 bytes past the old one (std.bytes_volatile_zero_past) adds its
+            // slice bounds check (rule #14, 2 per suite) and moves its memset under that helper
+            // (rules #7 and #8); the start and size of that wipe follow the post-auth length.
             // At lto=full, post-auth RecordKind.from_code (rule #3, 2 contexts per valid open) folds
             // directly into HalfConn.open (record.blood:241, 243) and shifts 1-for-1 into rule #0.
             // Both rules are anchored dynamically to the 4 post-auth lines inside HalfConn.open and
@@ -620,15 +636,16 @@ priv fn match_known_rule(id: KnownSuiteId, headline: str, at_frame: str, by: [st
                 else if by0_from_code && is_record_kind && valid_call_1 {
                     .Some((3, 8))
                 } else if from_open && is_bytes_trunc { .Some((6, 8)) }
+                else if is_zero_past_frame(at_frame) && is_open_truncate_frames(by0, by1) { .Some((14, 8)) }
                 else if from_open && is_bytes_byte { .Some((4, 8)) }
-                else if is_record_open_memset(at_frame, by0, by1) { .Some((7, 18)) }
+                else if is_record_open_memset(at_frame, by0, by1, by2) { .Some((7, 18)) }
                 else if is_copy_open_output_frame(at_frame) { .Some((9, 10)) }
                 else if from_copy && (is_bytes_byte || is_bytes_inlined) { .Some((10, 7)) }
                 else { .None }
             } else if is_use8 {
                 if from_open && is_bytes_byte { .Some((5, 4)) }
                 else if from_open && is_record_kind { .Some((13, 4)) }
-                else if is_record_open_memset(at_frame, by0, by1) { .Some((8, 4)) }
+                else if is_record_open_memset(at_frame, by0, by1, by2) { .Some((8, 4)) }
                 else if is_copy_open_output_frame(at_frame) { .Some((11, 3)) }
                 else if from_copy && (is_bytes_byte || is_bytes_inlined) { .Some((12, 3)) }
                 else { .None }
