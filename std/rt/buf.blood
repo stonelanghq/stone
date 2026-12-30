@@ -826,6 +826,7 @@ priv fn small_stash_push(table: u64, k: u64, head: u64) -> bool {
     } else { ring }
     rt_store_u64(stack, len << 3u64, head)
     rt_store_u64(table, at + 8u64, len + 1u64)
+    stash_mark_used(table, k)
     rt_store_u64(table, SMALL_STASH_BYTES_AT, rt_load_u64(table, SMALL_STASH_BYTES_AT) + bytes)
     true
 }
@@ -839,6 +840,7 @@ priv fn small_stash_adopt(table: u64, k: u64) -> u64 {
     let len: u64 = rt_load_u64(table, at + 8u64) - 1u64
     let chain: u64 = rt_load_u64(rt_load_u64(table, at), len << 3u64)
     rt_store_u64(table, at + 8u64, len)
+    stash_mark_used(table, k)
     let bytes: u64 = SMALL_CHAIN_BLOCKS * alloc_size(k)
     let held: u64 = slab_held(table)
     rt_store_u64(table, SMALL_STASH_BYTES_AT, rt_load_u64(table, SMALL_STASH_BYTES_AT) - bytes)
@@ -852,13 +854,16 @@ priv fn small_stash_adopt(table: u64, k: u64) -> u64 {
 @overflow(trap)
 priv fn small_stash_flush(table: u64, scrub: bool) {
     if std.os.target_os() == 3u8 || table < 8u64 { return () }
-    for k: u64 in 0..SLAB_CLASSES { small_stash_flush_class(table, k, scrub) }
+    for k: u64 in 0..SLAB_CLASSES { small_stash_flush_class(table, k, scrub, false) }
 }
 
-/// Gives every block of `table`'s stashed class-`k` chains back to its slab or the host and frees
-/// the class's stack, zeroing its words and taking its bytes off [[SMALL_STASH_BYTES_AT]] first.
+/// Gives every block of `table`'s stashed class-`k` chains back to its slab or the host, taking
+/// their bytes off [[SMALL_STASH_BYTES_AT]] first. The class's stack is freed and its words zeroed,
+/// unless `keep_ring`: then the stack stays for the next push, and only its length goes to zero.
+/// A stack's capacity is the power of two at or past its length (64 at least), so one kept with a
+/// smaller length still holds every push until [[small_stash_push]] regrows it.
 @overflow(trap)
-priv fn small_stash_flush_class(table: u64, k: u64, scrub: bool) {
+priv fn small_stash_flush_class(table: u64, k: u64, scrub: bool, keep_ring: bool) {
     let at: u64 = small_stash_at(k)
     let ring: u64 = rt_load_u64(table, at)
     if ring == 0u64 { return () }
@@ -866,10 +871,10 @@ priv fn small_stash_flush_class(table: u64, k: u64, scrub: bool) {
     let held: u64 = slab_held(table)
     rt_store_u64(table, SMALL_STASH_BYTES_AT, rt_load_u64(table, SMALL_STASH_BYTES_AT) - len * SMALL_CHAIN_BLOCKS * alloc_size(k))
     slab_held_shrunk(held, slab_held(table), root_at(ROOT_SLAB_SHARED))
-    rt_store_u64(table, at, 0u64)
+    if !keep_ring { rt_store_u64(table, at, 0u64) }
     rt_store_u64(table, at + 8u64, 0u64)
     for i: u64 in 0..len { cache_release_chain(k, rt_load_u64(ring, i << 3u64), scrub) }
-    rt_free_host(ring)
+    if !keep_ring { rt_free_host(ring) }
 }
 
 /// Tail-callable `TRAP_DOUBLE_FREE` sink so hot free paths emit a `jmp` instead of a non-tail
@@ -2234,6 +2239,7 @@ priv fn box_overflow_16(addr: u64, head: u64) {
         if ring != 0u64 {
             rt_store_u64(ring, stash_len << 3u64, head)
             rt_store_u64(table, BOX_STASH_LEN_AT, stash_len + 1u64)
+            stash_mark_used(table, STASH_USE_BOX16)
             rt_store_u64(addr, 0u64, 0u64)
             tls_set(TLS_BOX_HEAD_16, addr)
             tls_set(TLS_BOX_DEPTH_16, 1u64)
@@ -2260,6 +2266,7 @@ priv fn box_alloc_16_refill(site: u64) -> u64 {
             let next_len: u64 = stash_len - 1u64
             let chain: u64 = rt_load_u64(ring, next_len << 3u64)
             rt_store_u64(table, BOX_STASH_LEN_AT, next_len)
+            stash_mark_used(table, STASH_USE_BOX16)
             slab_held_shrunk(held, slab_held(table), root_at(ROOT_SLAB_SHARED))
             if chain >= 16u64 {
                 let next_head: u64 = rt_load_u64(chain, 0u64)
@@ -2703,14 +2710,15 @@ priv fn box_release_chain_16(start: u64, scrub: bool) {
     }
 }
 
-/// Flushes and frees any stashed 16-byte chains in `table` (`%BufCacheExt`), zeroing both words.
+/// Flushes any stashed 16-byte chains in `table` (`%BufCacheExt`) and zeroes the stash's length.
+/// The [[BOX_STASH_CAP]]-entry stack is freed and its word zeroed too, unless `keep_ring`.
 @overflow(trap)
-priv fn box_flush_stash_16(table: u64, scrub: bool) {
+priv fn box_flush_stash_16(table: u64, scrub: bool, keep_ring: bool) {
     if std.os.target_os() == 3u8 || table < 8u64 { return () }
     let ring: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
     let len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
     let held: u64 = slab_held(table)
-    rt_store_u64(table, BOX_STASH_PTR_AT, 0u64)
+    if !keep_ring { rt_store_u64(table, BOX_STASH_PTR_AT, 0u64) }
     rt_store_u64(table, BOX_STASH_LEN_AT, 0u64)
     slab_held_shrunk(held, slab_held(table), root_at(ROOT_SLAB_SHARED))
     if ring != 0u64 {
@@ -2720,7 +2728,7 @@ priv fn box_flush_stash_16(table: u64, scrub: bool) {
             if chain >= 16u64 { box_release_chain_16(chain, scrub) }
             i += 1u64
         }
-        rt_free_host(ring)
+        if !keep_ring { rt_free_host(ring) }
     }
 }
 
@@ -2735,7 +2743,7 @@ priv fn box_flush_16(scrub: bool) {
         box_release_chain_16(start, scrub)
     }
     let table: u64 = tls_get(TLS_BUF_EXT)
-    if table >= 8u64 { box_flush_stash_16(table, scrub) }
+    if table >= 8u64 { box_flush_stash_16(table, scrub, false) }
 }
 /// Sentinel `buf<u8>` capacity carried by `CStrFrameGuard` so `@__blood_arena_restore` retires
 /// and `PROT_NONE`-protects an `Arena`-backed `std.ffi.CStr` slot immediately on scope exit.
@@ -2818,6 +2826,7 @@ priv fn cache_release_chain(k: u64, start: u64, scrub: bool) {
 priv fn buf_cache_ext_unused(table: u64) -> bool {
     loop (i: u64 = 0u64) {
         if i >= BUF_CACHE_EXT_BYTES { break true }
+        else if i == STASH_USE_AT { continue(i + 8u64) }
         else if rt_load_u64(table, i) != 0u64 { break false }
         else { continue(i + 8u64) }
     }
