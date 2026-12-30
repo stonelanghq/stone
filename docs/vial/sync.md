@@ -38,7 +38,7 @@ Only when none is open, start a branch called `sync/...` from `main` and open th
 
 Tests don't notice slow code. The first sync passed almost all of them with BLAKE3 at 2.1 times the instructions.
 
-A sync can't land until vialhq has posted a benchmark of its last commit that found every row level. The hourly run doesn't queue it before that. If somebody else does, the queue's `speed` job fails `vial-ci ok`, which `main` requires. That goes for any pull request with commits from Anomaly's `dev` or our mirror of it, whatever its label. The mirror still has a commit after they rewrite it away. A comment that was edited doesn't count, so post a new one instead.
+A sync can't land until vialhq has posted a benchmark of its last commit that found every row level. The hourly run doesn't queue it before that. If somebody else does, the queue's `speed` job fails `vial-ci ok`, which `main` requires. That goes for any pull request with commits from Anomaly's `dev` or our mirror of it, whatever its label. The mirror still has a commit after they rewrite it away. A commit it doesn't have yet counts too if GitHub made it, which is how Anomaly lands everything today. If they ever push one to `dev` straight from a machine, a pull request can bring it here without a benchmark until the next hourly run copies it. A comment that was edited doesn't count, so post a new one instead.
 
 This posts one, from any machine that's signed in as vialhq and has a checkout:
 

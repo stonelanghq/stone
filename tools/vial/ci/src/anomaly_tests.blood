@@ -1,0 +1,106 @@
+namespace vial_ci;
+
+/// Lets a test ask Anomaly's server, which is the repository itself, for what the mirror `mirror` lacks.
+priv fn reachable(mirror: str) -> Anomaly { Anomaly { mirror: mirror.clone(), url: "." } }
+
+priv fn unreachable(mirror: str) -> Anomaly { Anomaly { mirror: mirror.clone(), url: "/no/such/repository" } }
+
+/// Merges a pull request that brings two of Anomaly's commits, the last one made by GitHub, with a fix of ours on
+/// top, and leaves the merge checked out. Returns the IDs of the two.
+priv fn queue_sync(repo: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "dev"])?
+    let last = commit_by_github(repo)?
+    let _ = git(repo, ["checkout", "--quiet", "--detach"])?
+    let fixed = commit(repo, [("fix", "")])?
+    let _ = git(repo, ["checkout", "--quiet", "main"])?
+    queue_up(repo, fixed)?
+    [theirs[0].clone(), last]
+}
+
+/// Merges a pull request of ours that writes `path`, right behind a sync, and leaves the merge checked out.
+priv fn queue_ours(repo: str, path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "-b", "change", "main"])?
+    let change = commit(repo, [(path.clone(), "")])?
+    let _ = git(repo, ["checkout", "--quiet", "main"])?
+    queue_up(repo, theirs[0])?
+    queue_up(repo, change)?
+}
+
+/// Whether finding a lint base for `change` stops because Anomaly's server doesn't answer.
+priv fn lint_stops(repo: str, anomaly: Anomaly, change: Change) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let error = try { let _ = lint_base(repo, anomaly, change)?; "" } catch { Error { message } => message, _ => ? }
+    error.starts_with("git fetch failed")
+}
+
+/// Whether asking which Blood this is stops because Anomaly's server doesn't answer.
+priv fn release_stops(repo: str, anomaly: Anomaly) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let error = try { let _ = asked_release(repo, anomaly, "0.0.1")?; "" } catch { Error { message } => message, _ => ? }
+    error.starts_with("git fetch failed")
+}
+
+test "a change of ours is linted against main, whether or not Anomaly can be reached" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_ours(repo, "c")?
+            assert lint_base(repo, unreachable("dev"), merged_change(repo)?)? == git(repo, ["rev-parse", "HEAD^1"])?.trim()
+        }?
+    }
+}
+
+test "a sync is linted against the last of Anomaly's commits, which the mirror knows without their server" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = queue_sync(repo)?
+            assert lint_base(repo, unreachable("dev"), merged_change(repo)?)? == theirs[1]
+        }?
+    }
+}
+
+test "a sync that is ahead of the mirror needs Anomaly's server for its lint base" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = queue_sync(repo)?
+            let change = merged_change(repo)?
+            assert lint_base(repo, reachable(theirs[0]), change)? == theirs[1]
+            assert lint_stops(repo, unreachable(theirs[0]), change)?
+        }?
+    }
+}
+
+test "nobody asks which Blood this is for a change that can't say" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_ours(repo, "c")?
+            assert asked_release(repo, unreachable("dev"), "0.0.1")? is .None
+        }?
+    }
+}
+
+test "a sync has to ask which Blood this is, also when the mirror has all of it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = queue_sync(repo)?
+            for mirror in ["dev", theirs[0].clone(), "main~1"] {
+                assert release_stops(repo, unreachable(mirror))?
+                assert asked_release(repo, reachable(mirror), "0.0.1")? is .Some(false)
+            }
+            let _ = git(repo, ["tag", "v0.0.1", theirs[1].clone()])?
+            assert asked_release(repo, reachable("dev"), "0.0.1")? is .Some(true)
+        }?
+    }
+}
+
+test "so does a change to the files that say it, and those exist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        for path in RELEASE_FILES {
+            assert std.sys.Fs.exists("../../../$path")?
+            with_repo { repo =>
+                queue_ours(repo, path)?
+                assert asked_release(repo, reachable("dev"), "0.0.1")? is .Some(false)
+                assert release_stops(repo, unreachable("dev"))?
+            }?
+        }
+    }
+}

@@ -9,7 +9,8 @@
 | `vial-ci test FOLDER... --index I --total N --times FILE --reports DIR` | Runs one of `N` equal shares of the tests, going by the seconds in [`test-times.tsv`](../../tools/vial/ci/test-times.tsv). A folder it doesn't list counts 3 seconds per test file. |
 | `vial-ci commits BASE HEAD --blood BIN --seed BIN` | Type-checks each commit by itself: the packages and Vial tools it changes, plus `compiler/` if the compiler is built from any of them. It checks out each commit in turn. |
 | `vial-ci scope BASE HEAD` | Prints how much of CI a change needs: `docs` or `tools` for changes only to Vial's own, which skip the compiler and the test suite, or `everything`. `vial-ci` itself needs everything, because it decides which failures count. |
-| `vial-ci names --blood BIN --dir DIR --upstream REF` | Starts the compiler as `blood`, `blood vial` and `vial`, and checks the version, a type-check, `update` and a pinned project under each. Fails if `compiler/vial/pins.blood` is wrong about whether the Blood underneath is a release, going by Anomaly's tags and their branch `REF`. |
+| `vial-ci names --blood BIN --dir DIR --mirror REF --live URL` | Starts the compiler as `blood`, `blood vial` and `vial`, and checks the version, a type-check, `update` and a pinned project under each. If `HEAD`, a merge of one pull request, may bring Anomaly's commits or changes the version or `compiler/vial/pins.blood`, it also asks `URL` for their tags, and fails if `pins.blood` is wrong about whether the Blood underneath is a release. |
+| `vial-ci lint-base MIRROR --live URL` | Prints the commit that `HEAD` is linted against: the last of Anomaly's commits it brings, or else what it's merged into. It finds theirs as `landing` does. |
 | `vial-ci packages --blood BIN --dir DIR` | Adds `http` to a new project with `vial pkg add`, then builds a server with it and has it answer a request. Fails if a package isn't ours, at the commit the compiler was built beside. |
 | `vial-ci plan --times FILE [--base COMMIT --head COMMIT]` | Prints the test jobs as a GitHub matrix: the ones near a change, or all 18 without `--base`. The suites and what they cover are in [`plan.blood`](../../tools/vial/ci/src/plan.blood). |
 | `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
@@ -19,7 +20,7 @@
 | `vial-ci sync MAIN UPSTREAM --branch NAME --now SECONDS` | Merges Anomaly's new commits towards `main` through one pull request. This and the next five are described in [Keeping up with Anomaly](sync.md). |
 | `vial-ci gate MAIN --on COMMAND` | Has another machine benchmark the open sync against `main`, and posts the result as `speed` does. |
 | `vial-ci speed HEAD TABLE --exit-code CODE` | Posts a benchmark of the open sync, and lets that commit merge unless a row got slower. |
-| `vial-ci landing REF UPSTREAM...` | Fails if `HEAD`, which the merge queue built on the branch `REF`, brings commits from any `UPSTREAM` without a benchmark that vialhq posted and that found them level. |
+| `vial-ci landing REF MIRROR --live URL` | Fails if `HEAD`, which the merge queue built on the branch `REF`, brings commits of Anomaly's without a benchmark that vialhq posted and that found them level. It knows them by our `MIRROR` of their branch, and asks `URL` only about commits GitHub made that the mirror lacks. |
 | `vial-ci release --now SECONDS` | Opens an issue when Anomaly's newest release is over 12 hours old and doesn't build Vial yet. |
 | `vial-ci pace MAIN UPSTREAM --now SECONDS --day DAY [--header]` | Prints the week's commits on both sides and how long theirs took to reach `main`, as a Markdown table row. |
 
