@@ -46,7 +46,7 @@ pub fn bench_sum(mut b: std.perf.Bencher) -> u64 {
 
 ## Hints, SIMD, layout
 
-- `@inline` is a hint, `@inline(always)` forces, `@inline(never)` keeps a hot helper out of line. A release build compiles a program in pieces, and can't copy some `@inline(always)` functions from one piece to another: ones over 2,048 operations once compiled, ones that call C, start a task, use the arena or handle an `fn(..)` value (a parameter counts), and ones with `@target_feature`, `@budget(max_steps: ..)` or an exported C name. It warns when that leaves a call. Split a tiny `@inline` fast path from a `@cold` slow path; never put both on one function.
+- `@inline` is a hint, `@inline(always)` forces, `@inline(never)` keeps a hot helper out of line. A release build compiles a program in pieces, and can't copy some `@inline(always)` functions from one piece to another: ones over 2,048 operations once compiled, ones that call themselves or C, start a task, use the arena, read a `std.perf` counter or handle an `fn(..)` value (a parameter counts), and ones with `@cold`, `@target_feature`, `@budget(max_steps: ..)` or an exported C name. `blood build` warns when that leaves a call. Split a tiny `@inline` fast path from a `@cold` slow path; never put both on one function.
 - SIMD: `std.simd.*.load_slice`/`store_slice`. On x86-64-v3 prefer two `u8x32` with `boolx32.bitmask()` over `u8x64`, and don't use `pdep`/`pext` without a check (slow on AMD Zen 1 and 2).
 - Parallelism: `std.tasks.par_for_chunks_mut`, `par_map_dynamic`; pad atomics written by different threads with `@align(128)` or `std.sync.CachePadded<T>`.
 - `@derive(Eq, Ord)` compares tags first; `@derive(std.SoA)` stores each field in its own `Vec`.
