@@ -10,10 +10,13 @@
 /// the segments above its start as spares and reuses one that fits in place (a region looping
 /// over the same big buffers asks the host for no fresh pages), freeing them all when none fits,
 /// and [[arena_release]] frees the rest at thread end, so a thread keeps at most its peak.
-/// Parked spares are capped at [[ARENA_SPARE_MAX_BYTES]] (4 MiB per thread): oversized or excess
-/// slabs are unlinked in list order without flushing smaller spares behind them (newly popped
-/// segments precede prior spares, oldest popped first), while [[arena_grow]] still allows
-/// immediate reuse of a single matching slab over 4 MiB before capping the remaining spares. The
+/// Parked spares keep [[ARENA_SPARE_MAX_BYTES]] (4 MiB per thread) freely, and past that as much as
+/// the process-wide slab pool covers (`SLAB_KEEP_SHARED`, a pooled segment holding its size of it
+/// until it is reused or freed): the rest are unlinked in list order without flushing smaller spares
+/// behind them (newly popped segments precede prior spares, oldest popped first), while
+/// [[arena_grow]] still allows immediate reuse of a single matching slab before capping the
+/// remaining spares. A region that fills more than 4 MiB again and again so keeps its segments
+/// instead of handing them back to the host and faulting them in every round. The
 /// spares, a tag (`BASE ^ ARENA_TAIL_TAG`) and the chain head are the block's last three words, the
 /// tag zeroed by [[arena_block_new]] for every block that becomes an arena (a reused block can
 /// carry its last owner's tag) and by [[arena_trim_commit]], [[arena_take]], and
@@ -30,8 +33,8 @@ namespace std.rt;
 /// Default segment size for chained arena slabs (1 MiB).
 pub const std.rt.ARENA_SLAB_BYTES: u64 = 1048576;
 
-/// Maximum total bytes of parked overflow spare segments retained per thread (4 MiB).
-priv const ARENA_SPARE_MAX_BYTES: u64 = 4u64 * ARENA_SLAB_BYTES;
+/// Bytes of parked overflow spare segments a thread keeps without drawing on the shared pool (4 MiB).
+pub const ARENA_SPARE_MAX_BYTES: u64 = 4u64 * ARENA_SLAB_BYTES;
 
 /// 64-byte header at the start of each chained slab segment so payload begins cache-line aligned.
 priv const SLAB_HDR_BYTES: u64 = 64;
@@ -43,6 +46,9 @@ priv const SLAB_OFF_PREV_USED: u64 = 32;
 priv const SLAB_OFF_FLAGS: u64 = 40;
 priv const SLAB_FLAG_REGION: u64 = 1;
 priv const SLAB_FLAG_TRACKED: u64 = 2;
+/// A spare kept past [[ARENA_SPARE_MAX_BYTES]] holds its `SLAB_OFF_CAP` bytes of the process-wide
+/// slab pool ([[arena_pool_hold]]) until it leaves the spares ([[arena_unpool]]).
+priv const SLAB_FLAG_POOLED: u64 = 4;
 
 /// 64-byte prefix ahead of each Linux `mmap`-backed per-thread arena block holding the total
 /// mapped length (`cap + ARENA_MMAP_HDR_BYTES`). Keeps the returned base 64-byte aligned while
@@ -117,26 +123,37 @@ priv fn arena_spares(live: u64, cap: u64) -> u64 {
     else if rt_load_u64(live, cap - 16u64) == (live ^ ARENA_TAIL_TAG) { rt_load_u64(live, cap - 24u64) } else { 0u64 }
 }
 
-/// Splits `spares` in list order into what fits under [[ARENA_SPARE_MAX_BYTES]] (kept in order,
-/// strictly null-terminated) and the rest (prepended newest first, never stopping early so an
-/// oversized slab does not flush smaller spares behind it). The kept head's segment count is
-/// updated to the kept length.
+/// Gives segment `seg`'s share of the slab pool back if it holds one ([[SLAB_FLAG_POOLED]]).
+@inline
+@overflow(trap)
+priv fn arena_unpool(seg: u64) {
+    let flags: u64 = rt_load_u64(seg, SLAB_OFF_FLAGS);
+    if (flags & SLAB_FLAG_POOLED) != 0u64 {
+        rt_store_u64(seg, SLAB_OFF_FLAGS, flags & (SLAB_FLAG_POOLED ^ 0xFFFF_FFFF_FFFF_FFFFu64));
+        slab_pool_give(rt_load_u64(seg, SLAB_OFF_CAP), root_at(ROOT_SLAB_SHARED))
+    }
+}
+
+/// Whether spare `seg` (`c` bytes) may stay past [[ARENA_SPARE_MAX_BYTES]]: it already holds its
+/// share of the slab pool, or takes it now.
+@overflow(trap)
+priv fn arena_pool_hold(seg: u64, c: u64) -> bool {
+    let flags: u64 = rt_load_u64(seg, SLAB_OFF_FLAGS);
+    if (flags & SLAB_FLAG_POOLED) != 0u64 { return true }
+    if !slab_pool_take(c, root_at(ROOT_SLAB_SHARED)) { return false }
+    rt_store_u64(seg, SLAB_OFF_FLAGS, flags | SLAB_FLAG_POOLED)
+    true
+}
+
+/// Splits `spares` in list order into what stays (kept in order, strictly null-terminated): up to
+/// [[ARENA_SPARE_MAX_BYTES]] freely and past it what the slab pool covers ([[arena_pool_hold]]),
+/// and the rest (prepended newest first, never stopping early so an oversized slab does not flush
+/// smaller spares behind it). A spare that fits the free allowance gives back any share of the pool
+/// it held. The kept head's segment count is updated to the kept length.
 /// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
 @cold
 @overflow(trap)
 pub fn arena_cap_spares(spares: u64) -> (u64, u64) {
-    let (fits, count): (bool, u64) = loop (cur: u64 = spares, used: u64 = 0u64, n: u64 = 0u64) {
-        if cur == 0u64 { break (true, n) };
-        let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
-        if c > ARENA_SPARE_MAX_BYTES - used { break (false, 0u64) };
-        continue(rt_load_u64(cur, SLAB_OFF_PREV), used + c, n + 1u64)
-    };
-    if fits {
-        if spares != 0u64 && rt_load_u64(spares, SLAB_OFF_SEGS) != count {
-            rt_store_u64(spares, SLAB_OFF_SEGS, count)
-        };
-        return (spares, 0u64)
-    };
     let (kept_head, kept_n, excess): (u64, u64, u64) = loop (
         cur: u64 = spares,
         kept_head: u64 = 0u64,
@@ -148,13 +165,16 @@ pub fn arena_cap_spares(spares: u64) -> (u64, u64) {
         if cur == 0u64 { break (kept_head, kept_n, excess) };
         let next: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
         let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
-        if c <= ARENA_SPARE_MAX_BYTES - used {
+        let free: bool = c <= ARENA_SPARE_MAX_BYTES - used;
+        if free { arena_unpool(cur) };
+        if free || arena_pool_hold(cur, c) {
+            let used_next: u64 = if free { used + c } else { used };
             rt_store_u64(cur, SLAB_OFF_PREV, 0u64);
             if kept_tail == 0u64 {
-                continue(next, cur, cur, kept_n + 1u64, used + c, excess)
+                continue(next, cur, cur, kept_n + 1u64, used_next, excess)
             } else {
                 rt_store_u64(kept_tail, SLAB_OFF_PREV, cur);
-                continue(next, kept_head, cur, kept_n + 1u64, used + c, excess)
+                continue(next, kept_head, cur, kept_n + 1u64, used_next, excess)
             }
         } else {
             rt_store_u64(cur, SLAB_OFF_PREV, excess);
@@ -205,6 +225,7 @@ pub fn arena_take(live: u64, cap: u64, need: u64) -> (u64, u64) {
         let c: u64 = rt_load_u64(cur, SLAB_OFF_CAP);
         let next: u64 = rt_load_u64(cur, SLAB_OFF_PREV);
         if c >= need && (c <= ARENA_SLAB_BYTES || c - need <= need) {
+            arena_unpool(cur);
             if prev == 0u64 { break (cur, next) };
             rt_store_u64(prev, SLAB_OFF_PREV, next);
             break (cur, spares)
@@ -242,7 +263,7 @@ pub fn arena_overflow_segments() -> u64 {
     if base == 0u64 { 0u64 } else { slab_segments(arena_chain(base, rt_state_get(STATE_ARENA_CAP))) }
 }
 
-/// Caps any spares parked in the block tail at [[ARENA_SPARE_MAX_BYTES]], freeing excess slabs.
+/// Caps any spares parked in the block tail as [[arena_cap_spares]] does, freeing excess slabs.
 /// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
 @cold
 @overflow(trap)
@@ -272,7 +293,10 @@ pub fn arena_cap_tail_spares(live: u64, cap: u64, head: u64) {
 pub fn arena_grow(live: u64, cap: u64, start: u64, bytes: u64, align: u64) -> u64 {
     let eff: u64 = slab_align(align);
     let free_all: bool = arena_scrub() || arena_nocache();
+    let spares_before: u64 = arena_spares(live, cap);
     let head: u64 = arena_trim_commit(live, cap, start, free_all);
+    // Re-capping walks every spare, so the bump below does it only when trim_commit parked more.
+    let parked: bool = arena_spares(live, cap) != spares_before;
     if head != 0u64 {
         let opened: u64 = rt_load_u64(head, SLAB_OFF_PREV_USED);
         let seg_cap: u64 = rt_load_u64(head, SLAB_OFF_CAP);
@@ -286,8 +310,11 @@ pub fn arena_grow(live: u64, cap: u64, start: u64, bytes: u64, align: u64) -> u6
                 let at: u64 = abs_at - head;
                 if at <= seg_cap && bytes <= seg_cap - at {
                     let span: u64 = (at - SLAB_HDR_BYTES) + bytes;
-                    arena_cap_tail_spares(live, cap, head);
-                    if span > 0xffff_ffff_ffff_ffffu64 - opened { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
+                    if span > 0xffff_ffff_ffff_ffffu64 - opened {
+                        arena_cap_tail_spares(live, cap, head);
+                        rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+                    };
+                    if parked { arena_cap_tail_spares(live, cap, head) };
                     rt_state_set(STATE_ARENA_WM, opened + span);
                     return abs_at
                 }
@@ -672,12 +699,13 @@ pub fn slab_scrub_latched() -> bool {
     }
 }
 
-/// Per-segment teardown shared by [[slab_reset]] and [[slab_free]]: retain-profiler live bytes,
-/// optional scrub, and guarded-vault/region free dispatch.
+/// Per-segment teardown shared by [[slab_reset]] and [[slab_free]]: the segment's share of the slab
+/// pool, retain-profiler live bytes, optional scrub, and guarded-vault/region free dispatch.
 /// `pub` for `compiler.unit_name_is_step_uncounted` registration; internal to `std.rt`.
 @cold
 @overflow(trap)
 pub fn slab_release_segment(cur: u64, cap: u64, flags: u64, scrub: bool) {
+    arena_unpool(cur);
     if (flags & SLAB_FLAG_TRACKED) != 0u64 && std.os.target_os() < 2u8 {
         let pctl: u64 = std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Acquire);
         if (pctl & PROF_CTL_RETAIN) != 0u64 {
