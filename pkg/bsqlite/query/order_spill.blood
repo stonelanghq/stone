@@ -227,26 +227,41 @@ priv fn spool_cursor(s: Spool) -> Spool {
     c
 }
 
-/// Read a spooled relation back into memory for a reader that indexes its
-/// rows, charged as if it had never left: past the limit this fails just as
-/// the relation would have without the spill.
-priv fn rel_unspool(mut w: Workspace, mut env: Scope, id: u64) needs { std.sys.Fs } fails { Error } {
-    let .Some(rs) = std.mem.replace(mut env.tables[id].spooled, .None) else { return }
+/// Read a spooled relation back into memory, charged to the relation as if it
+/// had never left: past the limit this fails just as it would have without
+/// the spill, leaving the relation as it was.
+priv fn rel_load(mut w: Workspace, mut rel: Relation) needs { std.sys.Fs } fails { Error } {
+    let .Some(rs) = rel.spooled else { return }
     let buf = std.bytes.Bytes.new()
     let rows: Vec<OutRow> = []
-    let bytes: u64 = 0
+    let bytes: u64 = rel.retained
     for chunk in rs.chunks {
         let cur = spool_cursor(chunk)
         while spool_next(mut w, mut cur, mut buf)? {
             let row = decode_out_row(buf.view_of())?
-            if rs.real_aff { rel_row_real_affinity(env.tables[id].cols.view_of(), mut row.vals) }
+            if rs.real_aff { rel_row_real_affinity(rel.cols.view_of(), mut row.vals) }
             charge(mut bytes, row.bytes)?
             rows.push(move row)
         }
     }
-    charge(mut env.retained, bytes)?
-    env.tables[id].retained += bytes
-    env.tables[id].rows = move rows
+    rel.spooled = .None
+    rel.retained = bytes
+    rel.rows.append_move(move rows)
+}
+
+/// rel_load for a relation the statement already holds, charging the
+/// statement's budget too.
+priv fn rel_unspool(mut w: Workspace, mut env: Scope, id: u64) needs { std.sys.Fs } fails { Error } {
+    let before: u64 = env.tables[id].retained
+    rel_load(mut w, mut env.tables[id])?
+    let added: u64 = env.tables[id].retained - before
+    let charged = try { charge(mut env.retained, added)? }
+    if charged is .Err(e) {
+        // Leave the statement's accounting as it was: the relation is dropped with it.
+        env.tables[id].retained = before
+        env.tables[id].rows.clear()
+        fail e
+    }
 }
 
 /// SQLite's REAL affinity on a derived column, applied as a spooled row is read.
@@ -412,7 +427,7 @@ priv fn merge_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>
 /// Merge every run with the rows still in memory and render them in order,
 /// skipping OFFSET rows (spilling only happens without a LIMIT). The spill
 /// file space goes back whether or not delivery finishes.
-priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, at: u64, pin: u64, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
     let delivered = try {
         let sink = RelSink { spool: spool_new(), buf: std.bytes.Bytes.new() }
         if s.keyed { distinct_spill_deliver(mut w, q, mode, mut r, mut s, at, mut out, mut sink)? }
@@ -422,7 +437,8 @@ priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Result
     r.retained = 0
     s.runs.clear()
     s.levels.clear()
-    rewind_spool(mut w, s.floor)
+    // Relation chunks below `pin` outlive this query's own runs.
+    rewind_spool(mut w, std.num.max(s.floor, pin))
     match delivered {
         .Ok(n) => n,
         .Err(e) => fail e,
