@@ -92,7 +92,8 @@ priv layer Tools: mcp.http.Handler needs { std.tasks.Tasks } {
 provide { Tools } { mcp.http.serve(8080, move server)? }
 ```
 
-- Handlers run on `options.workers` worker tasks, never on the reactor, so they may block. What a
+- Handlers run on `options.workers` worker tasks, not on the reactor unless `Handler.quick`
+  returns true, so they may block. What a
   handler sends through its `Call` (`notify_progress`, `reply_*`) wakes the reactor and
   reaches the client at once; the client above gets the first progress about 400 ms before the
   reply.
