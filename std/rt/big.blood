@@ -122,7 +122,7 @@ priv fn big_holds(addr: u64) -> bool {
 /// Whether `base`, on a 1 MiB boundary, starts a mapping this runtime made for a big block.
 @overflow(wrap)
 priv fn big_marked(base: u64) -> bool {
-    if base >= SLAB_VA_LIMIT { return false }
+    if std.os.target_os() != 0u8 || base >= SLAB_VA_LIMIT { return false }
     let l2: u64 = slab_l2(base)
     if l2 == 0u64 { return false }
     let (at, bit): (u64, u64) = slab_bit_at(base);
@@ -132,7 +132,7 @@ priv fn big_marked(base: u64) -> bool {
 /// Sets or clears `base`'s big bit; `false` when no bitmap could be mapped for its range.
 @overflow(trap)
 priv fn big_mark(base: u64, on: bool) -> bool {
-    if base >= SLAB_VA_LIMIT { return false }
+    if std.os.target_os() != 0u8 || base >= SLAB_VA_LIMIT { return false }
     let l2: u64 = if on { slab_l2_make(base) } else { slab_l2(base) }
     if l2 == 0u64 { return false }
     slab_chunk_mark(l2 + SLAB_L2_BYTES, base, on)
@@ -218,10 +218,24 @@ priv fn big_alloc_from(total: u64, fresh_min: u64, largest: bool) -> u64 {
         }
         fresh
     }
+    // A block made at its size that took a cached mapping over twice its length gives the rest
+    // back in place. A growing buffer keeps the whole mapping: it is about to fill it, on warm pages.
+    if cached != 0u64 && !largest { big_trim_take(base, bytes) }
     rt_store_u64(base, BIG_STATE_AT, BIG_LIVE)
     rt_store_u64(base, BIG_NEXT_AT, 0u64)
     rt_store_u64(base, BIG_FRESH_AT, if cached != 0u64 { 0u64 } else { 1u64 })
     base + BIG_HEAD
+}
+
+/// Shrinks the cached mapping at `base`, just taken for `bytes`, to `bytes` in place when it is
+/// more than twice that: the pages past the block would otherwise stay resident with nothing to
+/// fill them.
+@overflow(trap)
+priv fn big_trim_take(base: u64, bytes: u64) {
+    let have: u64 = rt_load_u64(base, BIG_MAP_AT)
+    if have <= bytes << 1u64 { return () }
+    let got: u64 = provide { std.rt.RtSys } { std.rt.RtSys.mremap(base, have, bytes, 0, 0u64) }
+    if got == base { rt_store_u64(base, BIG_MAP_AT, bytes) }
 }
 
 /// Frees big block `addr` into this thread's cache ([[big_cache_put]]), making the thread's
@@ -356,8 +370,17 @@ priv fn big_resize(addr: u64, old_total: u64, total: u64) -> u64 {
     }
     let moved: u64 = big_move(base, have, bytes)
     if moved != 0u64 { return moved + BIG_HEAD }
-    // No room to move the pages: copy into a fresh mapping, as `realloc` would.
-    let fresh: u64 = big_alloc(total)
+    big_resize_copy(addr, old_total, total)
+}
+
+/// [[big_resize]]'s last resort when the host would neither grow nor move the pages: a fresh big
+/// block of `total` bytes, the first `old_total` of `addr` copied in, as `realloc` would, and
+/// `addr` freed. The fresh block may map at any size, so a big block under 4 MiB gets one too.
+/// Zero when the host refuses even that (the caller traps).
+@overflow(trap)
+priv fn big_resize_copy(addr: u64, old_total: u64, total: u64) -> u64 {
+    let base: u64 = addr - BIG_HEAD
+    let fresh: u64 = big_alloc_from(total, 0u64, false)
     if fresh == 0u64 { return 0u64 }
     rt_memcpy(fresh, 0u64, addr, 0u64, if old_total < total { old_total } else { total })
     rt_store_u64(base, BIG_STATE_AT, BIG_FREED)
@@ -383,6 +406,10 @@ priv fn big_move(base: u64, have: u64, bytes: u64) -> u64 {
     let _ = big_mark(base, false)
     let got: u64 = provide { std.rt.RtSys } { std.rt.RtSys.mremap(base, have, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, at) }
     if got != at {
+        // A refused move leaves `base` mapped as it was. Kernels up to 6.15 unmap the target range
+        // before some checks fail, so for an instant part of `res` may be a hole another thread's
+        // `mmap` lands in; the `munmap` below then takes that thread's pages. No caller passes the
+        // lengths that fail this way (old within the mapping, new larger), only the tests do.
         let _ = big_mark(base, true)
         let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(res, span) }
         return 0u64
