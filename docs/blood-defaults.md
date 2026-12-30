@@ -40,7 +40,10 @@ Each thread reuses small freed blocks:
 - **32- and 64-byte blocks** come from 16 KiB slabs. After a burst, an ordinary thread keeps up to a
   quarter of its peak, within 4 to 64 MiB. A pool worker keeps 512 KiB between batches and 128 KiB when
   idle.
-- **Larger blocks** go straight to the system allocator, and a thread gives everything back when it exits.
+- **Larger blocks** go to the system allocator. On Linux, a buffer of 4 MiB or more gets a memory
+  mapping of its own instead, which grows without a copy, and a thread keeps up to 64 MiB of freed
+  ones for reuse. macOS, Windows and Wasm keep the system allocator for these.
+- A thread gives everything back when it exits.
 
 Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 

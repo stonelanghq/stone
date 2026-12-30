@@ -1,0 +1,322 @@
+/// std.rt's big buffer blocks, Linux only: a buffer block of [[BIG_MIN_BYTES]] (4 MiB) or more
+/// gets a mapping of its own instead of a `malloc` block, so it grows by `mremap`, which moves page
+/// tables and copies no byte, and a freed one waits in a small per-thread cache so the next big
+/// buffer starts on warm pages.
+///
+/// Why: glibc's `mmap` threshold, which [[tune_glibc_mmap]] raises to 32 MiB so buffers up to that
+/// size grow in place on the warm `brk` heap, also keeps every block of 32 MiB or less there, so the
+/// buffer that grows past 32 MiB leaves the heap by a copy, and the old block and the new one are
+/// both resident at the peak. A runtime mapping never copies on growth, and the blocks below
+/// 4 MiB, where the tuning pays, stay where they were.
+///
+/// A big block is `base + BIG_HEAD`, `base` on a 1 MiB boundary, and whether a block is big is decided
+/// by the block's address alone ([[big_holds]]): its offset in its 1 MiB unit, then one bit in the
+/// slab radix's second bitmap ([[slab_l2_make]] maps both halves), set only once this runtime's own
+/// `mmap` or `mremap` put a mapping there and cleared before the mapping goes. A free never trusts
+/// a size it was handed, and a block from `malloc`, a C caller or the guarded vault never carries
+/// the bit, so it goes to the host untouched.
+///
+/// The header's words: [[BIG_MAP_AT]] the mapping's byte length, [[BIG_STATE_AT]] live or freed
+/// (a second free traps `double_free`), [[BIG_NEXT_AT]] the next mapping in the free cache.
+///
+/// Only a plain run makes one: a sanitizer (`BLOOD_RT_GUARD`, `BLOOD_RT_SCRUB`, `BLOOD_RT_NOCACHE`)
+/// or the allocation profiler keeps every block on the paths it checks. macOS, Windows and Wasm
+/// keep today's path too: macOS's `realloc` already maps large blocks and has no `mremap`, Windows
+/// has no `mremap`, and Wasm has one linear memory. None of them has been measured slower there.
+namespace std.rt;
+
+/// The smallest block span that gets a fresh mapping of its own: 4 MiB. Below it, blocks stay
+/// `malloc` blocks, where glibc's raised threshold keeps reused buffers on warm heap pages.
+pub const BIG_MIN_BYTES: u64 = 4194304u64;
+
+/// The smallest block span that takes a mapping the thread already holds in its cache: 64 KiB. A
+/// buffer rebuilt every round so moves into last round's mapping early, instead of growing to 4 MiB
+/// on the `malloc` heap while that mapping sits resident beside it.
+pub const BIG_TAKE_MIN: u64 = 65536u64;
+
+/// The header in front of a big block, and so the block's offset in its first 1 MiB unit. 64 keeps
+/// the block on a [[BUF_BLOCK_ALIGN]] boundary.
+pub const BIG_HEAD: u64 = 64u64;
+
+/// The header word that holds the mapping's byte length.
+pub const BIG_MAP_AT: u64 = 0u64;
+/// The header word that says whether the block is live ([[BIG_LIVE]]) or freed ([[BIG_FREED]]).
+pub const BIG_STATE_AT: u64 = 8u64;
+/// The header word that links a freed mapping to the next one in the thread's cache.
+pub const BIG_NEXT_AT: u64 = 16u64;
+
+pub const BIG_LIVE: u64 = 0x4249_4742_4C4B_4C56u64;
+pub const BIG_FREED: u64 = 0x4249_4742_4C4B_4652u64;
+
+/// Mapping lengths round up to 64 KiB, the largest page a Linux host uses (arm64 with 64 KiB pages).
+pub const BIG_GRAIN: u64 = 65536u64;
+pub const BIG_GRAIN_MASK: u64 = 0xFFFF_FFFF_FFFF_0000u64;
+
+/// The most bytes of freed mappings one thread keeps for reuse: 64 MiB, glibc's trim threshold
+/// under [[tune_glibc_mmap]], so a thread retains no more than the `brk` heap did. A mapping larger
+/// than this goes back at once; past it, the oldest go back first.
+pub const BIG_CACHE_MAX_BYTES: u64 = 67108864u64;
+
+/// `%BufCacheExt`'s word that heads the thread's freed-mapping cache (zero when empty).
+pub const BIG_CACHE_AT: u64 = STASH_USE_AT + 8u64;
+
+/// `mremap`'s flags: the kernel may move the mapping, and to exactly the address given.
+pub const MREMAP_MAYMOVE: i32 = 1;
+pub const MREMAP_FIXED: i32 = 2;
+
+/// Whether a buffer block of `total` bytes on an `align` boundary may be a big block, under latched
+/// `flags`: Linux, at least [[BIG_TAKE_MIN]], no wider than [[BUF_BLOCK_ALIGN]], no sanitizer and
+/// no profiler.
+@inline(always)
+@overflow(wrap)
+priv fn big_may(total: u64, align: u64, flags: u64) -> bool {
+    std.os.target_os() == 0u8 && std.os.linux()
+        && total >= BIG_TAKE_MIN && align <= BUF_BLOCK_ALIGN
+        && (flags & (CACHE_SAN_INIT | CACHE_SAN_ACTIVE | CACHE_PROF_SITES_ON | CACHE_PROF_LIVE_ON)) == CACHE_SAN_INIT
+}
+
+/// Whether a new block of `total` bytes should be a big block ([[big_alloc]]): [[big_may]], and
+/// either [[BIG_MIN_BYTES]] or more, or this thread holds a freed mapping to take.
+@inline(always)
+@overflow(wrap)
+priv fn big_wants(total: u64, align: u64, flags: u64) -> bool {
+    big_may(total, align, flags) && (total >= BIG_MIN_BYTES || big_cache_held())
+}
+
+/// Whether this thread's freed-mapping cache holds any mapping.
+@inline
+@overflow(wrap)
+priv fn big_cache_held() -> bool {
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    table >= 8u64 && rt_load_u64(table, BIG_CACHE_AT) != 0u64
+}
+
+/// Whether `addr` is a big block: [[BIG_HEAD]] bytes into a 1 MiB unit whose big bit is set. A
+/// `malloc` block never has the bit, wherever it lands. One mask and compare for every other block.
+@inline
+@overflow(wrap)
+priv fn big_holds(addr: u64) -> bool {
+    if std.os.target_os() != 0u8 || !std.os.linux() { return false }
+    if (addr & (SLAB_CHUNK_BYTES - 1u64)) != BIG_HEAD { return false }
+    big_marked(addr - BIG_HEAD)
+}
+
+/// Whether `base`, on a 1 MiB boundary, starts a mapping this runtime made for a big block.
+@overflow(wrap)
+priv fn big_marked(base: u64) -> bool {
+    if base >= SLAB_VA_LIMIT { return false }
+    let l2: u64 = slab_l2(base)
+    if l2 == 0u64 { return false }
+    let (at, bit): (u64, u64) = slab_bit_at(base);
+    (rt_atomic_load_u64(l2 + SLAB_L2_BYTES, at) & bit) != 0u64
+}
+
+/// Sets or clears `base`'s big bit; `false` when no bitmap could be mapped for its range.
+@overflow(trap)
+priv fn big_mark(base: u64, on: bool) -> bool {
+    if base >= SLAB_VA_LIMIT { return false }
+    let l2: u64 = if on { slab_l2_make(base) } else { slab_l2(base) }
+    if l2 == 0u64 { return false }
+    slab_chunk_mark(l2 + SLAB_L2_BYTES, base, on)
+    true
+}
+
+/// The mapping length that holds a block of `total` bytes behind its header.
+@inline
+@overflow(trap)
+priv fn big_span(total: u64) -> u64 { (total + BIG_HEAD + BIG_GRAIN - 1u64) & BIG_GRAIN_MASK }
+
+/// A fresh read-write mapping on a 1 MiB boundary of `bytes`, or zero. Asks for 1 MiB more and hands
+/// the ends off the boundary back, as [[slab_chunk_new]] does.
+@overflow(trap)
+priv fn big_map(bytes: u64) -> u64 {
+    let got: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, bytes + SLAB_CHUNK_BYTES, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    }
+    if got == std.rt.MAP_FAILED || got == 0u64 { return 0u64 }
+    big_trim_ends(got, bytes)
+}
+
+/// Hands back the parts of the `bytes + 1 MiB` mapping at `got` outside the `bytes` that start on a
+/// 1 MiB boundary, and answers that start.
+@overflow(trap)
+priv fn big_trim_ends(got: u64, bytes: u64) -> u64 {
+    let at: u64 = (got + SLAB_CHUNK_BYTES - 1u64) & SLAB_CHUNK_MASK
+    provide { std.rt.RtSys } {
+        if at > got { let _ = std.rt.RtSys.munmap(got, at - got) }
+        if got + bytes + SLAB_CHUNK_BYTES > at + bytes { let _ = std.rt.RtSys.munmap(at + bytes, got + SLAB_CHUNK_BYTES - at) }
+    }
+    at
+}
+
+/// Clears `base`'s bit and hands its mapping back. The bit goes first, so no `malloc` block that
+/// lands at the same address later is ever read as big.
+@overflow(trap)
+priv fn big_unmap(base: u64) {
+    let bytes: u64 = rt_load_u64(base, BIG_MAP_AT)
+    let _ = big_mark(base, false)
+    let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(base, bytes) }
+}
+
+/// A big block of at least `total` bytes, or zero when the host refuses or, below
+/// [[BIG_MIN_BYTES]], no cached mapping fits (the caller then takes a `malloc` block): the smallest
+/// cached mapping that fits, else a fresh one. A cached mapping larger than asked keeps its length,
+/// so later growth fills it without a call to the host.
+@overflow(trap)
+priv fn big_alloc(total: u64) -> u64 {
+    let bytes: u64 = big_span(total)
+    let cached: u64 = big_cache_take(bytes)
+    let base: u64 = if cached != 0u64 { cached } else {
+        if total < BIG_MIN_BYTES { return 0u64 }
+        let fresh: u64 = big_map(bytes)
+        if fresh == 0u64 { return 0u64 }
+        rt_store_u64(fresh, BIG_MAP_AT, bytes)
+        if !big_mark(fresh, true) {
+            let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(fresh, bytes) }
+            return 0u64
+        }
+        fresh
+    }
+    rt_store_u64(base, BIG_STATE_AT, BIG_LIVE)
+    rt_store_u64(base, BIG_NEXT_AT, 0u64)
+    base + BIG_HEAD
+}
+
+/// Frees big block `addr` into this thread's cache ([[big_cache_put]]), making the thread's
+/// `%BufCacheExt` if it has none yet: a program whose small blocks all sit in the direct TLS cells
+/// has none, and every round of its big buffer would otherwise start on fresh pages. A thread's
+/// last free comes before its exit flush ([[buf_flush]]), which empties the cache. A block that is
+/// not live traps `double_free`.
+@overflow(trap)
+priv fn big_free(addr: u64) {
+    let base: u64 = addr - BIG_HEAD
+    if rt_load_u64(base, BIG_STATE_AT) != BIG_LIVE { return buf_trap_double_free() }
+    rt_store_u64(base, BIG_STATE_AT, BIG_FREED)
+    big_cache_put(cache_ext(), base)
+}
+
+/// Pushes the freed mapping at `base` on `table`'s cache, then hands back whatever lies past
+/// [[BIG_CACHE_MAX_BYTES]], the oldest first. A mapping over the cap alone goes back at once.
+@overflow(trap)
+priv fn big_cache_put(table: u64, base: u64) {
+    if rt_load_u64(base, BIG_MAP_AT) > BIG_CACHE_MAX_BYTES { return big_unmap(base) }
+    rt_store_u64(base, BIG_NEXT_AT, rt_load_u64(table, BIG_CACHE_AT))
+    rt_store_u64(table, BIG_CACHE_AT, base)
+    loop (prev: u64 = 0u64, cur: u64 = base, held: u64 = 0u64) {
+        if cur == 0u64 { break }
+        let next: u64 = rt_load_u64(cur, BIG_NEXT_AT)
+        let held2: u64 = held + rt_load_u64(cur, BIG_MAP_AT)
+        if held2 > BIG_CACHE_MAX_BYTES {
+            rt_store_u64(prev, BIG_NEXT_AT, 0u64)
+            big_release_chain(cur)
+            break
+        }
+        continue(cur, next, held2)
+    }
+}
+
+/// Takes from this thread's cache the smallest mapping of at least `bytes`, or zero.
+@overflow(trap)
+priv fn big_cache_take(bytes: u64) -> u64 {
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table < 8u64 { return 0u64 }
+    let head: u64 = rt_load_u64(table, BIG_CACHE_AT)
+    if head == 0u64 { return 0u64 }
+    // The best fit and the link that points at it (`0`: the table's head word).
+    let (best, best_prev): (u64, u64) = loop (prev: u64 = 0u64, cur: u64 = head, best: u64 = 0u64, best_prev: u64 = 0u64) {
+        if cur == 0u64 { break (best, best_prev) }
+        let have: u64 = rt_load_u64(cur, BIG_MAP_AT)
+        let better: bool = have >= bytes && (best == 0u64 || have < rt_load_u64(best, BIG_MAP_AT))
+        continue(cur, rt_load_u64(cur, BIG_NEXT_AT), if better { cur } else { best }, if better { prev } else { best_prev })
+    }
+    if best == 0u64 { return 0u64 }
+    let next: u64 = rt_load_u64(best, BIG_NEXT_AT)
+    if best_prev == 0u64 { rt_store_u64(table, BIG_CACHE_AT, next) } else { rt_store_u64(best_prev, BIG_NEXT_AT, next) }
+    best
+}
+
+/// Hands every mapping of the chain at `cur` back to the host.
+@overflow(trap)
+priv fn big_release_chain(start: u64) {
+    loop (cur: u64 = start) {
+        if cur == 0u64 { break }
+        let next: u64 = rt_load_u64(cur, BIG_NEXT_AT)
+        big_unmap(cur)
+        continue(next)
+    }
+}
+
+/// Empties `table`'s freed-mapping cache back to the host: at thread exit ([[buf_flush]]) and at
+/// idle trim ([[slab_trim_pool]]).
+@overflow(trap)
+pub fn big_cache_flush(table: u64) {
+    if std.os.target_os() != 0u8 || !std.os.linux() || table < 8u64 { return () }
+    let head: u64 = rt_load_u64(table, BIG_CACHE_AT)
+    if head == 0u64 { return () }
+    rt_store_u64(table, BIG_CACHE_AT, 0u64)
+    big_release_chain(head)
+}
+
+/// Big block `addr`, `old_total` bytes asked for it, resized to hold `total`: the same block while
+/// its mapping holds `total` (shrunk in place when the caller shrinks below its length), else the
+/// mapping grown by `mremap`, in place when the host can, else moved to a fresh range on a 1 MiB boundary
+/// it reserved, so no byte is copied. Zero when the host refuses every way (the caller traps).
+@overflow(trap)
+priv fn big_resize(addr: u64, old_total: u64, total: u64) -> u64 {
+    let base: u64 = addr - BIG_HEAD
+    let have: u64 = rt_load_u64(base, BIG_MAP_AT)
+    let bytes: u64 = big_span(total)
+    if bytes <= have {
+        if total < old_total && bytes < have {
+            let got: u64 = provide { std.rt.RtSys } { std.rt.RtSys.mremap(base, have, bytes, 0, 0u64) }
+            if got == base { rt_store_u64(base, BIG_MAP_AT, bytes) }
+        }
+        return addr
+    }
+    let grown: u64 = provide { std.rt.RtSys } { std.rt.RtSys.mremap(base, have, bytes, 0, 0u64) }
+    if grown == base {
+        rt_store_u64(base, BIG_MAP_AT, bytes)
+        return addr
+    }
+    let moved: u64 = big_move(base, have, bytes)
+    if moved != 0u64 { return moved + BIG_HEAD }
+    // No room to move the pages: copy into a fresh mapping, as `realloc` would.
+    let fresh: u64 = big_alloc(total)
+    if fresh == 0u64 { return 0u64 }
+    rt_memcpy(fresh, 0u64, addr, 0u64, if old_total < total { old_total } else { total })
+    rt_store_u64(base, BIG_STATE_AT, BIG_FREED)
+    big_unmap(base)
+    fresh
+}
+
+/// Moves the `have`-byte mapping at `base` to a fresh range of `bytes` on a 1 MiB boundary by `mremap`,
+/// answering the new base, or zero with `base` untouched. The old bit is cleared before the move,
+/// so the instant the old range is free no `malloc` block that lands there is read as big.
+@overflow(trap)
+priv fn big_move(base: u64, have: u64, bytes: u64) -> u64 {
+    let span: u64 = bytes + SLAB_CHUNK_BYTES
+    let res: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, span, std.rt.PROT_NONE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE, -1, 0u64)
+    }
+    if res == std.rt.MAP_FAILED || res == 0u64 { return 0u64 }
+    let at: u64 = (res + SLAB_CHUNK_BYTES - 1u64) & SLAB_CHUNK_MASK
+    if at >= SLAB_VA_LIMIT || slab_l2_make(at) == 0u64 {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(res, span) }
+        return 0u64
+    }
+    let _ = big_mark(base, false)
+    let got: u64 = provide { std.rt.RtSys } { std.rt.RtSys.mremap(base, have, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, at) }
+    if got != at {
+        let _ = big_mark(base, true)
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(res, span) }
+        return 0u64
+    }
+    // `mremap` replaced `at..at + bytes` of the reservation; the ends are still reserved.
+    provide { std.rt.RtSys } {
+        if at > res { let _ = std.rt.RtSys.munmap(res, at - res) }
+        if res + span > at + bytes { let _ = std.rt.RtSys.munmap(at + bytes, res + span - at - bytes) }
+    }
+    rt_store_u64(at, BIG_MAP_AT, bytes)
+    let _ = big_mark(at, true)
+    at
+}
