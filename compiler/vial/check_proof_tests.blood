@@ -1,0 +1,384 @@
+/// `blood check --proof` from its flag to its report, on real source.
+namespace blood.drive
+
+priv fn proof_parse(args: Vec<str>) -> ProfileRequest fails { CliError, NotFound } {
+    let .Profile { req } = parse_args(args, DRIVE_DEFAULT_DB, .Compact)?.cmd else { fail NotFound {} }
+    req.clone()
+}
+
+test "--proof takes the paths check takes, and the whole checkout without any" {
+    assert profile_prove_targets(proof_parse(["check", "--proof", "a.blood", "src/"])?) == ["a.blood", "src/"]
+    assert profile_prove_targets(proof_parse(["check", "--proof"])?) == ["."]
+}
+
+test "a goal is a percentage from 1 to 100" {
+    assert proof_parse(["check", "--proof=90", "a.blood"])?.proof == .Some(90)
+    for wrong in ["0", "101", "all"] {
+        assert try { let _ = parse_args(["check", "--proof=$wrong"], DRIVE_DEFAULT_DB, .Compact)?; false } catch {
+            e => e is CliError.BadOperand { arg, .. } && arg == wrong
+        }
+    }
+}
+
+/// What `check --proof` answers about `name`, in a package of these files.
+priv fn proof_of(files: Vec<(str, str)>, name: str) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
+    let dir = std.os.temp_dir(sse_tmp(), "vial-proof")?
+    defer { std.os.remove_all(dir) ?? () }
+    b2b_put(dir, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+    for (path, text) in files { b2b_put(dir, path, "namespace app\n\n$text") }
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 97 }, "")?
+    let ask = b2b_inv("$dir/.db", Command.Profile { req: proof_request([name.clone()], 0) })
+    std.json.decode<blood.vial.ProofReport>(b2b_profile(dir, CliInvocation { format: .Json, ..ask }, id).text.trim())?
+}
+
+test "check --proof counts a call's requires, and places what's left in the source" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let lib = "pub fn share(a: u64, b: u64) -> u64 requires b > 0 { a / b }\n"
+        let both = "pub fn both(a: u64) -> u64 {\n    share(a, 2) + 1\n}\n"
+        let report = proof_of([("lib.blood", lib), ("use.blood", both)], "use.blood")?
+        assert [(p.line, p.kind.clone()) for p in report.open] == [(4u64, "call"), (4u64, "overflow")]
+        // The division, which `requires b > 0` proves, is in the other file.
+        assert (report.named_promises, report.promises, report.by_blood) == (2u64, 3u64, 1u64)
+    }
+}
+
+test "a check inside a closure counts, and one in a generic function counts once per instance, where it is" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let closure = "fn at(f: u64 -> u64, i: u64) -> u64 { f(i) }\n\npub fn picked(v: [u64; 3], i: u64) -> u64 { at({ k => v[k] }, i) }\n"
+        // The call goes to code nobody can name. The index is the closure's.
+        assert [(p.line, p.kind.clone()) for p in proof_of([("a.blood", closure)], "a.blood")?.open] == [(3u64, "call"), (5u64, "bounds")]
+        let generic = "fn at<T>(_kind: T, v: [u64], i: u64) -> u64 { v[i] }\n\npub fn both(v: [u64], i: u64, k: u8) -> u64 { at(i, v, i) ^ at(k, v, i) }\n"
+        let report = proof_of([("a.blood", generic)], "a.blood")?
+        assert [(p.line, p.function.clone()) for p in report.open] == [(3u64, "app.at"), (3u64, "app.at")]
+        assert report.not_counted == []
+    }
+}
+
+test "a method counts as named code, whether or not anything calls it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let ratio = "pub struct P { pub x: u64, pub y: u64 }\n\npub trait Ratio { fn share(a: Self, b: Self) -> u64; }\n\nimpl Ratio for P {\n    fn share(a: P, b: P) -> u64 { halve(a.x) / b.y }\n}\n"
+        let halve = "pub fn halve(a: u64) -> u64 { a / 2 }\n"
+        let report = proof_of([("a.blood", ratio), ("b.blood", halve)], "a.blood")?
+        assert [(p.line, p.kind.clone(), p.function.clone()) for p in report.open] == [(8u64, "division", "app.Ratio_for_P.share")]
+        // What the method calls counts too, and is known: the call isn't an open promise.
+        assert (report.named_promises, report.promises, report.proven) == (1u64, 2u64, 1u64)
+    }
+}
+
+test "a body nothing compiles is named as not counted: a generic, a trait's own method, a layer that needs a service" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let source = "pub fn at<T>(_kind: T, v: [u64], i: u64) -> u64 { v[i] }\n\npub trait Half { fn whole(a: Self) -> u64; fn half(a: Self, by: u64) -> u64 { Self.whole(a) / by } }\n\npub service Clock { fn now() -> u64; }\n\npub service Tick { fn next() -> u64; }\n\npub layer Tick.Clocked: Tick needs { Clock } { fn next() -> u64 { Clock.now() + 1 } }\n\npub fn late() -> u64 needs { Clock } { Clock.now() + 1 }\n"
+        let report = proof_of([("a.blood", source)], "a.blood")?
+        report.not_counted.sort()
+        assert report.not_counted == ["app.Half.half", "app.Tick.Clocked.next", "app.at", "app.late"]
+        assert report.promises == 0
+    }
+}
+
+test "the same bodies count once something named compiles them, under their own names" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let clock = "pub service Clock { fn now() -> u64; fn later(by: u64) -> u64 { Clock.now() + by } }\n\npub layer Clock.Fixed(at: u64, by: u64): Clock { fn now() -> u64 { at / by } }\n\npub fn late() -> u64 needs { Clock } { Clock.later(3) * 2 }\n\npub fn fixed(by: u64) -> u64 { provide { Clock.Fixed(4, by) } { late() } }\n"
+        let half = "pub struct P { pub x: u64 }\n\npub trait Half { fn whole(a: Self) -> u64; fn half(a: Self, by: u64) -> u64 { Self.whole(a) / by } }\n\nimpl Half for P { fn whole(a: P) -> u64 { a.x } }\n\npub fn use_it(a: P, by: u64) -> u64 { a.half(by) }\n"
+        let report = proof_of([("a.blood", clock), ("b.blood", half)], ".")?
+        assert report.not_counted == []
+        let names = [p.function.clone() for p in report.open]
+        names.sort()
+        assert names == ["app.Clock.Fixed.later", "app.Clock.Fixed.now", "app.Half_for_P.half", "app.late"]
+    }
+}
+
+/// The open promises of `a.blood`, by kind and function, with the names of what isn't counted.
+priv fn proof_left(files: Vec<(str, str)>) -> (Vec<(str, str)>, Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
+    let report = proof_of(files, "a.blood")?
+    ([(p.kind.clone(), p.function.clone()) for p in report.open], report.not_counted.clone())
+}
+
+test "an impl's inherited methods count, though they're written in a file nobody named" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let half = "pub trait Half { fn whole(a: Self) -> u64; fn half(a: Self, by: u64) -> u64 { Self.whole(a) / by } }\n"
+        let p = "pub struct P { pub x: u64 }\n\nimpl Half for P { fn whole(a: P) -> u64 { a.x } }\n"
+        assert proof_left([("lib.blood", half.clone()), ("a.blood", p)])? == ([("division", "app.Half_for_P.half")], [])
+        // For a generic type there's no code yet, so it's named instead.
+        let q = "pub struct Q<T> { pub x: T }\n\nimpl<T> Half for Q<T> { fn whole(_a: Q<T>) -> u64 { 4 } }\n"
+        let (open, missing) = proof_left([("lib.blood", half), ("a.blood", q)])?
+        missing.sort()
+        assert (open, missing) == ([], ["app.Half_for_Q.half", "app.Half_for_Q.whole"])
+    }
+}
+
+test "a layer's inherited methods count too" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let clock = "pub service Clock { fn now() -> u64; fn every(by: u64) -> u64 { Clock.now() / by } }\n"
+        let fixed = "pub layer Clock.Fixed: Clock { fn now() -> u64 { 7 } }\n\npub fn use_it() -> u64 { provide { Clock.Fixed } { Clock.now() } }\n"
+        assert proof_left([("lib.blood", clock), ("a.blood", fixed)])? == ([("division", "app.Clock.Fixed.every")], [])
+    }
+}
+
+test "a default between two written methods doesn't shift which one is which" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let source = "pub struct P { pub x: u64 }\n\npub trait Three {\n    fn a(p: Self) -> u64;\n    fn b(p: Self) -> u64 { Self.a(p) * 2 }\n    fn c(p: Self, by: u64) -> u64;\n}\n\nimpl Three for P {\n    fn a(p: P) -> u64 { p.x }\n    fn c(p: P, by: u64) -> u64 { p.x / by }\n}\n"
+        let (open, missing) = proof_left([("a.blood", source)])?
+        open.sort()
+        assert (open, missing) == ([("division", "app.Three_for_P.c"), ("overflow", "app.Three_for_P.b")], [])
+    }
+}
+
+test "what a method calls counts with it, generic code too" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let source = "pub struct P { pub x: u64 }\n\npub trait Get { fn get(a: Self, v: [u64], i: u64) -> u64; fn twice(_a: Self, n: u64) -> u64 { n * 2 } }\n\nimpl Get for P {\n    fn get(a: P, v: [u64], i: u64) -> u64 { a.twice(at(true, v, i)) }\n}\n"
+        let at = "pub fn at<T>(_kind: T, v: [u64], i: u64) -> u64 { next(v, i) }\n\npub fn next(v: [u64], i: u64) -> u64 { v[i] }\n"
+        let report = proof_of([("a.blood", source), ("b.blood", at)], "a.blood")?
+        // The trait's own method is called too, so it counts.
+        assert report.not_counted == []
+        assert [(p.kind.clone(), p.function.clone()) for p in report.open] == [("overflow", "app.Get_for_P.twice")]
+        assert [(f.name.clone(), f.left) for f in report.reached] == [("app.next", 1u64)]
+    }
+}
+
+/// The same with `std` in the workspace.
+priv fn proof_with_std(text: str) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process }
+fails { std.os.Errno, std.sys.IoError, std.json.Bad, blood.emit.EmitFault, blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.drive_core.Corrupt } {
+    blood.dev_x64.enable_test_host_override()
+    let dir = std.os.temp_dir(sse_tmp(), "vial-proof-std")?
+    defer { std.os.remove_all(dir) ?? () }
+    let (lib, id, mounted) = drive_stage_std(dir)?
+    b2b_put(dir, "workspace.blood", if mounted { "Workspace { members: [\"app\"] }\n" } else { "Workspace { members: [\"app\", \"std\"] }\n" })
+    b2b_put(dir, "app/package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+    b2b_put(dir, "app/a.blood", "namespace app\n\n$text")
+    let ask = b2b_inv("$dir/.db", Command.Profile { req: proof_request(["app/a.blood"], 0) })
+    let prof = blood.drive_core.RunProfile.with_sink(.Off)
+    std.json.decode<blood.vial.ProofReport>(exec_profile_v2(CliInvocation { format: .Json, ..ask }, dir, mut lib, id, mut prof)?.text.trim())?
+}
+
+test "next to std, wrapping calls promise nothing" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let wraps = proof_with_std("pub fn mix(a: u64, b: u64) -> u64 { (a & 7).wrapping_add(b & 7).wrapping_mul(3) }\n")?
+        assert (wraps.promises, wraps.not_counted) == (0u64, [])
+    }
+}
+
+test "next to std, unguarded divisions in an impl aren't lost" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let equal = proof_with_std("pub struct P { pub x: u64, pub y: u64 }\n\npub fn sum(a: u64) -> u64 { (a & 7) + 1 }\n\nimpl std.Eq for P {\n    fn eq(a: P, b: P) -> bool { a.x / b.y == b.x / a.y }\n}\n")?
+        assert (equal.promises, equal.proven) == (3u64, 1u64)
+        assert [(p.line, p.function.clone()) for p in equal.open] == [(8u64, "app.Eq_for_P.eq"), (8u64, "app.Eq_for_P.eq")]
+    }
+}
+
+test "everything that a derived method calls is known, down to the runtime" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let derived = proof_with_std("@derive(std.Eq, std.Show)\npub struct Q { pub x: u64, pub name: str }\n")?
+        assert derived.not_counted == []
+        assert derived.open.count({ p => p.kind == "call" }) == 0
+    }
+}
+
+test "a loop's own checks don't count once they're proven, and three loops don't hide one open division" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let loops = "    for x in v { s = s ^ x }\n    for i in 0..n { s = s ^ i }\n    for x in mut own { x = x | s }\n"
+        let source = "pub fn mix(v: [u64], n: u64, t: u64, d: u64) -> u64 {\n    let s: u64 = 0\n    let own: [u64; 4] = [1, 2, 3, 4]\n$loops    s ^ own[0] ^ (t / d)\n}\n"
+        let report = proof_of([("a.blood", source)], "a.blood")?
+        // What's proven is `own[0]`.
+        assert (report.proven, [(p.line, p.kind.clone()) for p in report.open]) == (1u64, [(9u64, "division")])
+    }
+}
+
+/// What `check --proof` says about `item` and one proven division, next to a file with `compute`.
+priv fn proof_outside(item: str) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
+    let lib = "pub fn compute(n: u64) -> u64 { 100 / n }\n\npub fn close(n: u64) { let _ = compute(n) }\n\npub fn checked(n: u64) -> u64 requires n > 0 { 100 / n }\n\npub fn same<T>(v: T) -> T { v }\n\npub struct Inner { pub x: u64 = compute(0) }\n\npub fn Inner.make(x: u64) -> Inner { Inner { x } }\n\npub service Clock { fn now() -> u64; }\n\npub layer Clock.Slow: Clock {\n    let start: u64 = compute(0)\n\n    fn now() -> u64 { start }\n}\n"
+    proof_of([("a.blood", "$item\n\npub fn ok(a: u64) -> u64 { a / 2 }\n"), ("lib.blood", lib)], "a.blood")?
+}
+
+/// A layer whose one step is `step`.
+priv fn proof_layer(step: str) -> str { "pub layer Clock.Step(n: u64): Clock {\n    $step\n\n    fn now() -> u64 { 7 }\n}" }
+
+test "what a default, a type's rule or a layer's step calls is counted, though no function here calls it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let items = [
+            "pub struct S { pub x: u64 = compute(0) }", "pub enum E { A { x: u64 = compute(0) }, B }", "pub fn f(x: u64 = compute(0)) -> u64 { x }"
+            "pub trait T { fn go(a: Self, x: u64 = compute(0)) -> u64; }", "pub type Small = u64 where compute(self) > 3"
+            proof_layer("let start: u64 = compute(n)"), proof_layer("defer close(n)"), "pub struct S { pub x: Inner = Inner {} }", "pub bundle App = { Clock.Slow }"
+        ]
+        // `compute` divides by what it's given.
+        assert [item.clone() for item in items if [f.name.clone() for f in proof_outside(item)?.reached] != ["app.compute"]] == []
+    }
+}
+
+test "a default or a step that can fail by itself is an open promise where it's written" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let open: Vec<(str, u64, str)> = [
+            (proof_layer("let start: u64 = checked(n)"), 4, "call"), ("pub struct S { pub x: u64 = same(4) }", 3, "call")
+            ("pub type Small = u64 where 100 / self > 3", 3, "division"), ("pub type Tall = u64 where self * 3 < 100", 3, "overflow")
+        ]
+        for (item, line, kind) in open { assert [(p.line, p.kind.clone()) for p in proof_outside(item)?.open] == [(line, kind.clone())] }
+        // A generic counts once something here has compiled it, by any of its names.
+        let made = "pub struct S { pub x: u64 = same(4), pub y: Inner = Inner.make(3) }\n\npub fn four() -> u64 { same(4) }"
+        assert proof_outside(made)?.open == []
+        // A variant is only a value, and the field's type says whose it is.
+        assert proof_outside("pub enum Mode { On, Off { x: u64 } }\n\npub struct S { pub mode: Mode = .On, pub other: Mode = .Off { x: 1 } }")?.promises == 1
+        // Dividing by a number that isn't zero can't fail, and neither can a comparison.
+        assert proof_outside("pub type Even = u64 where self % 2 == 0 && self < 100")?.promises == 1
+    }
+}
+
+test "what Blood adds to a call or a range doesn't count once it's proven" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let passed = "priv fn made() -> [u64; 4] { [1, 2, 3, 4] }\n\npriv fn first(v: [u64]) -> u64 { v.len }\n\npub fn pass() -> u64 { first(made()) }\n"
+        assert proof_of([("a.blood", passed)], "a.blood")?.promises == 0
+        let maps = "pub fn twice(v: Vec<u64>, a: u64, d: u64) -> u64 {\n    let w = v.map({ x => x ^ 1 }).map({ x => x ^ 2 })\n    w.len() ^ (a / d)\n}\n"
+        let mapped = proof_with_std(maps)?
+        assert (mapped.named_proven, mapped.named_promises) == (0u64, 1u64)
+        // The end of `k..=a` is `a + 1`, which nobody wrote. That it's in range is left open, twice.
+        let cut = proof_with_std("priv fn count(v: [u64]) -> u64 { v.len }\n\npub fn cut(v: [u64], a: u64) -> u64 { count(v[1..=a]) }\n")?
+        assert (cut.named_proven, [p.kind.clone() for p in cut.open]) == (0u64, ["bounds", "bounds"])
+    }
+}
+
+test "code that check refuses isn't counted" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        // The constant's value can't be worked out, and nothing here uses it.
+        assert !proof_outside("pub const X: u64 = compute(0)")?.ok
+    }
+}
+
+test "a written operator counts when it's proven, in an update too" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        for body in ["(a & 7) + 1", "a / 2", "a << (a & 7)", "let x = a & 7; x += 1; x", "let x = a; x /= 2; x"] {
+            let r = proof_of([("a.blood", "pub fn f(a: u64) -> u64 { $body }\n")], "a.blood")?
+            assert "${r.proven} of ${r.promises}: $body" == "1 of 1: $body"
+        }
+    }
+}
+
+/// How many promises a loop over `rows[index]` makes, and how many are proven.
+priv fn proof_walk(index: str) -> (u64, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
+    let source = "pub fn total(rows: [[u64; 4]; 4], i: u64) -> u64 {\n    let s: u64 = 0\n    for x in rows[$index] { s = s ^ x }\n    s\n}\n"
+    let report = proof_of([("a.blood", source)], "a.blood")?
+    (report.promises, report.proven)
+}
+
+test "an array passed as a slice makes no promise, and an indexed row passed on counts its index once" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let first = "priv fn first(v: [u64]) -> u64 { v.len }\n\n"
+        assert proof_of([("a.blood", "${first}pub fn pass(a: [u64; 4]) -> u64 { first(a) }\n")], "a.blood")?.promises == 0
+        // Blood checks this index twice and proves it, and leaves open that the row fits the slice.
+        let row = proof_of([("a.blood", "${first}pub fn pass(rows: [[u64; 4]; 4], i: u64) -> u64 { first(rows[i & 3]) }\n")], "a.blood")?
+        assert (row.promises, row.proven) == (2u64, 1u64)
+    }
+}
+
+test "a loop over an indexed row makes one promise, about the row" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert proof_walk("i")? == (1u64, 0u64)
+        assert proof_walk("i & 3")? == (1u64, 1u64)
+    }
+}
+
+test "a defer's check counts once, however many ways out there are" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let source = "pub fn many(mut xs: [u64; 4], i: u64, n: u64) -> u64 {\n    defer { xs[i] = 1 }\n    if n == 1 { return 10 }\n    if n == 2 { return 20 }\n    if n == 3 { return 30 }\n    40\n}\n"
+        let report = proof_of([("a.blood", source)], "a.blood")?
+        assert (report.promises, [(p.line, p.kind.clone()) for p in report.open]) == (1u64, [(4u64, "bounds")])
+    }
+}
+
+test "endless recursion and memory of any size keep a goal of 100 from being met" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let forever = proof_of([("a.blood", "pub fn forever(v: [u64; 4], i: u64) -> u64 { v[i & 3] ^ forever(v, i ^ 1) }\n")], "a.blood")?
+        assert (forever.proven, forever.promises, forever.meets(100)) == (1u64, 1u64, false)
+        assert forever.recursive == ["app.forever"]
+        let big = proof_with_std("pub fn big(n: u64) -> Vec<u64> { Vec.with_capacity(n / 2) }\n")?
+        assert !big.meets(100)
+        // The function that picked the length is named, not the one in std that was given it.
+        assert big.allocating == ["app.big"]
+        // Eight items are never too many.
+        assert proof_with_std("pub fn eight() -> Vec<u64> { Vec.filled(8, 1) }\n")?.allocating == []
+    }
+}
+
+test "a short list of big items or of lists keeps a goal of 100 from being met" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let big = "priv const ZERO: [u64; 262144] = [0u64; 262144]\n\npub fn big() -> u64 { let v = Vec.filled(4000, (ZERO, ZERO)); (v.len() & 7) + 1 }\n"
+        assert proof_with_std(big)?.allocating == ["app.big"]
+        assert proof_with_std("pub fn lists() -> u64 { let v = Vec.filled(4000, Vec.filled(4000, 1u8)); (v.len() & 7) + 1 }\n")?.allocating == ["app.lists"]
+    }
+}
+
+test "small slices in a loop keep a goal of 100 from being met, unless each is freed before the next" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let page = "priv fn page() -> [u8] needs { std.mem.Arena } { std.slice.new<u8>(4096, 1) }\n\n"
+        let spin = "pub fn spin() -> u8 {\n    let x: u8 = 0\n    provide { std.mem.Arena } { for i in 0..1_000_000_000 { x = x ^ page()[0] } }\n    x\n}\n"
+        let spun = proof_with_std("${page}$spin")?
+        assert spun.allocating == ["app.spin"]
+        assert !spun.meets(100)
+        let turns = "pub fn turns() -> u8 {\n    let x: u8 = 0\n    for i in 0..1_000_000_000 { provide { std.mem.Arena } { x = x ^ page()[0] } }\n    x\n}\n"
+        assert proof_with_std("${page}$turns")?.allocating == []
+        let each = "pub fn each(items: Vec<u64>) -> u64 {\n    let x: u64 = 0\n    provide { std.mem.Arena } { items.for_each({ i => x = x ^ page()[i & 7].to_u64() }) }\n    x\n}\n"
+        assert proof_with_std("${page}$each")?.allocating == ["app.each"]
+    }
+}
+
+test "big arrays on the stack keep a goal of 100 from being met, in one call or in several" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        // 768 KB
+        let zero = "priv const ZERO: [u64; 98304] = [0u64; 98304]\n\n"
+        let one = proof_of([("a.blood", "${zero}pub fn keep(i: u64) -> u64 { let t = (ZERO, ZERO, ZERO, ZERO, ZERO); t.4[i & 15] = i; t.4[(i >> 1) & 15] }\n")], "a.blood")?
+        // Two indexes and a shift, all proven.
+        assert (one.proven, one.promises, one.meets(100)) == (3u64, 3u64, false)
+        assert one.stack_heavy == ["app.keep"]
+        let step = "{ let t = ZERO; t[i & 15] = i; let next = "
+        let several = "${zero}priv fn third(i: u64) -> u64 $step i; next ^ t[1] }\n\npriv fn second(i: u64) -> u64 $step third(i); next ^ t[1] }\n\npub fn first(i: u64) -> u64 $step second(i); next ^ t[1] }\n"
+        assert proof_of([("a.blood", several)], "a.blood")?.stack_heavy == ["app.first"]
+    }
+}
+
+test "a call the runtime can stop the program in is an open promise" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        // Four ways for `get` to stop on a bad span.
+        let report = proof_with_std("pub fn word(pool: std.ffi.StringPool, at: std.ffi.TextSpan) -> str { pool.get(at).clone() }\n")?
+        let get = [f.left for f in report.reached if f.name == "std.ffi.StringPool.get"]
+        assert get == [5u64]
+    }
+}
+
+/// The count for a `defer` with a closure and an open call in it, and `ways` early ways out.
+priv fn proof_ways(ways: u64) -> (u64, u64) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
+    let exits = std.text.join(["    if n == $k { return $k }\n" for k in 0..ways], "")
+    let source = "priv fn app(f: u64 -> u64, i: u64) -> u64 { f(i) }\n\npub fn many(mut xs: [u64; 4], n: u64, d: u64) -> u64 {\n    defer { xs[0] = app({ k => k / 2 }, n) }\n$exits    n / d\n}\n"
+    let report = proof_of([("a.blood", source)], "a.blood")?
+    (report.proven, report.promises)
+}
+
+test "a closure in a defer counts once, however many ways out there are" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        // Proven: the index and the closure's division. Open: `f(i)` and `n / d`.
+        assert proof_ways(0)? == (2u64, 4u64)
+        assert proof_ways(8)? == (2u64, 4u64)
+    }
+}
+
+test "two open checks of one deferred expression are both listed" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let source = "priv fn count(v: [u64]) -> u64 { v.len }\n\npub fn cut(v: [u64], mut out: u64, a: u64) { defer { out = count(v[0..=a]) } }\n"
+        assert [(p.line, p.kind.clone()) for p in proof_with_std(source)?.open] == [(5u64, "bounds"), (5u64, "bounds")]
+    }
+}
+
+test "a test file's helpers don't count, and tests are left out" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tests = "priv fn sample(a: u64) -> u64 { (a / 2) ^ (a / 3) }\n\npriv fn any<T>(v: T) -> T { v }\n\ntest \"div works\" { let _ = div(sample(8), 2) }\n"
+        let report = proof_of([("div.blood", "pub fn div(a: u64, b: u64) -> u64 { a / b }\n"), ("div_tests.blood", tests)], ".")?
+        assert (report.proven, report.promises, report.tests) == (0u64, 1u64, 1u64)
+        // Nothing calls `any` either, and that's nobody's loss.
+        assert report.not_counted == []
+    }
+}
+
+test "an update of one element makes one promise, and writing the index twice makes two" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let once = proof_of([("a.blood", "pub fn flip(mut xs: [u8; 8], i: u64) { xs[i] ^= 1 }\n")], "a.blood")?
+        assert (once.promises, once.proven) == (1u64, 0u64)
+        let twice = proof_of([("a.blood", "pub fn flip(mut xs: [u8; 8], i: u64) { xs[i] = xs[i] ^ 1 }\n")], "a.blood")?
+        assert (twice.promises, twice.proven) == (2u64, 1u64)
+    }
+}

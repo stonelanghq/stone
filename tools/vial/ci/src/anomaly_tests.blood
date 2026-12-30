@@ -1,0 +1,184 @@
+namespace vial_ci;
+
+/// Lets a test ask Anomaly's server, which is the repository itself, for what the mirror `mirror` lacks.
+priv fn reachable(mirror: str) -> Anomaly { Anomaly { mirror: mirror.clone(), url: "." } }
+
+priv fn unreachable(mirror: str) -> Anomaly { Anomaly { mirror: mirror.clone(), url: "/no/such/repository" } }
+
+/// Merges a pull request that brings two of Anomaly's commits, the last one made by GitHub, with a fix of ours on
+/// top, and leaves the merge checked out. Returns the IDs of the two.
+priv fn queue_sync(repo: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "dev"])?
+    let last = commit_by_github(repo)?
+    let _ = git(repo, ["checkout", "--quiet", "--detach"])?
+    let fixed = commit(repo, [("fix", "")])?
+    let _ = git(repo, ["checkout", "--quiet", "main"])?
+    queue_up(repo, fixed)?
+    [theirs[0].clone(), last]
+}
+
+/// Merges a pull request of ours that writes `path`, right behind a sync, and leaves the merge checked out.
+priv fn queue_ours(repo: str, path: str, text: str = "") needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "-b", "change", "main"])?
+    let change = commit(repo, [(path.clone(), text.clone())])?
+    let _ = git(repo, ["checkout", "--quiet", "main"])?
+    queue_up(repo, theirs[0])?
+    queue_up(repo, change)?
+}
+
+/// Whether finding a lint base for `change` stops because Anomaly's server doesn't answer.
+priv fn lint_stops(repo: str, anomaly: Anomaly, change: Change) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let error = try { let _ = lint_base(repo, anomaly, change)?; "" } catch { Error { message } => message, _ => ? }
+    error.starts_with("git fetch failed")
+}
+
+/// Whether asking which Blood this is stops because Anomaly's server doesn't answer.
+priv fn release_stops(repo: str, anomaly: Anomaly) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let error = try { let _ = asked_release(repo, anomaly, "0.0.1")?; "" } catch { Error { message } => message, _ => ? }
+    error.starts_with("git fetch failed")
+}
+
+test "a change of ours is linted against main, whether or not Anomaly can be reached" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_ours(repo, "c")?
+            assert lint_base(repo, unreachable("dev"), merged_change(repo)?)? == git(repo, ["rev-parse", "HEAD^1"])?.trim()
+        }?
+    }
+}
+
+test "a sync is linted against the last of Anomaly's commits, which the mirror knows without their server" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = queue_sync(repo)?
+            assert lint_base(repo, unreachable("dev"), merged_change(repo)?)? == theirs[1]
+        }?
+    }
+}
+
+test "a sync that is ahead of the mirror needs Anomaly's server for its lint base" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = queue_sync(repo)?
+            let change = merged_change(repo)?
+            assert lint_base(repo, reachable(theirs[0]), change)? == theirs[1]
+            assert lint_stops(repo, unreachable(theirs[0]), change)?
+        }?
+    }
+}
+
+test "nobody asks which Blood this is for a change that can't say" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_ours(repo, "c")?
+            assert asked_release(repo, unreachable("dev"), "0.0.1")? is .None
+        }?
+    }
+}
+
+test "a sync has to ask which Blood this is, also when the mirror has all of it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = queue_sync(repo)?
+            for mirror in ["dev", theirs[0].clone(), "main~1"] {
+                assert release_stops(repo, unreachable(mirror))?
+                assert asked_release(repo, reachable(mirror), "0.0.1")? is .Some(false)
+            }
+            let _ = git(repo, ["tag", "v0.0.1", theirs[1].clone()])?
+            assert asked_release(repo, reachable("dev"), "0.0.1")? is .Some(true)
+        }?
+    }
+}
+
+test "so does a change to the files that say it, and those exist" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        for path in RELEASE_FILES {
+            assert std.sys.Fs.exists("../../../$path")?
+            with_repo { repo =>
+                queue_ours(repo, path)?
+                assert asked_release(repo, reachable("dev"), "0.0.1")? is .Some(false)
+                assert release_stops(repo, unreachable("dev"))?
+            }?
+        }
+    }
+}
+
+/// The text of `path` in `commit`.
+priv fn text_in(repo: str, commit: str, path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } { git(repo, ["show", "$commit:$path"])? }
+
+priv const OLD_SETTINGS: str = "{\"lexicon\": true}\n"
+
+priv const NEW_SETTINGS: str = "{\"lexicon\": true, \"cache_keys\": true}\n"
+
+/// Merges a pull request into a `main` with `before` as lint settings. It adds `c`, and leaves `after` as settings
+/// or deletes them for `""`.
+priv fn queue_settings(repo: str, before: str, after: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let _ = commit_fork(repo, (LINT_SETTINGS, before.clone()), [("a", "one\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "-b", "change", "main"])?
+    if after == "" {
+        let _ = git(repo, ["rm", "--quiet", LINT_SETTINGS.clone()])?
+    } else {
+        std.sys.write_text(std.path.join(repo, LINT_SETTINGS), after)?
+    }
+    let change = commit(repo, [("c", "new\n")])?
+    let _ = git(repo, ["checkout", "--quiet", "main"])?
+    queue_up(repo, change)?
+}
+
+test "both sides are linted by the settings a change brings, and nothing else about them differs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_settings(repo, OLD_SETTINGS, NEW_SETTINGS)?
+            let range = lint_range(repo, unreachable("dev"), merged_change(repo)?, "blood")?
+            assert git(repo, ["diff", "--name-only", "HEAD^1", range.base.clone()])? == "$LINT_SETTINGS\n"
+            assert text_in(repo, range.base, LINT_SETTINGS)? == NEW_SETTINGS
+            assert git(repo, ["diff", "HEAD", range.head.clone()])? == ""
+            assert git(repo, ["merge-base", range.base.clone(), range.head.clone()])?.trim() == range.base
+            assert git(repo, ["status", "--porcelain"])? == ""
+        }?
+    }
+}
+
+test "settings that a change deletes are gone on both sides" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_settings(repo, "{}\n", "")?
+            let range = lint_range(repo, unreachable("dev"), merged_change(repo)?, "/no/such/blood")?
+            assert git(repo, ["ls-tree", "--name-only", range.base.clone()])? == "a\nb\n"
+            assert git(repo, ["ls-tree", "--name-only", range.head])? == "a\nb\nc\n"
+        }?
+    }
+}
+
+test "a change that leaves the settings alone is compared as it is" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            queue_settings(repo, OLD_SETTINGS, OLD_SETTINGS)?
+            let change = merged_change(repo)?
+            let range = lint_range(repo, unreachable("dev"), change, "/no/such/blood")?
+            assert range.base == change.base && range.head == git(repo, ["rev-parse", "HEAD"])?.trim()
+        }?
+    }
+}
+
+test "a sync that main has isn't taken for new when the commits after it have older dates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+            queue_up(repo, theirs[0])?
+            // Work that began before the sync, in more commits than Git looks past.
+            for i in 0..12 { let _ = commit_at(repo, "old$i", 1_000_000_000 + i.to_i64())? }
+            let _ = git(repo, ["checkout", "--quiet", "-b", "change"])?
+            let change = commit(repo, [("c", "")])?
+            let _ = git(repo, ["checkout", "--quiet", "main"])?
+            queue_up(repo, change)?
+            let merged = merged_change(repo)?
+            assert git(repo, ["rev-list", "--count", theirs[0].clone(), "^${merged.base}"])?.trim() != "0"
+            assert is_ancestor(repo, theirs[0], merged.base)? && !is_ancestor(repo, merged.head, merged.base)?
+            assert !brings_commits_of(repo, "dev", merged)?
+            assert lint_base(repo, unreachable("dev"), merged)? == merged.base
+        }?
+    }
+}

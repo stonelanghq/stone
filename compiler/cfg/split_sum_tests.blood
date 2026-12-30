@@ -42,10 +42,17 @@ test "a slice sum is split into two wrapping half-sums and still plans and verif
     assert checked == 1 && wrap >= 1
 }
 
-test "a record sum whose term has checked ops is left as it is" {
-    // `a + 2 * b + 3 * c` can trap on its own; only plain terms are split for now.
-    let (_, changed) = sst_plan("struct Rec { a: u64, b: u64, c: u64 }\nfn recs(v: std.Vec<Rec>) -> u64 { let t: u64 = 0u64; for r in v { t += r.a + 2u64 * r.b + 3u64 * r.c }; t }", ".recs")?
-    assert !changed
+test "a record sum's linear term is split, its checked ops wrapping in the copy" {
+    let (f, changed) = sst_plan("struct Rec { a: u64, b: u64, c: u64 }\nfn recs(v: std.Vec<Rec>) -> u64 { let t: u64 = 0u64; for r in v { t += r.a + 2u64 * r.b + 3u64 * r.c }; t }", ".recs")?
+    assert changed
+    // The original loop keeps its two checked adds into the term and the total's; the copy wraps.
+    let (wrap, checked, mul) = sst_counts(f)
+    assert checked == 3 && wrap >= 3 && mul >= 2
+}
+
+test "a term with a subtraction or a product of two values is left as it is" {
+    assert sst_unchanged("struct Rec { a: u64, b: u64 }\nfn s(v: std.Vec<Rec>) -> u64 { let t: u64 = 0u64; for r in v { t += r.a - r.b }; t }", ".s")?
+    assert sst_unchanged("struct Rec { a: u64, b: u64 }\nfn m(v: std.Vec<Rec>) -> u64 { let t: u64 = 0u64; for r in v { t += r.a * r.b }; t }", ".m")?
 }
 
 test "a record sum of one field is split" {
@@ -194,4 +201,23 @@ test "split sums refuse a latch that can branch back into the body" {
     let lb = g.block(blood.Ordinal.of(latch))
     cfg_set_row(mut g.blocks, blood.Ordinal.of(latch), Block { term: Term.Branch { cond: hc, yes: blood.Ordinal.of(head), no: yes }, ..lb })
     assert split_loop_sums(g) is .None
+}
+
+test "a sum over a Vec of Copy records is split" {
+    // `for` reads a `Copy` item through a slice of the buffer it takes the length of.
+    let (_, changed) = sst_plan("@derive(Copy)\nstruct Rec { a: u64, b: u64, c: u64 }\nfn p(v: std.Vec<Rec>) -> u64 { let t: u64 = 0u64; for r in v { t += r.a + 2u64 * r.b + 3u64 * r.c }; t }", ".p")?
+    assert changed
+}
+
+test "a term's constants set the guard's cap on the passes" {
+    // Constants summing to 3 allow (2^32 - 1) / 3 passes: the guard sends `n` past that to the
+    // original loop by comparing against (2^32 - 1) / 3 + 1.
+    let p = blood.own.compile_probe_closed("fn t3(n: u64, k: u64) -> u64 { let t: u64 = 0u64; for _ in 0u64..n { t += 3u64 * k }; t }", ".t3")?
+    let .Some(g) = split_loop_sums(p.cfg) else { fail NotFound {} }
+    let cap = (((1u64 << 32) - 1) / 3) + 1
+    assert g.ops.rows.any(|op| op is Op.Pure { scalar: Scalar.Lit { bits }, .. } && bits == cap)
+    // A plain sum's cap is 2^32.
+    let q = blood.own.compile_probe_closed(SST_SUM, ".sum")?
+    let .Some(h) = split_loop_sums(q.cfg) else { fail NotFound {} }
+    assert h.ops.rows.any(|op| op is Op.Pure { scalar: Scalar.Lit { bits }, .. } && bits == 1u64 << 32)
 }
