@@ -868,12 +868,12 @@ test "a rowid join probing the table it scans reads each page about once" {
     }
 }
 
-test "aggregates over a rowid join give what the general path gives" {
+test "aggregates over a join give what the general path and sqlite3 give" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/join-agg.db", "/")?
         defer Database.close(move db)
-        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, x INT); CREATE TABLE c(id INTEGER PRIMARY KEY, y REAL, z TEXT); BEGIN;")?
-        let sa = db.prepare("INSERT INTO a VALUES (?1, CASE WHEN ?1 % 5 = 0 THEN NULL ELSE ?1 % 7 END);")?
+        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, x INT, big INT); CREATE TABLE c(id INTEGER PRIMARY KEY, y REAL, z TEXT, w BLOB, zz INT); CREATE INDEX c_zz ON c(zz); BEGIN;")?
+        let sa = db.prepare("INSERT INTO a VALUES (?1, CASE WHEN ?1 % 5 = 0 THEN NULL ELSE ?1 % 7 END, 4611686018427387904 + ?1);")?
         let fa = try {
             for i in 1i64..3001 {
                 sa.reset(mut db)?
@@ -883,11 +883,11 @@ test "aggregates over a rowid join give what the general path gives" {
         }
         checked_finish(move sa, mut db)?
         if fa is .Err(e) { fail e }
-        let sc = db.prepare("INSERT INTO c VALUES (?1, CASE WHEN ?1 % 6 = 0 THEN NULL ELSE ?1 * 0.5 END, CASE WHEN ?1 % 4 = 0 THEN NULL ELSE 'k' || ?1 END);")?
+        let sc = db.prepare("INSERT INTO c VALUES (2 * ?1, CASE WHEN (2 * ?1) % 6 = 0 THEN NULL ELSE (2 * ?1) * 0.5 END, CASE WHEN (2 * ?1) % 4 = 0 THEN NULL ELSE 'k' || (2 * ?1) END, CAST(2 * ?1 AS BLOB), ?1);")?
         let fc = try {
             for i in 1i64..2001 {
                 sc.reset(mut db)?
-                sc.bind(1, .Int(2 * i))?
+                sc.bind(1, .Int(i))?
                 let _ = sc.step(mut db)?
             }
         }
@@ -901,16 +901,53 @@ test "aggregates over a rowid join give what the general path gives" {
             "count(x), count(y), count(z)",
             "sum(x), total(y), count(*)",
             "sum(y), count(z), sum(x)",
+            "avg(x), avg(y), sum(z), total(z), sum(w), avg(w)",
         ]
         for agg in aggs {
             let (direct, _) = jt_tsv(mut db, "SELECT ${agg} FROM a JOIN c ON c.id = a.id")?
-            let (general, _) = jt_tsv(mut db, "SELECT ${agg} FROM (SELECT a.x, c.y, c.z FROM a JOIN c ON c.id = a.id)")?
+            let (general, _) = jt_tsv(mut db, "SELECT ${agg} FROM (SELECT a.x, c.y, c.z, c.w FROM a JOIN c ON c.id = a.id)")?
             assert direct == general
-            let (none, _) = jt_tsv(mut db, "SELECT ${agg} FROM a JOIN c ON c.id = a.id + 100000")?
-            let (none_general, _) = jt_tsv(mut db, "SELECT ${agg} FROM (SELECT a.x, c.y, c.z FROM a JOIN c ON c.id = a.id + 100000)")?
-            assert none == none_general
         }
-        let (n, _) = jt_tsv(mut db, "SELECT count(*), count(x), sum(x) FROM a JOIN c ON c.id = a.id")?
-        assert n == "1500\t1200\t3597\n"
+        // sqlite3 3.55.0 on the same rows.
+        let qs: [str] = [
+            "SELECT avg(x), avg(y), count(*) FROM a JOIN c ON c.id = a.id",
+            "SELECT sum(z), total(z), sum(w), avg(w) FROM a JOIN c ON c.id = a.id",
+            "SELECT total(big), count(big) FROM a JOIN c ON c.id = a.id",
+            "SELECT sum(y), total(y), avg(y) FROM a JOIN c ON c.id = a.id WHERE y > 100.25",
+            "SELECT count(*), sum(x) FROM a JOIN c ON c.id = a.id HAVING count(*) > 10",
+            "SELECT count(*), sum(x) FROM a JOIN c ON c.id = a.id HAVING count(*) > 5000",
+            "SELECT count(*), sum(x) FROM a JOIN c ON c.id = a.id LIMIT 1 OFFSET 0",
+            "SELECT count(*), sum(x) FROM a JOIN c ON c.id = a.id LIMIT 1 OFFSET 1",
+            // Every row reaches the join's emit with the inner side NULL.
+            "SELECT count(*), count(c.y), sum(c.y), avg(c.y), total(c.y) FROM a LEFT JOIN c ON c.id = a.id + 100000",
+            "SELECT count(*), count(c.y), sum(c.y) FROM a LEFT JOIN c ON c.id = a.id",
+            "SELECT count(*), sum(x), sum(y) FROM a JOIN c ON c.id = a.id WHERE a.x = 3 OR c.y > 1500",
+            "SELECT count(*), sum(x) FROM a JOIN c ON c.id = a.id WHERE a.x IN (SELECT 2 UNION SELECT 4)",
+            // An index probe, then a nested loop.
+            "SELECT count(*), sum(x), total(y) FROM a JOIN c ON c.zz = a.id",
+            "SELECT count(*), sum(x), total(y) FROM a JOIN c ON c.id > a.id AND c.id < a.id + 3",
+        ]
+        let want: [str] = [
+            "2.9975\t750.0\t1500\n",
+            "0.0\t0.0\t2251500.0\t1501.0\n",
+            "6.917529027641084e+21\t1500\n",
+            "746633.0\t746633.0\t800.24973204715968\n",
+            "1500\t3597\n",
+            "",
+            "1500\t3597\n",
+            "",
+            "3000\t0\t\t\t0.0\n",
+            "3000\t1000\t750000.0\n",
+            "171\t513\t86355.0\n",
+            "344\t1032\n",
+            "2000\t4798\t1334667.0\n",
+            "3000\t7194\t1501500.0\n",
+        ]
+        for qi in 0..qs.len {
+            let (got, _) = jt_tsv(mut db, qs[qi])?
+            assert got == want[qi]
+        }
+        // sum() past i64 fails as in SQLite ("integer overflow").
+        assert (try jt_tsv(mut db, "SELECT sum(big) FROM a JOIN c ON c.id = a.id")) is .Err(.IntegerOverflow)
     }
 }
