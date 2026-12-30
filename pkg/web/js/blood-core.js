@@ -94,40 +94,57 @@ const FORM_VAL_RE = /^(INPUT|TEXTAREA|SELECT|OPTION)$/i;
 const CAP_NAMES = ["", "canvas2d", "gpu", "audio"];
 
 // Named ports (Cmds.port / View.on_port): the page sets window.__bw_ports[name] =
-// (el, data, send) => {}. Messages for a name with no function yet wait, 64 per name at most.
-const portQ = new Map();
-
+// (el, data, send) => {}. The registry also holds the messages for names with no function yet,
+// 64 per name, so every copy of this runtime on the page shares one queue.
 function ports() {
   if (typeof window === "undefined") return null;
   const cur = window.__bw_ports;
-  if (cur?.__bwPorts) return cur;
+  if (cur?.__bwq) return cur;
   const fns = Object.assign(Object.create(null), cur);
+  const q = new Map();
   const reg = new Proxy(fns, {
-    get: (t, k) => (k === "__bwPorts" ? true : t[k]),
-    set: (t, k, fn) => { t[k] = fn; flushPort(k); return true; },
+    get: (t, k) => (k === "__bwq" ? q : t[k]),
+    set: (t, k, fn) => { t[k] = fn; flushPort(reg, k); return true; },
   });
   window.__bw_ports = reg;
-  for (const k of Object.keys(fns)) flushPort(k);
+  for (const k of Object.keys(fns)) flushPort(reg, k);
   return reg;
 }
 
-function callPort(name, args) {
-  try { window.__bw_ports[name](...args); } catch (err) { console.error(`blood: port "${name}" threw`, err); }
+function callPort(reg, name, args) {
+  try { reg[name](...args); } catch (err) { console.error(`blood: port "${name}" threw`, err); }
 }
 
-function flushPort(name) {
-  const q = portQ.get(name);
-  if (!q || typeof window.__bw_ports[name] !== "function") return;
-  portQ.delete(name);
-  for (const args of q) callPort(name, args);
+function flushPort(reg, name) {
+  const q = reg.__bwq.get(name);
+  if (!q || typeof reg[name] !== "function") return;
+  reg.__bwq.delete(name);
+  for (const args of q) callPort(reg, name, args);
 }
 
 function toPort(name, args) {
-  if (typeof ports()?.[name] === "function") return callPort(name, args);
-  let q = portQ.get(name);
-  if (!q) portQ.set(name, (q = []));
-  if (q.length === 64) q.shift();
+  const reg = ports();
+  if (!reg) return;
+  if (!name || name.startsWith("__bw")) return console.error(`blood: port name "${name}" is empty or reserved`);
+  if (typeof reg[name] === "function") return callPort(reg, name, args);
+  let q = reg.__bwq.get(name);
+  if (!q) reg.__bwq.set(name, (q = []));
+  if (q.length === 64) {
+    q.shift();
+    if (!q.full) console.warn(`blood: port "${name}" has no function yet, so its oldest messages are dropped`);
+    q.full = true;
+  }
   q.push(args);
+}
+
+// An unmounted island's messages that are still waiting, found by their `send`.
+function dropQueued(sends) {
+  const all = typeof window === "undefined" ? null : window.__bw_ports?.__bwq;
+  if (!all) return;
+  for (const [name, q] of all) {
+    const keep = q.filter((args) => !sends.has(args[2]));
+    if (keep.length) all.set(name, keep); else all.delete(name);
+  }
 }
 
 class Reader {
@@ -489,18 +506,19 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   // The `send` a port function gets: a string, typed array, ArrayBuffer or byte array back into
   // View.on_port(name), copied now and delivered on a microtask, so a port can send while the
-  // island is applying a patch. Dropped after unmount.
+  // island is applying a patch. It keeps working across an HMR swap and stops at unmount.
   const portSends = new Map();
+  let portsDead = false;
   function portSend(name) {
     let send = portSends.get(name);
     if (send) return send;
-    const g = gen;
     send = (d) => {
       const b = typeof d === "string" ? te.encode(d)
         : ArrayBuffer.isView(d) ? new Uint8Array(d.buffer.slice(d.byteOffset, d.byteOffset + d.byteLength))
-        : new Uint8Array(d);
+        : d instanceof ArrayBuffer ? new Uint8Array(d.slice(0))
+        : Uint8Array.from(d);
       queueMicrotask(() => {
-        if (g !== gen) return;
+        if (portsDead) return;
         const msg = new Writer(16 + name.length * 3 + b.byteLength).u8(9).str(name).bytes(b).done();
         const patch = rt.call(ABI.EVENT, islandId, msg, `PORT:${name}`);
         if (patch.byteLength) applyPatch(patch, `port:${name}`);
@@ -1169,6 +1187,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   function unmount() {
     gen += 1;
+    portsDead = true;
+    dropQueued(new Set(portSends.values()));
     motionQ = [];
     netQ = [];
     motion?.stop();

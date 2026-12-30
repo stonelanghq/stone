@@ -32,6 +32,7 @@ class Node {
   get text() { return this.nodeType === 3 ? this.nodeValue : this.childNodes.map((c) => c.text).join(""); }
 }
 globalThis.document = {
+  activeElement: null,
   createElement: (t) => new Node(t),
   createTextNode: (s) => { const n = new Node("#text", 3); n.nodeValue = s; return n; },
 };
@@ -46,12 +47,18 @@ class FakePlot {
   }
   setData(d) { this.data = d; }
 }
-globalThis.window = { dispatchEvent() {}, addEventListener() {}, removeEventListener() {}, __bw_ports: { uplot: uplotPort(FakePlot) } };
+globalThis.window = {
+  dispatchEvent() {}, addEventListener() {}, removeEventListener() {}, scrollX: 0, scrollY: 0, scrollTo() {},
+  __bw_ports: { uplot: uplotPort(FakePlot) },
+};
+// An HMR swap loads the module again through fetch.
+globalThis.fetch = async () => new Response(wasm, { headers: { "content-type": "application/wasm" } });
 
 const inst = await WebAssembly.instantiate(wasm, {});
 const rt = createRuntime(inst.instance.exports, wasm.byteLength);
 const root = new Node("div");
-mountIsland(root, rt, 1, "chart");
+root.contains = () => false;
+const island = mountIsland(root, rt, 1, "chart");
 const box = root.childNodes[0];
 const [plotEl, pick, add, reset] = box.childNodes;
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -79,5 +86,12 @@ assert.deepEqual(plots[0].data[1].slice(0, 12), ys);
 root.listeners.get("click")({ target: reset });
 assert.deepEqual(plots[0].data, [xs, ys]);
 assert.equal(pick.text, "Click a point.");
+
+// After an HMR swap to a fresh instance, the send uPlot already holds still reaches the island.
+await island.swap("/target/chart.wasm");
+plots[0].cursor.idx = 4;
+plots[0].clicks[0]();
+await tick();
+assert.equal(box.childNodes[1].text, `Point 4: ${ys[4]}`);
 
 console.log("ok: examples/chart/page/test.mjs");

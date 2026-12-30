@@ -17,7 +17,7 @@ Keep these when pulling, and add a line here for each new one.
 - The manifests name workspace packages plainly instead of `source: .Blood`.
 - `web.dev` depends on `tls` and provides `tls.Disabled`: Vial's `http.ClientFetch` needs a `tls.Tls` layer.
 - Event codes 38 to 51, `View.on_dom` and `OP_DEF_EVENTS` (39) are Vial's: `events.blood` and `events_tests.blood`, the `OP_DEF_EVENTS` writer in `op.blood`, two `dom_events` fields in `store.blood`, step 5 of `emit_effects` in `motion_ops.blood`, one line in `abi.blood`'s `lite_commit`, the Events row in `README.md`, `js/blood-core.js` with both rebuilt `.min.js` bundles, and group 8 of `js/test-v4.mjs`. If upstream takes those numbers, move ours.
-- Named ports are Vial's: `ports.blood` and `ports_tests.blood`, `OP_CMD_PORT` (40) in `op.blood`, `IN_PORT` (9) in `part.blood`, `RouteTarget.Port` and `has_port` in `core.blood`, one check in `memo.blood`, `HostCmd` kind 6 in `motion_ops.blood`, the README row, the port registry in `js/blood-core.js` with both bundles, group 9 of `js/test-v4.mjs`, and `examples/chart`.
+- Named ports are Vial's: `ports.blood` and `ports_tests.blood`, `OP_CMD_PORT` (40) in `op.blood`, `IN_PORT` (9) in `part.blood`, `RouteTarget.Port` and `has_port` in `core.blood`, how `View.memo` in `memo.blood` reads the route and port flags (which also fixes a second memoized `on_route`), `HostCmd` kind 6 in `motion_ops.blood`, the README row, the port registry in `js/blood-core.js` with both bundles, group 9 of `js/test-v4.mjs`, and `examples/chart`.
 - `pkg/web/diff.blood`, `diff_lis.blood` and `diff_tpl.blood` are `pkg/web/diff/reconcile.blood`, `lis.blood` and `tpl.blood`, for Vial's folder-shape ratchet. The commands below map them.
 
 ## Pulling upstream

@@ -756,8 +756,9 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
 }
 
 // 9. blood-core: named ports. CMD_PORT reaches window.__bw_ports[name] after the patch's DOM
-//    ops, with the keyed element; messages wait for a function set later (64 per name);
-//    send() comes back as IN_PORT on a microtask and stops after unmount.
+//    ops, with the keyed element; messages wait in the registry for a function set later (64 per
+//    name, shared by every copy of the runtime); send() copies and comes back as IN_PORT on a
+//    microtask; reserved names are refused; unmount stops send and drops its waiting messages.
 {
   class El {
     constructor(tag) { this.tagName = tag.toUpperCase(); this.nodeType = 1; this.childNodes = []; this.attrs = new Map(); }
@@ -770,13 +771,14 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     removeEventListener() {}
     set textContent(_v) { this.childNodes = []; }
   }
-  const origDoc = globalThis.document, origWin = globalThis.window, origErr = console.error;
+  const origDoc = globalThis.document, origWin = globalThis.window, origErr = console.error, origWarn = console.warn;
   globalThis.document = { createElement: (t) => new El(t), createTextNode: () => new El("#text") };
   const calls = [];
   const rec = (name, ret) => (el, data, send) => { calls.push({ name, el, data: [...data], send }); if (ret) throw ret; };
   globalThis.window = { dispatchEvent() {}, addEventListener() {}, removeEventListener() {}, __bw_ports: { chart: rec("chart"), bad: rec("bad", new Error("boom")) } };
-  const errs = [];
+  const errs = [], warns = [];
   console.error = (...a) => errs.push(a);
+  console.warn = (...a) => warns.push(a);
   const enc = new TextEncoder();
   let bytes = [], arena = "", bins = [];
   const u8 = (v) => bytes.push(v & 255);
@@ -806,8 +808,10 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   port("chart", 77, [1, 2]);
   port("late", 77, [9]);
   port("constructor", 99, []);
+  port("__bwq", 77, [1]);
+  port("", 77, [1]);
   for (let i = 0; i < 70; i++) port("cap", 77, [i]);
-  const mountPatch = take(1, 76);
+  const mountPatch = take(1, 78);
 
   const sent = [];
   let reply = new Uint8Array(0);
@@ -829,9 +833,12 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     const root = new El("div");
     const inst = mountIsland(root, rt, 1, "ports");
     const div = root.childNodes[0];
-    // The throwing port is reported and doesn't stop the next one.
+    // The throwing port is reported and doesn't stop the next one. The reserved and empty names
+    // are refused, and "cap" warns once that it dropped its oldest messages.
     assert.deepEqual(calls.map((c) => [c.name, c.el === div, c.data]), [["bad", true, [0]], ["chart", true, [1, 2]]]);
-    assert.equal(errs.length, 1);
+    assert.equal(errs.length, 3);
+    assert.equal(warns.length, 1);
+    assert.equal(window.__bw_ports.__bwq.has("__bwq"), false);
     calls.length = 0;
 
     window.__bw_ports.late = rec("late");
@@ -846,12 +853,20 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     const send = calls[0].send;
     calls.length = 0;
 
-    // send copies now and delivers on a microtask: a string, and a typed array's own bytes.
+    // send copies now and delivers on a microtask: a string, a typed array's own bytes, and an
+    // ArrayBuffer changed right after the call.
     send("hi");
     send(new Uint32Array([5]));
+    const ab = new Uint8Array([7, 8]).buffer;
+    send(ab);
+    new Uint8Array(ab)[0] = 99;
     assert.equal(sent.length, 0);
     await Promise.resolve();
-    assert.deepEqual(sent, [{ kind: 9, name: "cap", data: [104, 105] }, { kind: 9, name: "cap", data: [5, 0, 0, 0] }]);
+    assert.deepEqual(sent, [
+      { kind: 9, name: "cap", data: [104, 105] },
+      { kind: 9, name: "cap", data: [5, 0, 0, 0] },
+      { kind: 9, name: "cap", data: [7, 8] },
+    ]);
 
     // A port registered later also works for messages that came after it was set.
     port("late", 77, [3]);
@@ -860,7 +875,29 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     await Promise.resolve();
     assert.deepEqual(calls.map((c) => [c.name, c.data]), [["late", [3]]]);
 
+    // A second copy of the runtime, as two bundles on one page would load, queues into the same
+    // registry, and setting the function delivers both copies' messages.
+    const copy = await import("./blood-core.js?copy");
+    port("shared", 77, [2]);
+    const copyRoot = new El("div");
+    const copyInst = copy.mountIsland(copyRoot, { wasmBytes: 0, call: (op) => (op === 3 ? take(1, 1) : new Uint8Array(0)) }, 2, "copy");
+    port("shared", 77, [1]);
+    reply = take(3, 1);
+    send("y");
+    await Promise.resolve();
+    calls.length = 0;
+    window.__bw_ports.shared = rec("shared");
+    assert.deepEqual(calls.map((c) => c.data).sort(), [[1], [2]]);
+    copyInst.unmount();
+
+    // Unmount stops send and drops this island's waiting messages.
+    port("never", 77, [4]);
+    reply = take(4, 1);
+    send("z");
+    await Promise.resolve();
+    assert.equal(window.__bw_ports.__bwq.has("never"), true);
     inst.unmount();
+    assert.equal(window.__bw_ports.__bwq.has("never"), false);
     sent.length = 0;
     send("after");
     await Promise.resolve();
@@ -869,6 +906,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     globalThis.document = origDoc;
     globalThis.window = origWin;
     console.error = origErr;
+    console.warn = origWarn;
   }
 }
 
