@@ -1,0 +1,108 @@
+/// What a function may believe about another it calls, tried on fixed programs that random ones rarely hit. The
+/// red team wrote these: each catches a mistake in the checker that random programs missed.
+namespace blood.vial
+
+/// How many checks fire when the first of `functions` runs, and how many of those get proven: by the finder
+/// alone, or with these signatures claimed.
+priv fn crossing(functions: Vec<compiler.BirFunction>, claimed: Vec<Signature>) -> (u64, u64) fails { blood.eval.Gap } {
+    let table: Vec<(u32, u64)> = [(i.to_u32(), i) for i in 1..functions.len()]
+    let program = [pt_member(f, table) for f in functions]
+    program[0].outside = true
+    let fired = rnd_fired(functions)?
+    let honest = find_certificates(program)
+    let bold = [Certificate { signature: claimed[i].clone(), ..honest[i].clone() } for i in 0..program.len()]
+    let plain = [Certificate { signature: claimed[i].clone(), ..draft_of(program[i]).certificate([]) } for i in 0..program.len()]
+    let wrong: u64 = 0
+    for by in [honest.clone(), pt_argue(program, bold), pt_argue(program, plain)] { wrong += rnd_proven(program, by, fired).1 }
+    (fired.len(), wrong)
+}
+
+/// `fn(i, v) { if reads { v[i] }; i }`
+priv fn crossing_echo(reads: bool) -> compiler.BirFunction {
+    let ops: Vec<compiler.BirOp> = [pt_load(0, 0)]
+    if reads { ops.push(pt_index(1, 1, 0)) }
+    rnd_numbered(pt_function([(PT_U64, .Read), (PT_NUMBERS, .Inout)], [], [PT_U64, PT_U64], PT_U64, [(ops, pt_return(0))]), 1)
+}
+
+/// For `crossing_echo`: that `i < v.len()` has to hold, and that then `result < v.len()` does.
+priv fn crossing_echo_claims() -> Signature {
+    let after = pt_claim([(0, -1), (1, 1)], -1)
+    after.fact.relied = true
+    Signature {
+        before: Claims { names: [pt_name(.Param { at: 0 }), pt_name(.Param { at: 1 })], list: [pt_claim([(0, -1), (1, 1)], -1)] }
+        after: Claims { names: [pt_name(.Result), pt_name(.Exit { at: 1 })], list: [after] }
+    }
+}
+
+priv fn crossing_call(dst: u32, callee: u32, number: u32, buffer: u32) -> compiler.BirOp {
+    .Call { dst, callee, args: [.ByValue { reg: number, convention: .Read }, .ByPlace { place: pt_slot(buffer), convention: .Inout }] }
+}
+
+/// `let v = [4; 4]; let i = f1(n, v)`, and then what `last` does with `i` in register 3.
+priv fn crossing_asks(n: u64, last: compiler.BirOp) -> compiler.BirFunction {
+    let ops: Vec<compiler.BirOp> = [
+        pt_number(0, 4), .BufFilled { dst: 1, count: 0, elem_ty: PT_U64, elem: 0 }, pt_store(2, 1), pt_number(2, n), crossing_call(3, 1, 2, 2), last.clone()
+    ]
+    rnd_numbered(pt_function([(PT_U64, .Read), (PT_U64, .Read)], [PT_NUMBERS], [PT_U64, PT_NUMBERS, PT_U64, PT_U64, PT_U64], PT_U64, [(ops, pt_return(3))]), 0)
+}
+
+test "a result means nothing after a call that didn't provide what it rests on" {
+    let functions: Vec<compiler.BirFunction> = [crossing_asks(9, pt_index(4, 2, 3)), crossing_echo(false)]
+    assert crossing(functions, [Signature {}, crossing_echo_claims()])? == (1u64, 0u64)
+}
+
+test "a callee's needs have to be met by every caller, not only the first" {
+    // Function 2 passes 9 on to function 1, whatever it's given.
+    let passes = rnd_numbered(pt_function([(PT_U64, .Read), (PT_NUMBERS, .Inout)], [], [PT_U64, PT_U64], PT_U64, [
+        ([pt_number(0, 9), crossing_call(1, 1, 0, 1)], pt_return(1)),
+    ]), 2)
+    let functions: Vec<compiler.BirFunction> = [crossing_asks(1, crossing_call(4, 2, 2, 2)), crossing_echo(true), passes]
+    assert crossing(functions, [Signature {}, crossing_echo_claims(), Signature {}])? == (1u64, 0u64)
+}
+
+/// `fn(p) { p.0 = 7 }`
+priv fn crossing_sets() -> compiler.BirFunction {
+    let field = compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: PT_U64 }] }
+    rnd_numbered(pt_function([(PT_PAIR, .Inout)], [], [PT_U64], PT_U64, [([pt_number(0, 7), .StorePlace { place: field, src: 0 }], pt_return(0))]), 1)
+}
+
+/// `let v = [4; 4]; let p = (1, 1); if p.0 < v.len() { f1(p); v[index] }`, where `index` is `p.0` or 9.
+priv fn crossing_lends(reads_field: bool) -> compiler.BirFunction {
+    let field = compiler.BirPlace { root: 3, projections: [.Field { field_idx: 0, field_ty: PT_U64 }] }
+    let index: compiler.BirOp = if reads_field { .LoadPlace { dst: 7, place: field.clone() } } else { pt_number(7, 9) }
+    let regs: Vec<u32> = [PT_U64, PT_NUMBERS, PT_U64, PT_PAIR, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_U64]
+    rnd_numbered(pt_function([(PT_U64, .Read), (PT_U64, .Read)], [PT_NUMBERS, PT_PAIR], regs, PT_U64, [
+        ([
+            pt_number(0, 4), .BufFilled { dst: 1, count: 0, elem_ty: PT_U64, elem: 0 }, pt_store(2, 1), pt_number(2, 1)
+            .MakeTuple { dst: 3, ty: PT_PAIR, elems: [2, 2] }, pt_store(3, 3), .LoadPlace { dst: 4, place: field }, pt_binary(5, .Lt, 4, 0)
+        ], pt_branch(5, 1, 2)),
+        ([.Call { dst: 6, callee: 1, args: [.ByPlace { place: pt_slot(3), convention: .Inout }] }, index, pt_index(8, 2, 7)], pt_return(8)),
+        ([], pt_return(0)),
+    ]), 0)
+}
+
+test "a pair that's lent for writing isn't what it was" {
+    assert crossing([crossing_lends(true), crossing_sets()], [Signature {}, Signature {}])? == (1u64, 0u64)
+}
+
+test "what a callee says it leaves in a pair is about the pair after the call" {
+    let leaves = Signature { after: Claims { names: [Name { root: .Exit { at: 0 }, path: [0] }], list: [pt_claim([(0, 1)], -7)] } }
+    assert crossing([crossing_lends(false), crossing_sets()], [Signature {}, leaves])? == (1u64, 0u64)
+}
+
+/// `let v = [2; 2]; let t = "a"; if t.len() < v.len() { t.push(t); v[t.len()] }`
+priv fn crossing_doubles() -> compiler.BirFunction {
+    let regs: Vec<u32> = [PT_U64, PT_NUMBERS, PT_TEXT, PT_TEXT, PT_U64, PT_U64, PT_BOOL, PT_TEXT, PT_U64, PT_U64]
+    rnd_numbered(pt_function([(PT_U64, .Read), (PT_U64, .Read)], [PT_NUMBERS, PT_TEXT], regs, PT_U64, [
+        ([
+            pt_number(0, 2), .BufFilled { dst: 1, count: 0, elem_ty: PT_U64, elem: 0 }, pt_store(2, 1), .StrConst { dst: 2, value: "a" }, pt_store(3, 2)
+            pt_load(3, 3), .StrLen { dst: 4, src: 3 }, .BufLen { dst: 5, source: .Place { place: pt_slot(2) } }, pt_binary(6, .Lt, 4, 5)
+        ], pt_branch(6, 1, 2)),
+        ([.StrPush { place: pt_slot(3), src: 3 }, pt_load(7, 3), .StrLen { dst: 8, src: 7 }, pt_index(9, 2, 8)], .Jump { target: 2 }),
+        ([], pt_return(0)),
+    ]), 0)
+}
+
+test "a text that grew isn't as long as it was" {
+    assert crossing([crossing_doubles()], [Signature {}])? == (1u64, 0u64)
+}

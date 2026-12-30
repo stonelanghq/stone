@@ -228,7 +228,10 @@ A test fails if these pass 3,000 lines together. The core imports BIR's definiti
 - Certificates made up by hand try to carry what one branch learned into another, or from one time round a loop to the next. The random ones never hit on these.
 - Each write and each ownership row that can change a slot runs between a check and the index it guards. The index must stay open.
 - `program` gets the `f(100, false)` case above, a function nothing calls, one that's also passed as a value, and one that something outside can start. Blood lists every function in its own reference table, so "someone refers to it" must never pass for a call.
-- Random programs with loops, calls and a buffer run in Blood's own interpreter. A check that fires there can fail, so nothing may prove it: not the finder, not a corrupted certificate, and not one that claims things at random and lets the finder argue from there.
+- Random programs run in Blood's own interpreter, with loops, switches, calls both ways, a buffer, pairs, enums, text and vectors. A check that fires there can fail, so nothing may prove it: not the finder, not a corrupted certificate, and not one that lies. Liars make claims at random, hide a write, swap certificates between functions, or invent the answers the finder can't give. The red team wrote them.
+- A plain run tries 8 seeds. `blood test --seeds 2000 "blood.vial.no lie gets a check that fires proven"` looks further. The last long run was 500 seeds.
+- What a function may believe about one it calls is also tried on five fixed programs, because random ones rarely get there.
+- Not covered yet: a function that returns a pair or an enum, and a certificate read from bytes.
 - What each operation does to slots is compared with the compiler's own table of what it writes.
 
 Before any check is removed, one more: **audit builds** keep every proven check and report any that fires. They run on the image package's fuzz tests.

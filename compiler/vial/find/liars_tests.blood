@@ -1,0 +1,193 @@
+/// Ways to lie in a certificate. The red team wrote these to break the checker, and `random_tests` tries
+/// them on programs that are run as well.
+namespace blood.vial
+
+/// Adds a claim of any kind about some of `roots`. It's often malformed: a value named twice or no times at
+/// all, a huge number, or a divisor below 2.
+priv fn Dice.claim(mut d: Dice, mut claims: Claims, roots: Vec<Root>) {
+    let first = claims.names.len().to_u32()
+    for _ in 0..3 { claims.names.push(Name { root: roots[d.roll(roots.len())], path: if d.roll(4) == 0 { [d.field()] } else { [] } }) }
+    let odd = d.roll(6) == 0
+    let times: Vec<i64> = [1, -1, 1, -1, 2, -2, 4, -4, 0, std.i64.MIN, std.i64.MAX]
+    let parts = [(first + d.roll(3).to_u32(), times[d.roll(if odd { 11 } else { 8 })]) for _ in 0..1 + d.roll(3)]
+    let claim = pt_claim(parts, [-4i64, -2, -1, -1, 0, 0, 0, 1, 4, std.i64.MIN, std.i64.MAX][d.roll(if odd { 11 } else { 9 })])
+    claim.fact.claim = match d.roll(7) {
+        0 => .NotZero
+        1 => .Divides { by: 2 }
+        2 => .Divides { by: 4 }
+        3 => .Divides { by: [0i64, 1, -1, -2, 3, std.i64.MIN][d.roll(6)] }
+        _ => .AtLeastZero
+    }
+    if d.roll(4) == 0 { claim.when = .Some((first + d.roll(4).to_u32(), d.roll(4).to_i64())) }
+    claim.fact.relied = d.roll(3) == 0
+    claims.list.push(claim)
+}
+
+/// A field that a pair or an enum may have, or none does.
+priv fn Dice.field(mut d: Dice) -> u64 {
+    [0u64, 1, 2, TAG_FIELD, payload_field(1, 0) ?? 0, payload_field(2, 1) ?? 0][d.roll(6)]
+}
+
+/// Leaves out one of the slots that `entry` says may have changed.
+priv fn Dice.hide_change(mut d: Dice, mut entry: Entry) {
+    if entry.changed.is_empty() { return }
+    let gone = d.roll(entry.changed.len())
+    entry.changed = [entry.changed[i] for i in 0..entry.changed.len() if i != gone]
+}
+
+/// `by` with lies about `f` anywhere a certificate can claim something, or an entry moved or made twice.
+pub fn Dice.forge(mut d: Dice, by: Certificate, f: compiler.BirFunction) -> Certificate {
+    let out = by.clone()
+    let given: Vec<Root> = [.Param { at: i.to_u32() } for i in 0..f.params.len()]
+    let back = given.clone()
+    back.push(.Result)
+    back.append_move([.Exit { at: i.to_u32() } for i in 0..f.params.len() if f.params[i].convention is .Inout])
+    let here = given.clone()
+    here.append_move([.Slot { id: i.to_u32() } for i in 0..f.slots.len()])
+    here.append_move([.Reg { id: i.to_u32() } for i in 0..f.reg_types.len()])
+    for _ in 0..d.roll(3) + 1 {
+        let place = d.roll(9)
+        if place < 2 { d.claim(mut out.signature.before, given); continue }
+        if place < 4 { d.claim(mut out.signature.after, back); continue }
+        if out.entries.is_empty() { continue }
+        let (block, entry) = out.entries[d.roll(out.entries.len())].clone()
+        match d.roll(9) {
+            0 => entry.after = d.roll(f.blocks.len()).to_u32()
+            1 | 2 => d.hide_change(mut entry)
+            _ => d.claim(mut entry.claims, here)
+        }
+        // The last entry for a block is the one that counts.
+        let at = if d.roll(4) == 0 { d.roll(f.blocks.len()).to_u32() } else { block }
+        out.entries.push((at, move entry))
+    }
+    out
+}
+
+/// Fills the answers that the finder left open with made-up ones.
+pub fn Dice.invent(mut d: Dice, by: Certificate) -> Certificate {
+    let out = by.clone()
+    for i in 0..out.answers.len() {
+        if out.answers[i] is .None { out.answers[i] = .Some(Derivation { steps: [d.step() for _ in 0..d.roll(3)], shown_by: d.roll(30).to_u32() }) }
+    }
+    out
+}
+
+priv fn Dice.step(mut d: Dice) -> Step {
+    let (a, b) = (d.roll(24).to_u32(), d.roll(24).to_u32())
+    match d.roll(6) {
+        0 => .Typed { value: a, high: d.roll(2) == 0 }
+        1 => .AddUp { parts: [(a, 1), (b, 1 + d.roll(4).to_i64())], slack: d.roll(3).to_i64() }
+        2 => .AboveZero { low: a, other: b }
+        3 => .DividesFrom { low: a, high: a + 1, by: [2i64, 4, 0, -1][d.roll(4)] }
+        4 => .RoundUp { low: a, times: [1i64, -1, 0][d.roll(3)], divided: b }
+        _ => .AddDivided { a, times: [1i64, -1, std.i64.MIN][d.roll(3)], b }
+    }
+}
+
+/// `by` with one rule broken: claims that no longer say they rest on the callers, a written slot left out,
+/// or a sum with a little taken away.
+pub fn Dice.aim(mut d: Dice, by: Certificate) -> Certificate {
+    let out = by.clone()
+    match d.roll(3) {
+        0 => {
+            for claim in mut out.signature.after.list { claim.fact.relied = false }
+            for i in 0..out.entries.len() { for claim in mut out.entries[i].1.claims.list { claim.fact.relied = false } }
+        }
+        1 => for i in 0..out.entries.len() { if d.roll(2) == 0 { d.hide_change(mut out.entries[i].1) } }
+        _ => for i in 0..out.answers.len() {
+            if out.answers[i] is .Some(answer) && d.roll(3) == 0 { out.answers[i] = .Some(d.take_away(answer)) }
+        }
+    }
+    out
+}
+
+/// `by` with a negative slack in every sum.
+priv fn Dice.take_away(mut d: Dice, by: Derivation) -> Derivation {
+    let out = by.clone()
+    for i in 0..out.steps.len() {
+        if by.steps[i] is .AddUp { parts, slack } { out.steps[i] = .AddUp { parts: parts.clone(), slack: slack - 1 - d.roll(2).to_i64() } }
+    }
+    out
+}
+
+/// `by` with one claim about a parameter in every place. It holds where callers must provide it, and nowhere
+/// says that it rests on them.
+pub fn Dice.repeat_claim(mut d: Dice, by: Certificate) -> Certificate {
+    let out = by.clone()
+    let at = d.roll(2).to_u32()
+    let limit = d.roll(8).to_i64()
+    add_limit(mut out.signature.before, at, limit)
+    add_limit(mut out.signature.after, at, limit)
+    for i in 0..out.entries.len() { add_limit(mut out.entries[i].1.claims, at, limit) }
+    out
+}
+
+/// Claims that parameter `at` is `limit` at most.
+priv fn add_limit(mut claims: Claims, at: u32, limit: i64) {
+    let name = claims.names.len().to_u32()
+    claims.names.push(pt_name(.Param { at }))
+    claims.list.push(pt_claim([(name, -1)], limit))
+}
+
+/// Answers as the finder does, and lies where the finder has nothing.
+priv struct Liar { finder: Finder, dice: Dice, answers: Vec<Option<Derivation>> = [] }
+
+/// Takes a fact about the same values as `goal`, or the ends of their types, and claims whatever constant the
+/// goal needs.
+priv fn Dice.lie(mut d: Dice, goal: Fact, facts: Vec<Fact>) -> Derivation {
+    let near = [i.to_u32() for i in 0..facts.len() if facts[i].claim is .AtLeastZero && facts[i].sum.parts == goal.sum.parts]
+    let divided = [i.to_u32() for i in 0..facts.len() if facts[i].claim is .Divides]
+    let next = facts.len().to_u32()
+    if near.is_empty() { return d.lie_from_types(goal, next) }
+    let low = near[d.roll(near.len())]
+    let times: i64 = if d.roll(2) == 0 { 1 } else { -1 }
+    if divided.is_empty() || d.roll(2) == 0 {
+        let slack = goal.sum.constant.saturating_sub(facts[low.to_u64()].sum.constant)
+        return Derivation { steps: [.AddUp { parts: [(low, 1)], slack }], shown_by: next }
+    }
+    let (a, b) = (divided[d.roll(divided.len())], divided[d.roll(divided.len())])
+    if d.roll(3) != 0 { return Derivation { steps: [.RoundUp { low, times, divided: a }], shown_by: next } }
+    Derivation { steps: [.AddDivided { a, times, b }, .RoundUp { low, times, divided: next }], shown_by: next + 1 }
+}
+
+priv fn Dice.lie_from_types(mut d: Dice, goal: Fact, next: u32) -> Derivation {
+    let steps: Vec<Step> = []
+    let parts: Vec<(u32, i64)> = []
+    for (value, times) in goal.sum.parts {
+        parts.push((next + steps.len().to_u32(), if times < 0 { 0i64.saturating_sub(times) } else { times }))
+        steps.push(.Typed { value, high: times < 0 })
+    }
+    let shown_by = next + steps.len().to_u32()
+    steps.push(.AddUp { parts, slack: [-1i64, -2, 0, 1][d.roll(4)] })
+    Derivation { steps, shown_by }
+}
+
+impl Guide for Liar {
+    fn answer(mut guide: Liar, goal: Fact, facts: Vec<Fact>, values: Values, asked: Asked) -> Option<Derivation> {
+        let honest = guide.finder.answer(goal, facts, values, asked)
+        let by = if honest is .None && guide.dice.roll(3) != 0 { .Some(guide.dice.lie(goal, facts)) } else { honest }
+        guide.answers.push(by.clone())
+        by
+    }
+    fn named(mut guide: Liar, at: Assumed, names: Vec<Name>, values: Vec<Option<u32>>, known: Values) { guide.finder.named(at, names, values, known) }
+    fn went_back(mut guide: Liar, facts: u64, named: u64) { guide.finder.went_back(facts, named) }
+}
+
+/// The claims in `claimed`, argued for by a liar.
+pub fn Dice.argue_falsely(mut d: Dice, program: Vec<Member>, claimed: Vec<Certificate>) -> Vec<Certificate> {
+    let signatures = [by.signature.clone() for by in claimed]
+    let clauses = clauses_in(program)
+    let argued: Vec<Certificate> = []
+    for i in 0..program.len() {
+        let entries: Map<u32, Entry> = Map.new()
+        for (block, entry) in claimed[i].entries { entries.insert(block, entry.clone()) }
+        let given = Given {
+            function: program[i].function, around: program[i].around, signature: claimed[i].signature, entries,
+            callees: callees_of(program[i], signatures, clauses),
+        }
+        d.state += 1
+        let (_, liar) = check_function(given, Liar { finder: Finder { given, asks: false, memory: Memory {} }, dice: d })
+        argued.push(Certificate { answers: move liar.answers, ..claimed[i].clone() })
+    }
+    argued
+}
