@@ -574,28 +574,78 @@ pub fn std.Vec.contains<T: std.Eq + ?Discard>(v: std.Vec<T>, x: T) -> bool {
     false
 }
 
-/// The longest tail that [[insert_in_bounds]] and [[remove_in_bounds]] move in line, by trading
-/// neighbours. Each of those swaps waits for the one before it. [[shift_up]] and [[shift_down]] don't
-/// wait, so they win as soon as they've made up for the call. These lengths are where that happens.
+/// Whether items move by [[slide]]. Ones of up to 8 bytes don't, since LLVM keeps those in registers when
+/// they trade places. A swap of larger ones goes by the stack. The interpreter has no raw memory to slide.
 @inline(always)
-priv fn short_tail<T: ?Discard>(inserting: bool) -> u64 {
-    let size = std.mem.size_of<T>()
-    if inserting { if size <= 8 { 4 } else { 16 } } else if size <= 8 { 0 } else if size <= 16 { 3 } else { 8 }
+priv fn slides<T: ?Discard>() -> bool { std.mem.size_of<T>() > 8 && std.perf.steps() == 0 }
+
+/// Moves the last item to the front and the others up one place, or, if not `up`, the first one to the end
+/// and the others down. Loading an item that owns memory also clears where it was, so items made of whole
+/// words move as plain words.
+@inline(always)
+@overflow(wrap)
+priv fn slide<T: ?Discard>(mut s: [T], up: bool) requires s.len() > 0 {
+    let (at, n) = (sl_slice_ptr<T>(s), s.len() - 1)
+    let words = if std.mem.align_of<T>() == 8 { std.mem.size_of<T>() / 8 } else { 0 }
+    if words == 2 { slide_as<(u64, u64)>(at, n, up) }
+    else if words == 3 { slide_as<(u64, u64, u64)>(at, n, up) }
+    else if words == 4 { slide_as<(u64, u64, u64, u64)>(at, n, up) }
+    else if words == 5 { slide_as<(u64, u64, u64, u64, u64)>(at, n, up) }
+    else if words == 6 { slide_as<(u64, u64, u64, u64, u64, u64)>(at, n, up) }
+    else { slide_as<T>(at, n, up) }
 }
 
-/// Moves the last item to the front and the others up one place. Trading neighbours is the faster way
-/// for items of 1 and 2 bytes and for short runs of 4, trading each with the last slot for the rest.
+/// [[slide]] for the `n + 1` items of type `W` at `at`. The one that goes to the other end is held while the
+/// rest slide past it, so no move waits for the one before, as in a chain of swaps.
+@inline(always)
+@overflow(wrap)
+priv fn slide_as<W: ?Discard>(at: u64, n: u64, up: bool) {
+    let size = std.mem.size_of<W>()
+    let end = at + n * size
+    if up {
+        let held: W = std.rt.cell_load_at<W>(end)
+        let to = end
+        while to != at {
+            std.rt.cell_store_at<W>(to, std.rt.cell_load_at<W>(to - size))
+            to -= size
+        }
+        std.rt.cell_store_at<W>(at, move held)
+    } else {
+        let held: W = std.rt.cell_load_at<W>(at)
+        let to = at
+        while to != end {
+            std.rt.cell_store_at<W>(to, std.rt.cell_load_at<W>(to + size))
+            to += size
+        }
+        std.rt.cell_store_at<W>(end, move held)
+    }
+}
+
+/// [[shift_up]] for a few items of up to 8 bytes, in line. LLVM makes better vector moves of this loop than
+/// of [[slide_as]]'s.
+@inline(always)
+@overflow(wrap)
+priv fn slide_small_up<T: ?Discard>(mut s: [T]) requires s.len() > 0 {
+    let n = s.len() - 1
+    let size = std.mem.size_of<T>()
+    let at = sl_slice_ptr<T>(s)
+    let held: T = std.rt.cell_load_at<T>(at + n * size)
+    for k in 0..n { std.rt.cell_store_at<T>(at + (n - k) * size, std.rt.cell_load_at<T>(at + (n - k - 1) * size)) }
+    std.rt.cell_store_at<T>(at, move held)
+}
+
+/// Moves the last item to the front and the others up one place. Trading neighbours is the faster way for
+/// items of 1 and 2 bytes, trading each with the last slot for the rest.
 ///
-/// This and [[shift_down]] are out of line because LLVM only makes vector moves of them when they
-/// can't write to the list's own header, and because short lists compile worse with them inside.
+/// This and [[shift_down]] are out of line because LLVM only makes vector moves of them when they can't
+/// write to the list's own header.
 @inline(never)
 @overflow(wrap)
 priv fn shift_up<T: ?Discard>(mut s: [T]) {
     let last = s.len() - 1
     // Never so, but without it LLVM has to allow for `last` wrapping, and moves one item at a time.
     if last >= s.len() { return }
-    let size = std.mem.size_of<T>()
-    if size <= 2 || size == 4 && last < 128 {
+    if std.mem.size_of<T>() <= 2 {
         let k = last
         while k > 0 {
             s.swap(k - 1, k)
@@ -606,39 +656,36 @@ priv fn shift_up<T: ?Discard>(mut s: [T]) {
     }
 }
 
-/// Moves the first item to the end and the others down one place. Trading neighbours is the faster way
-/// for items of up to 8 bytes, trading each with the first slot, last one first, for larger ones.
+/// Moves the first item to the end and the others down one place by trading neighbours.
 @inline(never)
 @overflow(wrap)
 priv fn shift_down<T: ?Discard>(mut s: [T]) {
-    if std.mem.size_of<T>() <= 8 {
-        // Not `swap(k, k + 1)`, which LLVM leaves one swap at a time.
-        for k in 1..s.len() { s.swap(k - 1, k) }
-    } else {
-        let k = s.len()
-        while k > 1 {
-            k -= 1
-            s.swap(0, k)
-        }
-    }
+    // Not `swap(k, k + 1)`, which LLVM leaves one swap at a time.
+    for k in 1..s.len() { s.swap(k - 1, k) }
 }
 
-/// Inserts `x` into `b` at `i` and moves the tail up one place.
+/// Inserts `x` into `b` at `i` and moves the tail up one place. `calls` keeps [[slide_small_up]] out of a
+/// caller that gets slower with that loop inside it.
 @inline
 @overflow(wrap)
-priv fn insert_in_bounds<T>(mut b: buf<T>, i: u64, move x: T) requires i <= b.len() {
+priv fn insert_in_bounds<T>(mut b: buf<T>, i: u64, move x: T, calls: bool) requires i <= b.len() {
     let n = b.len()
     b.push(move x)
     if i < n {
         let s = std.buf.slice_mut<T>(mut b, i, n + 1)
-        if n - i > short_tail<T>(true) {
-            shift_up<T>(mut s)
-        } else {
+        if slides<T>() {
+            slide<T>(mut s, true)
+        } else if n - i <= 4 {
+            // Each swap waits for the one before, but this few cost less than setting up the loop.
             loop (k = n - i) {
                 if k == 0 { break }
                 s.swap(k - 1, k)
                 continue(k - 1)
             }
+        } else if !calls && n - i <= 64 && std.perf.steps() == 0 && std.mem.size_of<T>() != 0 {
+            slide_small_up<T>(mut s)
+        } else {
+            shift_up<T>(mut s)
         }
     }
 }
@@ -647,7 +694,7 @@ priv fn insert_in_bounds<T>(mut b: buf<T>, i: u64, move x: T) requires i <= b.le
 /// `NotFound` past the end.
 pub fn std.Vec.insert<T>(mut v: std.Vec<T>, i: u64, move x: T) fails { std.NotFound } {
     if i > v.len() { fail std.NotFound {} }
-    insert_in_bounds<T>(mut v.items, i, move x)
+    insert_in_bounds<T>(mut v.items, i, move x, false)
 }
 
 /// Inserts `x` before item `i` (at the end when `i` is the length) with one move of the tail and
@@ -671,14 +718,9 @@ pub fn std.Vec.insert_copy<T: std.Copy>(mut v: std.Vec<T>, i: u64, move x: T) fa
 @overflow(wrap)
 priv fn remove_in_bounds<T: ?Discard>(mut b: buf<T>, i: u64) -> T requires i < b.len() {
     let n = b.len()
-    let tail = n - 1 - i
-    if tail > short_tail<T>(false) {
-        shift_down<T>(mut vec_slice_mut_raw<T>(mut b, i, n))
-        tail = 0
-    }
-    if tail > 0 {
+    if i + 1 < n {
         let s = vec_slice_mut_raw<T>(mut b, i, n)
-        for k in 0..tail { s.swap(k, k + 1) }
+        if slides<T>() { slide<T>(mut s, false) } else { shift_down<T>(mut s) }
     }
     b.pop()
 }
