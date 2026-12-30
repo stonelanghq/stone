@@ -21,6 +21,8 @@ priv fn set_flush_run(mut w: Workspace, set_coll: [Option<Collation>], mut batch
         spool_row(mut w, mut run, buf.view_of())?
     }
     bk_spool_flush(mut w, mut run)?
+    // On disk now: waiting for the merge, a run holds no buffer.
+    spool_release(mut run)
     batch.clear()
     runs.push(move run)
 }
@@ -73,6 +75,54 @@ priv fn set_merge_start(mut w: Workspace, q: Query, mut runs: Vec<Spool>, set_co
     m
 }
 
+/// Fail ResourceLimit when a merge of `l` and `r` would take the statement
+/// past MAX_RETAINED, counting the `held` bytes it already has: each run's
+/// read window and the one write buffer the merge fills. The decoded head row
+/// each run keeps isn't counted.
+priv fn charge_run_windows(held: u64, l: [Spool], r: [Spool]) fails { Error } {
+    let bytes: u64 = held
+    charge(mut bytes, BK_SPOOL_MEM)?
+    for s in l { charge(mut bytes, spool_retained(s))? }
+    for s in r { charge(mut bytes, spool_retained(s))? }
+}
+
+/// The most runs one side's merge reads at once. With 64 MiB runs a side
+/// passes it at 32 GiB; with 1 MiB runs (cache_size = -1024), at 512 MiB.
+priv const SET_MERGE_RUNS: u64 = 512
+
+/// While a side has more than `cap` runs, merge them in order, `cap` at a
+/// time, into one run each, keeping the first copy of each row. Rows keep
+/// their positions, so the tie rule doesn't change. Each pass writes the side
+/// to the spool once more; that space comes back when the statement rewinds.
+priv fn set_narrow_runs(mut w: Workspace, q: Query, mut runs: Vec<Spool>, set_coll: [Option<Collation>], held: u64, cap: u64) needs { std.sys.Fs } fails { Error } {
+    if cap < 2 { fail Error.Corrupt }
+    while runs.len() > cap {
+        let rest: Vec<Spool> = std.mem.replace(mut runs, [])
+        let at: u64 = 0
+        while at < rest.len() {
+            let end: u64 = std.num.min(at + cap, rest.len())
+            let group: Vec<Spool> = []
+            for i in at..end { group.push(std.mem.replace(mut rest[i], spool_new())) }
+            at = end
+            if group.len() == 1 {
+                runs.append_move(move group)
+                continue
+            }
+            charge_run_windows(held, group.view_of(), [])?
+            let m = set_merge_start(mut w, q, mut group, set_coll)?
+            let merged = spool_new()
+            let buf = std.bytes.Bytes.new()
+            while set_pop(mut w, q, mut m, mut group)? is .Some(row) {
+                encode_rel_row(row, mut buf)
+                spool_row(mut w, mut merged, buf.view_of())?
+            }
+            bk_spool_flush(mut w, mut merged)?
+            spool_release(mut merged)
+            runs.push(move merged)
+        }
+    }
+}
+
 /// The next distinct row of one side: the first copy, dropping the rest.
 priv fn set_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>) -> Option<OutRow> needs { std.sys.Fs } fails { Error } {
     let none: Vec<OutRow> = []
@@ -100,7 +150,7 @@ priv fn set_emit(mut w: Workspace, mut dst: Spool, mut buf: std.bytes.Bytes, row
 /// combine_rows: the first copy wins within a side; on a tie UNION keeps the
 /// right side's row (1 UNION 1.0 is 1.0), INTERSECT the left's. The result is
 /// one chunk in set order.
-priv fn rel_set_op(mut w: Workspace, q: Query, mut left: Relation, move right: Relation, op: SetOp, at: u64) needs { std.sys.Fs } fails { Error } {
+priv fn rel_set_op(mut w: Workspace, q: Query, mut left: Relation, move right: Relation, op: SetOp, at: u64, held: u64) needs { std.sys.Fs } fails { Error } {
     let lrows: Vec<OutRow> = std.mem.replace(mut left.rows, [])
     let lsp: Option<RelSpool> = std.mem.replace(mut left.spooled, .None)
     let rrows: Vec<OutRow> = std.mem.replace(mut right.rows, [])
@@ -123,6 +173,12 @@ priv fn rel_set_op(mut w: Workspace, q: Query, mut left: Relation, move right: R
         lruns = set_side_runs(mut w, move lrows, lsp, lcols.view_of(), sc.view_of(), batch_at)?
         rruns = set_side_runs(mut w, move rrows, rsp, rcols.view_of(), sc.view_of(), batch_at)?
     }
+    // Every spilled run's cursor holds a read window while the sides merge,
+    // so a side reads at most SET_MERGE_RUNS runs at once. The windows
+    // count against the statement's limit like any rows it holds.
+    set_narrow_runs(mut w, q, mut lruns, sc.view_of(), held, SET_MERGE_RUNS)?
+    set_narrow_runs(mut w, q, mut rruns, sc.view_of(), held, SET_MERGE_RUNS)?
+    charge_run_windows(held, lruns.view_of(), rruns.view_of())?
     let lm = set_merge_start(mut w, q, mut lruns, sc.view_of())?
     let rm = set_merge_start(mut w, q, mut rruns, sc.view_of())?
     let l: Option<OutRow> = set_pop(mut w, q, mut lm, mut lruns)?
