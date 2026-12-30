@@ -123,14 +123,41 @@ priv fn mix_round(
     m0: u32, m1: u32, m2: u32, m3: u32, m4: u32, m5: u32, m6: u32, m7: u32,
     m8: u32, m9: u32, m10: u32, m11: u32, m12: u32, m13: u32, m14: u32, m15: u32,
 ) {
-    g4_mix(mut r0, mut r1, mut r2, mut r3,
-        std.simd.u32x4.from_array([m0, m2, m4, m6]),
-        std.simd.u32x4.from_array([m1, m3, m5, m7]))
-    r1 = rot_lanes_l1(r1); r2 = rot_lanes_l2(r2); r3 = rot_lanes_l3(r3)
-    g4_mix(mut r0, mut r1, mut r2, mut r3,
-        std.simd.u32x4.from_array([m8, m10, m12, m14]),
-        std.simd.u32x4.from_array([m9, m11, m13, m15]))
-    r1 = rot_lanes_l3(r1); r2 = rot_lanes_l2(r2); r3 = rot_lanes_l1(r3)
+    // [[g4_mix]] and the lane rotates, written out so this has no calls: it sits at the deepest
+    // level the compiler copies into another unit (see [[mix_cv_x4]]), and a call from here would
+    // run out of line.
+    let x: simd<u32, 4> = std.simd.u32x4.from_array([m0, m2, m4, m6])
+    let y: simd<u32, 4> = std.simd.u32x4.from_array([m1, m3, m5, m7])
+    r0 = (r0 + x) + r1
+    r3 = std.simd.u32x4.rotate_right(r3 ^ r0, 16u32)
+    r2 = r2 + r3
+    r1 = std.simd.u32x4.rotate_right(r1 ^ r2, 12u32)
+    r0 = (r0 + y) + r1
+    r3 = std.simd.u32x4.rotate_right(r3 ^ r0, 8u32)
+    r2 = r2 + r3
+    r1 = std.simd.u32x4.rotate_right(r1 ^ r2, 7u32)
+    let a1: [u32; 4] = std.simd.u32x4.to_array(r1)
+    let a2: [u32; 4] = std.simd.u32x4.to_array(r2)
+    let a3: [u32; 4] = std.simd.u32x4.to_array(r3)
+    r1 = std.simd.u32x4.from_array([a1[1], a1[2], a1[3], a1[0]])
+    r2 = std.simd.u32x4.from_array([a2[2], a2[3], a2[0], a2[1]])
+    r3 = std.simd.u32x4.from_array([a3[3], a3[0], a3[1], a3[2]])
+    let x2: simd<u32, 4> = std.simd.u32x4.from_array([m8, m10, m12, m14])
+    let y2: simd<u32, 4> = std.simd.u32x4.from_array([m9, m11, m13, m15])
+    r0 = (r0 + x2) + r1
+    r3 = std.simd.u32x4.rotate_right(r3 ^ r0, 16u32)
+    r2 = r2 + r3
+    r1 = std.simd.u32x4.rotate_right(r1 ^ r2, 12u32)
+    r0 = (r0 + y2) + r1
+    r3 = std.simd.u32x4.rotate_right(r3 ^ r0, 8u32)
+    r2 = r2 + r3
+    r1 = std.simd.u32x4.rotate_right(r1 ^ r2, 7u32)
+    let b1: [u32; 4] = std.simd.u32x4.to_array(r1)
+    let b2: [u32; 4] = std.simd.u32x4.to_array(r2)
+    let b3: [u32; 4] = std.simd.u32x4.to_array(r3)
+    r1 = std.simd.u32x4.from_array([b1[3], b1[0], b1[1], b1[2]])
+    r2 = std.simd.u32x4.from_array([b2[2], b2[3], b2[0], b2[1]])
+    r3 = std.simd.u32x4.from_array([b3[1], b3[2], b3[3], b3[0]])
 }
 
 priv const INITIAL_0: u32 = IV[0]
@@ -261,7 +288,15 @@ priv fn mix_cv_x4(
     mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
     c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
 ) -> [simd<u32, 4>; 2] {
-    let r: [simd<u32, 4>; 4] = mix_rows(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags);
+    // The wasm32 split of [[mix_rows]], repeated here rather than called, so the round chain under
+    // an AVX-512 caller stays within the compiler's 5-level cross-unit copy depth
+    // (`compiler.DIRECT_LEAF_MAX_DEPTH`): one level deeper and [[mix_round]] runs out of line on the
+    // baseline build.
+    let r: [simd<u32, 4>; 4] = if std.os.target_os() == 3u8 {
+        mix_rows_scalar(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
+    } else {
+        mix_rows_x4(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
+    };
     [r[0] ^ r[2], r[1] ^ r[3]]
 }
 
@@ -448,6 +483,13 @@ priv fn compress_core(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, 
 /// Single-block compression returning the 8-word chaining value directly without upper-half XORs.
 @overflow(wrap)
 priv fn compress_cv(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
+    compress_cv_body(cv, m, counter, block_len, flags)
+}
+
+/// The body of [[compress_cv]], for callers built with a target feature that need it inlined.
+@inline(always)
+@overflow(wrap)
+priv fn compress_cv_body(cv: [u32; 8], m: [u32; 16], counter: u64, block_len: u32, flags: u32) -> [u32; 8] {
     cv_x4_to_words(mix_cv_x4(
         std.simd.u32x4.load_slice(cv, 0), std.simd.u32x4.load_slice(cv, 4),
         std.simd.u32x4.load_slice(m, 0), std.simd.u32x4.load_slice(m, 4),
@@ -1067,6 +1109,49 @@ priv fn compress_16chunks_x16_into(mut out: [[u32; 16]; 8], key: [u32; 8], bytes
 
 @overflow(wrap)
 priv fn compress_8chunks_x8_blocks(
+    key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32, nblocks: u64,
+) -> [simd<u32, 8>; 8]
+    requires at <= bytes.len && 8 * CHUNK_LEN <= bytes.len - at && nblocks <= CHUNK_BLOCKS {
+    compress_8chunks_x8_body(key, bytes, at, counter, flags, nblocks)
+}
+
+/// One-shot `std.hash.blake3` of exactly 8 chunks on a CPU with AVX-512: the 8-wide kernel built
+/// so its 12- and 7-bit rotates are one `vprord` each instead of two shifts and an OR, then an
+/// unkeyed parent fold written out in this function (the same three levels as
+/// [[collapse8_output_into]] and [[collapse4_output_into]]) so it's built for AVX-512 too. Only
+/// unkeyed one-shot hashing reaches it, after `std.cpu.has_avx512_v4()`.
+@target_feature(x86: "avx512_v4")
+@overflow(wrap)
+priv fn hash_8chunks_v4(bytes: [u8]) -> [u8; 32]
+    requires bytes.len == 8 * CHUNK_LEN {
+    let cv: [simd<u32, 8>; 8] = compress_8chunks_x8_body(IV, bytes, 0, 0, 0, CHUNK_BLOCKS)
+    // The parent fold of [[collapse8_output_into]] and [[collapse4_output_into]], written out so
+    // all three levels are built for AVX-512 too. Unkeyed, so nothing to wipe.
+    let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let kv: [simd<u32, 4>; 8] = [z; 8]
+    let m: [simd<u32, 4>; 16] = [z; 16]
+    for wi in 0..8 {
+        let a: [u32; 8] = std.simd.u32x8.to_array(cv[wi])
+        kv[wi] = std.simd.u32x4.splat(IV[wi])
+        m[wi] = std.simd.u32x4.from_array([a[0], a[2], a[4], a[6]])
+        m[wi + 8] = std.simd.u32x4.from_array([a[1], a[3], a[5], a[7]])
+    }
+    let p: [simd<u32, 4>; 8] = mix_block_x4(kv, m, z, z, std.simd.u32x4.splat(PARENT))
+    let q: [[u32; 4]; 8] = [[0u32; 4]; 8]
+    for wi in 0..8 { q[wi] = std.simd.u32x4.to_array(p[wi]) }
+    let pl: [u32; 16] = [q[0][0], q[1][0], q[2][0], q[3][0], q[4][0], q[5][0], q[6][0], q[7][0], q[0][1], q[1][1], q[2][1], q[3][1], q[4][1], q[5][1], q[6][1], q[7][1]]
+    let pr: [u32; 16] = [q[0][2], q[1][2], q[2][2], q[3][2], q[4][2], q[5][2], q[6][2], q[7][2], q[0][3], q[1][3], q[2][3], q[3][3], q[4][3], q[5][3], q[6][3], q[7][3]]
+    let p0: [u32; 8] = compress_cv_body(IV, pl, 0, BLOCK_LEN.to_u32(), PARENT)
+    let p1: [u32; 8] = compress_cv_body(IV, pr, 0, BLOCK_LEN.to_u32(), PARENT)
+    let top: [u32; 16] = [p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7], p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7]]
+    words_to_bytes32(compress_cv_body(IV, top, 0, BLOCK_LEN.to_u32(), PARENT | ROOT))
+}
+
+/// The body of [[compress_8chunks_x8_blocks]], copied into each caller so [[hash_8chunks_v4]] gets
+/// an AVX-512 build of it.
+@inline(always)
+@overflow(wrap)
+priv fn compress_8chunks_x8_body(
     key: [u32; 8], bytes: [u8], at: u64, counter: u64, flags: u32, nblocks: u64,
 ) -> [simd<u32, 8>; 8]
     requires at <= bytes.len && 8 * CHUNK_LEN <= bytes.len - at && nblocks <= CHUNK_BLOCKS {
@@ -2006,6 +2091,7 @@ priv fn hash_multi_chunk(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32] {
         return h.finish()
     }
     if len == 8 * CHUNK_LEN {
+        if flags == 0u32 && std.cpu.has_avx512_v4() { return hash_8chunks_v4(bytes) }
         let g: [[u32; 8]; 8] = [[0u32; 8]; 8]
         compress_8chunks_into(mut g, key, bytes, 0, 0, flags)
         let o: Blake3Output = collapse8_to_output(g, key, flags)

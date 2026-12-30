@@ -291,3 +291,75 @@ test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O
         assert std.text.count(opt_hbk, "i64 64, i1 true)") >= 79
     }
 }
+
+priv const HASH_INLINE_PROBE: str = """
+namespace probe
+
+pub fn main() -> u8 {
+    let buf = Vec.filled(16384, 0x5au8)
+    let a = std.hash.blake3(buf.view_of()[0..64])
+    let b = std.hash.blake3(buf.view_of()[0..8192])
+    let c = std.hash.blake3(buf.view_of())
+    a[0] ^ b[0] ^ c[0]
+}
+"""
+
+/// The round helpers under the AVX-512 one-shot BLAKE3 paths. Any of them left as a call is built
+/// for the baseline target, so its rotates cost two shifts and an OR.
+priv const HASH_ROUND_HELPERS: [str; 12] = [
+    r"std.hash.compress_partial_chunk_body$", r"std.hash.mix_partial_x4$", r"std.hash.mix_cv_x4$",
+    r"std.hash.mix_rows$", r"std.hash.mix_rows_x4$", r"std.hash.mix_round$", r"std.hash.g4_mix$",
+    r"std.hash.compress_cv_body$", r"std.hash.compress_8chunks_x8_body$", r"std.hash.mix_block_x8$",
+    r"std.hash.mix_block_x4$", r"std.hash.fold8_root_unkeyed$",
+]
+
+test "blake3 AVX-512 one-shot paths inline every round helper at -O3" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() && !std.os.macos() { return }
+        let parent = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+        let dir = std.os.temp_dir(parent, "blood-hash-inline")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        drive_copy_std(dir)?
+        std.sys.Fs.make_dir_all("$dir/src")?
+        std.sys.Fs.write("$dir/workspace.blood", b"Workspace { members: [\".\", \"std\"] }\n")?
+        std.sys.Fs.write("$dir/package.blood", b"Package { name: \"probe\"\n src: \"src\" }\n")?
+        std.sys.Fs.write("$dir/src/main.blood", std.bytes.of_str(HASH_INLINE_PROBE))?
+
+        let ir_dir = "$dir/ir"
+        let inv = parse_args(
+            ["build", "--release", "--emit", "ir", "probe.main", "-o", ir_dir.clone()],
+            "$dir/db", .Compact)?
+        let lib = QueryStd {}
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let prof = blood.drive_core.RunProfile.off()
+        let rep = qv2_run(inv, dir, mut lib, id, mut prof)?
+        if rep.code != 0 { std.os.eprint("emit-ir failed: ${rep.text}\n") ?? () }
+        assert rep.code == 0
+
+        let cc = blood.drive_core.cc_program()
+        let found: u64 = 0
+        let n: u64 = 0
+        for entry in std.sys.Fs.list(ir_dir)? {
+            if !entry.name.ends_with(".ll") { continue }
+            let path = "$ir_dir/${entry.name}"
+            let text = std.sys.Fs.read_text(path)?
+            let has_v4 = false
+            for sym in [r"std.hash.hash_single_chunk_v4$", r"std.hash.hash_8chunks_v4$"] {
+                if hash_wipe_find_fn(text, sym) is .Some { has_v4 = true }
+            }
+            if !has_v4 { continue }
+            n = n + 1
+            let opt = hash_wipe_opt_o3(cc, path, "$dir/opt${n}.ll")?
+            for sym in [r"std.hash.hash_single_chunk_v4$", r"std.hash.hash_8chunks_v4$"] {
+                let .Some(body) = hash_wipe_find_fn(opt, sym) else { continue }
+                found = found + 1
+                for helper in HASH_ROUND_HELPERS {
+                    if hash_wipe_calls(body, helper) { std.os.eprint("${sym} still calls ${helper}\n") ?? () }
+                    assert !hash_wipe_calls(body, helper)
+                }
+            }
+        }
+        assert found == 2
+    }
+}
