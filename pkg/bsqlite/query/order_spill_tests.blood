@@ -428,3 +428,38 @@ test "a spooled UNION ALL merges column types like the in-memory one" {
         }
     }
 }
+
+test "UNION ALL arms in writes and correlated subqueries stay in memory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-union-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/uw.db", "")?
+        defer Database.close(move db)
+        // 10,000 small rows with their own g, then 4 rows of 300 KB sharing
+        // g = 0, whose arms pass a 1 MiB spill point.
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, pad TEXT); CREATE INDEX tg ON t(g); CREATE TABLE dst(id, n); BEGIN;")?
+        let st = db.prepare("INSERT INTO t VALUES (?1, CASE WHEN ?1 > 10000 THEN 0 ELSE ?1 END, printf('%.*c', CASE WHEN ?1 > 10000 THEN 300000 ELSE 8 END, 'p'))")?
+        let filled = try {
+            for i in 1i64..10005 {
+                st.reset(mut db)?
+                st.bind(1, .Int(i))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT; PRAGMA cache_size = -1024;")?
+        let _ = db.exec("INSERT INTO dst SELECT id, (SELECT count(*) FROM (SELECT pad FROM t u WHERE u.g = t.g UNION ALL SELECT pad FROM t v WHERE v.g = t.g)) FROM t;")?
+        let i = db.query("SELECT count(*), sum(n) FROM dst")?
+        assert i.rows[0].vals[0] is .Int(10004) && i.rows[0].vals[1] is .Int(20032)
+        // Three arms where only the middle one passes the spill point.
+        let _ = db.exec("DELETE FROM dst; INSERT INTO dst SELECT id, 1 FROM (SELECT id, pad FROM t WHERE g > 0 UNION ALL SELECT id, pad FROM t WHERE g = 0 UNION ALL SELECT id, pad FROM t WHERE g < 0);")?
+        let m = db.query("SELECT count(*), sum(n) FROM dst")?
+        assert m.rows[0].vals[0] is .Int(10004) && m.rows[0].vals[1] is .Int(10004)
+        let (mid, _) = os_tsv(mut db, "SELECT id FROM (SELECT id, pad FROM t WHERE g > 9998 UNION ALL SELECT id, pad FROM t WHERE g = 0 UNION ALL SELECT id, pad FROM t WHERE g = 1)")?
+        assert mid == "9999\n10000\n10001\n10002\n10003\n10004\n1\n"
+        let _ = db.exec("UPDATE t SET g = g + (SELECT count(*) FROM (SELECT pad FROM t u WHERE u.g = t.g UNION ALL SELECT pad FROM t v WHERE v.g = t.g));")?
+        let u = db.query("SELECT count(*), sum(g) FROM t")?
+        assert u.rows[0].vals[0] is .Int(10004) && u.rows[0].vals[1] is .Int(50_045_012)
+    }
+}
