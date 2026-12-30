@@ -218,10 +218,24 @@ priv fn big_alloc_from(total: u64, fresh_min: u64, largest: bool) -> u64 {
         }
         fresh
     }
+    // A block made at its size that took a cached mapping over twice its length gives the rest
+    // back in place. A growing buffer keeps the whole mapping: it is about to fill it, on warm pages.
+    if cached != 0u64 && !largest { big_trim_take(base, bytes) }
     rt_store_u64(base, BIG_STATE_AT, BIG_LIVE)
     rt_store_u64(base, BIG_NEXT_AT, 0u64)
     rt_store_u64(base, BIG_FRESH_AT, if cached != 0u64 { 0u64 } else { 1u64 })
     base + BIG_HEAD
+}
+
+/// Shrinks the cached mapping at `base`, just taken for `bytes`, to `bytes` in place when it is
+/// more than twice that: the pages past the block would otherwise stay resident with nothing to
+/// fill them.
+@overflow(trap)
+priv fn big_trim_take(base: u64, bytes: u64) {
+    let have: u64 = rt_load_u64(base, BIG_MAP_AT)
+    if have <= bytes << 1u64 { return () }
+    let got: u64 = provide { std.rt.RtSys } { std.rt.RtSys.mremap(base, have, bytes, 0, 0u64) }
+    if got == base { rt_store_u64(base, BIG_MAP_AT, bytes) }
 }
 
 /// Frees big block `addr` into this thread's cache ([[big_cache_put]]), making the thread's
@@ -356,8 +370,17 @@ priv fn big_resize(addr: u64, old_total: u64, total: u64) -> u64 {
     }
     let moved: u64 = big_move(base, have, bytes)
     if moved != 0u64 { return moved + BIG_HEAD }
-    // No room to move the pages: copy into a fresh mapping, as `realloc` would.
-    let fresh: u64 = big_alloc(total)
+    big_resize_copy(addr, old_total, total)
+}
+
+/// [[big_resize]]'s last resort when the host would neither grow nor move the pages: a fresh big
+/// block of `total` bytes, the first `old_total` of `addr` copied in, as `realloc` would, and
+/// `addr` freed. The fresh block may map at any size, so a big block under 4 MiB gets one too.
+/// Zero when the host refuses even that (the caller traps).
+@overflow(trap)
+priv fn big_resize_copy(addr: u64, old_total: u64, total: u64) -> u64 {
+    let base: u64 = addr - BIG_HEAD
+    let fresh: u64 = big_alloc_from(total, 0u64, false)
     if fresh == 0u64 { return 0u64 }
     rt_memcpy(fresh, 0u64, addr, 0u64, if old_total < total { old_total } else { total })
     rt_store_u64(base, BIG_STATE_AT, BIG_FREED)

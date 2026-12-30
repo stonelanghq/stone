@@ -175,12 +175,14 @@ test "big_left_malloc releases only whole host pages inside the block" {
     if !bt_linux() { return }
     let pg: u64 = rt_page_bytes()
     assert pg >= 4096u64 && (pg & (pg - 1u64)) == 0u64
-    // A block whose end falls mid-page: the bytes past it on that page must survive the release,
-    // and so must the first page, which holds the block's start. 16 pages is 64 KiB or more.
+    // A block whose end falls more than 4 KiB into its last host page (on a 16 or 64 KiB page
+    // kernel): the bytes past it on that page must survive the release, and so must the first
+    // page, which holds the block's start. A 4 KiB rounding would end the range mid-page there,
+    // and `madvise` would round it up over the neighbor. 16 pages is 64 KiB or more.
     let p: u64 = rt_host_alloc_aligned(20u64 * pg, pg)
     assert p != 0u64
     let data: u64 = p + 64u64
-    let bytes: u64 = 16u64 * pg + 100u64
+    let bytes: u64 = 16u64 * pg + 5000u64 - 64u64
     assert bytes >= BIG_TAKE_MIN
     rt_store_u64(p, 0u64, 7u64)
     rt_store_u64(data + bytes, 0u64, 9u64)
@@ -192,20 +194,89 @@ test "big_left_malloc releases only whole host pages inside the block" {
     rt_host_free(p)
 }
 
-test "the main thread is told from the threads it starts by the raw thread id" {
+test "the main thread is told from the threads it starts: by its raw thread id, and by the managed bit" {
     if !bt_linux() { return }
-    assert big_gettid_nr() != 0i64
+    let nr: i64 = big_gettid_nr()
+    assert nr != 0i64
     provide { std.os.Libc, std.test.TrapChild, std.sys.Threads.Live } {
         let (status, _) = std.test.child_report({ =>
             assert big_on_main_thread()
-            let spawned = std.sys.Thread.spawn(0u64, { move _z => if big_on_main_thread() { 1u64 } else { 0u64 } })
+            // A spawned thread fails both ways: its raw id is not the process id (answered as 1),
+            // and big_on_main_thread already stops at its DEDICATED_THREAD_BIT (answered as 2).
+            let spawned = std.sys.Thread.spawn(nr, { move n =>
+                let raw_differs: bool = provide { BigPidSys } { BigPidSys.gettid_raw(n, 0u64) != BigPidSys.getpid().to_i64() }
+                (if raw_differs { 1u64 } else { 0u64 }) | (if big_on_main_thread() { 0u64 } else { 2u64 })
+            })
             match spawned {
-                .Ok(thread) => assert std.sys.Thread.join(move thread) == 0u64
+                .Ok(thread) => assert std.sys.Thread.join(move thread) == 3u64
                 .Err(_) => assert false
             }
         })?
         assert status == 0
     }
+}
+
+test "a growth the host can not do in place moves the pages to a fresh range" {
+    if !bt_linux() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report({ =>
+            let table: u64 = bt_fresh()
+            let a: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+            assert big_holds(a)
+            let base: u64 = a - BIG_HEAD
+            let end: u64 = base + rt_load_u64(base, BIG_MAP_AT)
+            // A no-access page right after the mapping, so `mremap` in place must refuse. With
+            // MAP_FIXED_NOREPLACE (0x100000) a range already in use refuses the fence instead, and
+            // the growth can not happen in place either way.
+            let fence: u64 = provide { std.rt.RtSys } {
+                std.rt.RtSys.mmap(end, 65536u64, std.rt.PROT_NONE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON | 0x100000, -1, 0u64)
+            }
+            assert fence == end || fence == std.rt.MAP_FAILED
+            bt_fill(a, BIG_MIN_BYTES)
+            let g: u64 = big_resize(a, BIG_MIN_BYTES, 3u64 * BIG_MIN_BYTES)
+            assert g != 0u64 && g != a && big_holds(g) && !big_marked(base)
+            assert bt_intact(g, BIG_MIN_BYTES)
+            if fence == end { let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(fence, 65536u64) } }
+            rt_host_free(g)
+            big_cache_flush(table)
+        })?
+        assert status == 0
+    }
+}
+
+test "a move the host refuses leaves the block where it was, and the copy fallback still keeps every byte" {
+    if !bt_linux() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report({ =>
+            let table: u64 = bt_fresh()
+            let a: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+            let base: u64 = a - BIG_HEAD
+            let have: u64 = rt_load_u64(base, BIG_MAP_AT)
+            bt_fill(a, BIG_MIN_BYTES)
+            // An old length past the mapping's end makes `mremap` refuse; nothing may change.
+            assert big_move(base, have + 1073741824u64, have << 1u64) == 0u64
+            assert big_holds(a) && rt_load_u64(base, BIG_MAP_AT) == have && bt_intact(a, BIG_MIN_BYTES)
+            // The copy fallback, for a block under 4 MiB, maps fresh rather than giving up.
+            let small: u64 = big_resize_copy(a, BIG_MIN_BYTES, BIG_MIN_BYTES - 65536u64)
+            assert small != 0u64 && big_holds(small) && !big_marked(base)
+            assert bt_intact(small, BIG_MIN_BYTES - 65536u64)
+            rt_host_free(small)
+            big_cache_flush(table)
+        })?
+        assert status == 0
+    }
+}
+
+test "a block made at its size gives back most of an oversized cached mapping" {
+    if !bt_linux() { return }
+    let table: u64 = bt_fresh()
+    let big: u64 = buf_block_flags(32u64 * BT_MIB, 16u64, BT_PLAIN)
+    rt_host_free(big)
+    let small: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+    assert small == big
+    assert rt_load_u64(small - BIG_HEAD, BIG_MAP_AT) == big_span(BIG_MIN_BYTES)
+    rt_host_free(small)
+    big_cache_flush(table)
 }
 
 test "a malloc block already past 4 MiB keeps growing by realloc, never copied into a mapping" {

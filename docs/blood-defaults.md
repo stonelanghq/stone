@@ -43,7 +43,7 @@ Each thread reuses small freed blocks:
 - **Larger blocks** go to the system allocator. On Linux, a buffer that grows past 256 KiB, or starts
   at 4 MiB or more, gets a memory mapping of its own instead, which grows without a copy, and a thread keeps up to 64 MiB of freed
   ones for reuse, which a buffer of 64 KiB or more takes first. Sanitizers, `BLOOD_RT_NOCACHE=1`,
-  `BLOOD_RT_GUARD=1` and the allocation profiler keep the system allocator, and so do macOS, Windows
+  `BLOOD_RT_SCRUB=1`, `BLOOD_RT_GUARD=1` and the allocation profiler keep the system allocator, and so do macOS, Windows
   and Wasm.
 - A thread gives everything back when it exits.
 
