@@ -274,18 +274,67 @@ pub fn std.json.put_f64(mut out: [u8], mut at: u64, x: f64) {
         put_packed(mut out, mut at, z0, 0, 0, zlen)
         return
     }
-    let iv: u64 = dbx_exact_int(ieee_exp, ieee_mant)
-    let (d0, d1, d2, klen, point): (u64, u64, u64, u64, i64) = if iv != 0 {
-        let (i0, i1, i2, ik): (u64, u64, u64, u64) = dbx_digits(iv);
-        (i0, i1, i2, ik, ik.to_i64())
-    } else if ieee_exp == 0 || ieee_mant == 0 {
-        zmij64_rare_digits(ieee_exp, ieee_mant)
-    } else {
-        zmij64_normal_digits(ieee_exp, ieee_mant)
-    }
+    let (d0, d1, d2, klen, point): (u64, u64, u64, u64, i64) = json_f64_digits(ieee_exp, ieee_mant)
     let (p0, p1, p2, len): (u64, u64, u64, u64) = dbx_layout(d0, d1, d2, klen, point, 16i64, 4i64, true)
     let (w0, w1, w2, total): (u64, u64, u64, u64) = dbx_sign(neg, p0, p1, p2, len)
     put_packed(mut out, mut at, w0, w1, w2, total)
+}
+
+/// The shortest digits of a finite nonzero `f64` as [[dbx_digits]] packs them, their count, and
+/// the decimal point's position: exact integers below `2^53` directly, subnormals and exact powers
+/// of two through [[zmij64_rare_digits]], every other value through [[zmij64_normal_digits]].
+@inline(always) @overflow(wrap)
+priv fn json_f64_digits(ieee_exp: u64, ieee_mant: u64) -> (u64, u64, u64, u64, i64) {
+    let iv: u64 = dbx_exact_int(ieee_exp, ieee_mant)
+    if iv != 0 {
+        let (i0, i1, i2, ik): (u64, u64, u64, u64) = dbx_digits(iv)
+        return (i0, i1, i2, ik, ik.to_i64())
+    }
+    if ieee_exp == 0 || ieee_mant == 0 { return zmij64_rare_digits(ieee_exp, ieee_mant) }
+    zmij64_normal_digits(ieee_exp, ieee_mant)
+}
+
+/// The room [[put_f64_wide]] needs past where it writes: its widest store ends 27 bytes in.
+priv const JSON_FLOAT_ROOM: u64 = 32
+
+/// [[std.json.put_f64]]'s text for `x`, written at `dst[0..]` (at least [[JSON_FLOAT_ROOM]] bytes)
+/// with whole-word stores that may write past the text, returning its length. The sign and the
+/// digits go straight to their offsets instead of being shifted through registers, and the
+/// scientific form puts its first digit and `.` over the digit word stored one byte on. Bytes past
+/// the returned length are left as whatever the stores put there, so only a writer that owns the
+/// spare room (the `Bytes` tail [[std.json.push_f64]] reserves) calls it.
+@overflow(wrap)
+priv fn put_f64_wide(mut dst: [u8], x: f64) -> u64 {
+    let bits: u64 = x.to_bits()
+    let ieee_exp: u64 = (bits >> 52) & 0x7ff
+    let ieee_mant: u64 = bits & 0x000f_ffff_ffff_ffff
+    if ieee_exp == 0x7ff {
+        store_u32_le(mut dst, 0, 0x6c6c_756eu32)
+        return 4
+    }
+    let s: u64 = bits >> 63
+    dst[0] = '-'
+    if ieee_exp == 0 && ieee_mant == 0 {
+        store_u32_le(mut dst, s, 0x30_2e30u32)
+        return s + 3
+    }
+    let (d0, d1, d2, klen, point): (u64, u64, u64, u64, i64) = json_f64_digits(ieee_exp, ieee_mant)
+    if (point - 1i64).to_u64() >= 16 && (0i64 - point).to_u64() > 4 {
+        store_u64_le(mut dst, s + 1, d0)
+        store_u64_le(mut dst, s + 9, d1)
+        store_u64_le(mut dst, s + 17, d2)
+        dst[s] = (d0 & 0xff).to_u8()
+        let m: u64 = if klen > 1 { klen + 1 } else { 1 }
+        if klen > 1 { dst[s + 1] = '.' }
+        let (ew, elen): (u64, u64) = dbx_exp_word(point - 1i64, true)
+        store_u64_le(mut dst, s + m, ew)
+        return s + m + elen
+    }
+    let (p0, p1, p2, len): (u64, u64, u64, u64) = dbx_layout(d0, d1, d2, klen, point, 16i64, 4i64, true)
+    store_u64_le(mut dst, s, p0)
+    store_u64_le(mut dst, s + 8, p1)
+    store_u64_le(mut dst, s + 16, p2)
+    s + len
 }
 
 /// Writes `x` as serde_json writes an `f32` (the `zmij` crate's `format_finite`): the shortest
@@ -329,12 +378,10 @@ priv const JSON_FLOAT_MAX: u64 = 24
 
 @inline(always) @overflow(wrap)
 priv fn json_push_f64(mut out: Bytes, x: f64) {
-    out.reserve(JSON_FLOAT_MAX)
+    out.reserve(std.JSON_FLOAT_ROOM)
     let base: u64 = out.len
-    let dst: [u8] = out.data.slice_u8_mut(base, base + JSON_FLOAT_MAX)
-    let n: u64 = 0
-    std.json.put_f64(mut dst, mut n, x)
-    out.len = base + n
+    let dst: [u8] = out.data.slice_u8_mut(base, base + std.JSON_FLOAT_ROOM)
+    out.len = base + std.put_f64_wide(mut dst, x)
 }
 
 @inline(always) @overflow(wrap)
@@ -367,7 +414,8 @@ priv fn json_push_str_bytes(mut out: Bytes, bytes: [u8]) {
 
 namespace std;
 
-/// Appends `x` as [[std.json.put_f64]] writes it, formatting it once.
+/// Appends `x` as [[std.json.put_f64]] writes it, formatting it once, with [[put_f64_wide]]'s word
+/// stores on the reserved spare tail.
 @inline
 pub fn std.json.push_f64(mut out: std.bytes.Bytes, x: f64) {
     std.bytes.json_push_f64(mut out, x)
