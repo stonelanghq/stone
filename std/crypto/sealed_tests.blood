@@ -1,0 +1,231 @@
+/// Sealed boxes: both versions against an independent model (HKDF from Python's hmac and hashlib,
+/// AES-256-GCM-SIV from RustCrypto `aes-gcm-siv` 0.11.1, ChaCha20-Poly1305 from Python's
+/// `cryptography` 41.0.7), changed bytes and truncations refused, a box whose layers open but
+/// whose commitment is another key's refused, and the key lifecycle.
+namespace std.crypto;
+
+priv fn sealt_hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+/// The model's test pattern: byte `i` is `i * 131 + seed * 17 + 1`, mod 256.
+@overflow(wrap)
+priv fn sealt_pattern(n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push((i * 131 + seed * 17 + 1).to_u8()) }
+    out
+}
+
+/// The model's master key, bytes 0 to 31.
+priv fn sealt_key() -> SealKey {
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = i.to_u8() }
+    SealKey.from_bytes(mut k)
+}
+
+/// The model's salt, bytes 0x40 to 0x5f.
+priv fn sealt_salt() -> [u8; 32] {
+    let s: [u8; 32] = [0; 32]
+    for i in 0..32 { s[i] = (0x40 + i).to_u8() }
+    s
+}
+
+/// Whether opening `boxed` fails `Rejected` and leaves `out` as the two bytes it held.
+priv fn sealt_refused(key: SealKey, aad: [u8], boxed: [u8]) -> bool {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"xy")
+    let refused: bool = try { key.open(aad, boxed, mut out)?; false } catch { e => e == SealError.Rejected }
+    refused && std.enc.hex_str(out.view_of()) == "7879"
+}
+
+/// Which bytes of a box `sealt_case` changes and cuts at: all of a box up to 120 bytes, and of a
+/// longer one every 64th byte and the last 16 (the tag), so the VM engine stays inside its time
+/// limit. The short boxes cover every header byte.
+priv fn sealt_probe(i: u64, len: u64) -> bool { len <= 120 || i % 64 == 0 || i + 16 >= len }
+
+/// Seals with the model's key and salt, checks the box's length and SHA-256 against the model,
+/// and opens it back. With `tamper`, it also refuses one-byte changes and truncations at every
+/// `sealt_probe` position, another `aad` and another key.
+priv fn sealt_case(version: u8, aad: [u8], plain: [u8], digest: str, tamper: bool) -> bool fails { SealError } {
+    let key = sealt_key()
+    defer key.wipe()
+    let boxed = std.bytes.Bytes.new()
+    sealed_seal_with(key, version, sealt_salt(), aad, plain, mut boxed)?
+    let overhead = if version == 1u8 { SEALED_V1_OVERHEAD } else { SEALED_V2_OVERHEAD }
+    if boxed.len() != plain.len + overhead || std.enc.hex_str(sha256(boxed.view_of())) != digest { return false }
+    let back = std.bytes.Bytes.new()
+    back.push_bytes(b"xy")
+    key.open(aad, boxed.view_of(), mut back)?
+    if back.len() != plain.len + 2 || std.enc.hex_str(back.view_of()[2..back.len()]) != std.enc.hex_str(plain) { return false }
+    if !tamper { return true }
+    let changed: Vec<u8> = std.slice.to_vec(boxed.view_of())
+    for i in 0..changed.len() {
+        if !sealt_probe(i, changed.len()) { continue }
+        changed[i] = changed[i] ^ 1u8
+        if !sealt_refused(key, aad, changed.view_of()) { return false }
+        changed[i] = changed[i] ^ 1u8
+    }
+    for n in 0..boxed.len() {
+        if !sealt_probe(n, boxed.len()) { continue }
+        if !sealt_refused(key, aad, boxed.view_of()[0..n]) { return false }
+    }
+    let other_aad: Vec<u8> = std.slice.to_vec(aad)
+    other_aad.push(0u8)
+    let other_key = SealKey.derive(b"another key", b"vial sealed tests")
+    defer other_key.wipe()
+    sealt_refused(key, other_aad.view_of(), boxed.view_of()) && sealt_refused(other_key, aad, boxed.view_of())
+}
+
+test "sealed version 1 matches the model for empty, short and 1,000-byte messages" {
+    assert sealt_case(1, b"", b"", "367603500c5c6500f23fdadc94f67aa1a8f40e275ac56ef7e9df2506b0100244", false)?
+    assert sealt_case(1, b"header", b"hello, sealed", "6d1940e0a77afef20f758b65ebcd9ab880fbbf0d8891879807114d00e9cefa52", false)?
+    assert sealt_case(1, sealt_pattern(40, 3).view_of(), sealt_pattern(1000, 5).view_of(), "61a51c443bcc9ea7eb6ba94aff0b4ee8d11294a903f3ba062c7d8220e9d79e97", false)?
+    let key = sealt_key()
+    let boxed = std.bytes.Bytes.new()
+    sealed_seal_with(key, 1, sealt_salt(), b"header", b"hello, sealed", mut boxed)?
+    assert std.enc.hex_str(boxed.view_of()) == "01404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5fe373b9c88fcb0980c699f420fcae02060968cfb3868527d1efdf54cc87fead23c15250aa3a41c97e0a15b6a93175ce1b14c4992b7eab83b9ea456b7405"
+    key.wipe()
+}
+
+test "sealed version 1 refuses changed bytes, truncations, another aad and another key" {
+    assert sealt_case(1, b"", b"", "367603500c5c6500f23fdadc94f67aa1a8f40e275ac56ef7e9df2506b0100244", true)?
+    assert sealt_case(1, b"header", b"hello, sealed", "6d1940e0a77afef20f758b65ebcd9ab880fbbf0d8891879807114d00e9cefa52", true)?
+    assert sealt_case(1, sealt_pattern(40, 3).view_of(), sealt_pattern(1000, 5).view_of(), "61a51c443bcc9ea7eb6ba94aff0b4ee8d11294a903f3ba062c7d8220e9d79e97", true)?
+}
+
+test "sealed version 2 matches the model for empty, short and 1,000-byte messages" {
+    assert sealt_case(2, b"", b"", "b4fae1c0541cad90d70e0a7bd28ce07b2ec34aa2212a2e1a6bbc53eddfb4b767", false)?
+    assert sealt_case(2, b"header", b"hello, sealed", "5d829c954970c303c3dd66cc977d5ad3468fb7d7f8f75764b45984fbf9e4adc4", false)?
+    assert sealt_case(2, sealt_pattern(40, 3).view_of(), sealt_pattern(1000, 5).view_of(), "1145409f1e7c775e62122e3102f1ab103794080d7a1bec0b9c875f39f8ff32f4", false)?
+    let key = sealt_key()
+    let boxed = std.bytes.Bytes.new()
+    sealed_seal_with(key, 2, sealt_salt(), b"header", b"hello, sealed", mut boxed)?
+    assert std.enc.hex_str(boxed.view_of()) == "02404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f5dbc071a7f88bcfd083eeb05e3a3f34c99acd4c889d5b9d44247693f5c4c396cbb12d0e4f55915b3135c513b3ed6d744336452e8fd23c2981408bc71be1a32a02e42e7c0c284436e8ff18b7c7d"
+    key.wipe()
+}
+
+test "sealed version 2 refuses changed bytes, truncations, another aad and another key" {
+    assert sealt_case(2, b"", b"", "b4fae1c0541cad90d70e0a7bd28ce07b2ec34aa2212a2e1a6bbc53eddfb4b767", true)?
+    assert sealt_case(2, b"header", b"hello, sealed", "5d829c954970c303c3dd66cc977d5ad3468fb7d7f8f75764b45984fbf9e4adc4", true)?
+    assert sealt_case(2, sealt_pattern(40, 3).view_of(), sealt_pattern(1000, 5).view_of(), "1145409f1e7c775e62122e3102f1ab103794080d7a1bec0b9c875f39f8ff32f4", true)?
+}
+
+/// A box built like `sealed_seal_with` with `key`'s layers but `commit_key`'s commitment in the
+/// header, so both tags verify under `key` and only the commitment is wrong.
+priv fn sealt_miscommitted(key: SealKey, commit_key: SealKey, version: u8, aad: [u8], plain: [u8]) -> std.bytes.Bytes fails { HkdfError, AeadSealError } {
+    let salt = sealt_salt()
+    let okm: [u8; 120] = [0; 120]
+    sealed_derive(key, version, salt, mut okm)?
+    let theirs: [u8; 120] = [0; 120]
+    sealed_derive(commit_key, version, salt, mut theirs)?
+    let c = sealed_commit_at(version)
+    let full = sealed_aad(version, salt, theirs[c..c + 32], aad)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(full.view_of()[0..SEALED_HEADER])
+    let inner = std.bytes.Bytes.zeroed(plain.len + 16)
+    sealed_siv_seal(okm[0..32], okm[32..44], full.view_of(), plain, mut inner.slice_mut(0, plain.len + 16))
+    if version == 1u8 {
+        out.push_bytes(inner.view_of())
+        return out
+    }
+    let k2: [u8; 32] = [0; 32]
+    let n2: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut k2, okm[44..76])
+    let _ = std.slice.copy_bytes(mut n2, okm[76..88])
+    let start = out.len()
+    out.resize(start + inner.len() + 16, 0u8)
+    chacha20_poly1305_seal_into(k2, n2, full.view_of(), inner.view_of(), mut out.slice_mut(start, out.len()))?
+    out
+}
+
+test "sealed refuses a box whose layers open under the key but whose commitment is another key's" {
+    let a = sealt_key()
+    let b = SealKey.derive(b"another key", b"vial sealed tests")
+    for version in [1u8, 2u8] {
+        // Under b, the tags verify (the header with a's commitment is bound into them) and only
+        // the commitment check refuses it.
+        let boxed = sealt_miscommitted(b, a, version, b"aad", b"hello, sealed")?
+        assert sealt_refused(b, b"aad", boxed.view_of())
+        assert sealt_refused(a, b"aad", boxed.view_of())
+        // The same construction with b's own commitment is an ordinary box that opens.
+        let good = sealt_miscommitted(b, b, version, b"aad", b"hello, sealed")?
+        let out = std.bytes.Bytes.new()
+        b.open(b"aad", good.view_of(), mut out)?
+        assert std.enc.hex_str(out.view_of()) == std.enc.hex_str(b"hello, sealed")
+    }
+    a.wipe()
+    b.wipe()
+}
+
+test "sealed refuses empty and short boxes and unknown versions, and a version 1 box relabelled 2" {
+    let key = sealt_key()
+    assert sealt_refused(key, b"", b"")
+    for v in [0u8, 3u8, 255u8] {
+        let boxed: [u8; 200] = [0u8; 200]
+        boxed[0] = v
+        assert sealt_refused(key, b"", boxed)
+    }
+    let v1 = std.bytes.Bytes.new()
+    sealed_seal_with(key, 1, sealt_salt(), b"", sealt_pattern(16, 1).view_of(), mut v1)?
+    let relabelled: Vec<u8> = std.slice.to_vec(v1.view_of())
+    relabelled[0] = 2u8
+    assert sealt_refused(key, b"", relabelled.view_of())
+    key.wipe()
+}
+
+test "sealed seal and seal_long_term draw a fresh salt each time and open back" {
+    provide { std.sys.Random.Live } {
+        let key = SealKey.generate()?
+        let a = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        key.seal(b"ctx", b"same message", mut a)?
+        key.seal(b"ctx", b"same message", mut b)?
+        assert a.len() == 12 + SEALED_V1_OVERHEAD
+        assert std.enc.hex_str(a.view_of()) != std.enc.hex_str(b.view_of())
+        let c = std.bytes.Bytes.new()
+        key.seal_long_term(b"ctx", b"same message", mut c)?
+        assert c.len() == 12 + SEALED_V2_OVERHEAD
+        for boxed in [a, b, c] {
+            let out = std.bytes.Bytes.new()
+            key.open(b"ctx", boxed.view_of(), mut out)?
+            assert std.enc.hex_str(out.view_of()) == std.enc.hex_str(b"same message")
+        }
+        key.wipe()
+    }
+}
+
+priv layer SealtFailRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.EIO }
+    }
+}
+
+test "sealed fails NoRandom with the output untouched when std.sys.Random fails" {
+    let key = sealt_key()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"xy")
+    let err: SealError = provide { SealtFailRandom } {
+        try { key.seal(b"", b"m", mut out)?; SealError.Rejected } catch { e => e }
+    }
+    assert err == SealError.NoRandom
+    let gen: SealError = provide { SealtFailRandom } {
+        try { let k = SealKey.generate()?; k.wipe(); SealError.Rejected } catch { e => e }
+    }
+    assert gen == SealError.NoRandom
+    assert std.enc.hex_str(out.view_of()) == "7879"
+    key.wipe()
+}
+
+test "SealKey derives from the model's HKDF, wipes, wipes from_bytes input and never shows the key" {
+    let d = SealKey.derive(b"input keying material", b"vial test context")
+    assert std.enc.hex_str(d.k) == "e9ad6708de89336ab3d19798ecbe6b6d159fefdf3062130968ac6e31f92c4f13"
+    let other = SealKey.derive(b"input keying material", b"vial test context 2")
+    assert std.enc.hex_str(other.k) != std.enc.hex_str(d.k)
+    assert std.text.show(d) == "<REDACTED>"
+    d.wipe()
+    assert std.enc.hex_str(d.k) == std.enc.hex_str([0u8; 32])
+    let raw: [u8; 32] = [7u8; 32]
+    let k = SealKey.from_bytes(mut raw)
+    assert std.enc.hex_str(raw) == std.enc.hex_str([0u8; 32])
+    assert k.k[31] == 7u8
+    k.wipe()
+    other.wipe()
+}
