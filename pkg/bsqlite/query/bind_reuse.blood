@@ -1,0 +1,184 @@
+namespace bsqlite
+
+/// One outer value a bound per-row subquery reads, and where it lands: a
+/// `Lit` node bind made from an outer column, or a `CmpCol` that copied one
+/// (`src` is then the index of that `Lit` patch).
+@derive(Copy)
+priv struct OuterPatch {
+    priv expr: u32,
+    priv src: u32 = std.u32.MAX,
+    priv slot: OuterSlot,
+    priv col: u64,
+    priv class: u8,
+}
+
+/// A per-row subquery's bind, kept across rows by `run_correlated_rows` and
+/// handed to the child's `run_bound` through `Scope.bind_reuse`.
+priv struct BindReuse {
+    priv depth: u64,
+    /// The child right after `bind_query` on its first run, outer scopes cleared.
+    priv snapshot: Option<Query> = .None,
+    priv patches: Vec<OuterPatch> = [],
+    /// Bind produced something the patches can't account for: always bind.
+    priv off: bool = false,
+    /// The runner passed a clone of `snapshot` as the child: only patch it.
+    priv armed: bool = false,
+    /// Bytes of `snapshot` charged to `env.retained`; the runner releases them.
+    priv charged: u64 = 0,
+}
+
+/// SQLite storage class of a value: a patch only reuses a bind made for the
+/// same class.
+priv fn owned_class(v: OwnedVal) -> u8 {
+    match v { .Null => 0, .Int(_) => 1, .Real(_) => 2, .Text(_) => 3, .Blob(_) => 4 }
+}
+
+priv fn patch_scope_val(q: Query, slot: OuterSlot, col: u64) -> Option<OwnedVal> {
+    scope_patch_val(q.outer, q.outer_extra.view_of(), slot, col)
+}
+
+priv fn scope_patch_val(outer: Option<OuterScope>, extra: [OuterScope], slot: OuterSlot, col: u64) -> Option<OwnedVal> {
+    match slot {
+        .Primary => if outer is .Some(o) { .Some(outer_bind_from(o, col).val) } else { .None },
+        .Extra(ei) => if ei < extra.len { .Some(outer_bind_from(extra[ei], col).val) } else { .None },
+    }
+}
+
+/// The bound snapshot of `br`, cloned, when this row's outer values (the
+/// runner's scopes) have the classes it was bound for.
+priv fn reusable_child(br: BindReuse, outer: Option<OuterScope>, extra: [OuterScope]) -> Option<Query> {
+    if br.off { return .None }
+    let .Some(snap) = br.snapshot else { return .None }
+    for pt in br.patches {
+        if pt.src != std.u32.MAX { continue }
+        let .Some(v) = scope_patch_val(outer, extra, pt.slot, pt.col) else { return .None }
+        if owned_class(v) != pt.class { return .None }
+    }
+    .Some(snap.clone())
+}
+
+/// A child `run_correlated_rows` may offer its bind for reuse: one base table,
+/// nothing nested or evaluated before bind that could differ per run.
+priv fn bind_reuse_ok(child: Query, env: Scope) -> bool {
+    !env.no_bind_reuse && !(env.pass is .Describe) &&
+        child.subqueries.len() == 0 && child.ctes.len() == 0 && child.arms.len() == 0 &&
+        child.bounds.len() == 0 && child.value_rows.len() <= 1 && !has_win_syntax(child) &&
+        child.sources.len() == 1 && child.sources[0].sql.len == 0 && child.sources[0].tvf_kind is .None
+}
+
+/// Patches for `post`, the child bound from `pre`: every outer value bind put
+/// into a node. `.None` when bind did anything else with one.
+priv fn outer_patches(pre: Query, post: Query) -> Option<Vec<OuterPatch>> fails { Error } {
+    if post.sets.len() > 0 { return .None }
+    let patches: Vec<OuterPatch> = []
+    for i in 0..post.exprs.len() {
+        let node: ExprNode = post.exprs[i]
+        if !node.from_outer { continue }
+        if node.outer_col != NO_TRIGGER_OUTER_COL || !(node.kind is .Lit(_)) || i >= pre.exprs.len() { return .None }
+        let src: ExprNode = pre.exprs[i]
+        let .Name(span) = src.kind else { return .None }
+        let .Some(hit) = outer_resolve(pre, span_str(pre.lits.view_of(), span), src.qualifier, src.in_main)? else { return .None }
+        if hit.from_trigger { return .None }
+        let .Some(v) = patch_scope_val(post, hit.slot, hit.col_idx) else { return .None }
+        patches.push(OuterPatch { expr: i.to_u32(), slot: hit.slot, col: hit.col_idx, class: owned_class(v) })
+    }
+    let n_lits: u64 = patches.len()
+    for i in 0..post.exprs.len() {
+        let .CmpCol(_) = post.exprs[i].kind else { continue }
+        if i >= pre.exprs.len() { return .None }
+        let .Bin(b) = pre.exprs[i].kind else { continue }
+        for side in [b.lhs, b.rhs] {
+            if !post.exprs[side.raw].from_outer { continue }
+            let at: Option<u64> = for k in 0..n_lits { if patches[k].expr == side.raw { break .Some(k) } } else { .None }
+            let .Some(k) = at else { return .None }
+            let lp = patches[k]
+            patches.push(OuterPatch { expr: i.to_u32(), src: k.to_u32(), slot: lp.slot, col: lp.col, class: lp.class })
+        }
+    }
+    .Some(patches)
+}
+
+/// Whether this run's outer values have the classes the snapshot was bound for.
+priv fn patches_fit(fresh: Query, patches: [OuterPatch]) -> bool {
+    for pt in patches {
+        if pt.src != std.u32.MAX { continue }
+        let .Some(v) = patch_scope_val(fresh, pt.slot, pt.col) else { return false }
+        if owned_class(v) != pt.class { return false }
+    }
+    true
+}
+
+/// Writes this run's outer values (from `q.outer`) into the bound snapshot `q`.
+priv fn apply_outer_patches(mut q: Query, patches: [OuterPatch]) fails { Error } {
+    for pt in patches {
+        if pt.src == std.u32.MAX {
+            let .Some(v) = patch_scope_val(q, pt.slot, pt.col) else { fail Error.Corrupt }
+            let lit: Val = subquery_value(v, mut q.lits)?
+            q.exprs[pt.expr].kind = ExprKind.Lit(lit)
+        } else {
+            let src_expr: u32 = patches[pt.src].expr
+            let .Lit(lit) = q.exprs[src_expr].kind else { fail Error.Corrupt }
+            let .CmpCol(c) = q.exprs[pt.expr].kind else { fail Error.Corrupt }
+            c.lit = lit
+            q.exprs[pt.expr].kind = ExprKind.CmpCol(c)
+        }
+    }
+}
+
+/// `bind_query`, or, for a per-row subquery offered through
+/// `env.bind_reuse`, a clone of its first bind with this row's values.
+priv fn bind_or_reuse(mut q: Query, t: TableRef, mut env: Scope, depth: u64) fails { Error } {
+    let offered: bool = match env.bind_reuse { .Some(br) => br.depth == depth, .None => false }
+    if !offered {
+        bind_query(mut q, t)?
+        return
+    }
+    let .Some(st) = std.mem.replace(mut env.bind_reuse, .None) else { fail Error.Corrupt }
+    if st.armed {
+        apply_outer_patches(mut q, st.patches.view_of())?
+        st.armed = false
+        env.bind_reused += 1
+        env.bind_reuse = .Some(move st)
+        return
+    }
+    if !st.off && st.snapshot is .Some(snap) && patches_fit(q, st.patches.view_of()) {
+        let reused: Query = snap.clone()
+        reused.outer = std.mem.replace(mut q.outer, .None)
+        reused.outer_extra = std.mem.replace(mut q.outer_extra, [])
+        reused.sql = q.sql
+        apply_outer_patches(mut reused, st.patches.view_of())?
+        q = move reused
+        env.bind_reused += 1
+        env.bind_reuse = .Some(move st)
+        return
+    }
+    let pre: Query = q.clone()
+    bind_query(mut q, t)?
+    env.bind_fresh += 1
+    if !st.off {
+        match outer_patches(pre, q)? {
+            .Some(pl) => {
+                let snap: Query = q.clone()
+                snap.outer = .None
+                snap.outer_extra = []
+                env.retained -= st.charged
+                env.bind_charged -= st.charged
+                st.charged = 0
+                let sb: u64 = ss_query_bytes(snap) + 1024
+                charge(mut env.retained, sb)?
+                env.bind_charged += sb
+                st.charged = sb
+                st.snapshot = .Some(move snap)
+                st.patches = move pl
+            }
+            .None => {
+                st.off = true
+                st.snapshot = .None
+                env.retained -= st.charged
+                env.bind_charged -= st.charged
+                st.charged = 0
+            }
+        }
+    }
+    env.bind_reuse = .Some(move st)
+}
