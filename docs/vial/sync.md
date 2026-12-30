@@ -53,7 +53,7 @@ The hourly run puts a level sync at the front of the queue, but only once its ch
 
 You can also queue a sync by hand:
 
-- **Straight into the queue,** and the run leaves it alone. If the queue drops it, the next run reports the failed job and adds Anomaly's new commits, and the sync then needs a new benchmark.
+- **Straight into the queue,** and the run leaves it alone. If the queue drops it, the next run reports the failed job and adds Anomaly's new commits, unless [somebody is repairing it](#failed-checks). With new commits, the sync needs a new benchmark.
 - **Not with auto-merge.** That puts it at the back of the queue, so the run turns it off again.
 
 If a row is slower, find the commit to blame and [hold it back](#failed-checks), or fix it on the sync's branch.
@@ -75,7 +75,7 @@ git switch --detach origin/main && git merge COMMIT
 
 Then do one of these:
 
-- **Fix it on our side.** Push the fix to the sync's branch.
+- **Fix it on our side.** Push the fix to the sync's branch as signpost. While the last commit there is signpost's, the hourly run reports a failed or slower sync but adds nothing to it. To keep the run out before the fix is ready, merge `main` into the branch and push that first.
 - **Hold it back.** Open an issue labelled `sync-hold` whose title ends with the commit's ID, such as `Slows down sorting: 1a2b3c4d5e6f`. The next run closes a pull request that already has the commit, even one in the queue, and the run after that opens one that ends just before it. Close the issue to let it in.
 
 A hold only works through the hourly run. Until the next one, a sync that already has the commit can still land, so take it out of the queue yourself if it's in there.

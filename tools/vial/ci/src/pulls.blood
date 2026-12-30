@@ -15,6 +15,8 @@ priv struct SyncPull {
     priv committed_at: i64,
     /// GitHub's verdict over every check of `head`, or `""` before the first one starts.
     priv checks: str,
+    /// Whether somebody is working on it: its last commit is signpost's, not one that the hourly run made.
+    priv repairing: bool,
     /// When the merge queue last let go of it, and the commit the queue had built to test, or `""`. For
     /// #80 and #83, `beforeCommit` was that commit and not the pull request's own.
     priv removed_at: i64,
@@ -25,9 +27,9 @@ priv struct SyncPull {
 
 priv const SYNC_PULL_QUERY: str = """
     query($$owner: String!, $$name: String!) { repository(owner: $$owner, name: $$name) {
-      pullRequests(first: 100, states: OPEN, labels: ["sync"], baseRefName: "main") { nodes {
+      pullRequests(first: 100, states: OPEN, labels: ["sync"], baseRefName: "main") { pageInfo { hasNextPage } nodes {
         id number headRefName headRefOid isCrossRepository isInMergeQueue autoMergeRequest { enabledAt } author { __typename login }
-        commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state } } } }
+        commits(last: 1) { nodes { commit { oid committedDate author { user { login } } statusCheckRollup { state } } } }
         timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt beforeCommit { oid } } } }
         comments(last: 100) { nodes { body lastEditedAt author { __typename login } } }
       } }
@@ -59,10 +61,21 @@ priv struct ReplyData { priv repository: Repository }
 @std.Json(rename_all: "camelCase")
 priv struct Repository {
     /// The answer to [[SYNC_PULL_QUERY]].
-    priv pull_requests: Option<Nodes<OpenPull>>,
+    priv pull_requests: Option<OpenPulls>,
     /// The answer to [[LANDING_PULL_QUERY]].
     priv pull_request: Option<LandingPull>,
 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OpenPulls {
+    priv page_info: PageInfo,
+    priv nodes: Vec<OpenPull>,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PageInfo { priv has_next_page: bool }
 
 @derive(std.Json)
 priv struct Nodes<T> { priv nodes: Vec<T> }
@@ -96,8 +109,18 @@ priv struct PullCommit { priv commit: CheckedCommit }
 priv struct CheckedCommit {
     priv oid: str,
     priv committed_date: str,
+    priv author: Option<CommitAuthor>,
     priv status_check_rollup: Option<Rollup>,
 }
+
+@derive(std.Json)
+priv struct CommitAuthor {
+    /// `null` for an address that no account has, such as the hourly run's.
+    priv user: Option<Account>,
+}
+
+@derive(std.Json)
+priv struct Account { priv login: str }
 
 @derive(std.Json)
 priv struct Rollup { priv state: str }
@@ -160,8 +183,11 @@ priv fn parse_reply(text: str) -> Repository fails { Error } {
 priv fn sync_pull(raw: OpenPull) -> SyncPull fails { Error } {
     let .Some(last) = raw.commits.nodes.get_cloned(0) else { fail Error { message: "#${raw.number} has no commits" } }
     let removal = raw.timeline_items.nodes.get_cloned(0)
-    // GitHub can list an older commit last for a moment after a push. Its checks say nothing about the head.
-    let rollup = if last.commit.oid == raw.head_ref_oid { last.commit.status_check_rollup } else { Option<Rollup>.None }
+    // GitHub can list an older commit last for a moment after a push. Its checks say nothing about the head, and
+    // whoever pushed may not be done.
+    let is_head = last.commit.oid == raw.head_ref_oid
+    let rollup = if is_head { last.commit.status_check_rollup } else { Option<Rollup>.None }
+    let by_signpost = last.commit.author is .Some(author) && author.user is .Some(account) && account.login == "signpost"
     SyncPull {
         number: raw.number,
         id: raw.id.clone(),
@@ -171,6 +197,7 @@ priv fn sync_pull(raw: OpenPull) -> SyncPull fails { Error } {
         auto_merge: raw.auto_merge_request is .Some(_),
         committed_at: unix_seconds(last.commit.committed_date)?,
         checks: if rollup is .Some(r) { r.state.clone() } else { "" },
+        repairing: by_signpost || !is_head,
         removed_at: if removal is .Some(r) { unix_seconds(r.created_at)? } else { 0 },
         removed_commit: if removal is .Some(r) && r.before_commit is .Some(c) { c.oid.clone() } else { "" },
         notes: app_notes(raw.comments.nodes),
@@ -187,6 +214,7 @@ priv fn is_sync(raw: OpenPull) -> bool {
 /// The syncs in GitHub's answer.
 priv fn parse_open_pulls(text: str) -> Vec<SyncPull> fails { Error } {
     let open = parse_reply(text)?.pull_requests ?? fail Error { message: "GitHub's answer has no pull requests" }
+    if open.page_info.has_next_page { fail Error { message: "over 100 open pull requests are labelled `sync`, so the sync could be one that GitHub left out" } }
     let pulls: Vec<SyncPull> = []
     for raw in open.nodes { if is_sync(raw) { pulls.push(sync_pull(raw)?) } }
     pulls
