@@ -1,7 +1,7 @@
 namespace blood;
 
 /// Exact token spelling (including quotes); newline means a line break before the token.
-pub struct LexToken { pub text: str, pub kind: Tok, pub span: TextSpan, pub newline: bool }
+pub struct LexToken { pub text: str, pub kind: Tok, pub span: TextSpan, pub newline: bool, pub separator: bool = false, pub fixed_gap: bool = false, pub angles: u8 = 0 }
 /// The second half of a split `>>` or `>=` closing angle (always a copy punctuation token).
 @derive(Copy)
 pub struct AngleTail { pub p: Punct, pub span: TextSpan }
@@ -442,7 +442,39 @@ pub fn parse_scoped(src: str, inherited: str) -> Surface fails { Rejected } {
 /// refusal) and `scratch.surface` (when recycled via [[parse_scratch_recycle]] or on refusal),
 /// and honoring `scratch.keep_doc_text` and `scratch.skip_bodies`.
 pub fn parse_scoped_with_scratch(src: str, inherited: str, mut scratch: ParseScratch) -> Surface fails { Rejected } {
-    parse_scoped_body_with(src, inherited, mut scratch)?
+    parse_scoped_body_with(src, inherited, mut scratch, false)?
+}
+
+/// A physical lexer token. Read its spelling from the original source span:
+/// take_token can move long text out of the cursor, and angle tails exist
+/// only on the cursor, never as separate source tokens. The parser marks
+/// separators and gaps whose newline status disambiguates syntax. It counts
+/// type delimiters per token
+/// (two when both bytes of a shift token close type arguments).
+@derive(Copy)
+pub struct SourceToken { pub kind: Tok, pub span: TextSpan, pub newline: bool, pub separator: bool = false, pub fixed_gap: bool = false, pub angles: u8 = 0, pub joined: bool = false }
+
+/// Parse once and retain the source order of parse_lex, including docs and End.
+pub fn parse_with_tokens(src: str) -> (Surface, Vec<SourceToken>) fails { Rejected } {
+    let scratch = parse_scratch_new()
+    let tree = parse_scoped_body_with(src, "", mut scratch, true)?
+    let tokens = source_tokens(src, tree, scratch.tokens)
+    (tree, tokens)
+}
+
+priv fn source_tokens(src: str, tree: Surface, raw: [LexToken]) -> Vec<SourceToken> {
+    let tokens = Vec.with_capacity<SourceToken>(raw.len + tree.docs.len())
+    let doc = 0u64
+    for t in raw {
+        while doc < tree.docs.len() && tree.docs[doc].span.lo < t.span.lo {
+            // A doc must start a line, except at the very start of a file.
+            let newline = !tokens.is_empty() || lex_skip(src, lex_script_start(src)).1
+            tokens.push(SourceToken { kind: .Doc, span: tree.docs[doc].span, newline })
+            doc += 1
+        }
+        tokens.push(SourceToken { kind: t.kind, span: t.span, newline: t.newline, separator: t.separator, fixed_gap: t.fixed_gap, angles: t.angles })
+    }
+    tokens
 }
 
 /// A refusal names a byte; at a token's start that byte is the token's, so the snippet underlines
@@ -543,8 +575,9 @@ priv fn parse_check_src_len(len: u64) fails { Rejected } {
 }
 
 /// Parse a source file reusing `scratch`, widening and glossing any lex or parse refusal before
-/// recycling `tree` so deferred pattern hints can inspect parsed pattern spans.
-priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScratch) -> Surface fails { Rejected } {
+/// recycling `tree` so deferred pattern hints can inspect parsed pattern spans. Keeps the lexer
+/// tokens in `scratch.tokens` when `retain_tokens` and the parse succeeds.
+priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScratch, retain_tokens: bool) -> Surface fails { Rejected } {
     parse_check_src_len(src.len)?
     let tree = parse_scratch_take_surface(mut scratch)
     let tokens = std.mem.take(mut scratch.tokens)
@@ -605,7 +638,8 @@ priv fn parse_scoped_body_with(src: str, inherited: str, mut scratch: ParseScrat
     } catch {
         Rejected { diags } => Option<Vec<Diag>>.Some(diags)
     }
-    parse_scratch_keep_vec(mut scratch.tokens, move c.tokens, PARSE_SCRATCH_MAX_TOKENS)
+    if retain_tokens && err is .None { scratch.tokens = move c.tokens }
+    else { parse_scratch_keep_vec(mut scratch.tokens, move c.tokens, PARSE_SCRATCH_MAX_TOKENS) }
     parse_scratch_keep_vec(mut scratch.binds, move c.binds, PARSE_SCRATCH_MAX_BINDS)
     if err is Option.Some(diags) {
         let widened = parse_widen_sites(src, tree.pats.view_of(), move diags)
@@ -679,6 +713,18 @@ priv fn parse_decl_ownership(mut c: ParseCursor) -> DeclOwnership fails { Reject
 /// `///` and `//` notes are read and dropped, so a generated file can say so.
 /// Returns the arena the value built and the id of its root expression.
 pub fn parse_data_expr(src: str) -> (Surface, SurfaceExprId) fails { Rejected } {
+    let (tree, root, _) = parse_data_body(src)?
+    (tree, root)
+}
+
+/// Retain the same parser decisions for a manifest's bare expression.
+pub fn parse_data_with_tokens(src: str) -> (Surface, Vec<SourceToken>) fails { Rejected } {
+    let (tree, _, raw) = parse_data_body(src)?
+    let tokens = source_tokens(src, tree, raw)
+    (tree, tokens)
+}
+
+priv fn parse_data_body(src: str) -> (Surface, SurfaceExprId, Vec<LexToken>) fails { Rejected } {
     parse_check_src_len(src.len)?
     let tree = new_surface()
     let tokens = lex_for_parse_docs(src, mut tree.docs)?
@@ -686,5 +732,5 @@ pub fn parse_data_expr(src: str) -> (Surface, SurfaceExprId) fails { Rejected } 
     let c = ParseCursor { tokens: move tokens, pos: 0 }
     let root = parse_expr(mut c, mut tree)?
     if !(peek_kind(c) is Tok.End) { fail parse_gap(peek_lo(c), "expected end of file after the value") }
-    (tree, root)
+    (tree, root, move c.tokens)
 }

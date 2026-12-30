@@ -41,6 +41,15 @@ Meta's Zstandard optimal parser.
 - Licensed under the BSD License (text below), selected from upstream's dual license.
 - Source: <https://github.com/facebook/zstd>
 
+## Blood formatter prototype — MIT License
+
+The formatter in `compiler/print/format.blood`, `compiler/print/format/` and their tests, and the
+token retention in `compiler/syntax/parse.blood`, are adapted from a prototype by anis-dr.
+
+- Copyright (c) 2026 Anomaly (the license in the prototype's repository); changes by anis-dr
+- Licensed under the MIT License (the same terms as [LICENSE](LICENSE))
+- Source: <https://github.com/anis-dr/blood/pull/1>, commit `48b87514cb6f06994d58eaf1e3db7991f846621c`
+
 ## libdeflate — MIT License
 
 The dual-link lazy match search in `std/compress/deflate/encode/mid.blood` (`lazy_probe` and its surrounding

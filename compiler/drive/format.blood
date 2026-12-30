@@ -1,0 +1,174 @@
+/// `vial fmt`: format source files in place, or list the ones that would change.
+///
+/// The formatter is `blood.print.format_document` (see THIRD-PARTY-NOTICES.md). This file walks
+/// the operands, formats every file on the task pool and replaces the ones that changed.
+namespace blood.drive
+
+/// A file to format and the entry it was when the walk found it. The size schedules the largest
+/// files first; the whole entry is compared again just before the file is replaced.
+priv struct FmtFile {
+    priv path: str
+    priv seen: std.sys.Stat
+}
+
+/// What happened to one path. `error` is empty unless the path was refused.
+priv struct FmtReport {
+    priv path: str
+    priv changed: bool = false
+    priv error: str = ""
+}
+
+/// What a run prints: changed paths for stdout (in `check` mode) and refusals for stderr.
+priv struct FmtRun {
+    priv listed: str
+    priv errors: str
+    priv code: u8
+}
+
+/// The directory a build writes into. It holds no source worth formatting.
+priv const FMT_BUILD_DIR: str = "target"
+
+/// `vial fmt`. Changed paths go straight to stdout; refusals come back as the rendered text, which
+/// the driver writes to stderr when the exit code is 2.
+priv fn exec_fmt(paths: [str], check: bool, format: blood.diag.RenderFormat) -> blood.diag.Rendered
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let run = fmt_run(paths, check)
+    if format is .Json {
+        return render_command_output("fmt", "${run.listed}${run.errors}", run.code, run.code != 2, format)
+    }
+    if run.listed != "" {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(run.listed) ?? false
+    }
+    render_command_output("fmt", run.errors, run.code, run.code != 2, format)
+}
+
+/// Formats `paths` (the current directory when empty). The exit code is 0 when every file is
+/// formatted, 1 when `check` found a file to change and 2 when any path was refused, which wins
+/// over changes. Both lists are sorted by path, so the output never depends on thread timing.
+priv fn fmt_run(paths: [str], check: bool) -> FmtRun needs { std.sys.Fs } {
+    let files: Vec<FmtFile> = []
+    let reports: Vec<FmtReport> = []
+    if paths.is_empty() {
+        fmt_collect(".", mut files, mut reports)
+    }
+    for path in paths {
+        fmt_collect(path, mut files, mut reports)
+    }
+    fmt_dedup(mut files)
+    // One file is one task, so the slowest file bounds the run. Starting the largest first keeps a
+    // big file from being the last thing a worker picks up.
+    files.sort_by(|a: FmtFile, b: FmtFile| -> std.Ordering { b.seen.len.cmp(a.seen.len) })
+    let done = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(files.view_of(), 1, |file: FmtFile| -> FmtReport { fmt_file(file, check) })
+    }
+    if !check {
+        fmt_sync_dirs(done.view_of(), mut reports)
+    }
+    reports.append_move(move done)
+    reports.sort_by(|a: FmtReport, b: FmtReport| -> std.Ordering { a.path.cmp(b.path) })
+    let run = FmtRun { listed: "", errors: "", code: 0 }
+    for r in reports {
+        if r.error != "" {
+            run.errors.push("fmt: ${r.path}: ${r.error}\n")
+            run.code = 2
+        } else if check && r.changed {
+            run.listed.push("${r.path}\n")
+            if run.code == 0 { run.code = 1 }
+        }
+    }
+    run
+}
+
+/// Adds the files under `root` to `files`. A symbolic link named on the command line is refused;
+/// one inside a directory is skipped, so the walk never leaves the tree it was given.
+priv fn fmt_collect(root: str, mut files: Vec<FmtFile>, mut reports: Vec<FmtReport>) needs { std.sys.Fs } {
+    let path = std.path.normalize(root)
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            reports.push(FmtReport { path, error: kind.message() })
+            return
+        }
+    }
+    match st.kind {
+        .File => files.push(FmtFile { path, seen: st }),
+        .Dir => fmt_walk(path, mut files, mut reports),
+        .Symlink => reports.push(FmtReport { path, error: "is a symbolic link" }),
+        _ => reports.push(FmtReport { path, error: "is not a regular file" }),
+    }
+}
+
+/// Every Blood source file below `dir`, skipping hidden entries and the build directory.
+priv fn fmt_walk(dir: str, mut files: Vec<FmtFile>, mut reports: Vec<FmtReport>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            reports.push(FmtReport { path: dir.clone(), error: kind.message() })
+            return
+        }
+    }
+    for entry in entries {
+        if entry.hidden || entry.name.starts_with(".") { continue }
+        let path = if dir == "." { entry.name.clone() } else { std.path.join(dir, entry.name) }
+        match entry.kind {
+            .Dir => if entry.name != FMT_BUILD_DIR { fmt_walk(path, mut files, mut reports) },
+            .File => if blood.host.has_blood_source_ext(entry.name) {
+                let st = try { std.sys.Fs.lstat(path)? } catch {
+                    std.sys.IoError { kind, .. } => {
+                        reports.push(FmtReport { path, error: kind.message() })
+                        continue
+                    }
+                }
+                files.push(FmtFile { path, seen: st })
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Keeps the first of each path named twice, as in `vial fmt a a` or `vial fmt dir dir/a.blood`.
+priv fn fmt_dedup(mut files: Vec<FmtFile>) {
+    let seen: Set<str> = Set.new()
+    files.retain(|f: FmtFile| -> bool { seen.insert_str_view(f.path) })
+}
+
+/// Reads, formats and, unless `check`, replaces one file. Runs on any worker thread.
+priv fn fmt_file(file: FmtFile, check: bool) -> FmtReport needs { std.sys.Fs } {
+    let path = file.path.clone()
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path, blood.print.FORMAT_MAX_BYTES)? } catch {
+        std.sys.IoError { kind, .. } => return FmtReport { path, error: kind.message() }
+    }
+    let src = try { std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes))? } catch {
+        std.Malformed { .. } => return FmtReport { path, error: "is not UTF-8" }
+    }
+    let out = try { blood.print.format_document(src, blood.print.SourceKind.of_path(path))? } catch {
+        blood.Rejected { diags } => {
+            return FmtReport { path, error: blood.drive_core.pkg_rejected_at(src, diags, "cannot be formatted") }
+        }
+    }
+    if out == src { return FmtReport { path } }
+    if check { return FmtReport { path, changed: true } }
+    // POSIX has no compare-and-rename. Comparing the entry with what the walk saw, just before the
+    // replace, refuses any edit made since then except one landing in the last few microseconds.
+    let now = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => return FmtReport { path, error: kind.message() }
+    }
+    if now != file.seen { return FmtReport { path, error: "changed while it was being formatted" } }
+    // The file's own data is flushed before the rename; its directory is flushed once per run.
+    if !k2_replace_regular_file(path, out, .Ordered, false) { return FmtReport { path, error: "could not be replaced" } }
+    FmtReport { path, changed: true }
+}
+
+/// Flushes each directory that gained a replaced file, once, after every rename in it. Until then
+/// a crash can bring back the old file, never a partial one.
+priv fn fmt_sync_dirs(done: [FmtReport], mut reports: Vec<FmtReport>) needs { std.sys.Fs } {
+    let dirs: Set<str> = Set.new()
+    for r in done {
+        if !r.changed { continue }
+        let dir = std.path.parent_in(std.path.host_flavor(), r.path) ?? "."
+        if !dirs.insert_str_view(dir) { continue }
+        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch {
+            std.sys.IoError { kind, .. } => reports.push(FmtReport { path: dir, error: "not flushed: ${kind.message()}" }),
+        }
+    }
+}
+

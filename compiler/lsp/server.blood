@@ -109,11 +109,13 @@ pub struct Server {
     priv next_token: u64 = 1u64,
     exit_code: u8,
     priv exit_queued: bool = false,
+    /// Whether this server formats documents. Settled by the command that started it.
+    priv formats: bool = false,
     priv last_shown_error: Option<(MessageType, str)> = .None,
 }
 
-/// Builds the default server capabilities for `enc`.
-pub fn default_capabilities(enc: PositionEncoding) -> ServerCapabilities {
+/// Builds the default server capabilities for `enc`, with document formatting when `formats`.
+pub fn default_capabilities(enc: PositionEncoding, formats: bool = false) -> ServerCapabilities {
     ServerCapabilities {
         position_encoding: enc.as_str(),
         text_document_sync: TextDocumentSyncOptions {
@@ -126,11 +128,12 @@ pub fn default_capabilities(enc: PositionEncoding) -> ServerCapabilities {
         document_symbol_provider: true,
         workspace_symbol_provider: true,
         folding_range_provider: true,
+        document_formatting_provider: if formats { .Some(true) } else { .None },
     }
 }
 
-/// Creates a new uninitialized LSP `Server`.
-pub fn Server.new(move server_version: str) -> Server {
+/// Creates a new uninitialized LSP `Server` that formats documents when `formats`.
+pub fn Server.new(move server_version: str, formats: bool = false) -> Server {
     Server {
         phase: ServerPhase.Uninitialized,
         encoding: PositionEncoding.Utf16,
@@ -142,6 +145,7 @@ pub fn Server.new(move server_version: str) -> Server {
         in_flight: Map.new<RpcId, PendingRequest>(),
         exit_code: 1u8,
         exit_queued: false,
+        formats,
     }
 }
 
@@ -261,7 +265,7 @@ fn handle_initialize(mut s: Server, move id: RpcId, params_json: str) -> Vec<Lsp
         .Some(s.server_version.clone())
     }
     let res: InitializeResult = InitializeResult {
-        capabilities: default_capabilities(enc),
+        capabilities: default_capabilities(enc, s.formats),
         server_info: Option.Some(ServerInfo { name: s.server_name.clone(), version: info_ver }),
     }
     [
@@ -345,6 +349,18 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
             return send_event(encode_rpc_response(rpc_ok(id, "[]")))
         let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .DocumentSymbols)
         return action_event(LspAction.DocumentSymbols { id, doc, token })
+    }
+    if method == "textDocument/formatting" && s.formats {
+        let params = try { std.json.decode<DocumentFormattingParams>(params_json)? } catch {
+            std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid formatting params"),
+        }
+        let .Some(doc) = s.docs.get_cloned(params.text_document.uri) else {
+            return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        }
+        return match formatting_edits(doc, s.encoding) {
+            .Ok(edits) => send_event(encode_rpc_response(rpc_ok(id, std.json.encode<Vec<TextEdit>>(edits)))),
+            .Err(why) => single_err_reply(id, ERR_REQUEST_FAILED, why),
+        }
     }
     if method == "textDocument/foldingRange" {
         let params = std.json.decode<FoldingRangeParams>(params_json) ??
@@ -858,4 +874,17 @@ pub fn run_stdio(mut s: Server, handle: |move LspAction| -> LspReply from { hand
         server_finish_exit(mut s)
     }
     s.exit_code
+}
+
+/// The edit that formats `doc` as it stands, unsaved changes included: none when it is already
+/// formatted, otherwise one replacement of the whole text. The request is answered before the
+/// next message is read, so the edit always applies to the text it was made from.
+priv fn formatting_edits(doc: OpenDoc, enc: PositionEncoding) -> Result<Vec<TextEdit>, str> {
+    // The last segment of the URI picks the grammar; an untitled buffer is ordinary source.
+    let text = try { blood.print.format_document(doc.text, blood.print.SourceKind.of_path(doc.uri))? } catch {
+        blood.Rejected { diags } => return .Err(blood.drive_core.pkg_rejected_at(doc.text, diags, "cannot be formatted"))
+    }
+    if text == doc.text { return .Ok([]) }
+    let end = doc.index.offset_to_position(doc.text, doc.text.len(), enc)
+    .Ok([TextEdit { range: Range { start: Position { line: 0, character: 0 }, end }, new_text: text }])
 }
