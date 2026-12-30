@@ -343,3 +343,142 @@ test "union and append handle overlapping and disjoint sets across table growth"
     for i in 0..40u64 { assert jv[i] == i }
     for i in 0..40u64 { assert jv[40u64 + i] == 100u64 + i }
 }
+
+test "append_cloned adds what is missing, in order, and leaves the other set alone" {
+    let s = set_u64([3, 1, 2])
+    let other = set_u64([2, 5, 1, 4])
+    s.append_cloned(other)
+    assert s.items() == [3, 1, 2, 5, 4]
+    assert other.items() == [2, 5, 1, 4]
+    assert s.contains(4) && !s.contains(6)
+    s.append_cloned(set_u64([]))
+    assert s.items() == [3, 1, 2, 5, 4]
+    let empty = set_u64([])
+    empty.append_cloned(other)
+    assert empty.items() == [2, 5, 1, 4]
+    assert empty.contains(4) && !empty.contains(3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn append_within_budget(mut s: Set<str>, other: Set<str>) { s.append_cloned(other) }
+
+test "append_cloned clones nothing when every item is already there" {
+    let words = [heap_key(i) for i in 0..40]
+    let s = set_str(words)
+    append_within_budget(mut s, set_str(words[10..30]))
+    assert s.items() == words
+}
+
+test "append_cloned adds text so that the set finds it again, also after growing" {
+    // Items over 16 bytes go in by the hash that the other set keeps, with room for them and without.
+    for n in [3u64, 12, 40, 1000] {
+        let s = set_str([heap_key(i) for i in 0..n / 2])
+        s.append_cloned(set_str([heap_key(i) for i in n / 3..n]))
+        assert s.items() == [heap_key(i) for i in 0..n]
+        // Growing places every item again by the hash that was kept.
+        for i in n..n * 4 { assert s.insert(heap_key(i)) }
+        for i in 0..n * 4 { assert s.contains(heap_key(i)) }
+        assert !s.contains(heap_key(n * 4))
+    }
+}
+
+test "append_cloned finds every item after several growths" {
+    let s = set_u64([i * 2 for i in 0..1000])
+    let threes = set_u64([i * 3 for i in 0..1000])
+    s.append_cloned(threes)
+    assert s.len() == 1666 && threes.len() == 1000
+    for i in 0..3000 { assert s.contains(i) == ((i < 2000 && i % 2 == 0) || i % 3 == 0) }
+}
+
+/// Items that all hash alike, so a set of them soon needs more than one group of slots.
+@derive(Copy)
+priv struct Crowded { id: u64 }
+impl std.Eq for Crowded {
+    fn eq(a: Self, b: Self) -> bool { a.id == b.id }
+}
+impl std.Hash for Crowded {
+    fn hash(_x: Self) -> u64 { 7 }
+}
+
+test "append_cloned looks past full groups and removed items" {
+    let s: Set<Crowded> = Set.new()
+    for id in 0..40 { let _ = s.insert(Crowded { id }) }
+    for id in 0..15 { assert s.remove(Crowded { id }) }
+    let other: Set<Crowded> = Set.new()
+    for id in 10..60 { let _ = other.insert(Crowded { id }) }
+    s.append_cloned(other)
+    assert s.len() == 50 && other.len() == 50
+    for id in 0..70 { assert s.contains(Crowded { id }) == (id >= 10 && id < 60) }
+}
+
+test "append_cloned makes no room when a full set has every item already" {
+    // They all hash alike, so each but the first is found past a match of the control byte that isn't it.
+    let s: Set<Crowded> = Set.new()
+    let _ = s.insert(Crowded { id: 0 })
+    while s.map.table.growth_left != 0 { let _ = s.insert(Crowded { id: s.len() }) }
+    let full = s.len()
+    let other = s.clone()
+    let (room, before) = (s.capacity(), std.perf.heap_allocs())
+    s.append_cloned(other)
+    assert std.perf.heap_allocs() == before
+    assert s.len() == full && s.capacity() == room
+}
+
+test "append_cloned makes no room for one new item when a removed one left enough" {
+    let s: Set<Crowded> = Set.new()
+    for id in 0..60 { let _ = s.insert(Crowded { id }) }
+    let other = s.clone()
+    // It leaves a full group, so its place is marked instead of being empty again.
+    assert s.remove(Crowded { id: 3 }) && s.map.table.growth_left >> 63 == 1
+    let left = s.map.table.growth_left << 1 >> 1
+    assert left > 1 && left < other.len()
+    let room = s.capacity()
+    s.append_cloned(other)
+    assert s.len() == 60 && s.contains(Crowded { id: 3 }) && s.capacity() == room
+}
+
+test "append_cloned of a set's own clone changes nothing, with room left or none" {
+    for full in [false, true] {
+        let s = set_str([heap_key(i) for i in 0..40])
+        // Without room, an item that isn't found in its first place would make the table grow, if that came first.
+        while full && s.map.table.growth_left != 0 { assert s.insert(heap_key(s.len())) }
+        let (n, room) = (s.len(), s.capacity())
+        assert full == (n > 40)
+        s.append_cloned(s.clone())
+        assert s.items() == [heap_key(i) for i in 0..n] && s.capacity() == room
+    }
+}
+
+test "append_cloned into an empty set keeps the room set aside, or makes enough" {
+    let roomy: Set<u64> = Set.with_capacity(1000)
+    let room = roomy.capacity()
+    roomy.append_cloned(set_u64([5, 6, 7]))
+    assert roomy.items() == [5, 6, 7] && roomy.capacity() == room
+    let small: Set<u64> = Set.with_capacity(3)
+    let many = [i for i in 0..500u64]
+    small.append_cloned(set_u64(many))
+    assert small.items() == many
+}
+
+test "append_cloned of an empty set changes nothing, not even the room set aside" {
+    let s: Set<u64> = Set.with_capacity(100)
+    let room = s.capacity()
+    s.append_cloned(set_u64([]))
+    assert s.is_empty() && s.capacity() == room && room >= 100
+}
+
+test "append_cloned makes room for many new items at once" {
+    let few: Set<u64> = Set.new()
+    for i in 0..100u64 { let _ = few.insert(i) }
+    let many: Set<u64> = Set.new()
+    for i in 50..10000u64 { let _ = many.insert(i) }
+    let moved = few.clone()
+    let start = std.perf.heap_allocs()
+    moved.append(many.clone())
+    let by_move = std.perf.heap_allocs() - start
+    let before = std.perf.heap_allocs()
+    few.append_cloned(many)
+    let cloned = std.perf.heap_allocs() - before
+    assert cloned <= by_move
+    assert few == moved && few.len() == 10000 && many.len() == 9950
+}
