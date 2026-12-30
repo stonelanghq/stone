@@ -829,6 +829,13 @@ test "join: direct 2-table ProbeInt scan matches slow path across shapes and agg
     }
 }
 
+priv fn jt_tsv(mut db: Database, sql: str) -> (str, Outcome) needs { std.sys.Fs } fails { Error } {
+    let out = Output.memory()
+    defer out.release()
+    let o = execute_one(mut db.session, sql, false, mut out)?
+    ((std.text.from_utf8_slice(out.buf.view_of()) ?? "").clone(), o)
+}
+
 test "a rowid join probing the table it scans reads each page about once" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/self-join-reads.db", "/")?
@@ -858,5 +865,52 @@ test "a rowid join probing the table it scans reads each page about once" {
         // Each probe finds its leaf in the scan's read-ahead window rather
         // than reading it again, and the window survives the probes.
         assert join < table + table / 4
+    }
+}
+
+test "aggregates over a rowid join give what the general path gives" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join-agg.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INTEGER PRIMARY KEY, x INT); CREATE TABLE c(id INTEGER PRIMARY KEY, y REAL, z TEXT); BEGIN;")?
+        let sa = db.prepare("INSERT INTO a VALUES (?1, CASE WHEN ?1 % 5 = 0 THEN NULL ELSE ?1 % 7 END);")?
+        let fa = try {
+            for i in 1i64..3001 {
+                sa.reset(mut db)?
+                sa.bind(1, .Int(i))?
+                let _ = sa.step(mut db)?
+            }
+        }
+        checked_finish(move sa, mut db)?
+        if fa is .Err(e) { fail e }
+        let sc = db.prepare("INSERT INTO c VALUES (?1, CASE WHEN ?1 % 6 = 0 THEN NULL ELSE ?1 * 0.5 END, CASE WHEN ?1 % 4 = 0 THEN NULL ELSE 'k' || ?1 END);")?
+        let fc = try {
+            for i in 1i64..2001 {
+                sc.reset(mut db)?
+                sc.bind(1, .Int(2 * i))?
+                let _ = sc.step(mut db)?
+            }
+        }
+        checked_finish(move sc, mut db)?
+        if fc is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        // The derived table is materialized, so its aggregates take the
+        // general path; the direct join folds rows into the one group.
+        let aggs: [str] = [
+            "count(*)",
+            "count(x), count(y), count(z)",
+            "sum(x), total(y), count(*)",
+            "sum(y), count(z), sum(x)",
+        ]
+        for agg in aggs {
+            let (direct, _) = jt_tsv(mut db, "SELECT ${agg} FROM a JOIN c ON c.id = a.id")?
+            let (general, _) = jt_tsv(mut db, "SELECT ${agg} FROM (SELECT a.x, c.y, c.z FROM a JOIN c ON c.id = a.id)")?
+            assert direct == general
+            let (none, _) = jt_tsv(mut db, "SELECT ${agg} FROM a JOIN c ON c.id = a.id + 100000")?
+            let (none_general, _) = jt_tsv(mut db, "SELECT ${agg} FROM (SELECT a.x, c.y, c.z FROM a JOIN c ON c.id = a.id + 100000)")?
+            assert none == none_general
+        }
+        let (n, _) = jt_tsv(mut db, "SELECT count(*), count(x), sum(x) FROM a JOIN c ON c.id = a.id")?
+        assert n == "1500\t1200\t3597\n"
     }
 }
