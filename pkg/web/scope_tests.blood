@@ -1,0 +1,206 @@
+/// Tests for `View.scope`: child components with their own `Msg`, lifted into the parent.
+namespace web
+
+@derive(Copy, Eq, Show)
+priv enum PickMsg {
+    Pick(u8)
+}
+
+@derive(Copy, Eq, Show)
+priv enum PageMsg {
+    Left(PickMsg)
+    Right(PickMsg)
+    Row(u64, PickMsg)
+}
+
+priv fn picker(mut v: View<PickMsg>) {
+    v.div(class: "picker") { v =>
+        v.button("a", "A", .Pick(1u8))
+        v.button("b", "B", .Pick(2u8))
+    }
+}
+
+priv fn two_pickers(mut v: View<PageMsg>) {
+    v.div(class: "page") { v =>
+        v.scope("left", { move m => .Left(move m) }) { v => picker(mut v) }
+        v.scope("right", { move m => .Right(move m) }) { v => picker(mut v) }
+    }
+}
+
+priv fn click_id(base: Id, path: [str]) -> u64 {
+    let id = base
+    for i in 0..path.len() { id = id.child(path[i]) }
+    wire_mix(wire_mix(id.raw(), 0u64), EV_CLICK.to_u64())
+}
+
+priv fn route_click<M>(move store: Store, hid: u64, draw: fn(mut View<M>) -> ()) -> (Vec<M>, Store) {
+    let v = View.from_core<M>(ViewCore.new_route(move store, .Dom { handler_id: hid, ev_code: EV_CLICK }, []))
+    draw(mut v)
+    let View { core, routed } = v
+    (move routed, move core.store)
+}
+
+priv fn render_handlers<M>(draw: fn(mut View<M>) -> ()) -> Vec<u64> {
+    let v = View.from_core<M>(ViewCore.new_render(Store.new(), false))
+    draw(mut v)
+    let out: Vec<u64> = []
+    for i in 0..v.core.tree.handlers.len() { out.push(v.core.tree.handlers[i].id) }
+    out
+}
+
+test "View.scope lifts a child's Msg into the parent and namespaces its handler ids" {
+    let ids = render_handlers<PageMsg>(two_pickers)
+    assert ids.len() == 4u64
+    for i in 0..ids.len() {
+        for j in (i + 1u64)..ids.len() { assert ids[i] != ids[j] }
+    }
+    assert ids[0u64] == click_id(Id.root(), ["left", "a"])
+    assert ids[3u64] == click_id(Id.root(), ["right", "b"])
+
+    let (r1, _s1) = route_click<PageMsg>(Store.new(), click_id(Id.root(), ["right", "b"]), two_pickers)
+    assert r1 == [PageMsg.Right(.Pick(2u8))]
+    let (r2, _s2) = route_click<PageMsg>(Store.new(), click_id(Id.root(), ["left", "a"]), two_pickers)
+    assert r2 == [PageMsg.Left(.Pick(1u8))]
+    // The unscoped id matches nothing: the scope key is part of every handler id inside it.
+    let (r3, _s3) = route_click<PageMsg>(Store.new(), click_id(Id.root(), ["b"]), two_pickers)
+    assert r3.is_empty()
+}
+
+priv fn tally(mut v: View<PickMsg>) {
+    let n: Local<u64> = v.local("n", 0u64)
+    v.span(class: "n") { v => v.text("${n.value}") }
+    v.el("button", Attrs { key: "inc" }) { v =>
+        v.on_local(CLICK, n) { mut x, _ev => x += 1u64 }
+    }
+}
+
+priv fn two_tallies(mut v: View<PageMsg>) {
+    v.scope("left", { move m => .Left(move m) }) { v => tally(mut v) }
+    v.scope("right", { move m => .Right(move m) }) { v => tally(mut v) }
+}
+
+priv fn local_n(mut s: Store, scope: str) -> u64 {
+    let id = Id.root().child(scope).child("local:n").raw()
+    let .Some(bytes) = s.get_local_bytes(id, Wire.schema<u64>()) else { return 999u64 }
+    if (try { decode_raw<u64>(bytes)? }) is .Ok(n) { n } else { 998u64 }
+}
+
+test "View.scope gives each instance its own View.local" {
+    let v = View.from_core<PageMsg>(ViewCore.new_render(Store.new(), false))
+    two_tallies(mut v)
+    let View { core, routed: _ } = v
+    let (routed, store) = route_click<PageMsg>(move core.store, click_id(Id.root(), ["left", "inc"]), two_tallies)
+    assert routed.is_empty()
+    assert local_n(mut store, "left") == 1u64
+    assert local_n(mut store, "right") == 0u64
+}
+
+priv fn memo_page(mut v: View<PageMsg>) {
+    v.div { v =>
+        v.memo(7u64, 1u64) { v =>
+            v.scope("left", { move m => .Left(move m) }) { v => picker(mut v) }
+        }
+        v.scope("right", { move m => .Right(move m) }) { v =>
+            v.memo(9u64, 1u64) { v => picker(mut v) }
+        }
+    }
+}
+
+test "View.scope routes through View.memo on a cache hit, in either nesting" {
+    let rec = Reconciler.new()
+    let ops = OpBuf.new()
+    let v1 = View.from_core<PageMsg>(ViewCore.new_render_with(Store.new(), Tree.new(), MemoStore.new(), false))
+    memo_page(mut v1)
+    let View { core: c1, routed: _ } = v1
+    let ViewCore { tree: t1, memo_subs: s1, .. } = c1
+    rec.commit_with_memos(move t1, move s1, mut ops)
+    assert rec.memos.live == 2u64
+
+    // Same revs: both memo bodies are skipped.
+    let m2 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let v2 = View.from_core<PageMsg>(ViewCore.new_render_with(Store.new(), rec.take_spare(), move m2, true))
+    memo_page(mut v2)
+    let View { core: c2, routed: _ } = v2
+    let ViewCore { tree: t2, memos: rm2, memo_subs: s2, .. } = c2
+    assert s2.is_empty()
+    rec.memos = move rm2
+    rec.commit_with_memos(move t2, move s2, mut ops)
+
+    // Memo around a scope.
+    let left_b = click_id(Id.from_bits(wire_mix(Id.root().raw(), 7u64)), ["left", "b"])
+    assert rec.memos.owner_of(left_b) == 7u64
+    let ma = std.mem.replace(mut rec.memos, MemoStore.new())
+    let va = View.from_core<PageMsg>(ViewCore.new_route_with(Store.new(), move ma, .Dom { handler_id: left_b, ev_code: EV_CLICK }, []))
+    memo_page(mut va)
+    assert va.routed == [PageMsg.Left(.Pick(2u8))]
+    let View { core: ca, routed: _ } = va
+    rec.memos = ca.memos
+
+    // Scope around a memo.
+    let right_a = click_id(Id.from_bits(wire_mix(Id.root().child("right").raw(), 9u64)), ["a"])
+    assert rec.memos.owner_of(right_a) == 9u64
+    let mb = std.mem.replace(mut rec.memos, MemoStore.new())
+    let vb = View.from_core<PageMsg>(ViewCore.new_route_with(Store.new(), move mb, .Dom { handler_id: right_a, ev_code: EV_CLICK }, []))
+    memo_page(mut vb)
+    assert vb.routed == [PageMsg.Right(.Pick(1u8))]
+}
+
+priv fn rows(ids: [u64], mut v: View<PageMsg>) {
+    v.ul { v =>
+        v.each(ids, { id => "${id}" }) { id, v =>
+            v.li { v =>
+                v.scope("row", { move m => .Row(id, move m) }) { v => picker(mut v) }
+            }
+        }
+    }
+}
+
+priv fn rows_123(mut v: View<PageMsg>) { rows([1u64, 2u64, 3u64], mut v) }
+priv fn rows_321(mut v: View<PageMsg>) { rows([3u64, 2u64, 1u64], mut v) }
+
+test "View.scope in a keyed list lifts the row id and keeps handler ids across a reorder" {
+    let a = render_handlers<PageMsg>(rows_123)
+    let b = render_handlers<PageMsg>(rows_321)
+    let row2_b = click_id(Id.root(), ["2", "row", "b"])
+    assert a[3u64] == row2_b
+    assert b[3u64] == row2_b
+    assert a[0u64] == b[4u64]
+    let (r, _s) = route_click<PageMsg>(Store.new(), row2_b, rows_321)
+    assert r == [PageMsg.Row(2u64, .Pick(2u8))]
+}
+
+priv fn ssr_of<M>(draw: fn(mut View<M>) -> ()) -> str {
+    let v = View.from_core<M>(ViewCore.new_ssr(1024u64))
+    draw(mut v)
+    let View { core, routed: _ } = v
+    core.into_ssr_html()
+}
+
+priv fn plain_main(mut v: View<PickMsg>) { v.main_el { v => picker(mut v) } }
+priv fn scoped_main(mut v: View<PageMsg>) {
+    v.main_el { v => v.scope("left", { move m => .Left(move m) }) { v => picker(mut v) } }
+}
+
+test "View.scope adds no markup to SSR output" {
+    let plain = ssr_of<PickMsg>(plain_main)
+    assert plain == ssr_of<PageMsg>(scoped_main)
+    assert plain.contains("<button")
+}
+
+priv fn child_on(move m: PickMsg, mut c: Cmds<PickMsg>) {
+    match m {
+        .Pick(n) => {
+            if n < 3u8 { c.send(.Pick(n + 1u8)) }
+            c.refresh("list")
+            c.skip_draw()
+        },
+    }
+}
+
+test "Cmds.scope lifts queued child messages and passes host commands through" {
+    let c = Cmds.new<PageMsg>()
+    c.scope({ move m => .Right(move m) }) { cc => child_on(.Pick(1u8), mut cc) }
+    assert c.queued == [PageMsg.Right(.Pick(2u8))]
+    assert c.refreshes == ["list"]
+    assert !c.skip
+}
