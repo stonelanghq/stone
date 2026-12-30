@@ -5,7 +5,7 @@ Every hour, [`vial-sync`](../../.github/workflows/vial-sync.yml) moves Anomaly's
 1. It copies `dev` from anomalyco/blood to `refs/mirror/dev` here. That isn't a branch, because pushing a branch starts the workflows in it.
 2. It merges the new commits into a branch from `main` and opens a pull request labelled `sync`. There's only ever one.
 3. A machine without our token [measures its speed](#the-speed-gate).
-4. When no benchmark got slower, the pull request joins the merge queue once `vial-ci ok` passes. The queue runs every test and [looks for the benchmark itself](#the-speed-gate).
+4. When no benchmark got slower and `vial-ci ok` has passed, the next run puts the pull request at the front of the merge queue. The queue runs every test and [looks for the benchmark itself](#the-speed-gate).
 
 Syncs land as merge commits, so Anomaly's commits keep their IDs. Nothing is added to a pull request that can still land, because a push would start its checks and benchmarks over. The next sync starts as soon as it lands.
 
@@ -30,7 +30,7 @@ gh pr checkout NUMBER
 git merge COMMIT
 ```
 
-Only when none is open, start a branch called `sync/...` from `main` and open the pull request with the label `sync`. Two open syncs are an error. The issue closes by itself.
+Only when none is open, start a branch called `sync/...` from `main`, and open the pull request as signpost with the label `sync`. The hourly run looks after a sync that it opened itself or that signpost did, and nobody else's: it pushes to the sync and puts it first in the queue, and anybody who may label could label their own. It would open another beside yours. Two open syncs are an error. The issue closes by itself.
 
 `git merge` only sees lines that both sides changed. Anomaly may also have removed a function that ours still calls, so type-check with `blood check` before you push.
 
@@ -49,7 +49,12 @@ vial-ci gate origin/main --on "ssh bench"
 
 `--on` names the machine that measures, as a command that takes a shell line as its last word. For a boat VM that's `boat ssh ID`; `boat exec` wraps what it prints in JSON. It compares the sync with `main` on 84 programs and fails a row that takes more than 3% more instructions. When every row is level, that exact commit may merge. A sync that waits over three hours turns the hourly run red.
 
-The hourly run asks GitHub to queue a sync only if nobody has. We haven't tested what GitHub answers when auto-merge is already on, so if somebody turns it on between the look and the request, that run may fail. The next one is fine.
+The hourly run puts a level sync at the front of the queue, but only once its checks have passed, and only the exact commit it looked at. If they're still running, a later run does it. To not wait an hour, start one: `gh workflow run vial-sync.yml`. When GitHub refuses, the run is red.
+
+You can also queue a sync by hand:
+
+- **Straight into the queue,** and the run leaves it alone. If the queue drops it, the next run reports the failed job and adds Anomaly's new commits, and the sync then needs a new benchmark.
+- **Not with auto-merge.** That puts it at the back of the queue, so the run turns it off again.
 
 If a row is slower, find the commit to blame and [hold it back](#failed-checks), or fix it on the sync's branch.
 

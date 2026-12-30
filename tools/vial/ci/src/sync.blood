@@ -38,7 +38,7 @@ priv enum PullState {
     Slow
     /// Nobody has measured its head yet.
     Unmeasured
-    /// Fast enough, so it may join the queue once its checks pass.
+    /// Fast enough, so it goes to the front of the queue once its checks pass.
     Cleared
 }
 
@@ -249,10 +249,16 @@ priv fn propose(repo: str, refs: SyncRefs, pull: Option<SyncPull>, new_branch: s
     }
 }
 
-/// Lets GitHub put `pull` in the merge queue once its checks pass, unless it was already told to.
-priv fn merge_when_green(repo: str, pull: SyncPull) needs { std.sys.Process } fails { std.sys.IoError, Error } {
-    if pull.auto_merge { return }
-    let _ = gh(repo, ["pr", "merge", "${pull.number}", "--auto", "--merge", "--match-head-commit", pull.head.clone()])?
+/// Puts `pull` at the front of the merge queue if its checks have passed. Otherwise a later run does: GitHub's
+/// auto-merge would put it at the back, behind hours of other pull requests. GitHub refuses if somebody pushed
+/// to it since, and a refusal fails the run.
+priv fn queue_when_green(repo: str, pull: SyncPull) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    if pull.checks != "SUCCESS" {
+        std.sys.Stdio.write_out("#${pull.number} is waiting for its checks\n")?
+        return
+    }
+    let _ = gh(repo, ["api", "graphql", "-f", "id=${pull.id}", "-f", "head=${pull.head}", "-f", "query=$QUEUE_FIRST_MUTATION"])?
+    std.sys.Stdio.write_out("#${pull.number} is at the front of the merge queue\n")?
 }
 
 /// Closes `pull` if it brings a commit in `held`, because a pull request can't give one back. The next
@@ -278,7 +284,7 @@ priv fn tend_pull(repo: str, pull: SyncPull, now: i64) -> Option<Vec<str>> needs
             .Some([])
         }
         .Cleared => {
-            merge_when_green(repo, pull)?
+            queue_when_green(repo, pull)?
             .Some([])
         }
         .Unmeasured => {
@@ -298,8 +304,9 @@ priv fn sync(repo: str, refs: SyncRefs, new_branch: str, now: i64) -> Vec<str> n
     if pull is .Some(open) {
         if close_if_held(repo, refs, open, held)? is .Some(problem) { return [problem] }
         let state = pull_state(open)
-        // GitHub leaves this on when a commit is added, which would then queue without a benchmark.
-        if open.auto_merge && state != .Queued && state != .Cleared {
+        // It would put this at the back of the queue. GitHub also leaves it on when a commit is added, which
+        // would then queue without a benchmark.
+        if open.auto_merge && state != .Queued {
             let _ = gh(repo, ["pr", "merge", "${open.number}", "--disable-auto"])?
         }
         if tend_pull(repo, open, now)? is .Some(waiting) { return waiting }

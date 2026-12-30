@@ -20,7 +20,7 @@ priv layer FakeGitHub(answers: Vec<(str, str)>): std.sys.Process needs { std.sys
 }
 
 /// How commands that only read start.
-priv const GH_READS: [str; 6] = ["api graphql", "issue list", "pr list", "release view", "run list", "run view"]
+priv const GH_READS: [str; 6] = ["api graphql -F owner=", "issue list", "pr list", "release view", "run list", "run view"]
 
 /// The commands `gh` got that change something on GitHub.
 priv fn gh_changes(repo: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
@@ -52,9 +52,14 @@ priv fn test_refs() -> SyncRefs { SyncRefs { main: "main", upstream: "dev" } }
 /// A pull request whose head was committed at 5000 and hasn't been checked or measured.
 priv fn test_pull(head: str) -> SyncPull {
     SyncPull {
-        number: 7, branch: "sync/open", head: head.clone(), queued: false, auto_merge: false, committed_at: 5000, checks: "",
+        number: 7, id: "PR_7", branch: "sync/open", head: head.clone(), queued: false, auto_merge: false, committed_at: 5000, checks: "",
         removed_at: 0, removed_commit: "", notes: [],
     }
+}
+
+/// What `gh` is told when pull request 7 goes to the front of the queue with exactly the commit `head`.
+priv fn queued_first(head: str) -> str {
+    "api graphql -f id=PR_7 -f head=$head -f query=${QUEUE_FIRST_MUTATION.replace("\n", " ")}"
 }
 
 priv fn pull_answer(pull: SyncPull) -> (str, str) { ("api graphql", pulls_json([pull_json(pull)])) }
@@ -126,18 +131,23 @@ test "the first sync opens a pull request with a merge commit of everything, and
     }
 }
 
-test "a pull request that can still land gets no new commits, and merges only once its speed is level" {
-    let cases: [(bool, str, str); 3] = [(true, "", ""), (false, "", ""), (false, "level", "pr merge 7 --auto --merge --match-head-commit HEAD")]
+test "a pull request that can still land gets no new commits, and queues first once it's level and green" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
-        for (queued, speed, change) in cases {
+        for (queued, checks, level, goes) in [
+            (true, "SUCCESS", true, false),
+            (false, "SUCCESS", false, false),
+            (false, "", true, false),
+            (false, "PENDING", true, false),
+            (false, "EXPECTED", true, false),
+            (false, "SUCCESS", true, true),
+        ] {
             with_repo { repo =>
                 let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
                 open_branch(repo, theirs[0])?
-                let pull = test_pull(theirs[0])
-                pull.queued = queued
-                if speed == "level" { pull.notes = [speed_mark(theirs[0], .Level)] }
+                let pull = SyncPull { queued, checks: checks.clone(), ..test_pull(theirs[0]) }
+                if level { pull.notes = [speed_mark(theirs[0], .Level)] }
                 provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } { assert run_sync(repo)? == [] }
-                let expected: Vec<str> = if change == "" { [] } else { [change.replace("HEAD", theirs[0])] }
+                let expected: Vec<str> = if goes { [queued_first(theirs[0])] } else { [] }
                 assert gh_changes(repo)? == expected
                 assert !has_commit(repo, "sync/open", theirs[1])?
             }?
@@ -145,13 +155,48 @@ test "a pull request that can still land gets no new commits, and merges only on
     }
 }
 
-test "a pull request that GitHub will already merge isn't handed over again" {
+test "auto-merge, which queues at the back, is turned off before a level pull request goes to the front" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        for (checks, goes) in [("PENDING", false), ("SUCCESS", true)] {
+            with_repo { repo =>
+                let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+                open_branch(repo, theirs[0])?
+                let pull = SyncPull { auto_merge: true, checks: checks.clone(), notes: [speed_mark(theirs[0], .Level)], ..test_pull(theirs[0]) }
+                provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } { assert run_sync(repo)? == [] }
+                let expected: Vec<str> = ["pr merge 7 --disable-auto"]
+                if goes { expected.push(queued_first(theirs[0])) }
+                assert gh_changes(repo)? == expected
+            }?
+        }
+    }
+}
+
+/// Refuses to put anything in the queue, as GitHub does when a pull request may not jump or has moved on.
+priv layer FullQueue: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "gh" && std.text.join(cmd.args, " ").contains("enqueuePullRequest") {
+            return std.sys.Output { status: .Code(1), stdout: "", stderr: "gh: not allowed to jump" }
+        }
+        std.sys.Process.run_status(cmd)?
+    }
+    ..
+}
+
+test "the request names the exact commit that may queue, and asks for the front" {
+    for part in ["enqueuePullRequest", "pullRequestId: $$id", "expectedHeadOid: $$head", "jump: true"] {
+        assert QUEUE_FIRST_MUTATION.contains(part)
+    }
+}
+
+test "a refusal to queue it first fails the run, and it isn't queued any other way" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
         with_repo { repo =>
             let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
             open_branch(repo, theirs[0])?
-            let pull = SyncPull { auto_merge: true, notes: [speed_mark(theirs[0], .Level)], ..test_pull(theirs[0]) }
-            provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } { assert run_sync(repo)? == [] }
+            let pull = SyncPull { checks: "SUCCESS", notes: [speed_mark(theirs[0], .Level)], ..test_pull(theirs[0]) }
+            provide { FakeGitHub([pull_answer(pull), NO_ISSUES]) } {
+                provide { FullQueue } { assert sync_error(repo)? == "gh api graphql failed: gh: not allowed to jump" }
+            }
             assert gh_changes(repo)? == []
         }?
     }
@@ -260,6 +305,37 @@ test "a slower pull request never merges, but takes new commits that may fix it"
             assert changes.len() == 1
             assert changes[0].starts_with("pr edit sync/open ")
             assert has_commit(repo, "sync/open", theirs[1])?
+        }?
+    }
+}
+
+test "a sync that signpost opened goes to the front too, but signpost can't vouch for its speed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        for (kind, login, goes) in [("Bot", "vialhq", true), ("User", "signpost", false)] {
+            with_repo { repo =>
+                let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n")])?
+                open_branch(repo, theirs[0])?
+                let level = comment_json(speed_mark(theirs[0], .Level), kind, login)
+                let json = pulls_json([pull_json(SyncPull { checks: "SUCCESS", ..test_pull(theirs[0]) }, [level], BY_SIGNPOST)])
+                provide { FakeGitHub([("api graphql", json), NO_ISSUES]) } { assert run_sync(repo)? == [] }
+                let expected: Vec<str> = if goes { [queued_first(theirs[0])] } else { [] }
+                assert gh_changes(repo)? == expected
+            }?
+        }
+    }
+}
+
+test "somebody's own pull request with the label gets no commits and isn't queued, and the sync opens beside it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let theirs = commit_fork(repo, ("ours", ""), [("a", "one\n"), ("a", "two\n")])?
+            open_branch(repo, theirs[0])?
+            let pull = SyncPull { checks: "SUCCESS", notes: [speed_mark(theirs[0], .Level)], ..test_pull(theirs[0]) }
+            let someones = pull_json(pull, [], author_json("User", "someone"))
+            provide { FakeGitHub([("api graphql", pulls_json([someones])), NO_ISSUES]) } { assert run_sync(repo)? == [] }
+            let changes = gh_changes(repo)?
+            assert changes.len() == 1 && changes[0].starts_with("pr create --base main --head sync/new ")
+            assert !has_commit(repo, "sync/open", theirs[1])?
         }?
     }
 }

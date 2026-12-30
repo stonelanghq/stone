@@ -5,6 +5,8 @@ namespace vial_ci;
 /// The open sync pull request. Times are in seconds since 1970, and 0 when there's none.
 priv struct SyncPull {
     priv number: u64,
+    /// What GitHub's own API calls it.
+    priv id: str,
     priv branch: str,
     priv head: str,
     priv queued: bool,
@@ -23,9 +25,9 @@ priv struct SyncPull {
 
 priv const SYNC_PULL_QUERY: str = """
     query($$owner: String!, $$name: String!) { repository(owner: $$owner, name: $$name) {
-      pullRequests(first: 10, states: OPEN, labels: ["sync"], baseRefName: "main") { nodes {
-        number headRefName headRefOid isCrossRepository isInMergeQueue autoMergeRequest { enabledAt }
-        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+      pullRequests(first: 100, states: OPEN, labels: ["sync"], baseRefName: "main") { nodes {
+        id number headRefName headRefOid isCrossRepository isInMergeQueue autoMergeRequest { enabledAt } author { __typename login }
+        commits(last: 1) { nodes { commit { oid committedDate statusCheckRollup { state } } } }
         timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt beforeCommit { oid } } } }
         comments(last: 100) { nodes { body lastEditedAt author { __typename login } } }
       } }
@@ -39,6 +41,12 @@ priv const LANDING_PULL_QUERY: str = """
         comments(last: 100) { nodes { body lastEditedAt author { __typename login } } }
       }
     } }
+    """
+
+priv const QUEUE_FIRST_MUTATION: str = """
+    mutation($$id: ID!, $$head: GitObjectID!) {
+      enqueuePullRequest(input: { pullRequestId: $$id, expectedHeadOid: $$head, jump: true }) { mergeQueueEntry { position } }
+    }
     """
 
 @derive(std.Json)
@@ -62,12 +70,15 @@ priv struct Nodes<T> { priv nodes: Vec<T> }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct OpenPull {
+    priv id: str,
     priv number: u64,
     priv head_ref_name: str,
     priv head_ref_oid: str,
     priv is_cross_repository: bool,
     priv is_in_merge_queue: bool,
     priv auto_merge_request: Option<AutoMerge>,
+    /// `null` once the account is gone.
+    priv author: Option<Author>,
     priv commits: Nodes<PullCommit>,
     priv timeline_items: Nodes<QueueRemoval>,
     priv comments: Nodes<Comment>,
@@ -83,6 +94,7 @@ priv struct PullCommit { priv commit: CheckedCommit }
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct CheckedCommit {
+    priv oid: str,
     priv committed_date: str,
     priv status_check_rollup: Option<Rollup>,
 }
@@ -126,8 +138,13 @@ priv struct Author {
 /// The comments that hold exactly what the vialhq app wrote. Anybody can comment, a person could be called
 /// vialhq too, and whoever can push here can edit the app's comments.
 priv fn app_notes(comments: Vec<Comment>) -> Vec<str> {
-    [c.body.clone() for c in comments if c.last_edited_at is .None && c.author is .Some(a) && a.kind == "Bot" && a.login == "vialhq"]
+    [c.body.clone() for c in comments if c.last_edited_at is .None && is_app(c.author)]
 }
+
+priv fn is_app(author: Option<Author>) -> bool { author is .Some(a) && a.kind == "Bot" && a.login == "vialhq" }
+
+/// Whether `author` is signpost, the account that opens Vial's own pull requests, and a sync that needs a person.
+priv fn is_signpost(author: Option<Author>) -> bool { author is .Some(a) && a.kind == "User" && a.login == "signpost" }
 
 /// GitHub's `text`, such as `2026-12-29T05:33:58Z`, in seconds since 1970.
 priv fn unix_seconds(text: str) -> i64 fails { Error } {
@@ -143,26 +160,35 @@ priv fn parse_reply(text: str) -> Repository fails { Error } {
 priv fn sync_pull(raw: OpenPull) -> SyncPull fails { Error } {
     let .Some(last) = raw.commits.nodes.get_cloned(0) else { fail Error { message: "#${raw.number} has no commits" } }
     let removal = raw.timeline_items.nodes.get_cloned(0)
+    // GitHub can list an older commit last for a moment after a push. Its checks say nothing about the head.
+    let rollup = if last.commit.oid == raw.head_ref_oid { last.commit.status_check_rollup } else { Option<Rollup>.None }
     SyncPull {
         number: raw.number,
+        id: raw.id.clone(),
         branch: raw.head_ref_name.clone(),
         head: raw.head_ref_oid.clone(),
         queued: raw.is_in_merge_queue,
         auto_merge: raw.auto_merge_request is .Some(_),
         committed_at: unix_seconds(last.commit.committed_date)?,
-        checks: if last.commit.status_check_rollup is .Some(r) { r.state.clone() } else { "" },
+        checks: if rollup is .Some(r) { r.state.clone() } else { "" },
         removed_at: if removal is .Some(r) { unix_seconds(r.created_at)? } else { 0 },
         removed_commit: if removal is .Some(r) && r.before_commit is .Some(c) { c.oid.clone() } else { "" },
         notes: app_notes(raw.comments.nodes),
     }
 }
 
-/// The syncs in GitHub's answer. A fork's pull request isn't one, whatever its label: the sync pushes to
-/// the branch, and `origin` has another one by that name or none.
+/// Whether `raw` is the sync, opened by the app or by signpost. The label alone doesn't say so, because anybody who may label could put it on
+/// a pull request of their own, and the sync pushes to this one and puts it first in the merge queue. A fork's
+/// isn't one either: `origin` has another branch by that name or none.
+priv fn is_sync(raw: OpenPull) -> bool {
+    !raw.is_cross_repository && raw.head_ref_name.starts_with("sync/") && (is_app(raw.author) || is_signpost(raw.author))
+}
+
+/// The syncs in GitHub's answer.
 priv fn parse_open_pulls(text: str) -> Vec<SyncPull> fails { Error } {
     let open = parse_reply(text)?.pull_requests ?? fail Error { message: "GitHub's answer has no pull requests" }
     let pulls: Vec<SyncPull> = []
-    for raw in open.nodes { if !raw.is_cross_repository { pulls.push(sync_pull(raw)?) } }
+    for raw in open.nodes { if is_sync(raw) { pulls.push(sync_pull(raw)?) } }
     pulls
 }
 

@@ -6,8 +6,16 @@ priv fn comment_json(body: str, kind: str = "Bot", login: str = "vialhq", edited
     "{\"body\":${std.json.encode<str>(body)},\"lastEditedAt\":$edited_at,\"author\":{\"__typename\":\"$kind\",\"login\":\"$login\"}}"
 }
 
-/// `pull` as GitHub describes it, with `comments` after its notes.
-priv fn pull_json(pull: SyncPull, comments: Vec<str> = []) -> str {
+priv fn author_json(kind: str, login: str) -> str { "{\"__typename\":\"$kind\",\"login\":\"$login\"}" }
+
+priv const BY_VIALHQ: str = "{\"__typename\":\"Bot\",\"login\":\"vialhq\"}"
+
+priv const BY_SIGNPOST: str = "{\"__typename\":\"User\",\"login\":\"signpost\"}"
+
+/// `pull` as GitHub describes it, with `comments` after its notes. `checked` is the commit it lists last, or `""` for
+/// the head.
+priv fn pull_json(pull: SyncPull, comments: Vec<str> = [], author: str = BY_VIALHQ, checked: str = "") -> str {
+    let last = if checked == "" { pull.head.clone() } else { checked.clone() }
     let auto = if pull.auto_merge { "{\"enabledAt\":\"2026-12-29T09:12:35Z\"}" } else { "null" }
     let rollup = if pull.checks == "" { "null" } else { "{\"state\":\"${pull.checks}\"}" }
     let removals = if pull.removed_at == 0 { "" } else {
@@ -16,9 +24,9 @@ priv fn pull_json(pull: SyncPull, comments: Vec<str> = []) -> str {
     let all = [comment_json(note) for note in pull.notes]
     for c in comments { all.push(c.clone()) }
     """
-        {"number":${pull.number},"headRefName":"${pull.branch}","headRefOid":"${pull.head}","isCrossRepository":false,
-        "isInMergeQueue":${pull.queued},"autoMergeRequest":$auto,
-        "commits":{"nodes":[{"commit":{"committedDate":"${github_time(pull.committed_at)}","statusCheckRollup":$rollup}}]},
+        {"id":"${pull.id}","number":${pull.number},"headRefName":"${pull.branch}","headRefOid":"${pull.head}","isCrossRepository":false,
+        "isInMergeQueue":${pull.queued},"autoMergeRequest":$auto,"author":$author,
+        "commits":{"nodes":[{"commit":{"oid":"$last","committedDate":"${github_time(pull.committed_at)}","statusCheckRollup":$rollup}}]},
         "timelineItems":{"nodes":[$removals]},"comments":{"nodes":[${std.text.join(all, ",")}]}}
         """
 }
@@ -53,22 +61,43 @@ test "both questions about comments ask who wrote them and whether they were edi
 }
 
 test "GitHub's description of a pull request is read in full" {
-    // #49 as GitHub described it on December 29, 2026, with a removal from the queue added.
+    // #49 as GitHub described it on December 29, 2026, but as if it were a sync that the queue had let go.
     let json = r#"{"data":{"repository":{"pullRequests":{"nodes":[{
-        "number":49,"headRefName":"stability/fuzz-harness","headRefOid":"0c5e","isCrossRepository":false,"isInMergeQueue":true,
-        "autoMergeRequest":{"enabledAt":"2026-12-29T09:12:35Z"},
-        "commits":{"nodes":[{"commit":{"committedDate":"1970-01-02T00:00:01Z","statusCheckRollup":{"state":"SUCCESS"}}}]},
+        "id":"PR_49","number":49,"headRefName":"sync/fuzz-harness","headRefOid":"0c5e","isCrossRepository":false,"isInMergeQueue":true,
+        "autoMergeRequest":{"enabledAt":"2026-12-29T09:12:35Z"},"author":{"__typename":"Bot","login":"vialhq"},
+        "commits":{"nodes":[{"commit":{"oid":"0c5e","committedDate":"1970-01-02T00:00:01Z","statusCheckRollup":{"state":"SUCCESS"}}}]},
         "timelineItems":{"nodes":[{"createdAt":"1970-01-01T01:00:00Z","beforeCommit":{"oid":"f098"}}]},
         "comments":{"nodes":[]}}]}}}}"#
     let pull = parse_open_pulls(json)?[0]
-    assert pull.number == 49 && pull.branch == "stability/fuzz-harness" && pull.head == "0c5e"
-    assert pull.queued && pull.auto_merge && pull.checks == "SUCCESS" && pull.notes.is_empty()
+    assert pull.number == 49 && pull.branch == "sync/fuzz-harness" && pull.head == "0c5e"
+    assert pull.id == "PR_49" && pull.queued && pull.auto_merge && pull.checks == "SUCCESS" && pull.notes.is_empty()
     assert pull.committed_at == 86_401 && pull.removed_at == 3600 && pull.removed_commit == "f098"
 }
 
 test "a pull request without checks, auto-merge or a removal has none" {
     let pull = parse_open_pulls(pulls_json([pull_json(test_pull("h"))]))?[0]
     assert pull.checks == "" && !pull.auto_merge && !pull.queued && pull.removed_at == 0 && pull.removed_commit == ""
+}
+
+test "only a pull request that vialhq or signpost opened from a sync's branch is the sync, whoever labels another" {
+    let pull = test_pull("h")
+    for author in [
+        author_json("User", "someone"), author_json("User", "vialhq"), author_json("Bot", "signpost"), author_json("Bot", "github-actions"), "null",
+    ] {
+        assert parse_open_pulls(pulls_json([pull_json(pull, [], author)]))?.is_empty()
+    }
+    for branch in ["feature", "my/sync/open", "synced"] {
+        for author in [BY_VIALHQ, BY_SIGNPOST] {
+            assert parse_open_pulls(pulls_json([pull_json(SyncPull { branch: branch.clone(), ..test_pull("h") }, [], author)]))?.is_empty()
+        }
+    }
+    for author in [BY_VIALHQ, BY_SIGNPOST] { assert parse_open_pulls(pulls_json([pull_json(pull, [], author)]))?.len() == 1 }
+}
+
+test "checks of another commit than the head don't count" {
+    let pull = SyncPull { checks: "SUCCESS", ..test_pull("h") }
+    assert parse_open_pulls(pulls_json([pull_json(pull)]))?[0].checks == "SUCCESS"
+    assert parse_open_pulls(pulls_json([pull_json(pull, [], BY_VIALHQ, "older")]))?[0].checks == ""
 }
 
 test "a fork's pull request is never the sync, even with the label" {
