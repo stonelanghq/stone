@@ -31,4 +31,4 @@ tools/vial/release/macos.sh /tmp/seed-release
 vial-ci release-publish seed-v0.0.28-1 --macos /tmp/seed-release/dist
 ```
 
-`release-publish` checks GitHub's attestation of the Linux files, adds the macOS file to `SHA256SUMS.txt` and makes the release public. It refuses a tag that names another commit, and looks again afterwards. Then it prints a `seed.json` for the release, which `seed.sh` can't use yet because it doesn't know `repo`. `/tmp/seed-release` is about 6 GB and can go then. If you don't want the draft, `gh release delete` removes it.
+`release-publish` checks GitHub's attestation of the Linux files, adds the macOS file to `SHA256SUMS.txt` and makes the release public. It refuses a tag that names another commit, and looks again afterwards. Then it prints the new [`seed.json`](../../.github/release/seed.json), which goes into a pull request of its own. `/tmp/seed-release` is about 6 GB and can go then. If you don't want the draft, `gh release delete` removes it.

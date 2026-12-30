@@ -92,6 +92,11 @@ The next sync then brings the rewritten commits again under new IDs. Expect conf
 
 Vial is built with the Blood release in [`seed.json`](../../.github/release/seed.json). Anomaly moves it to each new release on `dev`, two hours after 0.0.26 came out, and that commit [stops the sync](#stops) until somebody has read it. If a release still isn't ours after 12 hours, an issue labelled `blood-release` opens.
 
+Sometimes `main` needs a feature that only our own compiler has. Then the seed is a [seed release](releases.md) of ours, and `seed.json` has `"repo": "vial-lang/vial"`. Without a `repo`, it's Anomaly's. When Anomaly releases again:
+
+- If their release has everything `main` uses, take their `seed.json`.
+- If it doesn't, merge the sync with our `seed.json` kept, then make a new seed release from `main` and move the seed to that. The issue closes once the seed is built on their release.
+
 `vial-sync.yml` has a pin of its own, `SEED_VERSION` and `SEED_SHA256`, because that compiler builds the tool that holds our token. Move it in a pull request of its own when `vial-ci` needs a newer Blood.
 
 `compiler/vial/pins.blood` says whether Vial is built on exactly a release. `vial-ci names` fails when that's wrong.

@@ -4,8 +4,8 @@
 # from source.
 #
 # The archive is a GitHub Release asset. Sources, tried in order:
-#   1. $BLOOD_RELEASE_REPO when set; otherwise this repository ($GITHUB_REPOSITORY) and then the
-#      public anomalyco/blood.
+#   1. $BLOOD_RELEASE_REPO when set; otherwise the "repo" in seed.json, which is anomalyco/blood
+#      when it has none.
 #   2. For each, plain unauthenticated `curl` first, so fork pull requests and contributors
 #      without `gh` or a token can bootstrap. When that fails and GH_TOKEN (or GITHUB_TOKEN) is
 #      set, `gh release download` covers a repository whose releases are private.
@@ -26,16 +26,14 @@ sha256=$(jq -er --arg p "$platform" '.sha256[$p]' "$manifest") ||
   die "$manifest has no sha256 for $platform."
 [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || die "Invalid sha256 for $platform in $manifest."
 
-archive="blood-${tag#v}-$platform.tar.gz"
+archive="blood-$(seed_tag_version "$tag")-$platform.tar.gz"
 dir="${BLOOD_SEED_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}/seed}"
 token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 
 if [ -n "${BLOOD_RELEASE_REPO:-}" ]; then
   repos=("$BLOOD_RELEASE_REPO")
 else
-  repos=()
-  if [ -n "${GITHUB_REPOSITORY:-}" ]; then repos+=("$GITHUB_REPOSITORY"); fi
-  if [ "${GITHUB_REPOSITORY:-}" != anomalyco/blood ]; then repos+=(anomalyco/blood); fi
+  repos=("$(jq -r '.repo // "anomalyco/blood"' "$manifest")")
 fi
 
 umask go-w
