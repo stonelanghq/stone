@@ -1,5 +1,5 @@
-/// std.rt's big buffer blocks, Linux only: a buffer block of [[BIG_MIN_BYTES]] (4 MiB) or more
-/// gets a mapping of its own instead of a `malloc` block, so it grows by `mremap`, which moves page
+/// std.rt's big buffer blocks, Linux only: a buffer block made at [[BIG_MIN_BYTES]] (4 MiB) or more,
+/// or grown past [[BIG_GROW_MIN]] (256 KiB), gets a mapping of its own instead of a `malloc` block, so it grows by `mremap`, which moves page
 /// tables and copies no byte, and a freed one waits in a small per-thread cache so the next big
 /// buffer starts on warm pages.
 ///
@@ -55,6 +55,13 @@ pub const BIG_FREED: u64 = 0x4249_4742_4C4B_4652u64;
 pub const BIG_GRAIN: u64 = 65536u64;
 pub const BIG_GRAIN_MASK: u64 = 0xFFFF_FFFF_FFFF_0000u64;
 
+/// The smallest span a `malloc` buffer grows into before it moves to a fresh mapping of its own:
+/// 256 KiB. The copy at that crossing is under 256 KiB, paid once, and every growth after it is
+/// `mremap`, so a growing buffer never pays glibc's copies or the faults of pages it touched on the
+/// heap. A fresh block still maps only from [[BIG_MIN_BYTES]], so blocks made at their size stay
+/// where they were.
+pub const BIG_GROW_MIN: u64 = 262144u64;
+
 /// The most bytes of freed mappings one thread keeps for reuse: 64 MiB, glibc's trim threshold
 /// under [[tune_glibc_mmap]], so a thread retains no more than the `brk` heap did. A mapping larger
 /// than this goes back at once; past it, the oldest go back first.
@@ -84,6 +91,14 @@ priv fn big_may(total: u64, align: u64, flags: u64) -> bool {
 @overflow(wrap)
 priv fn big_wants(total: u64, align: u64, flags: u64) -> bool {
     big_may(total, align, flags) && (total >= BIG_MIN_BYTES || big_cache_held())
+}
+
+/// Whether a `malloc` block growing to `span` bytes should move into a big block: [[big_may]], and
+/// `span` reaches [[BIG_GROW_MIN]] or this thread holds a freed mapping to take.
+@inline(always)
+@overflow(wrap)
+priv fn big_grows(span: u64, flags: u64) -> bool {
+    big_may(span, 16u64, flags) && (span >= BIG_GROW_MIN || big_cache_held())
 }
 
 /// Whether this thread's freed-mapping cache holds any mapping.
@@ -181,11 +196,19 @@ priv fn big_unmap(base: u64) {
 /// cached mapping that fits, else a fresh one. A cached mapping larger than asked keeps its length,
 /// so later growth fills it without a call to the host.
 @overflow(trap)
-priv fn big_alloc(total: u64) -> u64 {
+priv fn big_alloc(total: u64) -> u64 { big_alloc_from(total, BIG_MIN_BYTES, false) }
+
+/// [[big_alloc]] for a buffer that is growing: mapping fresh from `fresh_min` bytes instead of
+/// [[BIG_MIN_BYTES]], and, when `largest`, taking the largest cached mapping rather than the
+/// smallest that fits. Buffers that grow together cross in order of their final size (the one with
+/// the widest items first), so each takes back the mapping its kind grew last round instead of one
+/// it would have to grow again while a larger one sits resident under a smaller buffer.
+@overflow(trap)
+priv fn big_alloc_from(total: u64, fresh_min: u64, largest: bool) -> u64 {
     let bytes: u64 = big_span(total)
-    let cached: u64 = big_cache_take(bytes)
+    let cached: u64 = big_cache_take(bytes, largest)
     let base: u64 = if cached != 0u64 { cached } else {
-        if total < BIG_MIN_BYTES { return 0u64 }
+        if total < fresh_min { return 0u64 }
         let fresh: u64 = big_map(bytes)
         if fresh == 0u64 { return 0u64 }
         rt_store_u64(fresh, BIG_MAP_AT, bytes)
@@ -234,9 +257,10 @@ priv fn big_cache_put(table: u64, base: u64) {
     }
 }
 
-/// Takes from this thread's cache the smallest mapping of at least `bytes`, or zero.
+/// Takes from this thread's cache the smallest mapping of at least `bytes`, or with `largest` the
+/// largest, or zero when none holds `bytes`.
 @overflow(trap)
-priv fn big_cache_take(bytes: u64) -> u64 {
+priv fn big_cache_take(bytes: u64, largest: bool) -> u64 {
     let table: u64 = tls_get(TLS_BUF_EXT)
     if table < 8u64 { return 0u64 }
     let head: u64 = rt_load_u64(table, BIG_CACHE_AT)
@@ -245,7 +269,7 @@ priv fn big_cache_take(bytes: u64) -> u64 {
     let (best, best_prev): (u64, u64) = loop (prev: u64 = 0u64, cur: u64 = head, best: u64 = 0u64, best_prev: u64 = 0u64) {
         if cur == 0u64 { break (best, best_prev) }
         let have: u64 = rt_load_u64(cur, BIG_MAP_AT)
-        let better: bool = have >= bytes && (best == 0u64 || have < rt_load_u64(best, BIG_MAP_AT))
+        let better: bool = have >= bytes && (best == 0u64 || (if largest { have > rt_load_u64(best, BIG_MAP_AT) } else { have < rt_load_u64(best, BIG_MAP_AT) }))
         continue(cur, rt_load_u64(cur, BIG_NEXT_AT), if better { cur } else { best }, if better { prev } else { best_prev })
     }
     if best == 0u64 { return 0u64 }
