@@ -1053,6 +1053,27 @@ priv fn nofull_wrapped_grow_init(
     nofull_raw_grow_init(f, m, ops, ctx, mut st, hdr, limit, ph, ph_start, td.flat, ph_end, b_slot, mut writes)
 }
 
+/// Validates a list resized where it lies, as `blood.cfg.reserve_push_loops` leaves it at the end of
+/// the preheader: `BufGrowU8(v, 0, cap) -> BufTruncate(v, 0)`. Whatever `v` held before, it is empty
+/// with room for `cap` items after the two.
+priv fn nofull_in_place_grow(
+    f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState,
+    hdr: CounterHeader, limit: NofullLimit, ph: u64, ph_start: u64, ph_end: u64,
+    v_slot: u32, mut writes: Vec<u32>,
+) -> bool {
+    let .Some(shape) = nofull_slot_buf_shape(m, f, v_slot, true, mut st) else { return false }
+    let .Some(cut) = nofull_last_write_in_block(f, ctx, ops, mut st, ph, ph_start, ph_end - 1u64, v_slot, mut writes) else { return false }
+    let BirOp.BufTruncate { place: cut_place, len } = ops[cut] else { return false }
+    if cut == ph_start || !nofull_place_matches_shape(cut_place, v_slot, shape) { return false }
+    let .Some(grow) = nofull_last_write_in_block(f, ctx, ops, mut st, ph, ph_start, cut - 1u64, v_slot, mut writes) else { return false }
+    let BirOp.BufGrowU8 { place, used, new_cap, .. } = ops[grow] else { return false }
+    if !nofull_place_matches_shape(place, v_slot, shape) { return false }
+    let insts = f.blocks[ph].insts
+    if !(insts[cut - ph_start].ownership is Option.None) || !(insts[grow - ph_start].ownership is Option.None) { return false }
+    if !(nofull_const_none(f, ctx, ops, mut st, len) is Option.Some(0u64)) || !(nofull_const_none(f, ctx, ops, mut st, used) is Option.Some(0u64)) { return false }
+    nofull_cap_matches_limit(f, m, ops, ctx, mut st, hdr, limit, ph, ph_start, ph_end, new_cap, grow, mut writes)
+}
+
 /// Verifies every ownership register def matches `op_defs` of its instruction; cached per scan.
 priv fn nofull_own_defs_ok(
     f: BirFunction, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState,
@@ -1121,7 +1142,7 @@ priv fn nofull_reg_is_zero_in_ph(
 /// Counted-loop preheader push prover for non-wrapped buffers initialized by `BufNew + BufGrowU8`
 /// (plus `BufTruncate(0)` for `u8`) or a verified `with_cap_defs` call, and for single-field
 /// struct-wrapped `Vec<T>` buffers initialized inline (`nofull_wrapped_grow_init`) or by such a
-/// `with_capacity` call; commits each
+/// `with_capacity` call, and for either kind resized in place (`nofull_in_place_grow`); commits each
 /// candidate only after body, preheader, capacity, and escape checks hold. Budget exhaustion
 /// abandons remaining candidates in the loop while retaining already-committed ones.
 priv fn collect_nofull_pushes(
@@ -1193,7 +1214,11 @@ priv fn collect_nofull_pushes(
         if st.nofull_rem == 0u64 { return }
         if ok[i] {
             let pend = pending[i]
-            let proved = if !pend.wrapped {
+            let proved = if ctx.has_buf_grow && nofull_in_place_grow(f, m, ops, ctx, mut st, hdr, limit, ph, ph_start, ph_end, pend.slot, mut writes) {
+                true
+            } else if st.nofull_rem == 0u64 {
+                false
+            } else if !pend.wrapped {
                 if nofull_raw_grow_init(f, m, ops, ctx, mut st, hdr, limit, ph, ph_start, ph_end, ph_end, pend.slot, mut writes) {
                     true
                 } else if st.nofull_rem > 0u64 && with_cap_defs.len() > 0u64 {
