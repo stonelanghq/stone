@@ -845,6 +845,9 @@ priv enum RingInflight {
     /// Return `InFlight` or (after a bounded burst of lost tickets or moved-head reloads)
     /// `Contended` so a timed caller drives its own [[ChanBudget]].
     Return,
+    /// Like `Return`, but answers `Contended` as soon as another receiver takes the ticket, so the
+    /// call never pauses.
+    Once,
 }
 
 /// Pending-charge phase of [[ChanBudget]], separating an uncharged check from a completed wait or
@@ -1189,6 +1192,7 @@ priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(
                 std.rt.atomic_store_at<u64>(slot, (pos + mask + 1) << 1, Ordering.Release);
                 return RingRecvRes<T>.Ok { value }
             }
+            if inflight is .Once { return .Contended }
             return ring_try_recv_contended<T>(rp, mask, stride, head_a, inflight)
         } else if seq < want {
             let t: u64 = std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire);
@@ -1200,13 +1204,13 @@ priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(
             if t > pos {
                 let cur: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
                 if cur != pos {
-                    if inflight is .Return {
+                    if !(inflight is .Wait) {
                         if reloads >= CHAN_SPIN_RETRIES { return .Contended }
                         reloads += 1
                     }
                     pos = cur
                 } else {
-                    if inflight is .Return { return .InFlight { slot, seq } }
+                    if !(inflight is .Wait) { return .InFlight { slot, seq } }
                     inflight_i = ring_wait_inflight(slot, seq, inflight_i)
                     pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
                 }
@@ -1214,7 +1218,7 @@ priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(
                 return RingRecvRes<T>.Empty
             }
         } else {
-            if inflight is .Return {
+            if !(inflight is .Wait) {
                 if reloads >= CHAN_SPIN_RETRIES { return .Contended }
                 reloads += 1
             }
@@ -2009,6 +2013,21 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
     }
 }
 
+@inline
+priv fn chan_queue_is_empty<T: ?Discard>(q: ChanQueue<T>) -> bool {
+    chan_buf_len<T>(q.out_buf) == 0 && chan_buf_len<T>(q.in_buf) == 0
+}
+
+/// Takes the oldest item of a queue that has one.
+@inline
+priv fn chan_queue_pop<T: ?Discard>(mut q: ChanQueue<T>) -> T {
+    if chan_buf_len<T>(q.out_buf) == 0 {
+        if q.max_cap > 0 && chan_buf_len<T>(q.in_buf) == 1 { return chan_buf_pop<T>(mut q.in_buf) }
+        queue_flip<T>(mut q)
+    }
+    chan_buf_pop<T>(mut q.out_buf)
+}
+
 /// Like [[chan_try_recv]], except that with `maybe_spin` a caller who finds the locked queue open but
 /// empty, and may spin ([[chan_can_spin]]), tries to CAS `wp` from `CHAN_WAKE_IDLE` to
 /// `CHAN_WAKE_SPIN` under the same critical section (never clobbering an active parked count). Only
@@ -2031,8 +2050,7 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
     if !partial_demote { ring_prepare_demote(a, rp) }
     let (res, signal_nf, sseq, armed, in_flight, head_pos) = chan_with_lock<T, (std.Result<T, TryRecvError>, bool, u32, bool, bool, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (std.Result<T, TryRecvError>, bool, u32, bool, bool, u64)) {
         let (rem_inflight, pos_after) = ring_demote_some_locked<T>(rp, mut q, partial_demote);
-        let b = q.max_cap > 0;
-        if chan_buf_len<T>(q.out_buf) == 0 && chan_buf_len<T>(q.in_buf) == 0 {
+        if chan_queue_is_empty<T>(q) {
             if q.closed { (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Closed }, false, 0, false, rem_inflight, pos_after)) }
             else if maybe_spin && chan_can_spin() {
                 let s = std.rt.atomic_load_at<u32>(a.ne, Ordering.Relaxed);
@@ -2041,17 +2059,9 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
             } else {
                 (q, (std.Result<T, TryRecvError>.Err { error: TryRecvError.Empty }, false, 0, false, rem_inflight, pos_after))
             }
-        } else if chan_buf_len<T>(q.out_buf) == 0 {
-            if b && chan_buf_len<T>(q.in_buf) == 1 {
-                let value = chan_buf_pop<T>(mut q.in_buf);
-                (q, (std.Result<T, TryRecvError>.Ok { value }, true, 0, false, rem_inflight, pos_after))
-            } else {
-                queue_flip<T>(mut q);
-                let value = chan_buf_pop<T>(mut q.out_buf);
-                (q, (std.Result<T, TryRecvError>.Ok { value }, b, 0, false, rem_inflight, pos_after))
-            }
         } else {
-            let value = chan_buf_pop<T>(mut q.out_buf);
+            let b = q.max_cap > 0;
+            let value = chan_queue_pop<T>(mut q);
             (q, (std.Result<T, TryRecvError>.Ok { value }, b, 0, false, rem_inflight, pos_after))
         }
     });
@@ -2203,6 +2213,40 @@ priv fn chan_park_fiber(a: ChanAddrs, seq: u32, timer: u64) -> std.Result<(), Re
     std.Result<(), RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
 }
 
+/// How [[chan_park_budget]] ended.
+@derive(Copy)
+priv enum ChanParked {
+    /// Look at the channel again, with this much time left.
+    Again(ChanBudget),
+    TimedOut,
+    Cancelled,
+}
+
+/// Parks on `not_empty` until it moves past `seq`, `budget` runs out or the scope is cancelled.
+priv fn chan_park_budget(a: ChanAddrs, seq: u32, budget: ChanBudget) -> ChanParked {
+    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED { return .Cancelled }
+    let (stepped, step, nap) = chan_budget_step(budget, std.rt.monotonic_ns(), std.u64.MAX)
+    let floor = wait_budget_last_now(stepped.inner)
+    if step == 0 { return .TimedOut }
+    if nap != 0 {
+        chan_stalled_nap(nap, floor)
+        return .Again(chan_budget_after(stepped, nap))
+    }
+    // Credit only the exact slice `park_cancel_timed` passed to `park_point` (which reflects the
+    // 20 ms `@export` clamp and honors `floor`) and only when `a.ne` stayed at `seq` with no
+    // cancellation, modulo an exact `2^32` wrap of `a.ne`.
+    let served = match park_cancel_timed(a.ne, seq, step, floor) {
+        .Some(actual_ns) => if std.rt.atomic_load_at<u32>(a.ne, .Acquire) == seq
+            && std.rt.cancel_scope_state() != std.rt.CANCEL_SCOPE_CANCELLED {
+            actual_ns
+        } else {
+            0
+        },
+        .None => 0,
+    }
+    .Again(chan_budget_after(stepped, served))
+}
+
 /// Like [[chan_recv_ptr]], but returns `RecvTimeoutError.Timeout` once `timeout_ns` nanoseconds pass
 /// without an item or close. Reuses `wake_pending` / `not_empty` so sends and closes racing the
 /// timed park cannot lose a wakeup; under VM fibers it parks on `not_empty` raced against a
@@ -2290,37 +2334,10 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
             }
             match probe {
                 .Ok(.Some(item)) => .Done(.Ok(item)),
-                .Ok(.None) => {
-                    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
-                        .Done(.Err(.Closed))
-                    } else {
-                        let (stepped, step, nap) =
-                            chan_budget_step(cur, std.rt.monotonic_ns(), std.u64.MAX)
-                        let floor = wait_budget_last_now(stepped.inner)
-                        if step == 0 {
-                            .Done(.Err(.Timeout))
-                        } else if nap != 0 {
-                            chan_stalled_nap(nap, floor)
-                            .Retry(chan_budget_after(stepped, nap))
-                        } else {
-                            // Credit only the exact slice `park_cancel_timed` passed to
-                            // `park_point` (which reflects the 20 ms `@export` clamp and honors
-                            // `floor`) and only when `a.ne` stayed at `seq` with no cancellation,
-                            // modulo an exact `2^32` wrap of `a.ne`.
-                            let served = match park_cancel_timed(a.ne, seq, step, floor) {
-                                .Some(actual_ns) => if std.rt.atomic_load_at<u32>(a.ne, .Acquire)
-                                    == seq
-                                    && std.rt.cancel_scope_state()
-                                        != std.rt.CANCEL_SCOPE_CANCELLED {
-                                    actual_ns
-                                } else {
-                                    0
-                                },
-                                .None => 0,
-                            }
-                            .Retry(chan_budget_after(stepped, served))
-                        }
-                    }
+                .Ok(.None) => match chan_park_budget(a, seq, cur) {
+                    .Again(left) => .Retry(left),
+                    .TimedOut => .Done(.Err(.Timeout)),
+                    .Cancelled => .Done(.Err(.Closed)),
                 }
                 .Err(.Timeout) => .TimeoutBaton,
                 .Err(.Closed) => .Done(.Err(.Closed)),
@@ -2520,6 +2537,10 @@ pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) { let _ = chan_
 /// Takes the next item, waiting for one. Fails `ChannelClosed` once `ch` is empty and closed, or empty
 /// while the calling task's scope is or gets cancelled ([[Channel.is_closed]] then still answers `false`).
 /// Inside a `defer` a native `recv` or `send` waits on, whatever the scope says.
+///
+/// A `recv` or [[Channel.recv_timeout]] that ends an arm of a `race`, `race_ok` or `with_timeout` takes
+/// an item only if that arm wins. It ends the arm when only a `?`, `??` or building a value from the
+/// item comes after it.
 @inline pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { ChannelClosed } { chan_recv_ptr<T>(ch.ptr)? }
 /// Waits up to `timeout_ns` nanoseconds for the next item, returning `RecvTimeoutError.Closed`
 /// where [[Channel.recv]] fails or `RecvTimeoutError.Timeout` when the deadline passes. With

@@ -1,0 +1,112 @@
+/// The receive that ends an arm of a `race`, `race_ok` or `with_timeout`: it takes its item only by
+/// winning the race (`std/sync/race_receive.blood`), so an arm that loses leaves its item behind.
+namespace blood.check;
+
+/// The receives of `std.sync` that have a twin for the end of an arm, named with `_raced` after it. The
+/// twin takes the winner word and what the arm writes there after the receive's own arguments.
+pub const RACED_RECEIVES: [str; 4] = ["Channel.recv", "Channel.recv_timeout", "Receiver.recv", "Receiver.recv_timeout"]
+
+/// The call that ends the arm being checked, and which arm of which race it is.
+@derive(Copy)
+pub struct ArmTurn { priv call: u64, priv winner_l: u32, priv arm: u64 }
+
+/// Whether `e` only reads locals and literals or builds a value from them, so an arm that has
+/// won can neither wait nor fail in it.
+priv fn turn_plain(env: Env, e: std.meta.Expr) -> bool {
+    match env.d.exprs.get_view(e.id) {
+        .Some(.Lit | .Local | .Param | .Unit | .Bool | .Int | .Uint | .Str | .LitU64 | .LitI64) => true
+        .Some(.Move { value }) => turn_plain(env, value)
+        .Some(.Block { stmts, has_tail: true, tail }) => stmts.len() == 0 && turn_plain(env, tail)
+        .Some(.Tuple { items }) => for i in items { if !turn_plain(env, i) { break false } } else { true }
+        .Some(.EnumInit { fields, .. } | .StructInit { fields, .. }) =>
+            for f in fields { if !turn_plain(env, f.value) { break false } } else { true }
+        // Written `Enum.Variant(x)`, the enum's name may be the first argument until it's sealed.
+        .Some(.Call { has_member, args, .. }) if call_names_variant(env, e) =>
+            for i in 0..args.len() { if (has_member || i > 0) && !turn_plain(env, args[i].value) { break false } } else { true }
+        _ => false
+    }
+}
+
+/// The one part of `parts` that isn't plain.
+priv fn turn_only_part(env: Env, parts: Vec<std.meta.Expr>) -> Option<std.meta.Expr> {
+    let found: Option<std.meta.Expr> = .None
+    for p in parts {
+        if turn_plain(env, p) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(p)
+    }
+    found
+}
+
+/// The call whose value is the arm's, or what the arm builds its value from and nothing more.
+priv fn turn_last_call(env: Env, arm: std.meta.Expr) -> Option<u64> {
+    loop (at: std.meta.Expr = arm, left: u64 = env.d.exprs.len()) {
+        if left == 0 { break .None }
+        let inner: Option<std.meta.Expr> = match env.d.exprs.get_view(at.id) {
+            .Some(.Call { .. }) => return .Some(at.id)
+            .Some(.Propagate { value } | .Move { value } | .FailValue { value, .. }) => .Some(value)
+            .Some(.Block { stmts, has_tail: true, tail }) if stmts.len() == 0 => .Some(tail)
+            .Some(.Let { value, body, .. }) if turn_plain(env, body) => .Some(value)
+            .Some(.Tuple { items }) => turn_only_part(env, items)
+            .Some(.EnumInit { fields, .. } | .StructInit { fields, .. }) => turn_only_part(env, [f.value for f in fields])
+            _ => .None
+        }
+        match inner {
+            .Some(e) => continue(e, left - 1)
+            .None => break .None
+        }
+    }
+}
+
+/// What to check arm number `arm` with, so that the call it ends in can claim `winner_l`.
+priv fn c_arm_turn(env: Env, arm_expr: std.meta.Expr, winner_l: Option<u32>, arm: u64) -> Option<ArmTurn> {
+    let .Some(word_l) = winner_l else { return .None }
+    let .Some(call) = turn_last_call(env, arm_expr) else { return .None }
+    .Some(ArmTurn { call, winner_l: word_l, arm })
+}
+
+/// Moves the turn from `e`, which builds a variant from `args`, to the call in them that ends the arm.
+pub fn conc_turn_into(env: Env, mut s: State, e: std.meta.Expr, args: Vec<std.meta.CallArg>) {
+    let .Some(turn) = s.arm_turn else { return }
+    if turn.call != e.id { return }
+    s.arm_turn = match turn_only_part(env, [a.value for a in args]) {
+        .Some(part) => match turn_last_call(env, part) { .Some(call) => .Some(ArmTurn { call, ..turn }), .None => .None }
+        .None => .None
+    }
+}
+
+/// What a call can name the function `name` of the standard library by.
+priv fn turn_std_fn(env: Env, name: str) -> Option<blood.Callee> {
+    for i in 0..env.sigs.slot.len() {
+        let row = env.sigs.slot[i].to_u64()
+        if row >= env.sigs.names.len() || env.sigs.names[row] != name { continue }
+        if provide_row_trusted(env, blood.SlotPath { slots: [i.to_u16()] }, true) { return .Some(.Slot { slot: i.to_u16() }) }
+    }
+    .None
+}
+
+/// The winner word and what arm number `arm` writes there, as `std.sync` takes them.
+priv fn turn_args(mut s: State, u64_ty: blood.TyId, winner_l: u32, arm: u64, o: std.meta.Expr) -> Vec<CArg> fails { blood.Unsupported } {
+    let word = v_local_use(mut s, winner_l, [], u64_ty, o)
+    let winner = c_lit(mut s, arm + 1, u64_ty, o)?
+    [CArg { value: word, access: .View }, CArg { value: winner, access: .View }]
+}
+
+/// The twin to call instead of `callee` and its arguments, when the call at `origin` ends an arm and
+/// `callee` is one of [[RACED_RECEIVES]].
+pub fn conc_raced_call(env: Env, mut s: State, callee: blood.Callee, args: Vec<CArg>, origin: std.meta.Expr) -> Option<(blood.Callee, Vec<CArg>)> fails { blood.Unsupported } {
+    let .Some(turn) = s.arm_turn else { return .None }
+    let .Slot { slot } = callee else { return .None }
+    if turn.call != origin.id { return .None }
+    let path = blood.SlotPath { slots: [slot] }
+    let .Some(row) = blood.row_at(env.sigs, path) else { return .None }
+    if row.to_u64() >= env.sigs.names.len() || !provide_row_trusted(env, path, true) { return .None }
+    let name = env.sigs.names[row.to_u64()]
+    for label in RACED_RECEIVES { if name == "std.sync.$label" { break } } else { return .None }
+    let .Some(raced) = turn_std_fn(env, "${name}_raced") else { return .None }
+    s.arm_turn = .None
+    let u64_ty = ty(mut s, blood.TyNode.Int { signed: false, bits: 64 }, site(origin))?
+    let with_arm = args.clone()
+    with_arm.append_move(turn_args(mut s, u64_ty, turn.winner_l, turn.arm, origin)?)
+    .Some((raced, with_arm))
+}

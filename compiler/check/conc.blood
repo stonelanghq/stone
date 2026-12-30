@@ -243,14 +243,12 @@ priv fn c_cancel_tok(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u
 }
 /// One strong claim of a race's winner word: `0` (nobody published yet) becomes `arm + 1`, and the
 /// answer says whether this arm was the first to publish. A loser never replaces the index, even
-/// when it observes the cancellation the winner asked for and fails.
+/// when it observes the cancellation the winner asked for and fails. The receive an arm ends in may
+/// have claimed the word already ([[conc_raced_call]]).
 priv fn c_claim_winner(env: Env, mut s: State, tc: ConcTasks, winner_l: u32, arm: u64, o: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
-    let addr = v_local_use(mut s, winner_l, [], tc.u64_ty, o)
-    let none = c_lit(mut s, 0, tc.u64_ty, o)?; let mine = c_lit(mut s, arm + 1u64, tc.u64_ty, o)?
-    let ok = c_lit(mut s, C_ORD_ACQ_REL, tc.u64_ty, o)?; let fail_order = c_lit(mut s, C_ORD_ACQUIRE, tc.u64_ty, o)?
-    let pair = ty(mut s, blood.TyNode.Tuple { items: [tc.u64_ty, tc.bool_ty] }, site(o))?
-    let cas = c_intrinsic(env, mut s, "atomic_compare_exchange_at", [addr, none, mine, ok, fail_order], [tc.u64_ty], pair, o)?
-    agg_project(mut s, cas, VStep.Field { index: 1, ty: tc.bool_ty }, tc.bool_ty, o)
+    let claim = turn_std_fn(env, "std.sync.race_claim") ?? fail missing(site(o), blood.Construct.Scope)
+    let args = turn_args(mut s, tc.u64_ty, winner_l, arm, o)?
+    v_call(env, mut s, claim, args, [], [], [], tc.bool_ty, o)?
 }
 /// Requests the scope's cancellation only when this arm first claimed the race's winner word.
 priv fn c_cancel_if(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u32, claimed: u32, o: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
@@ -263,8 +261,9 @@ priv fn c_cancel_if(env: Env, mut s: State, r: Request, tc: ConcTasks, tok_l: u3
 }
 /// An arm checked as its own task in the current (task) body: no loop or caller frame reaches out
 /// of it, and its failures land on an open handler, returned with its value and what it raised.
-priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token: u32, ret: blood.TyId, open_scope: bool) -> (u32, Vec<blood.SlotPath>, HandlerFrame) fails { blood.Rejected, blood.Unsupported } {
+priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token: u32, ret: blood.TyId, open_scope: bool, turn: Option<ArmTurn>) -> (u32, Vec<blood.SlotPath>, HandlerFrame) fails { blood.Rejected, blood.Unsupported } {
     let outer = dot_flow(s)
+    let outer_turn = std.mem.replace(mut s.arm_turn, turn)
     let loops = std.mem.take(mut s.loops)
     flow_set(mut s, DotFlow { in_defer: false, in_conc_arm: true, ret, tries: outer.tries, in_errdefer: false })
     s.tries.push(TryFrame { raised: [] })
@@ -281,6 +280,7 @@ priv fn c_isolated(env: Env, mut s: State, move r: Request, tc: ConcTasks, token
         inner.scope.push(Binding { name: "@conc:scope", local: bf, binder: blood.Binder.View })
     }
     let body = check_scoped_expr(env, mut s, inner, outer, move loops, true)?
+    s.arm_turn = outer_turn
     let n = c_leave(env, mut s, depth, body, inner.expr)?
     let _ = s.b.pop_handler()?
     let frame = s.tries.pop() ?? fail missing(site(inner.expr), blood.Construct.Malformed)
@@ -372,7 +372,7 @@ priv fn conc_fork(
     let token = new_view_local(mut s, tc.token_ty)
     c_set(env, mut s, token, inherited)?
     let (body_n, raised, h) = c_isolated(
-        env, mut s, child(r, body, Option.None), tc, token, tc.unit_ty, false,
+        env, mut s, child(r, body, Option.None), tc, token, tc.unit_ty, false, .None,
     )?
     let body_ty = known_ty(mut s, body_n, site(body))?
     if raised.len() > 1 {
@@ -652,7 +652,7 @@ priv fn conc_multi(env: Env, mut s: State, r: Request, arms: Vec<std.meta.Expr>,
     for i: u64 in 0..arms.len() {
         let o = arms[i]
         let id = c_open_task(mut s, tc, o)?; s.bodies[id.to_u64()].conc_arm = true
-        let (n, errs, h) = c_isolated(env, mut s, child(r, arms[i], win_ty), tc, tok_l, tc.unit_ty, false)?; let t = known_ty(mut s, n, site(arms[i]))?
+        let (n, errs, h) = c_isolated(env, mut s, child(r, arms[i], win_ty), tc, tok_l, tc.unit_ty, false, c_arm_turn(env, arms[i], winner_l, i))?; let t = known_ty(mut s, n, site(arms[i]))?
         if is_race {
             if win_ty is .Some(w) { let _ = expect_node(env, mut s, n, w, site(o), blood.Code.TypeMismatch)? }
             else if !ty_is_never(s.b.g.types, t) { win_ty = .Some(t) }

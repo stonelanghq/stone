@@ -1,0 +1,242 @@
+/// Receives that end an arm of a `race`, `race_ok` or `with_timeout`: such a receive takes an item
+/// only if its arm wins, so an arm that loses leaves the item in the channel. The compiler calls
+/// them in place of the plain ones (`compiler/check/conc/turn.blood`).
+///
+/// The arms share one winner word: `0` until an arm wins, then that arm's index plus one. An item
+/// behind the channel's lock can't go anywhere, so the arm claims the word first and pops then. On a
+/// ring another receiver can always be faster, so the arm holds the word at [[RACE_TAKING]] for one
+/// look that neither waits nor traps, and then keeps it or puts `0` back.
+namespace std.sync
+
+/// The winner word while an arm looks at a ring.
+priv const RACE_TAKING: u64 = std.u64.MAX
+/// How many times [[race_pause]] spins, each twice as long as the last, before it sleeps instead.
+priv const RACE_SPIN_ROUNDS: u32 = 6
+
+/// One arm of a race.
+@derive(Copy)
+priv struct RaceArm {
+    /// The address of the winner word.
+    priv word: u64,
+    /// What the word holds once this arm has won.
+    priv winner: u64,
+}
+
+@derive(Copy)
+priv enum RaceClaim {
+    Won,
+    Lost,
+    /// Another arm holds the word for a moment.
+    Busy,
+}
+
+/// Makes `arm` the winner if no arm is yet. Claiming again after winning answers `Won`.
+@inline
+priv fn RaceArm.claim(arm: RaceArm) -> RaceClaim {
+    let (seen, won) = std.rt.atomic_cas_at<u64>(arm.word, 0, arm.winner, .AcqRel, .Acquire)
+    if won || seen == arm.winner { .Won } else if seen == RACE_TAKING { .Busy } else { .Lost }
+}
+
+/// Holds the word while `arm` looks at a ring; [[RaceArm.settle]] must follow.
+@inline
+priv fn RaceArm.hold(arm: RaceArm) -> RaceClaim {
+    let (seen, held) = std.rt.atomic_cas_at<u64>(arm.word, 0, RACE_TAKING, .AcqRel, .Acquire)
+    if held { .Won } else if seen == RACE_TAKING { .Busy } else { .Lost }
+}
+
+/// Ends a [[RaceArm.hold]]: the arm wins if it `took` an item.
+@inline
+priv fn RaceArm.settle(arm: RaceArm, took: bool) {
+    std.rt.atomic_store_at<u64>(arm.word, if took { arm.winner } else { 0 }, .Release)
+}
+
+/// Waits before looking again at a word or channel that was busy. The thread it waits for may not be
+/// running, so after a few spins this one sleeps for a moment to let others run.
+@cold
+priv fn race_pause(tries: u32) {
+    if tries >= RACE_SPIN_ROUNDS { chan_stalled_nap(RING_INFLIGHT_WAIT_NS, 0); return }
+    for _ in 0..(1u32 << tries) { std.rt.spin_loop_hint() }
+}
+
+/// Makes the arm that writes `winner` to the word at `word` the winner of its race, or answers
+/// `false` when another arm is. The compiler calls it once an arm has its value.
+priv fn race_claim(word: u64, winner: u64) -> bool {
+    let arm = RaceArm { word, winner }
+    loop (tries: u32 = 0) {
+        match arm.claim() {
+            .Won => break true,
+            .Lost => break false,
+            .Busy => race_pause(tries),
+        }
+        continue(std.num.min(tries + 1, RACE_SPIN_ROUNDS))
+    }
+}
+
+/// What one try of a raced receive found.
+@derive(Copy)
+priv enum RacedTry<T> {
+    Took { value: T },
+    Empty,
+    /// There may be an item, but another thread was in the way.
+    Busy,
+    /// The channel is closed and empty, or another arm has won.
+    Closed,
+    TimedOut,
+}
+
+/// Takes an item if there is one and `arm` wins with it.
+priv fn chan_try_recv_raced<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, arm: RaceArm) -> RacedTry<T> {
+    if rp != 0 {
+        match arm.hold() {
+            .Won => (),
+            .Lost => return .Closed,
+            .Busy => return .Busy,
+        }
+        let got = ring_try_recv_fast<T>(a.sa, rp, .Once)
+        arm.settle(got is .Ok { .. })
+        match move got {
+            .Ok { value } => {
+                std.sync.fence(.SeqCst)
+                chan_signal_room(a)
+                return .Took { value }
+            }
+            .Empty => return .Empty,
+            .InFlight { .. } | .Contended => return .Busy,
+            .Slow => (),
+        }
+    }
+    ring_prepare_demote(a, rp)
+    let (found, room) = chan_with_lock<T, (RacedTry<T>, bool)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (RacedTry<T>, bool)) {
+        ring_demote_locked<T>(rp, mut q)
+        if chan_queue_is_empty<T>(q) {
+            return (q, (if q.closed { .Closed } else { .Empty }, false))
+        }
+        match arm.claim() {
+            .Won => {
+                let value = chan_queue_pop<T>(mut q)
+                let bounded = q.max_cap > 0
+                (q, (.Took { value }, bounded))
+            }
+            .Lost => (q, (.Closed, false)),
+            .Busy => (q, (.Busy, false)),
+        }
+    })
+    if room { chan_signal_room(a) }
+    found
+}
+
+/// How long a raced receive still waits.
+@derive(Copy)
+priv enum RacedWait {
+    Forever,
+    Until(ChanBudget),
+    /// Until this timer of a VM fiber fires.
+    Timer(u64),
+}
+
+priv fn raced_wait_start(a: ChanAddrs, timeout_ns: Option<u64>) -> RacedWait {
+    let .Some(ns) = timeout_ns else { return .Forever }
+    if std.rt.fibers_active() { .Timer(std.rt.vm_wait_arm(a.ne, ns)) } else { .Until(chan_budget_start(ns, std.rt.monotonic_ns())) }
+}
+
+/// Parks until something is sent or closed, `wait` runs out or the scope is cancelled: what to
+/// answer, and how long is left.
+priv fn raced_park<T: ?Discard>(a: ChanAddrs, seq: u32, wait: RacedWait) -> (RacedTry<T>, RacedWait) {
+    match wait {
+        .Forever => (if std.rt.park_cancel(a.ne, seq, .None) { .Empty } else { .Closed }, wait),
+        .Timer(timer) => (match chan_park_fiber(a, seq, timer) {
+            .Ok(_) => .Empty,
+            .Err(.Timeout) => .TimedOut,
+            .Err(.Closed) => .Closed,
+        }, wait),
+        .Until(budget) => match chan_park_budget(a, seq, budget) {
+            .Again(left) => (.Empty, .Until(left)),
+            .TimedOut => (.TimedOut, wait),
+            .Cancelled => (.Closed, wait),
+        },
+    }
+}
+
+/// Spins until the ring at `rp` has an item, if spinning is worth it here. No arm holds the word
+/// meanwhile, so another arm can win.
+priv fn raced_spin(rp: u64) -> bool {
+    if rp == 0 || !chan_can_spin() { return false }
+    let packed = std.rt.atomic_load_at<u32>(rp + RING_RECV_SPIN_OFF, .Relaxed)
+    let (found, _) = ring_spin_recv(rp, chan_ring_spin_budget(packed))
+    chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, packed, found is .Ready)
+    found is .Ready
+}
+
+/// Tries until there's an item for `arm`, another arm has won or `wait` runs out.
+priv fn chan_recv_raced_wait<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, arm: RaceArm, wait: RacedWait) -> std.Result<T, RecvTimeoutError> {
+    let step = chan_try_recv_raced<T>(a, rp, arm)
+    let left = wait
+    let busy: u32 = 0
+    loop {
+        let blocked = match move step {
+            .Took { value } => return .Ok(value),
+            .Closed => return .Err(.Closed),
+            .TimedOut => return .Err(.Timeout),
+            .Busy => true,
+            .Empty => false,
+        }
+        if blocked {
+            race_pause(busy)
+            busy = std.num.min(busy + 1, RACE_SPIN_ROUNDS)
+            step = chan_try_recv_raced<T>(a, rp, arm)
+            continue
+        }
+        busy = 0
+        if raced_spin(rp) {
+            step = chan_try_recv_raced<T>(a, rp, arm)
+            continue
+        }
+        let (next, rest) = chan_with_park_slot<(RacedTry<T>, RacedWait)>(a, |seq: u32| {
+            std.sync.fence(.SeqCst)
+            match chan_try_recv_raced<T>(a, rp, arm) {
+                .Empty => raced_park<T>(a, seq, left),
+                other => (other, left),
+            }
+        })
+        step = move next
+        left = rest
+    }
+}
+
+/// [[chan_recv_ptr]], or [[chan_recv_timeout]] with a `timeout_ns`, for a receive that ends `arm`.
+/// Answers `.Closed` once another arm has won.
+priv fn chan_recv_raced<T: ?Discard + std.Portable>(ptr: u64, arm: RaceArm, timeout_ns: Option<u64>) -> std.Result<T, RecvTimeoutError> {
+    let a = chan_addrs<T>(ptr)
+    let rp = chan_ring_ptr<T>(ptr)
+    // An item that's already there needs no clock and no timer.
+    match chan_try_recv_raced<T>(a, rp, arm) {
+        .Took { value } => return .Ok(value),
+        .Closed | .TimedOut | .Empty | .Busy => (),
+    }
+    let wait = raced_wait_start(a, timeout_ns)
+    let got = chan_recv_raced_wait<T>(a, rp, arm, wait)
+    if wait is .Timer(timer) { std.rt.vm_wait_disarm(timer) }
+    // A send may have woken this receive, and no other, for an item it now leaves behind.
+    if got is .Err(_) { chan_signal_not_empty(a) }
+    got
+}
+
+/// [[Channel.recv]] for a receive that ends an arm.
+priv fn Channel.recv_raced<T: ?Discard + std.Portable>(ch: Channel<T>, word: u64, winner: u64) -> T fails { ChannelClosed } {
+    match chan_recv_raced<T>(ch.ptr, RaceArm { word, winner }, .None) { .Ok(item) => item, .Err(_) => fail ChannelClosed {} }
+}
+
+/// [[Channel.recv_timeout]] for a receive that ends an arm.
+priv fn Channel.recv_timeout_raced<T: ?Discard + std.Portable>(ch: Channel<T>, timeout_ns: u64, word: u64, winner: u64) -> std.Result<T, RecvTimeoutError> {
+    chan_recv_raced<T>(ch.ptr, RaceArm { word, winner }, .Some(timeout_ns))
+}
+
+/// [[Receiver.recv]] for a receive that ends an arm.
+priv fn Receiver.recv_raced<T: ?Discard + std.Portable>(r: Receiver<T>, word: u64, winner: u64) -> T fails { ChannelClosed } {
+    match chan_recv_raced<T>(r.ptr, RaceArm { word, winner }, .None) { .Ok(item) => item, .Err(_) => fail ChannelClosed {} }
+}
+
+/// [[Receiver.recv_timeout]] for a receive that ends an arm.
+priv fn Receiver.recv_timeout_raced<T: ?Discard + std.Portable>(r: Receiver<T>, timeout_ns: u64, word: u64, winner: u64) -> std.Result<T, RecvTimeoutError> {
+    chan_recv_raced<T>(r.ptr, RaceArm { word, winner }, .Some(timeout_ns))
+}

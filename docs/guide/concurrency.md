@@ -17,6 +17,11 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
   (infallible), `Task.cancel(move t)` (scope joins).
 - `all { a(), b() }`: failure cancels/joins siblings, propagates. `race`: first result
   cancels/joins siblings. `race_ok`: first success, else first error.
+- A `recv()` or `recv_timeout()` that ends an arm of `race`, `race_ok` or `with_timeout` takes a
+  message only if that arm wins: `race { a.recv()?, b.recv()? }` or
+  `race { Event.A(a.recv()?), Event.B(b.recv()?) }` loses none. A losing arm still drops a message
+  it got from `try_recv()`, in a function it called, in a `race` or `with_timeout` inside it, or
+  before doing more work.
 - `with_timeout(d) { ... }` cancels, joins, fails `std.tasks.Timeout` (`d <= 0` immediately); blocked work needs concurrent `Tasks`.
 - `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource`
   (`new`,`token`,`share`,`cancel`,`close`). Cancel wakes `sleep`, `CancelToken.wait`,
