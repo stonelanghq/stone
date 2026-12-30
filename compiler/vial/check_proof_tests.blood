@@ -12,7 +12,7 @@ test "--proof takes the paths check takes, and the whole checkout without any" {
 }
 
 test "a goal is a percentage from 1 to 100" {
-    assert proof_parse(["check", "--proof=90", "a.blood"])?.proof == .Some(90)
+    assert proof_parse(["check", "--proof=90", "a.blood"])?.proof is .Some(ask) && ask.goal == 90 && !ask.fresh
     for wrong in ["0", "101", "all"] {
         assert try { let _ = parse_args(["check", "--proof=$wrong"], DRIVE_DEFAULT_DB, .Compact)?; false } catch {
             e => e is CliError.BadOperand { arg, .. } && arg == wrong
@@ -20,20 +20,40 @@ test "a goal is a percentage from 1 to 100" {
     }
 }
 
-/// What `check --proof` answers about `name`, in a package of these files.
-priv fn proof_of(files: Vec<(str, str)>, name: str) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
-    proof_in("Package { name: \"app\", version: \"0.1.0\" }", files, name)?
+test "--fresh goes with --proof and nothing else" {
+    assert proof_parse(["check", "--proof", "--fresh"])?.proof is .Some(ask) && ask.goal == 0 && ask.fresh
+    assert try { let _ = parse_args(["check", "--fresh"], DRIVE_DEFAULT_DB, .Compact)?; false } catch {
+        e => e is CliError.BadOperand { want, .. } && want == "--fresh requires --proof"
+    }
 }
 
-/// The same, with the package written out.
-priv fn proof_in(package: str, files: Vec<(str, str)>, name: str) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
-    let dir = std.os.temp_dir(sse_tmp(), "vial-proof")?
-    defer { std.os.remove_all(dir) ?? () }
+/// An ordinary package.
+priv const APP: str = "Package { name: \"app\", version: \"0.1.0\" }"
+
+/// `check --proof` on `name` in the package at `dir`.
+priv fn proof_inv(dir: str, name: str, ask: ProofAsk) -> CliInvocation {
+    CliInvocation { format: .Json, ..b2b_inv("$dir/.db", Command.Profile { req: proof_request([name.clone()], ask) }) }
+}
+
+/// Runs `inv` in the package at `dir`, after writing these files to it.
+priv fn proof_run(
+    dir: str, package: str, files: Vec<(str, str)>, inv: CliInvocation,
+) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.emit.EmitFault, std.json.Bad } {
     b2b_put(dir, "package.blood", "$package\n")
     for (path, text) in files { b2b_put(dir, path, "namespace app\n\n$text") }
     let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 97 }, "")?
-    let ask = b2b_inv("$dir/.db", Command.Profile { req: proof_request([name.clone()], 0) })
-    std.json.decode<blood.vial.ProofReport>(b2b_profile(dir, CliInvocation { format: .Json, ..ask }, id).text.trim())?
+    std.json.decode<blood.vial.ProofReport>(b2b_profile(dir, inv, id).text.trim())?
+}
+
+/// What `check --proof` answers about `name`, in a new package of these files.
+priv fn proof_in(package: str, files: Vec<(str, str)>, name: str) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
+    let dir = std.os.temp_dir(sse_tmp(), "vial-proof")?
+    defer { std.os.remove_all(dir) ?? () }
+    proof_run(dir, package, files, proof_inv(dir, name, ProofAsk { goal: 0 }))?
+}
+
+priv fn proof_of(files: Vec<(str, str)>, name: str) -> blood.vial.ProofReport needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { std.os.Errno, blood.emit.EmitFault, std.json.Bad } {
+    proof_in(APP, files, name)?
 }
 
 test "check --proof counts a call's requires, and places what's left in the source" {
@@ -151,7 +171,7 @@ fails { std.os.Errno, std.sys.IoError, std.json.Bad, blood.emit.EmitFault, blood
     b2b_put(dir, "workspace.blood", if mounted { "Workspace { members: [\"app\"] }\n" } else { "Workspace { members: [\"app\", \"std\"] }\n" })
     b2b_put(dir, "app/package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
     b2b_put(dir, "app/a.blood", "namespace app\n\n$text")
-    let ask = b2b_inv("$dir/.db", Command.Profile { req: proof_request(["app/a.blood"], 0) })
+    let ask = b2b_inv("$dir/.db", Command.Profile { req: proof_request(["app/a.blood"], ProofAsk { goal: 0 }) })
     let prof = blood.drive_core.RunProfile.with_sink(.Off)
     std.json.decode<blood.vial.ProofReport>(exec_profile_v2(CliInvocation { format: .Json, ..ask }, dir, mut lib, id, mut prof)?.text.trim())?
 }
@@ -499,4 +519,40 @@ test "a function with no name might call anything it refers to, and a constant t
     assert !helper_is_open(true, .Unit)?
     assert helper_is_open(false, .Unit)?
     assert helper_is_open(true, .FnSummary)?
+}
+
+/// A private function, and the one call that decides whether its index is in range.
+priv fn proof_last(at: u64) -> str {
+    "priv fn get(v: [u64; 4], i: u64) -> u64 { v[i] }\n\npub fn last(v: [u64; 4]) -> u64 { get(v, $at) }\n"
+}
+
+test "a run starts from the last one's proofs and keeps up with edits, unless it's --fresh" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "vial-proof-again")?
+        defer { std.os.remove_all(dir) ?? () }
+        let seen: Vec<(bool, u64, u64)> = []
+        // An index one too far must take back the proof in `get`, whose own code didn't change.
+        for (at, fresh) in [(3u64, false), (3u64, false), (4u64, false), (3u64, false), (3u64, true)] {
+            let r = proof_run(dir, APP, [("a.blood", proof_last(at))], proof_inv(dir, "a.blood", ProofAsk { goal: 0, fresh }))?
+            seen.push((r.incremental, r.by_vial, r.open.len()))
+        }
+        assert seen == [(false, 1u64, 0u64), (true, 1u64, 0u64), (true, 0u64, 1u64), (true, 1u64, 0u64), (false, 1u64, 0u64)]
+    }
+}
+
+test "a frozen run keeps no proofs, and neither does one with a read-only store" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "vial-proof-frozen")?
+        defer { std.os.remove_all(dir) ?? () }
+        let files: Vec<(str, str)> = [("a.blood", "pub fn at(v: [u64; 4]) -> u64 { v[3] }\n")]
+        let kept = "$dir/.db/k2-objects/object_receipt"
+        let usual = proof_inv(dir, "a.blood", ProofAsk { goal: 0 })
+        let _ = proof_run(dir, APP, files, usual)?
+        assert std.sys.Fs.exists(kept)?
+        std.os.remove_all(kept)?
+        for inv in [CliInvocation { frozen: true, ..usual.clone() }, CliInvocation { read_only_store: true, ..usual.clone() }] {
+            let _ = proof_run(dir, APP, files, inv)?
+            assert !std.sys.Fs.exists(kept)?
+        }
+    }
 }
