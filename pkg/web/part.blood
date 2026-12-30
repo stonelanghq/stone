@@ -172,6 +172,15 @@ pub struct IslandEntry {
     pub pending_cmds: Vec<HostCmd>
     pub dirty: bool
     pub restore_status: Option<(u8, str)>
+    /// The state before on_mount ran, which is what the server drew; ADOPT draws it so the
+    /// page's markup matches, then asks for a commit to the real state. Empty without
+    /// on_mount, and after ADOPT.
+    pub ssr_state: Vec<u8>
+    /// Set by that ADOPT: its patch ends with OP_NEED_COMMIT.
+    pub commit_after: bool
+    /// The host commands the last ADOPT sent. If the page rejects that ADOPT, its commands
+    /// never ran there, so the force-clear remount that follows sends them again.
+    pub adopt_cmds: Vec<HostCmd>
 }
 
 /// Single `std.hot` box per WASM module holding every island and the last reply for `ABI_READ`.
@@ -233,6 +242,12 @@ priv fn run_commit_with_state<S, M, P>(
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
     emit_bindings(entry.rec.current, mut next_store, mut ops, true)
     emit_effects(mut next_store, aims, sse_decls, timer_decls, shortcut_decls, wants_route, cmds, mut ops)
+    if adopt {
+        entry.adopt_cmds = move cmds
+    } else if !entry.adopt_cmds.is_empty() {
+        entry.adopt_cmds.clear()
+    }
+    if std.mem.replace(mut entry.commit_after, false) { ops.need_commit() }
     next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
@@ -400,7 +415,9 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
         let store = Store.new()
         store.reduced_motion = reduced
         let pending: Vec<HostCmd> = []
+        let ssr_state: Vec<u8> = []
         if part.mount_fn is .Some(mf) {
+            ssr_state = encode_raw<S>(state)
             let cmds = Cmds.new<M>()
             let env = Env { motion: if reduced { .Reduced } else { .Full } }
             mf(mut state, env, mut cmds)
@@ -419,6 +436,9 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
             pending_cmds: move pending,
             dirty: true,
             restore_status: .None,
+            ssr_state: move ssr_state,
+            commit_after: false,
+            adopt_cmds: [],
         }
         b.table.islands.push(move entry)
         b.table.last_out = [1u8]
@@ -504,6 +524,9 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
             pending_cmds: [],
             dirty: true,
             restore_status: .Some((status, note.clone())),
+            ssr_state: [],
+            commit_after: false,
+            adopt_cmds: [],
         }
         b.table.islands.push(move entry)
         let out = WireOut.new()
@@ -515,10 +538,30 @@ pub fn Bundle.add<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>
 
     let .Some(idx) = find_island(b.table, b.arg) else { return }
     if b.op == ABI_ADOPT {
-        b.table.last_out = run_commit(mut b.table.islands[idx], part, true)
+        let pre = std.mem.replace(mut b.table.islands[idx].ssr_state, [])
+        let ssr: Option<S> = if pre.is_empty() { .None } else {
+            if (try { decode_raw<S>(pre)? }) is .Ok(st) { .Some(move st) } else { .None }
+        }
+        match move ssr {
+            .Some(st) => {
+                b.table.islands[idx].commit_after = true
+                b.table.last_out = run_commit_with_state(mut b.table.islands[idx], part, st, true)
+            },
+            .None => { b.table.last_out = run_commit(mut b.table.islands[idx], part, true) },
+        }
     } else if b.op == ABI_COMMIT {
         if !b.input.is_empty() && b.input[0u64] == 1u8 {
             b.table.islands[idx].rec.force_clear = true
+            // After a rejected ADOPT nothing it sent ran on the page: send its commands again,
+            // and open the subscriptions afresh.
+            let resend = std.mem.replace(mut b.table.islands[idx].adopt_cmds, [])
+            let later = std.mem.replace(mut b.table.islands[idx].pending_cmds, [])
+            for hc in move later { resend.push(move hc) }
+            b.table.islands[idx].pending_cmds = move resend
+            b.table.islands[idx].store.active_sse.clear()
+            b.table.islands[idx].store.active_timers.clear()
+            b.table.islands[idx].store.active_shortcuts.clear()
+            b.table.islands[idx].store.active_route = false
         }
         b.table.last_out = run_commit(mut b.table.islands[idx], part, false)
     } else if b.op == ABI_EVENT {

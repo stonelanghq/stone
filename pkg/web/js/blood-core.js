@@ -676,6 +676,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             trackNode(h, el);
             adopted++;
           } else if (el && el.nodeType === 3) {
+            // Server text that differs (data the client got another way) takes the client's.
+            if (el.nodeValue !== text) el.nodeValue = text;
             trackNode(h, el);
             adopted++;
           } else {
