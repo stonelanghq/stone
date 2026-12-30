@@ -20,7 +20,7 @@ awk -v dir="$work" '
 # which takes minutes, so those tests run just for the plants in that code.
 quick=$(cd "$tree" && ls compiler/vial/check/*_tests.blood compiler/vial/find/*_tests.blood compiler/vial/report_tests.blood compiler/vial/sizes_tests.blood compiler/vial/kept_tests.blood | grep -v sites_needs)
 whole=compiler/vial/check_proof_tests.blood
-suggest=compiler/vial/suggest_tests.blood
+suggest="compiler/vial/suggest_tests.blood compiler/vial/suggest_random_tests.blood"
 run_tests() { (cd "$tree" && blood --db "$work/db" test --timeout 600 "$@" 2>&1 | grep 'picked=' | tail -1); }
 
 # With no plant they have to pass, or a failure would say nothing. This takes 11 GB of memory.

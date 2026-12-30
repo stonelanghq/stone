@@ -171,6 +171,8 @@ Two rarer cases it doesn't see:
 - The sum in a line goes one past the last index, so it can overflow where the loop didn't. With `u8` numbers, `for i in 0..n { a[k + i] }` can read `a[255]`, and `k + n` is then 256.
 - A call in the loop may end the program before the index is reached.
 
+`suggest_random_tests.blood` looks for other cases. It runs random loops by hand, and fails when a line would have stopped a loop that gets to its end. `blood test --seeds 300 "blood.drive.no line is too strict for a random loop"` tries 30,000 of them.
+
 If the loop is the first thing in the function, a `requires` does the same as the `assert` and tells callers too.
 
 ### Where proofs live
