@@ -361,9 +361,9 @@ priv struct LiveLoanScratch {
     priv values: Vec<u64>
     priv flips: Vec<u64> = []
     priv flip_start: Vec<u64> = []
-    priv prev_h: Vec<u64> = []
-    priv prev_v: Vec<u64> = []
-    priv prev_r: Vec<u64> = []
+    priv flips_h: Vec<u64> = []
+    priv flips_v: Vec<u64> = []
+    priv flips_r: Vec<u64> = []
 }
 
 priv const LIVE_FLIP_HOLDER: u64 = 0u64
@@ -372,16 +372,6 @@ priv const LIVE_FLIP_PENDING: u64 = 2u64
 
 /// Pushes `(kind << 62) | bit` for every bit that differs between `a` and `b`.
 @inline
-priv fn live_push_flips(a: Vec<u64>, b: Vec<u64>, kind: u64, mut out: Vec<u64>) {
-    for k in 0..a.len() {
-        let word = a[k] ^ b[k]
-        while word != 0u64 {
-            out.push((kind << 62) | (k * 64u64 + word.trailing_zeros()))
-            word = word & (word - 1u64)
-        }
-    }
-}
-
 /// Turns the rows before op `i` of the traced block into the rows after it.
 priv fn live_replay_flips(mut sc: LiveLoanScratch, i: u64) {
     for k in sc.flip_start[i]..sc.flip_start[i + 1] {
@@ -474,41 +464,47 @@ priv fn live_trace_block_loans(ctx: LiveSolveCtx, b: u64, eligible: Vec<bool>, f
     for k in 0..ctx.lw { sc.pending.bits[k] = reserved_exit[b * ctx.lw + k] }
     live_term(ctx.g, ctx.domains, ctx.flow, ctx.g.blocks.rows[b].term, mut sc.holders, frame_keep, frame_mask)
     mode_term_gen(ctx.g, ctx.g.blocks.rows[b], mut sc.values)
-    if sc.prev_h.len() < ctx.hw { sc.prev_h = Vec.filled(ctx.hw, 0u64) }
-    if sc.prev_v.len() < vw { sc.prev_v = Vec.filled(vw, 0u64) }
-    if sc.prev_r.len() < ctx.lw { sc.prev_r = Vec.filled(ctx.lw, 0u64) }
-    sc.flips.truncate(0)
-    // Walked backward, op i's flips are found before op i - 1's: record each op's end, then
-    // turn the ends into starts in op order.
-    let ends = Vec.filled(n, 0u64)
+    // Each row records the bits an op changes as it changes them, so an op costs its own writes,
+    // not a copy and compare of every row word.
+    let hs = LiveFlipBits { bits: std.mem.take(mut sc.holders.bits), kind: LIVE_FLIP_HOLDER, flips: std.mem.take(mut sc.flips_h) }
+    let vs = LiveFlipBits { bits: std.mem.take(mut sc.values), kind: LIVE_FLIP_VALUE, flips: std.mem.take(mut sc.flips_v) }
+    let ps = LiveFlipBits { bits: std.mem.take(mut sc.pending.bits), kind: LIVE_FLIP_PENDING, flips: std.mem.take(mut sc.flips_r) }
+    hs.flips.truncate(0)
+    vs.flips.truncate(0)
+    ps.flips.truncate(0)
+    // Walked backward, op i's flips are found before op i - 1's: record each op's end in each
+    // row's list, then turn the ends into starts in op order.
+    let ends = Vec.filled(3u64 * n, 0u64)
     let i = n
     while i > 0 {
         i = i - 1
         let id = ctx.g.blocks.rows[b].ops[i]
-        for k in 0..ctx.hw { sc.prev_h[k] = sc.holders.bits[k] }
-        for k in 0..vw { sc.prev_v[k] = sc.values[k] }
-        for k in 0..ctx.lw { sc.prev_r[k] = sc.pending.bits[k] }
-        if ctx.hw > 0 { live_reverse_id(ctx.g, ctx.domains, ctx.flow.loans, id, mut sc.holders) }
-        mode_reverse_op_id(ctx.g, ctx.domains, id, mut sc.values)
-        live_reverse_reserved(ctx.g, ctx.domains, ctx.mode, ctx.flow, eligible, id, mut sc.pending)
-        live_push_flips(sc.prev_h, sc.holders.bits, LIVE_FLIP_HOLDER, mut sc.flips)
-        live_push_flips(sc.prev_v, sc.values, LIVE_FLIP_VALUE, mut sc.flips)
-        live_push_flips(sc.prev_r, sc.pending.bits, LIVE_FLIP_PENDING, mut sc.flips)
-        ends[i] = sc.flips.len()
+        if ctx.hw > 0 { live_reverse_id(ctx.g, ctx.domains, ctx.flow.loans, id, mut hs) }
+        mode_reverse_op_into(ctx.g, ctx.domains, id, mut vs)
+        live_reverse_reserved(ctx.g, ctx.domains, ctx.mode, ctx.flow, eligible, id, mut ps)
+        ends[3u64 * i] = hs.flips.len()
+        ends[3u64 * i + 1u64] = vs.flips.len()
+        ends[3u64 * i + 2u64] = ps.flips.len()
     }
-    // The flips were pushed from the last op to the first, so op i owns the entries from the next
-    // op's end (the start, for the last op) to its own end. Gather the runs in op order.
-    let total = sc.flips.len()
-    let ordered: Vec<u64> = Vec.with_capacity(total)
+    // Op i owns the entries of each list from the next op's end (the start, for the last op) to
+    // its own end. Gather the runs in op order.
+    sc.flips.truncate(0)
     sc.flip_start.truncate(0)
     for k in 0..n {
-        sc.flip_start.push(ordered.len())
-        let hi = ends[k]
-        let lo = if k + 1 < n { ends[k + 1] } else { 0u64 }
-        for e in lo..hi { ordered.push(sc.flips[e]) }
+        sc.flip_start.push(sc.flips.len())
+        let nx = 3u64 * (k + 1)
+        let at = 3u64 * k
+        for e in (if k + 1 < n { ends[nx] } else { 0u64 })..ends[at] { sc.flips.push(hs.flips[e]) }
+        for e in (if k + 1 < n { ends[nx + 1u64] } else { 0u64 })..ends[at + 1u64] { sc.flips.push(vs.flips[e]) }
+        for e in (if k + 1 < n { ends[nx + 2u64] } else { 0u64 })..ends[at + 2u64] { sc.flips.push(ps.flips[e]) }
     }
-    sc.flip_start.push(ordered.len())
-    sc.flips = move ordered
+    sc.flip_start.push(sc.flips.len())
+    sc.holders.bits = move hs.bits
+    sc.values = move vs.bits
+    sc.pending.bits = move ps.bits
+    sc.flips_h = move hs.flips
+    sc.flips_v = move vs.flips
+    sc.flips_r = move ps.flips
 }
 /// Populates active/reserved loan bitsets per op and terminator, and records all loan-end points.
 priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, eligible: Vec<bool>, frame_can_exit: Vec<bool>, frame_mask: Vec<u64>, move solved: LiveHolderSolved, mut cur: StateCursor, mut result: LiveResult) {
