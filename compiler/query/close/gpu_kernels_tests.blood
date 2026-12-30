@@ -1,0 +1,89 @@
+namespace blood.query;
+
+priv fn gk_node(n: u64) -> CloseNode { .Member { def: blood.ingest.Lineage { hi: 0x6B0u64, lo: n } } }
+
+priv fn gk_edge(n: u64) -> CalleeEdge { .Concrete { def: blood.ingest.Lineage { hi: 0x6B0u64, lo: n } } }
+
+/// A summary for node `n` that calls `callees`, is a kernel when `kernel`, and has gap `gap`.
+priv fn gk_summary(n: u64, kernel: bool, gap: u8, callees: Vec<CalleeEdge>) -> UnitSummary {
+    let h = blood.Hash { a: n, b: n + 1, c: n + 2, d: n + 3 }
+    let s = summary_with_digest(blood.link.UnitId.Content { hash: h }, h, .None, .None, UnitFlags { bits: 0u8 }, callees, [], [])
+    s.gpu = UnitGpu { kernel, gap }
+    s
+}
+
+/// Names of the nodes on `g`'s path, as their lineage numbers.
+priv fn gk_path(g: GpuKernelGap) -> Vec<u64> {
+    [if n is .Member { def } { def.lo } else { 0u64 } for n in g.path]
+}
+
+test "a link with no kernel passes, even when its functions have gaps" {
+    let m = Map.new<CloseNode, UnitSummary>()
+    m.insert(gk_node(1), gk_summary(1, false, compiler.GpuGap.HeapAlloc.code(), [gk_edge(2)]))
+    m.insert(gk_node(2), gk_summary(2, false, compiler.GpuGap.Ffi.code(), []))
+    assert gpu_kernel_gap(m) is .None
+}
+
+test "a kernel whose callees are all in the subset passes" {
+    let m = Map.new<CloseNode, UnitSummary>()
+    m.insert(gk_node(1), gk_summary(1, true, 0u8, [gk_edge(2), gk_edge(3)]))
+    m.insert(gk_node(2), gk_summary(2, false, 0u8, [gk_edge(3)]))
+    m.insert(gk_node(3), gk_summary(3, false, 0u8, []))
+    assert gpu_kernel_gap(m) is .None
+}
+
+test "a gap two calls deep behind a non-kernel helper is found with its whole path" {
+    let m = Map.new<CloseNode, UnitSummary>()
+    m.insert(gk_node(1), gk_summary(1, true, 0u8, [gk_edge(2)]))
+    m.insert(gk_node(2), gk_summary(2, false, 0u8, [gk_edge(3)]))
+    m.insert(gk_node(3), gk_summary(3, false, compiler.GpuGap.HeapAlloc.code(), []))
+    let .Some(g) = gpu_kernel_gap(m) else { assert false; return }
+    assert g.gap == .HeapAlloc
+    assert gk_path(g) == [1u64, 2u64, 3u64]
+}
+
+test "a helper host code and a kernel share is reported on the kernel's path" {
+    let m = Map.new<CloseNode, UnitSummary>()
+    // Host function 1 reaches the bad helper 3 first in map order; only kernel 2's path counts.
+    m.insert(gk_node(1), gk_summary(1, false, 0u8, [gk_edge(3)]))
+    m.insert(gk_node(2), gk_summary(2, true, 0u8, [gk_edge(4), gk_edge(3)]))
+    m.insert(gk_node(3), gk_summary(3, false, compiler.GpuGap.Host.code(), []))
+    m.insert(gk_node(4), gk_summary(4, false, 0u8, []))
+    let .Some(g) = gpu_kernel_gap(m) else { assert false; return }
+    assert g.gap == .Host
+    assert gk_path(g) == [2u64, 3u64]
+}
+
+test "a kernel that calls back into itself, directly or through a helper, is recursion" {
+    let m = Map.new<CloseNode, UnitSummary>()
+    m.insert(gk_node(1), gk_summary(1, true, 0u8, [gk_edge(2)]))
+    m.insert(gk_node(2), gk_summary(2, false, 0u8, [gk_edge(3)]))
+    m.insert(gk_node(3), gk_summary(3, false, 0u8, [gk_edge(2)]))
+    let .Some(g) = gpu_kernel_gap(m) else { assert false; return }
+    assert g.gap == .Recursion && gk_path(g) == [1u64, 2u64, 3u64, 2u64]
+    let own = Map.new<CloseNode, UnitSummary>()
+    own.insert(gk_node(5), gk_summary(5, true, 0u8, [gk_edge(5)]))
+    let .Some(s) = gpu_kernel_gap(own) else { assert false; return }
+    assert s.gap == .Recursion && gk_path(s) == [5u64, 5u64]
+}
+
+test "the walk follows instance edges and skips runtime edges" {
+    let memo = blood.Hash { a: 9, b: 9, c: 9, d: 9 }
+    let inst: CalleeEdge = .Inst { req: InstReq { memo, template: blood.ingest.Lineage { hi: 1u64, lo: 2u64 }, op: .None, args_pack: [] } }
+    let m = Map.new<CloseNode, UnitSummary>()
+    m.insert(gk_node(1), gk_summary(1, true, 0u8, [.Runtime { sym: 3u16 }, inst]))
+    m.insert(.Inst { memo }, gk_summary(7, false, compiler.GpuGap.F64.code(), []))
+    let .Some(g) = gpu_kernel_gap(m) else { assert false; return }
+    assert g.gap == .F64 && g.path.len() == 2 && g.path[1] == CloseNode.Inst { memo }
+    let rt = Map.new<CloseNode, UnitSummary>()
+    rt.insert(gk_node(1), gk_summary(1, true, 0u8, [.Runtime { sym: 3u16 }]))
+    assert gpu_kernel_gap(rt) is .None
+}
+
+test "summaries that differ only in their gpu facts are not equal" {
+    // A warm store reuses a unit whose summary compares equal, so a lost mark or gap must show here.
+    let plain = gk_summary(7, false, 0u8, [])
+    assert gk_summary(7, false, 0u8, []) == plain
+    assert gk_summary(7, true, 0u8, []) != plain
+    assert gk_summary(7, false, compiler.GpuGap.F64.code(), []) != plain
+}

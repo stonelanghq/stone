@@ -18,3 +18,64 @@ test "@gpu.kernel reaches the linked BIR of its own function and of no caller" {
     let plain = "namespace probe;\n@inline(never)\nfn bump(n: u64) -> u64 { n + 1 }\npub fn entry() -> u64 { bump(41) }\n"
     assert gk_marked_names(check_k2_link([], plain, "probe.entry")?).len() == 0
 }
+
+/// The words and site of each diagnostic a link of `src` is refused with, or `.None` when it links.
+priv fn gk_link_refusal(src: str) -> Option<Vec<(str, blood.Site)>> fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.eval.Gap } {
+    try {
+        let _ = check_k2_link([], src, "probe.entry")?
+        Option.None
+    } catch {
+        blood.drive.CloseFault.Check { fault } => {
+            let out: Vec<(str, blood.Site)> = []
+            if fault.why is blood.drive.Why.Rejected { diags } {
+                for d in diags { for a in d.args { if a is .Word { text } { out.push((text.clone(), d.site)) } } }
+            }
+            .Some(out)
+        }
+        blood.Rejected { diags } => .Some([(diag_text(d), d.site) for d in diags])
+        _ => ?
+    }
+}
+
+priv fn diag_text(d: blood.Diag) -> str {
+    for a in d.args { if a is .Word { text } { return text.clone() } }
+    ""
+}
+
+/// `src` with a kernel `k` that calls `mid`, which calls `deep`, whose body is `deep_body`.
+priv fn gk_chain(deep_body: str) -> str {
+    "namespace probe;\n@gpu.kernel\nfn k(n: u64) -> u64 { mid(n) }\n@inline(never)\nfn mid(n: u64) -> u64 { deep(n) }\n@inline(never)\nfn deep(n: u64) -> u64 {\n${deep_body}\n}\nfn twice(n: u64) -> u64 { n * 2 }\npub fn entry() -> u64 { k(20) }\n"
+}
+
+/// The words of the one refusal of `src`.
+priv fn gk_one_refusal(src: str) -> Option<str> fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.eval.Gap } {
+    let .Some(v) = gk_link_refusal(src)? else { return .None }
+    if v.len() != 1 { return .Some("${v.len()} refusals") }
+    .Some(v[0].0.clone())
+}
+
+test "a gap two calls deep behind a non-kernel helper is refused naming the helper and the path" {
+    let src = gk_chain("    let f: fn(u64) -> u64 = twice\n    f(n)")
+    assert gk_one_refusal(src)? == .Some("kernel `probe.k` reaches `probe.deep`, which calls through a function value or makes a closure: probe.k -> probe.mid -> probe.deep")
+}
+
+test "an f64 two calls deep is refused naming the function that holds it" {
+    let src = gk_chain("    let x: f64 = 1.5f64\n    if x > 1.0f64 { n } else { 0 }")
+    assert gk_one_refusal(src)? == .Some("kernel `probe.k` reaches `probe.deep`, which holds an `f64`: probe.k -> probe.mid -> probe.deep")
+}
+
+test "a kernel with its own gap is refused without a path, and a recursive kernel names the cycle" {
+    let own = "namespace probe;\n@gpu.kernel\nfn k(n: u64) -> u64 {\n    let f: fn(u64) -> u64 = twice\n    f(n)\n}\nfn twice(n: u64) -> u64 { n * 2 }\npub fn entry() -> u64 { k(20) }\n"
+    assert gk_one_refusal(own)? == .Some("kernel `probe.k` calls through a function value or makes a closure")
+    // A self tail call becomes a loop, so the cycle runs through a helper that isn't a tail call.
+    let rec = "namespace probe;\n@gpu.kernel\nfn k(n: u64) -> u64 { if n == 0 { 0 } else { back(n - 1) } }\n@inline(never)\nfn back(n: u64) -> u64 { k(n) + 1 }\npub fn entry() -> u64 { k(20) }\n"
+    assert gk_one_refusal(rec)? == .Some("kernel `probe.k` reaches `probe.k`, which calls itself: probe.k -> probe.back -> probe.k")
+}
+
+test "gaps only host code reaches are not refused, and a clean kernel links and runs" {
+    let host = "namespace probe;\n@gpu.kernel\nfn k(n: u64) -> u64 { n + 1 }\n@inline(never)\nfn host_only(n: u64) -> u64 {\n    let x: f64 = 1.5f64\n    if x > 1.0f64 { n } else { 0 }\n}\npub fn entry() -> u64 { k(20) + host_only(20) }\n"
+    assert gk_link_refusal(host)? is .None
+    let clean = "namespace probe;\n@gpu.kernel\nfn k(n: u64) -> u64 { add1(n) * 2 }\n@inline(never)\nfn add1(n: u64) -> u64 { n + 1 }\npub fn entry() -> u64 { k(20) }\n"
+    assert gk_link_refusal(clean)? is .None
+    assert check_k2_run([], clean, "probe.entry", 100000)? == 42
+}

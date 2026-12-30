@@ -1,0 +1,78 @@
+/// The kernel check at link: every function a `@gpu.kernel` reaches must fit the kernel subset
+/// (`compiler.gpu_gap_of`). It reads only unit summaries, so a link with no kernel pays one test
+/// per unit.
+namespace blood.query;
+
+/// A function a kernel reaches that can't run on a GPU, and the calls that reach it.
+pub struct GpuKernelGap {
+    /// The kernel first, then each function it calls on the way, ending with the offending one.
+    path: Vec<CloseNode>
+    gap: compiler.GpuGap
+}
+
+/// The node a callee edge names, or `.None` for a runtime edge. Runtime calls come from BIR ops,
+/// which the calling unit's own gap already covers.
+priv fn gpu_edge_node(e: CalleeEdge) -> Option<CloseNode> {
+    match e {
+        .Concrete { def } => .Some(.Member { def })
+        .Inst { req } => .Some(.Inst { memo: req.memo })
+        .Runtime { .. } => .None
+    }
+}
+
+/// The first gap a kernel in `summaries` reaches: a function whose own body has one, or a call
+/// back into a function the kernel is still running (`Recursion`). Walks depth first, so the path
+/// named is a real chain of calls, and visits each function once however many kernels or host
+/// functions reach it.
+pub fn gpu_kernel_gap(summaries: Map<CloseNode, UnitSummary>) -> Option<GpuKernelGap> {
+    let done = Set.new<CloseNode>()
+    for root in summaries.keys_view() {
+        let .Some(root_summary) = summaries.get_view(root) else { continue }
+        if !root_summary.gpu.kernel || done.contains(root) { continue }
+        // Each frame is a node and the index of its next callee edge.
+        let stack: Vec<(CloseNode, u64)> = [(root, 0u64)]
+        let open = Set.new<CloseNode>()
+        let _ = open.insert(root)
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let (node, next) = stack[top]
+            let .Some(summary) = summaries.get_view(node) else { stack.truncate(top); let _ = open.remove(node); continue }
+            if next == 0 && compiler.GpuGap.from_code(summary.gpu.gap) is .Some(gap) {
+                return .Some(GpuKernelGap { path: [n for (n, _) in stack], gap })
+            }
+            if next >= summary.callees.len() {
+                stack.truncate(top)
+                let _ = open.remove(node)
+                let _ = done.insert(node)
+                continue
+            }
+            stack[top] = (node, next + 1)
+            let .Some(callee) = gpu_edge_node(summary.callees[next]) else { continue }
+            if open.contains(callee) {
+                let path: Vec<CloseNode> = [n for (n, _) in stack]
+                path.push(callee)
+                return .Some(GpuKernelGap { path, gap: .Recursion })
+            }
+            if done.contains(callee) { continue }
+            stack.push((callee, 0u64))
+            let _ = open.insert(callee)
+        }
+    }
+    .None
+}
+
+/// The link's refusal for `g`: the offending function, the gap's words and the call chain.
+/// `rows` maps each node to its row in `units`. It names no line: a link refusal renders its site
+/// in the refused test's or entry's source, not the offending function's.
+priv fn gpu_kernel_refused(g: GpuKernelGap, rows: Map<CloseNode, u64>, units: [DevRow]) -> Vec<blood_core.Output> {
+    let names: Vec<str> = []
+    for n in g.path { names.push(if rows.get_cloned(n) is .Some(i) { display_name(units[i].name) } else { "?" }) }
+    let culprit = names[names.len() - 1]
+    let text = if names.len() == 1 {
+        "kernel `$culprit` ${g.gap.reason()}"
+    } else {
+        "kernel `${names[0]}` reaches `$culprit`, which ${g.gap.reason()}: ${std.text.join(names, " -> ")}"
+    }
+    let fault = blood.drive_core.Fault.rejected(.Lower, culprit, [blood.Diag { code: .GpuKernel, site: .Whole, args: [blood.DiagArg.Word { text }] }])
+    [blood_core.Output { facet: .Diagnostics, answer: .Rejected(blood_core.packed(fault)) }]
+}
