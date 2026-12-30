@@ -1,0 +1,74 @@
+namespace blood.cfg;
+
+/// How many loops of `src`'s function `.f` get room, checking that the changed graph still holds its
+/// shape, passes ownership and plans with one grow and one truncate for each.
+priv fn rlt_changed(src: str) -> u64 fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = blood.own.compile_probe_closed_home(src, ".f")?
+    assert p.verdict == "accepted"
+    let g = p.cfg.clone()
+    let changed = reserve_push_loops(mut g, p.env)
+    g.validate()?
+    let checked = blood.own.check_body_full(g, p.env.clone(), p.callees.clone(), Option<u32>.None)?
+    let f = blood.link.plan_unit(checked, [], p.env.clone())?.function
+    let grows: u64 = 0
+    let cuts: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                .BufGrowU8 => { grows += 1 }
+                .BufTruncate => { cuts += 1 }
+                _ => {}
+            }
+        }
+    }
+    assert grows == changed && cuts == changed
+    changed
+}
+
+/// `fn f` over a `Vec`, whose body makes a list `v` and runs `loops`.
+priv fn rlt_fn(loops: str) -> str {
+    "fn f(xs: std.Vec<u64>, s: [u64], n: u64) -> std.Vec<u64> { let v = std.Vec.new<u64>(); $loops; v }"
+}
+
+test "a loop that pushes once per item of a list or slice reserves its length" {
+    let loops: Vec<str> = [
+        "for x in xs { std.Vec.push<u64>(mut v, x * 3u64) }",
+        "for x in s { std.Vec.push<u64>(mut v, x) }",
+        "for x in xs { let y = if x > 4u64 { 1u64 } else { x }; std.Vec.push<u64>(mut v, y) }",
+        "for x in xs { let t = 0u64; for y in s { t = t + y }; std.Vec.push<u64>(mut v, t + x) }",
+    ]
+    assert "${[rlt_changed(rlt_fn(l))? for l in loops]}" == "[1, 1, 1, 1]"
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> std.Vec<u64> { let v: std.Vec<u64> = []; for x in xs { std.Vec.push<u64>(mut v, x) }; v }")? == 1
+    assert rlt_changed("fn f(xs: std.Vec<u8>) -> std.Vec<u8> { let v = std.Vec.new<u8>(); for x in xs { std.Vec.push<u8>(mut v, x) }; v }")? == 1
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> u64 { let a = std.Vec.new<u64>(); for x in xs { std.Vec.push<u64>(mut a, x) }; let b = std.Vec.new<u64>(); for x in xs { std.Vec.push<u64>(mut b, x) }; std.Vec.len<u64>(a) + std.Vec.len<u64>(b) }")? == 2
+}
+
+test "a loop that may use less room than its source is long reserves nothing" {
+    let loops: Vec<str> = [
+        // A push some passes skip, and a loop left early.
+        "for x in xs { if x > 4u64 { std.Vec.push<u64>(mut v, x) } }",
+        "for x in xs { if x > 4u64 { break }; std.Vec.push<u64>(mut v, x) }",
+        "for x in xs { std.Vec.push<u64>(mut v, x); if x > 4u64 { return v } }",
+        // A range has no items to measure it by, so its length could be far past what fits.
+        "for i in 0u64..n { std.Vec.push<u64>(mut v, i) }",
+    ]
+    assert "${[rlt_changed(rlt_fn(l))? for l in loops]}" == "[0, 0, 0, 0]"
+}
+
+test "a loop whose list isn't new and untouched reserves nothing" {
+    let loops: Vec<str> = [
+        // An exact length here would copy the list on every pass of the outer loop.
+        "for x in xs { for y in s { std.Vec.push<u64>(mut v, x + y) } }",
+        "std.Vec.push<u64>(mut v, 1u64); for x in xs { std.Vec.push<u64>(mut v, x) }",
+        "for x in xs { std.Vec.push<u64>(mut v, x + std.Vec.len<u64>(v)) }",
+        "for x in xs { std.Vec.push<u64>(mut v, x); v = std.Vec.new<u64>() }",
+    ]
+    assert "${[rlt_changed(rlt_fn(l))? for l in loops]}" == "[0, 0, 0, 0]"
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> std.Vec<u64> { let v: std.Vec<u64> = [9u64]; for x in xs { std.Vec.push<u64>(mut v, x) }; v }")? == 0
+    assert rlt_changed("fn f(mut v: std.Vec<u64>, xs: std.Vec<u64>) { for x in xs { std.Vec.push<u64>(mut v, x) } }")? == 0
+    assert rlt_changed("fn make() -> std.Vec<u64> { let v = std.Vec.new<u64>(); std.Vec.push<u64>(mut v, 9u64); v }\nfn f(xs: std.Vec<u64>) -> std.Vec<u64> { let v = make(); for x in xs { std.Vec.push<u64>(mut v, x) }; v }")? == 0
+}
+
+test "a budgeted function keeps the allocations it was written with" {
+    assert rlt_changed("@budget(max_heap_allocs: 9)\n${rlt_fn("for x in xs { std.Vec.push<u64>(mut v, x) }")}")? == 0
+}

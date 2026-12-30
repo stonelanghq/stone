@@ -1,0 +1,222 @@
+/// Reserves room before a loop that pushes once per item of a list or slice. `[f(x) for x in xs]`
+/// starts from an empty `Vec` and pushes, so without this the list grows by doubling and copies
+/// itself every time, though its final length is known before the first item.
+///
+/// The list must be made empty on the straight path into the loop and touched by nothing else until
+/// it: reserving an exact length for a list that already grows (one filled by an outer loop) would
+/// copy it on every pass. The one push must run on every pass, and only running out of items may
+/// leave the loop, so the room reserved is the room used. Capacity is all that changes, so a wrong
+/// guess could cost memory but never a different result.
+namespace blood.cfg;
+
+/// A loop that pushes one item a pass onto a list its entry made.
+@derive(Copy)
+priv struct ReserveLoop {
+    /// The block that jumps to the loop, and the header's own read of the bound.
+    priv pre: BlockId
+    priv bound: UseId
+    /// The list, its item's type and its push's empty result.
+    priv list: blood.LocalId
+    priv elem: blood.TyId
+    priv unit: blood.TyId
+}
+
+/// The local `p` names as a whole or in part.
+priv fn rl_root(g: Cfg, p: PlaceId) -> Option<blood.LocalId> {
+    match g.place_view(p).root { .Local { local } => .Some(local), _ => .None }
+}
+
+priv fn rl_whole(g: Cfg, p: PlaceId) -> Option<blood.LocalId> {
+    if g.place_view(p).steps.len() != 0 { return .None }
+    rl_root(g, p)
+}
+
+/// How many operands of `op` name `local`, whole or in part.
+priv fn rl_uses(g: Cfg, op: Op, local: blood.LocalId) -> u64 {
+    let n: u64 = 0
+    for t in g.touches(op) {
+        let named: Option<blood.LocalId> = match t.operand {
+            .Site { site } => rl_root(g, g.use_site(site).place)
+            .Place { place } => rl_root(g, place)
+            .Local { local: l } => .Some(l)
+            .Temp => .None
+        }
+        if named == .Some(local) { n += 1 }
+    }
+    n
+}
+
+priv fn rl_preds(g: Cfg) -> Vec<Vec<u64>> {
+    let n = g.blocks.rows.len()
+    let preds: Vec<Vec<u64>> = [[] for _i in 0..n]
+    for b in 0..n { for to in term_targets(g.blocks.rows[b].term) { preds[blood.Ordinal.index(to)].push(b) } }
+    preds
+}
+
+/// Blocks reachable from `from` without entering `avoid`.
+priv fn rl_reach(g: Cfg, from: u64, avoid: u64) -> Vec<bool> {
+    let seen = Vec.filled(g.blocks.rows.len(), false)
+    let work: Vec<u64> = [from]
+    loop {
+        let b = work.pop() ?? break
+        if b == avoid || seen[b] { continue }
+        seen[b] = true
+        for to in term_targets(g.blocks.rows[b].term) { work.push(blood.Ordinal.index(to)) }
+    }
+    seen
+}
+
+/// The op in `ops[..end]` that defines `t`.
+priv fn rl_def(g: Cfg, ops: Vec<OpId>, end: u64, t: TempId) -> Option<u64> {
+    for k in 0..end { if g.op(ops[k]).defined_temp() == .Some(t) { return .Some(k) } }
+    .None
+}
+
+/// The place and result of a whole-local fill of `local` in block `b`, with nothing after it there
+/// that names the local.
+priv fn rl_last_fill(g: Cfg, b: u64, local: blood.LocalId) -> Option<(u64, TempId)> {
+    let ops = g.blocks.rows[b].ops
+    let k = ops.len()
+    while k > 0 {
+        k -= 1
+        let op = g.op(ops[k])
+        if rl_uses(g, op, local) == 0 { continue }
+        let .Fill { dst, src } = op else { return .None }
+        return if rl_whole(g, dst) == .Some(local) { .Some((k, src)) } else { .None }
+    }
+    .None
+}
+
+/// Whether the bound `local` holds, set in the block before the loop, is the length of a list or slice.
+priv fn rl_is_length(g: Cfg, pre: u64, local: blood.LocalId) -> bool {
+    let .Some((at, src)) = rl_last_fill(g, pre, local) else { return false }
+    let ops = g.blocks.rows[pre].ops
+    let .Some(d) = rl_def(g, ops, at, src) else { return false }
+    g.op(ops[d]) is .Intrinsic { row: .BufLen | .SliceLen, .. }
+}
+
+/// Whether `callee` is the `std` function `name`. `env.names` only names functions of the trusted
+/// `std` package.
+priv fn rl_is_std(env: blood.Sigs, callee: blood.Callee, name: str) -> bool {
+    let .Slot { slot } = callee else { return false }
+    let .Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return false }
+    row.to_u64() < env.names.len() && env.names[row.to_u64()] == name
+}
+
+/// Whether `op` makes an empty list: `[]`, or a call to `std.Vec.new`.
+priv fn rl_makes_empty(env: blood.Sigs, op: Op) -> bool {
+    match op {
+        .Make { shape: .Array, parts, .. } => parts.len() == 0
+        .Call { callee, .. } => rl_is_std(env, callee, "std.Vec.new")
+        _ => false
+    }
+}
+
+/// The local list `op` pushes onto, and the type of the push's empty result. The checker writes a
+/// push of a known type as the buffer's own, and leaves the call in a generic body.
+priv fn rl_pushes(g: Cfg, env: blood.Sigs, op: Op) -> Option<(blood.LocalId, blood.TyId)> {
+    let (dst, first, steps): (TempId, Arg, Vec<Step>) = match op {
+        .Intrinsic { row: .BufPush, dst, args, .. } => (dst, args[0], [.Field { index: 0 }])
+        .Call { callee, dst, args, .. } if rl_is_std(env, callee, "std.Vec.push") => (dst, args[0], [])
+        _ => return .None
+    }
+    let .Site { site } = first else { return .None }
+    let at = g.place_view(g.use_site(site).place)
+    if at.steps != steps { return .None }
+    match at.root { .Local { local } => .Some((local, g.temp_ty(dst))), _ => .None }
+}
+
+/// Whether `local` holds an empty list when the loop starts, looking back from `pre` through blocks
+/// with one way in.
+priv fn rl_starts_empty(g: Cfg, env: blood.Sigs, preds: Vec<Vec<u64>>, pre: u64, local: blood.LocalId) -> bool {
+    let b = pre
+    for _ in 0..g.blocks.rows.len() {
+        let ops = g.blocks.rows[b].ops
+        if rl_last_fill(g, b, local) is .Some((at, src)) {
+            return if rl_def(g, ops, at, src) is .Some(d) { rl_makes_empty(env, g.op(ops[d])) } else { false }
+        }
+        if ops.any(|o| rl_uses(g, g.op(o), local) != 0) || preds[b].len() != 1 { return false }
+        b = preds[b][0]
+    }
+    false
+}
+
+/// The loop headed at `head`, when it pushes one item a pass onto a list its entry made.
+priv fn rl_match(g: Cfg, env: blood.Sigs, preds: Vec<Vec<u64>>, head: u64) -> Option<ReserveLoop> {
+    let h = g.blocks.rows[head]
+    if h.loop_head is .None || h.ops.len() != 3 || preds[head].len() != 2 { return .None }
+    let .Branch { cond, yes, no } = h.term else { return .None }
+    let .Read { dst: at, .. } = g.op(h.ops[0]) else { return .None }
+    let .Read { dst: end, site: bound } = g.op(h.ops[1]) else { return .None }
+    let .Pure { dst: less, scalar: .Binary { op: .Lt }, args, .. } = g.op(h.ops[2]) else { return .None }
+    if less != cond || args.len() != 2 || args[0] != (Arg.Temp { temp: at }) || args[1] != (Arg.Temp { temp: end }) { return .None }
+    let limit = rl_whole(g, g.use_site(bound).place) ?? return .None
+    let body = blood.Ordinal.index(yes)
+    let inside = rl_reach(g, body, head)
+    let (pre, latch) = if inside[preds[head][1]] { (preds[head][0], preds[head][1]) } else { (preds[head][1], preds[head][0]) }
+    if !inside[latch] || inside[pre] || inside[blood.Ordinal.index(no)] || !(g.blocks.rows[pre].term is .Goto) { return .None }
+    if !rl_is_length(g, pre, limit) { return .None }
+    let found: Option<(blood.LocalId, blood.TyId)> = .None
+    for b in 0..inside.len() {
+        if !inside[b] { continue }
+        // A pass that can leave early may use none of the room.
+        match g.blocks.rows[b].term {
+            .Goto | .Branch | .Switch | .Trap | .Unreachable => ()
+            .Fallible | .Return | .Raise | .Open | .Nonlocal | .Interrupt => return .None
+        }
+        for o in g.blocks.rows[b].ops {
+            let op = g.op(o)
+            if rl_uses(g, op, limit) != 0 { return .None }
+            if found is .None && rl_pushes(g, env, op) is .Some(push) && !rl_reach(g, body, b)[latch] { found = .Some(push) }
+        }
+    }
+    let (list, unit) = found ?? return .None
+    let uses: u64 = 0
+    for b in 0..inside.len() { if inside[b] { for o in g.blocks.rows[b].ops { uses += rl_uses(g, g.op(o), list) } } }
+    if uses != 1 || !rl_starts_empty(g, env, preds, pre, list) { return .None }
+    let .Named { args: item, .. } = g.types.nodes[blood.Ordinal.index(blood.at(g.locals, list).ty)] else { return .None }
+    if item.len() != 1 { return .None }
+    .Some(ReserveLoop { pre: blood.Ordinal.of(pre), bound, list, elem: item[0], unit })
+}
+
+/// Appends the resize `row` of the loop's list, with `counts` after the list.
+priv fn rl_resize(mut g: Cfg, row: blood.intrinsics.IntrinsicId, l: ReserveLoop, items: PlaceId, counts: Vec<TempId>, span: Option<u32>) -> OpId {
+    let op: OpId = blood.Ordinal.of(g.ops.rows.len())
+    let args: Vec<Arg> = [Arg.Site { site: blood.push_id(mut g.uses, UseSite { place: items, how: .Mut, op }) }]
+    for temp in counts { args.push(Arg.Temp { temp }) }
+    let dst = blood.push_id(mut g.temps, l.unit)
+    cfg_append_op(mut g, .Intrinsic { dst, row, args, type_args: [l.elem] }, span)
+}
+
+/// Reserves the bound of each loop in `g` that pushes once per item onto an empty list, as
+/// `std.Vec.with_capacity` does for a new one. Returns how many it changed.
+pub fn reserve_push_loops(mut g: Cfg, env: blood.Sigs) -> u64 {
+    // A budget counts a list's allocations as written.
+    if g.header.budget is .Some || !g.blocks.rows.any(|b| b.loop_head is .Some) { return 0 }
+    let preds = rl_preds(g)
+    let loops: Vec<ReserveLoop> = []
+    for h in 0..g.blocks.rows.len() { if rl_match(g, env, preds, h) is .Some(l) { loops.push(l) } }
+    if loops.len() == 0 { return 0 }
+    let ix = PlaceIndex.of(g)
+    let tx = CfgTyIndex {}
+    for l in loops {
+        let whole = ix.root(mut g, .Local { local: l.list }, blood.at(g.locals, l.list).ty)
+        let buffer = cfg_intern_ty_into(mut g.types, mut tx, .Buf { elem: l.elem })
+        let items = ix.step(mut g, whole, .Field { index: 0 }, buffer)
+        let bound = g.use_site(l.bound)
+        let word = g.place_view(bound.place).ty
+        let block = blood.at(g.blocks, l.pre).clone()
+        let span = block.term_span
+        let room = blood.push_id(mut g.temps, word)
+        let read: OpId = blood.Ordinal.of(g.ops.rows.len())
+        let site = blood.push_id(mut g.uses, UseSite { place: bound.place, how: bound.how, op: read })
+        block.ops.push(cfg_append_op(mut g, .Read { dst: room, site }, span))
+        let zero = blood.push_id(mut g.temps, word)
+        block.ops.push(cfg_append_op(mut g, .Pure { dst: zero, scalar: .Lit { bits: 0 }, args: [], traps: false }, span))
+        block.ops.push(rl_resize(mut g, .BufGrowU8, l, items, [zero, room], span))
+        // Growing a byte list leaves its length at the new capacity, so the length goes back to zero.
+        block.ops.push(rl_resize(mut g, .BufTruncate, l, items, [zero], span))
+        cfg_set_row(mut g.blocks, l.pre, move block)
+    }
+    loops.len()
+}
