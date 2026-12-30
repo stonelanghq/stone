@@ -39,7 +39,12 @@ let faultModP = null;
 
 function loadFaultMod() {
   if (faultMod) return Promise.resolve(faultMod);
-  if (!faultModP) faultModP = import("./blood-fault.js").then((m) => (faultMod = m));
+  if (!faultModP) {
+    faultModP = import("./blood-fault.js").then((m) => (faultMod = m), (err) => {
+      faultModP = null; // offline, say: the next trap tries again
+      throw err;
+    });
+  }
   return faultModP;
 }
 
@@ -187,6 +192,12 @@ export function createRuntime(ex, wasmBytes = 0, module = null) {
           e.bwTrap = { name, expr: exprId };
           throw e;
         }
+      }
+      // A Wasm stack overflow or other abort comes with no trap record; it poisons the
+      // instance all the same.
+      if (err instanceof RangeError || (typeof WebAssembly !== "undefined" && err instanceof WebAssembly.RuntimeError)) {
+        rt.poisoned = true;
+        err.bwTrap = { name: err instanceof RangeError ? "stack_overflow" : "wasm_abort", expr: -1 };
       }
       throw err;
     }
@@ -472,7 +483,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     },
     sendFrame(buf) {
       const patch = call(ABI.FRAME, islandId, buf, "FRAME");
-      if (!patch.byteLength) return false;
+      // While a recovery runs the frame waits in its queue: keep the animation loop going.
+      if (!patch.byteLength) return rec.recovering;
       applyPatch(patch, "frame", true);
       return true;
     },
@@ -990,6 +1002,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   const LOGGED = new Set([ABI.EVENT, ABI.COMMIT, ABI.FRAME, ABI.LAYOUT, ABI.ADOPT]);
   const rec = {
     checkpoint: null, log: [], logBytes: 0, faults: [], recovering: false, dead: false, due: false, queue: null,
+    noSnap: false, snapTrap: null,
   };
 
   function call(op, arg, input = EMPTY, label = `op_${op}`, copy = false) {
@@ -1004,6 +1017,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     if (rec.due) {
       rec.due = false;
       checkpoint();
+      if (rt.poisoned) {
+        // The SNAPSHOT itself trapped: recover first, and run this input after.
+        if (LOGGED.has(op)) rec.queue.push([op, input.slice(), label]);
+        return EMPTY;
+      }
     }
     let out;
     try {
@@ -1018,24 +1036,37 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   // Past 32 inputs or 64 KB, the next call takes a new checkpoint and the log starts over.
+  // Without SNAPSHOT (serve_lite, or after one trapped) the log runs from the last checkpoint
+  // or OPEN up to 1 MB; past that it goes, and a recovery starts the island from its props.
   function note(op, input) {
     if (rec.log === null) return;
     rec.log.push([op, input.slice()]);
     rec.logBytes += input.byteLength + 16;
-    if (rec.log.length >= 32 || rec.logBytes >= 65536) rec.due = true;
+    if (rec.noSnap) {
+      if (rec.logBytes > 1 << 20) rec.log = null;
+    } else if (rec.log.length >= 32 || rec.logBytes >= 65536) {
+      rec.due = true;
+    }
   }
 
-  // A module without SNAPSHOT (serve_lite) keeps the log from OPEN up to 1 MB; past that the
-  // log goes, and a recovery starts the island again from its props.
+  // A SNAPSHOT that traps poisons the instance: start recovery, counted as a fault, and stop
+  // taking snapshots, since the same state would trap again.
   function checkpoint() {
     let snap = EMPTY;
-    try { snap = rt.call(ABI.SNAPSHOT, islandId, EMPTY, "SNAPSHOT", true); } catch {}
+    try {
+      snap = rt.call(ABI.SNAPSHOT, islandId, EMPTY, "SNAPSHOT", true);
+    } catch (err) {
+      if (!err.bwTrap) throw err;
+      rec.noSnap = true;
+      startRecovery({ op: null, input: EMPTY, label: "SNAPSHOT", trap: err.bwTrap });
+      return;
+    }
     if (snap.byteLength) {
       rec.checkpoint = snap;
       rec.log = [];
       rec.logBytes = 0;
-    } else if (rec.logBytes > 1 << 20) {
-      rec.log = null;
+    } else {
+      rec.noSnap = true;
     }
   }
 
@@ -1045,7 +1076,16 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     set rt(next) { rt = next; },
     get openIn() { return openIn; },
     apply(patch, why) { if (patch.byteLength) applyPatch(patch, why); },
+    // Replies and frames meant for the island as it was are dropped from here on.
+    stopEffects() {
+      gen += 1;
+      motionQ = [];
+      netQ = [];
+      motion?.stop();
+      net?.stopAll();
+    },
     die(why) {
+      fctx.stopEffects();
       rec.dead = true;
       root.setAttribute("data-bw-faulted", why);
       root.inert = true;
@@ -1053,6 +1093,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   };
 
   function startRecovery(fault) {
+    if (rec.recovering) return;
     rec.recovering = true;
     rec.queue = [];
     loadFaultMod()

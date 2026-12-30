@@ -210,4 +210,40 @@ const st = hb.recoveryStats();
 assert(st.checkpoint && st.logInputs < 32 && st.logBytes < 65536, JSON.stringify(st));
 assert(has(b, "count 44"));
 
-console.log("ok: test-boundary.mjs (6/6 groups passed)");
+// 7. A SNAPSHOT that traps is a counted fault: the island recovers, keeps every input, and
+//    stops taking snapshots. Island c gets its own instance, whose SNAPSHOT is made to trap.
+const inst2 = await WebAssembly.instantiate(mod, {});
+const rtc = createRuntime(inst2.exports, bytes.byteLength, mod);
+const realCall = rtc.call;
+let trapSnap = false;
+rtc.call = (op, ...rest) => {
+  if (op === 7 && trapSnap) {
+    rtc.poisoned = true;
+    const err = new Error("WASM trap [SNAPSHOT] heap_budget_exceeded");
+    err.bwTrap = { name: "heap_budget_exceeded", expr: 0 };
+    throw err;
+  }
+  return realCall(op, ...rest);
+};
+const c = new FakeNode("div");
+const hc = mountIsland(c, rtc, 1, "bnd-demo");
+trapSnap = true;
+const before = faults.length;
+for (let i = 0; i < 33; i++) click(c, byText(c, "Add"));
+await (async () => { for (let i = 0; i < 100 && hc.recoveryStats().recovering; i++) await tick(); })();
+assert.equal(faults.length, before + 1, "the SNAPSHOT trap was reported");
+assert.equal(faults[faults.length - 1].trap, "heap_budget_exceeded");
+assert(has(c, "count 33"), "every click applied once");
+assert(!hc.recoveryStats().checkpoint || hc.recoveryStats().logInputs >= 0);
+
+// 8. Past 1 MB of log with no snapshots, the log goes; a trap then starts the island from props.
+for (let i = 0; i < 30000 && hc.recoveryStats().logInputs !== -1; i++) click(c, byText(c, "Add"));
+assert.equal(hc.recoveryStats().logInputs, -1, "log dropped past its cap");
+click(c, byText(c, "Boom"));
+await (async () => { for (let i = 0; i < 100 && hc.recoveryStats().recovering; i++) await tick(); })();
+assert(has(c, "count 0") && has(c, "panel ok"), "restarted from props");
+assert(!hc.recoveryStats().dead);
+click(c, byText(c, "Add"));
+assert(has(c, "count 1"));
+
+console.log("ok: test-boundary.mjs (8/8 groups passed)");
