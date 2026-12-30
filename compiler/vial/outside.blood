@@ -1,0 +1,227 @@
+/// The code a definition holds outside any function body: the steps of a layer, the default of a field or
+/// a parameter, the rule of a type. Nothing compiles it by itself. It runs wherever the definition is
+/// used, so a crash in it is a crash there.
+namespace blood.drive
+
+/// Something that outside code runs.
+@derive(Copy)
+priv enum OutsideCall {
+    /// A function. `alone` is whether it can be compiled with no type or service filled in.
+    Function { id: blood_core.DefId, alone: bool }
+    /// The outside code of another definition.
+    Outside { id: blood_core.DefId }
+}
+
+/// One definition's outside code as a body of its own, so that it counts by the same rules as a function's.
+priv struct OutsideCode {
+    id: blood_core.DefId
+    name: blood_core.DefName
+    /// The checks and calls it makes, each with the expression it's from.
+    ops: Vec<(u32, compiler.BirOp)> = []
+    /// What each of its calls runs, by the number the call uses.
+    calls: Vec<OutsideCall> = []
+}
+
+/// A definition's source, with what its slots refer to.
+priv struct Definition { id: blood_core.DefId, member: blood.query.MemberInput, def: blood.Def }
+
+priv fn read_definition(mut owner: blood.store_v2.Session, id: blood_core.DefId, source: ProofSource) -> Option<Definition> needs { std.sys.Fs } {
+    let member = qv2_member_form(mut owner, source.names.get_view(id)?, id)?
+    let def: Option<blood.Def> = try blood.ingest.hydrate_slot_def(member.form, member.targets)
+    .Some(Definition { id, member, def: def? })
+}
+
+/// Where some outside code starts, and the type written for what it makes.
+@derive(Copy)
+priv struct OutsideRoot { expr: std.meta.Expr, ty: Option<std.meta.Ty> = .None }
+
+priv fn binder_type(b: std.meta.Binder) -> std.meta.Ty { match b { .View { ty } | .Mut { ty } | .Move { ty } => ty } }
+
+priv fn param_defaults(params: Vec<blood.Param>) -> Vec<OutsideRoot> {
+    [OutsideRoot { expr, ty: .Some(binder_type(p.binder)) } for p in params if p.default is .Some(expr)]
+}
+
+priv fn field_defaults(fields: Vec<blood.DefField>) -> Vec<OutsideRoot> {
+    [OutsideRoot { expr, ty: .Some(f.ty) } for f in fields if f.default is .Some(expr)]
+}
+
+priv fn step_root(step: blood.LayerStep) -> OutsideRoot {
+    match step {
+        .Let { state } => OutsideRoot { expr: state.value, ty: .Some(state.ty) }
+        .Cleanup { action, .. } => OutsideRoot { expr: action }
+    }
+}
+
+priv fn item_root(item: std.meta.ProvideItem) -> OutsideRoot {
+    match item { .Wiring { item: arg } => OutsideRoot { expr: arg.value }, .Service { layer, .. } => OutsideRoot { expr: layer } }
+}
+
+/// Where a definition's outside code starts. A constant's value is worked out while compiling.
+priv fn outside_roots(kind: blood.DefKind) -> Vec<OutsideRoot> {
+    let out: Vec<OutsideRoot> = []
+    match kind {
+        .Fn { func } => out.append_move(param_defaults(func.params))
+        .Struct { fields, .. } => out.append_move(field_defaults(fields))
+        .Enum { variants, .. } => for v in variants { out.append_move(field_defaults(v.fields)) }
+        .Trait { ops, .. } | .Service { ops, .. } => for op in ops { out.append_move(param_defaults(op.params)) }
+        .Impl { ops, .. } => for op in ops { out.append_move(param_defaults(op.func.params)) }
+        .Layer { params, steps, ops, .. } => {
+            out.append_move(param_defaults(params))
+            for op in ops { out.append_move(param_defaults(op.func.params)) }
+            for step in steps { out.push(step_root(step)) }
+        }
+        .Refined { rule, .. } => out.push(OutsideRoot { expr: rule })
+        .Bundle { items } => for item in items { out.push(item_root(item)) }
+        .Const | .Test | .Unsupported => ()
+    }
+    out
+}
+
+/// Whether `e` is a number written out, and above zero.
+priv fn is_above_zero(exprs: Vec<std.meta.ExprNode>, e: std.meta.Expr) -> bool {
+    match exprs[e.id] {
+        .Lit { lit: .Int { high, low } } => high >= 0 && low > 0
+        .Uint { value } | .LitU64 { value } => value > 0
+        .Int { value } | .LitI64 { value } => value > 0
+        _ => false
+    }
+}
+
+/// The check that a written operator makes, if it makes one. Its operands are whatever they are where it
+/// runs, so nothing here proves it, except that dividing by a number above zero can't fail.
+priv fn operator_check(op: std.meta.BinOp, rhs: std.meta.Expr, exprs: Vec<std.meta.ExprNode>) -> Option<compiler.BirBinOp> {
+    match op {
+        .Add => .Some(.IntAddChecked)
+        .Sub => .Some(.IntSubChecked)
+        .Mul => .Some(.IntMulChecked)
+        .Div => if is_above_zero(exprs, rhs) { .None } else { .Some(.IntDivChecked) }
+        .Rem => if is_above_zero(exprs, rhs) { .None } else { .Some(.IntRemChecked) }
+        .Shl => .Some(.ShlChecked)
+        .Shr => .Some(.ShrChecked)
+        .BitAnd | .BitOr | .BitXor | .And | .Or | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => .None
+    }
+}
+
+/// The check that expression `node` makes itself, leaving out its parts and what it calls. Anything not
+/// known to be harmless counts as a call to code nobody knows.
+priv fn own_check(node: std.meta.ExprNode, exprs: Vec<std.meta.ExprNode>) -> Option<compiler.BirOp> {
+    match node {
+        .Binary { op, rhs, .. } => .Some(.Binary { dst: 0, operand_ty: 0, op: operator_check(op, rhs, exprs)?, lhs: 0, rhs: 0 })
+        .Unary { op: .Neg, operand } =>
+            if exprs[operand.id] is .Lit | .Int | .LitI64 { .None } else { .Some(.Unary { dst: 0, ty: 0, op: .IntNegChecked, src: 0 }) }
+        .Lit | .Local | .Def | .Unary | .Block | .If | .Match | .Let | .Destructure | .Call | .StructInit | .EnumInit
+        | .StructUpdate | .Field | .Tuple | .Is | .Unit | .Bool | .Int | .Uint | .LitU64 | .LitI64 | .Str | .Param
+        | .Move | .List | .ArrayRepeat | .Closure | .Fail | .Propagate | .Return | .Try => .None
+        _ => .Some(unknown_code())
+    }
+}
+
+priv fn unknown_code() -> compiler.BirOp { .CallFn { dst: 0, callee: 0, args: [] } }
+
+/// The definition that `d` stands for, in the source of `of`.
+priv fn referred(of: Definition, d: std.meta.Def) -> Option<blood_core.DefId> {
+    match of.def.refs[d.id] {
+        .External { slot } => if of.member.targets[slot.to_u64()] is .Follow { lineage } { .Some(blood.query.as_id(lineage)) } else { .None }
+        .SelfRef => .Some(of.id)
+        .Member | .Open => .None
+    }
+}
+
+/// The type that a call such as `Map.new()` is written on. It's stored as the first argument.
+priv fn written_on(of: Definition, args: Vec<std.meta.CallArg>) -> Option<blood_core.DefId> {
+    if !args.is_empty() && of.def.exprs[args[0].value.id] is .Def { target, .. } { referred(of, target) } else { .None }
+}
+
+priv fn OutsideCode.unknown(mut c: OutsideCode, at: u32) { c.ops.push((at, unknown_code())) }
+
+priv fn OutsideCode.call(mut c: OutsideCode, at: u32, what: OutsideCall) {
+    c.ops.push((at, .Call { dst: 0, callee: c.calls.len().to_u32(), args: [] }))
+    c.calls.push(what)
+}
+
+/// Adds what running definition `id` at expression `at` means.
+priv fn OutsideCode.run(mut c: OutsideCode, at: u32, id: blood_core.DefId, mut owner: blood.store_v2.Session, source: ProofSource) needs { std.sys.Fs } {
+    let .Some(found) = read_definition(mut owner, id, source) else { return c.unknown(at) }
+    match found.def.kind {
+        .Fn { func } => c.call(at, .Function { id, alone: func.type_params.is_empty() && func.services.is_empty() })
+        // Which method runs depends on a type, and whether a rule holds depends on the value.
+        .Trait | .Service | .Refined => c.unknown(at)
+        _ => ()
+    }
+    if !outside_roots(found.def.kind).is_empty() { c.call(at, .Outside { id }) }
+}
+
+/// Adds what `member` of the type `ty` means: a variant, or a function such as `new`.
+priv fn OutsideCode.run_member(mut c: OutsideCode, at: u32, ty: blood_core.DefId, member: str, mut owner: blood.store_v2.Session, source: ProofSource) needs { std.sys.Fs } {
+    let .Some(found) = read_definition(mut owner, ty, source) else { return c.unknown(at) }
+    if found.def.kind is .Enum { variants, .. } && variants.any({ v => v.name == member }) { return c.run(at, ty, mut owner, source) }
+    let name = found.member.name
+    let id = source.ids.lookup(blood_core.DefName { pkg: name.pkg.clone(), ns: name.ns.clone(), label: "${name.label}.$member" })
+    match id { .Some(known) => c.run(at, known, mut owner, source), .None => c.unknown(at) }
+}
+
+/// Adds what expression `at` runs besides its parts. `expected` is the type it has to make, where that's
+/// written: `.None` doesn't say whose it is.
+priv fn OutsideCode.run_node(
+    mut c: OutsideCode, at: u32, of: Definition, expected: Option<blood_core.DefId>, mut owner: blood.store_v2.Session, source: ProofSource,
+) needs { std.sys.Fs } {
+    match of.def.exprs[at.to_u64()] {
+        .Call { callee, member, args, .. } => {
+            if referred(of, callee) is .Some(id) { return c.run(at, id, mut owner, source) }
+            let ty: Option<blood_core.DefId> = if written_on(of, args) is .Some(on) { .Some(on) } else { expected }
+            match ty { .Some(id) => c.run_member(at, id, member, mut owner, source), .None => c.unknown(at) }
+        }
+        .StructInit { ty, .. } | .StructUpdate { ty, .. } | .EnumInit { ty, .. } => {
+            let made: Option<blood_core.DefId> = if referred(of, ty) is .Some(id) { .Some(id) } else { expected }
+            match made { .Some(id) => c.run(at, id, mut owner, source), .None => c.unknown(at) }
+        }
+        // A bundle only names its layers, and whoever provides it runs their steps.
+        .Def { target, .. } => if of.def.kind is .Bundle && referred(of, target) is .Some(id) { c.run(at, id, mut owner, source) }
+        _ => ()
+    }
+}
+
+priv fn outside_code(of: Definition, mut owner: blood.store_v2.Session, source: ProofSource) -> OutsideCode needs { std.sys.Fs } {
+    let out = OutsideCode { id: of.id, name: of.member.name.clone() }
+    let exprs = of.def.exprs
+    let todo: Vec<(u32, Option<blood_core.DefId>)> = []
+    for root in outside_roots(of.def.kind) {
+        let named: Option<blood_core.DefId> = if root.ty is .Some(ty) && of.def.types[ty.id] is .Named { def, .. } { referred(of, def) } else { .None }
+        todo.push((root.expr.id.to_u32(), named))
+    }
+    loop {
+        let (at, expected) = todo.pop() ?? break
+        let parts: Vec<u32> = []
+        let _ = blood.push_expr_children_checked(mut parts, exprs[at.to_u64()])
+        for part in parts { todo.push((part, .None)) }
+        if own_check(exprs[at.to_u64()], exprs) is .Some(op) { out.ops.push((at, op)) }
+        out.run_node(at, of, expected, mut owner, source)
+    }
+    out.ops.sort_by_key({ op => op.0 })
+    out
+}
+
+/// The outside code of `ids`, and of every definition it refers to.
+priv fn outside_codes(move ids: Vec<blood_core.DefId>, mut owner: blood.store_v2.Session, source: ProofSource) -> Vec<OutsideCode> needs { std.sys.Fs } {
+    let out: Vec<OutsideCode> = []
+    let seen: Set<blood_core.DefId> = Set.new()
+    loop {
+        let id = ids.pop() ?? return out
+        if !seen.insert(id) { continue }
+        let .Some(of) = read_definition(mut owner, id, source) else { continue }
+        if outside_roots(of.def.kind).is_empty() { continue }
+        let code = outside_code(of, mut owner, source)
+        for call in code.calls { if call is .Outside { id: next } { ids.push(next) } }
+        out.push(move code)
+    }
+}
+
+/// The outside code `c` as a function of its own.
+priv fn outside_body(c: OutsideCode) -> compiler.BirFunction {
+    let insts = [compiler.BirInst { origin: .Some(at), op: op.clone(), body_start: 0, body_len: 0 } for (at, op) in c.ops]
+    compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None, params: [], return_type: 0, slots: [], reg_types: [0],
+        blocks: [compiler.BirBlock { id: 0, label: "", insts, term: .Return { value: 0, origin: .None }, loop_origin: .None }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+}
