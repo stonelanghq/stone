@@ -136,60 +136,114 @@ pub fn MemoStore.remove(mut m: MemoStore, key: u64, expected_did: u32) {
 /// Note: keep `v.spring`/`v.follow`/`v.local` and top-level subscriptions outside `View.memo`
 /// when they must run every render; `View.memo` is designed for pure data-driven rows/cards.
 pub fn View.memo<M>(mut v: View<M>, key: u64, rev: u64, body: (mut View<M>) -> ()) {
-    if v.core.is_ssr() {
-        let scope = Id.from_bits(wire_mix(v.core.scope_id().raw(), key))
-        v.core.scope_stack.push(ScopeFrame { id: scope, ordinal: 0u64 })
+    let vc = v.core.view_of_mut()
+    let kind = memo_begin(mut vc[0u64], !v.routed.is_empty(), key, rev)
+    if kind == MEMO_SKIP { return }
+    if kind == MEMO_SCOPED {
         body(mut v)
-        v.core.pop_scope()
+        pop_scope_box(mut v.core)
         return
     }
-    if v.core.is_route() {
-        if v.route_done() { return }
-        if v.core.target is .Dom { .. } {
-            let owner = v.core.route_memo_owner
-            if owner != 0u64 && owner != key { return }
-            if owner == 0u64 && v.core.memos.rev_of(key) is .Some(_) { return }
-        } else if !v.core.memos.has_subs_for(key) {
-            return
+    let vc = v.core.view_of_mut()
+    let f = memo_save(mut vc[0u64], key)
+    body(mut v)
+    memo_end(mut v.core, key, rev, move f)
+}
+
+// `View.memo` reaches the core once before its body and once after, plus once more on a
+// render miss to set the outer tree aside.
+
+priv const MEMO_SKIP: u8 = 0u8
+/// SSR or a route pass: the body runs under the memo's scope and nothing else changes.
+priv const MEMO_SCOPED: u8 = 1u8
+/// Render miss: the body builds its own subtree, kept as a `MemoSub`.
+priv const MEMO_MISS: u8 = 2u8
+
+/// What `memo_save` set aside for `memo_end` on a render miss.
+priv struct MemoFrame {
+    parent: u32
+    saved_tree: Tree
+    saved_open: Vec<u32>
+    sse0: u64
+    tm0: u64
+    sc0: u64
+    rt0: bool
+}
+
+priv fn memo_push_scope(mut c: ViewCore, key: u64) {
+    let scope = Id.from_bits(wire_mix(c.scope_id().raw(), key))
+    c.scope_stack.push(ScopeFrame { id: scope, ordinal: 0u64 })
+}
+
+/// MEMO_SKIP when the body needn't run, MEMO_SCOPED after pushing the memo's scope (SSR or
+/// a route pass), MEMO_MISS when a render must rebuild the subtree.
+priv fn memo_begin(mut c: ViewCore, routed: bool, key: u64, rev: u64) -> u8 {
+    if c.is_ssr() {
+        memo_push_scope(mut c, key)
+        return MEMO_SCOPED
+    }
+    if c.is_route() {
+        if route_skip(c, routed) { return MEMO_SKIP }
+        if c.target is .Dom { .. } {
+            let owner = c.route_memo_owner
+            if owner != 0u64 && owner != key { return MEMO_SKIP }
+            if owner == 0u64 && c.memos.rev_of(key) is .Some(_) { return MEMO_SKIP }
+        } else if !c.memos.has_subs_for(key) {
+            return MEMO_SKIP
         }
-        let scope = Id.from_bits(wire_mix(v.core.scope_id().raw(), key))
-        v.core.scope_stack.push(ScopeFrame { id: scope, ordinal: 0u64 })
-        body(mut v)
-        v.core.pop_scope()
-        return
+        memo_push_scope(mut c, key)
+        return MEMO_SCOPED
     }
-    let parent = if v.core.open_stack.is_empty() { NO_NODE } else { v.core.open_stack[v.core.open_stack.len() - 1u64] }
-    if v.core.memo_enabled && key != 0u64 && rev != 0u64 {
-        if v.core.memos.rev_of(key) is .Some(prev_rev) {
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    if c.memo_enabled && key != 0u64 && rev != 0u64 {
+        if c.memos.rev_of(key) is .Some(prev_rev) {
             if prev_rev == rev {
-                v.core.tree.has_memo = true
+                c.tree.has_memo = true
                 let node = Node.make(.Memo, StrSpan.empty(), key, MEMO_RETAINED, 0u32)
-                let _ = v.core.tree.push_node(parent, node)
-                return
+                let _ = c.tree.push_node(parent, node)
+                return MEMO_SKIP
             }
         }
     }
-    // Miss: render `body` into an isolated subtree `Tree` under a deterministic scope.
-    let saved_tree = std.mem.replace(mut v.core.tree, Tree.new())
-    let saved_open = std.mem.replace(mut v.core.open_stack, [])
-    let sse0 = v.core.sse_decls.len()
-    let tm0 = v.core.timer_decls.len()
-    let sc0 = v.core.shortcut_decls.len()
-    let rt0 = v.core.wants_route
-    let scope = Id.from_bits(wire_mix(v.core.scope_id().raw(), key))
-    v.core.scope_stack.push(ScopeFrame { id: scope, ordinal: 0u64 })
-    body(mut v)
-    v.core.pop_scope()
-    let has_subs = v.core.sse_decls.len() != sse0
-        || v.core.timer_decls.len() != tm0
-        || v.core.shortcut_decls.len() != sc0
-        || (v.core.wants_route && !rt0)
-    let sub_tree = std.mem.replace(mut v.core.tree, move saved_tree)
-    v.core.open_stack = move saved_open
+    MEMO_MISS
+}
+
+/// Miss: render `body` into an isolated subtree `Tree` under a deterministic scope.
+priv fn memo_save(mut c: ViewCore, key: u64) -> MemoFrame {
+    let parent = if c.open_stack.is_empty() { NO_NODE } else { c.open_stack[c.open_stack.len() - 1u64] }
+    let saved_tree = std.mem.replace(mut c.tree, Tree.new())
+    let saved_open = std.mem.replace(mut c.open_stack, [])
+    let f = MemoFrame {
+        parent,
+        saved_tree: move saved_tree,
+        saved_open: move saved_open,
+        sse0: c.sse_decls.len(),
+        tm0: c.timer_decls.len(),
+        sc0: c.shortcut_decls.len(),
+        rt0: c.wants_route,
+    }
+    memo_push_scope(mut c, key)
+    f
+}
+
+priv fn memo_end(mut b: std.Box<ViewCore>, key: u64, rev: u64, move f: MemoFrame) {
+    let cv = b.view_of_mut()
+    memo_finish(mut cv[0u64], key, rev, move f)
+}
+
+priv fn memo_finish(mut c: ViewCore, key: u64, rev: u64, move f: MemoFrame) {
+    c.pop_scope()
+    let MemoFrame { parent, saved_tree, saved_open, sse0, tm0, sc0, rt0 } = move f
+    let has_subs = c.sse_decls.len() != sse0
+        || c.timer_decls.len() != tm0
+        || c.shortcut_decls.len() != sc0
+        || (c.wants_route && !rt0)
+    let sub_tree = std.mem.replace(mut c.tree, move saved_tree)
+    c.open_stack = move saved_open
     if sub_tree.first_root == NO_NODE { return }
-    let sub_idx = v.core.memo_subs.len().to_u32()
-    v.core.memo_subs.push(.Some(MemoSub { key, rev, tree: move sub_tree, has_subs }))
-    v.core.tree.has_memo = true
+    let sub_idx = c.memo_subs.len().to_u32()
+    c.memo_subs.push(.Some(MemoSub { key, rev, tree: move sub_tree, has_subs }))
+    c.tree.has_memo = true
     let node = Node.make(.Memo, StrSpan.empty(), key, sub_idx, 0u32)
-    let _ = v.core.tree.push_node(parent, node)
+    let _ = c.tree.push_node(parent, node)
 }

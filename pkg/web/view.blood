@@ -3,12 +3,82 @@
 namespace web
 
 pub struct View<M> {
-    pub core: ViewCore
+    /// The view's `ViewCore`, boxed so `View.scope` hands it to a child view by moving an
+    /// 8-byte handle instead of the 1,448-byte core. Reads go through `v.core.view()`;
+    /// writes bind `let c = v.core.view_of_mut()` and work on `c[0u64]` in place.
+    pub core: std.Box<ViewCore>
     pub routed: Vec<M>
 }
 
 pub fn View.from_core<M>(move core: ViewCore) -> View<M> {
-    View { core: move core, routed: [] }
+    View { core: std.Box.new(move core), routed: [] }
+}
+
+/// A boxed empty core, for `View.scope`'s spare pool.
+priv fn hollow_cell() -> std.Box<ViewCore> { std.Box.new(ViewCore.hollow()) }
+
+/// The core back out of a finished view's `core` field. The box always holds a core;
+/// `into_inner` traps if it doesn't.
+pub fn view_core(move cell: std.Box<ViewCore>) -> ViewCore { cell.into_inner() }
+
+// Box helpers for writes that come after a body closure has had the view: a fresh
+// `view_of_mut` binding there is refused, but passing `mut v.core` down works.
+
+@inline(always)
+priv fn open_el_box(mut b: std.Box<ViewCore>, tag: str, a: Attrs) -> bool {
+    let c = b.view_of_mut()
+    c[0u64].open_el(tag, a)
+}
+
+@inline(always)
+priv fn add_binding_box(mut b: std.Box<ViewCore>, move prop: Prop, num: Num) {
+    let c = b.view_of_mut()
+    c[0u64].add_binding(move prop, num)
+}
+
+@inline(always)
+priv fn close_box(mut b: std.Box<ViewCore>, keyed: bool) {
+    let c = b.view_of_mut()
+    c[0u64].close_el(keyed)
+}
+
+@inline(always)
+priv fn pop_scope_box(mut b: std.Box<ViewCore>) {
+    let c = b.view_of_mut()
+    c[0u64].pop_scope()
+}
+
+@inline(always)
+priv fn flush_ssr_box(mut b: std.Box<ViewCore>) {
+    let c = b.view_of_mut()
+    c[0u64].ssr.flush_open()
+}
+
+priv fn presence_spring(mut b: std.Box<ViewCore>, sid: u64, target: f32, sp: motion.Spring, start: f32, delay: f32) {
+    let c = b.view_of_mut()
+    c[0u64].store.touch_spring(sid, target, sp, .Fade, .Some(start), false, delay, true)
+}
+
+priv fn presence_take(mut b: std.Box<ViewCore>, i: u64) -> Vec<PresenceItem> {
+    let c = b.view_of_mut()
+    std.mem.replace(mut c[0u64].store.presences[i].items, [])
+}
+
+/// Saves a presence list's items after the body calls: in place when the list exists.
+priv fn presences_store(mut b: std.Box<ViewCore>, found_idx: Option<u64>, list_id: u64, move kept: Vec<PresenceItem>) {
+    let c = b.view_of_mut()
+    if found_idx is .Some(fi) {
+        c[0u64].store.presences[fi].items = move kept
+        c[0u64].store.presences[fi].seen = true
+    } else {
+        c[0u64].store.presences.push(PresenceList { id: list_id, items: move kept, seen: true })
+    }
+}
+
+@inline(always)
+priv fn push_scope_box(mut b: std.Box<ViewCore>, key: str) {
+    let c = b.view_of_mut()
+    let _ = c[0u64].push_scope(key)
 }
 
 pub struct Cmds<M> {
@@ -122,94 +192,179 @@ pub fn Cmds.scope<M, C>(mut c: Cmds<M>, key: str, lift: (move C) -> M, body: (mu
 
 // ── Identity & elements ──────────────────────────────────────────────────────
 
-pub fn View.scope_id<M>(v: View<M>) -> Id { v.core.scope_id() }
-pub fn View.child_id<M>(v: View<M>, key: str) -> Id { v.core.scope_id().child(key) }
+pub fn View.scope_id<M>(v: View<M>) -> Id { v.core.view().scope_id() }
+pub fn View.child_id<M>(v: View<M>, key: str) -> Id { v.core.view().scope_id().child(key) }
 
 /// True during a `Route` pass once a handler has matched (or mutated `v.local`),
 /// allowing subsequent subtrees to exit immediately without walking their closures.
 pub fn View.route_done<M>(v: View<M>) -> bool {
-    v.core.is_route() && (!v.routed.is_empty() || v.core.local_dirty)
+    route_skip(v.core.view(), !v.routed.is_empty())
 }
 
+/// True in a route pass once a handler has matched (`routed`) or `v.local` changed.
+@inline(always)
+priv fn route_skip(c: ViewCore, routed: bool) -> bool {
+    c.is_route() && (routed || c.local_dirty)
+}
+
+// The hot View methods below each reach `v.core` once or twice: they pass it to one
+// helper that does the route check and the element's work on the core directly, so a method
+// pays one index check rather than one per step. `View.el` and the tag methods are always
+// inlined so their bodies inline into the caller rather than going through a closure call.
+
+priv const EL_SKIP: u8 = 0u8
+priv const EL_OPEN: u8 = 1u8
+priv const EL_KEYED: u8 = 2u8
+
+/// Opens an element unless the route pass is done. EL_SKIP means skip it, EL_KEYED that it
+/// pushed a key scope for `close_el`.
+priv fn enter_el(mut c: ViewCore, routed: bool, tag: str, a: Attrs) -> u8 {
+    if route_skip(c, routed) { return EL_SKIP }
+    if c.open_el(tag, a) { EL_KEYED } else { EL_OPEN }
+}
+
+@inline(always)
 pub fn View.el<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
-    if v.route_done() { return }
-    let had_key = v.core.open_el(tag, a)
+    let vc = v.core.view_of_mut()
+    let st = enter_el(mut vc[0u64], !v.routed.is_empty(), tag, a)
+    if st == EL_SKIP { return }
     body(mut v)
-    v.core.close_el(had_key)
+    close_box(mut v.core, st == EL_KEYED)
+}
+
+priv fn leaf_core(mut c: ViewCore, tag: str, a: Attrs) {
+    if c.is_route() { return }
+    let had_key = c.open_el(tag, a)
+    c.close_el(had_key)
 }
 
 pub fn View.leaf<M>(mut v: View<M>, tag: str, a: Attrs = Attrs {}) {
-    if v.core.is_route() { return }
-    let had_key = v.core.open_el(tag, a)
-    v.core.close_el(had_key)
+    let vc = v.core.view_of_mut()
+    leaf_core(mut vc[0u64], tag, a)
 }
 
+@inline(always)
 pub fn View.div<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("div", a, body) }
+@inline(always)
 pub fn View.span<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("span", a, body) }
+@inline(always)
 pub fn View.p<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("p", a, body) }
+@inline(always)
 pub fn View.h1<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h1", a, body) }
+@inline(always)
 pub fn View.h2<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h2", a, body) }
+@inline(always)
 pub fn View.h3<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("h3", a, body) }
+@inline(always)
 pub fn View.header<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("header", a, body) }
+@inline(always)
 pub fn View.main_el<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("main", a, body) }
+@inline(always)
 pub fn View.section<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("section", a, body) }
+@inline(always)
 pub fn View.aside<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("aside", a, body) }
+@inline(always)
 pub fn View.footer<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("footer", a, body) }
+@inline(always)
 pub fn View.nav<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("nav", a, body) }
+@inline(always)
 pub fn View.ul<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("ul", a, body) }
+@inline(always)
 pub fn View.li<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("li", a, body) }
+@inline(always)
 pub fn View.pre<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("pre", a, body) }
+@inline(always)
 pub fn View.code<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("code", a, body) }
+@inline(always)
 pub fn View.label<M>(mut v: View<M>, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) { v.el("label", a, body) }
 
-pub fn View.text<M>(mut v: View<M>, s: str) { v.core.push_text(s) }
-pub fn View.html<M>(mut v: View<M>, h: Html) { v.core.push_raw_html(h.text) }
-pub fn View.class<M>(mut v: View<M>, name: str) { v.core.add_class(name) }
-pub fn View.attr<M>(mut v: View<M>, name: str, value: str) { v.core.set_attr(name, value) }
-pub fn View.value<M>(mut v: View<M>, val: str) { v.core.set_str_prop("value", val) }
+pub fn View.text<M>(mut v: View<M>, s: str) {
+    let vc = v.core.view_of_mut()
+    vc[0u64].push_text(s)
+}
+pub fn View.html<M>(mut v: View<M>, h: Html) {
+    let vc = v.core.view_of_mut()
+    vc[0u64].push_raw_html(h.text)
+}
+pub fn View.class<M>(mut v: View<M>, name: str) {
+    let vc = v.core.view_of_mut()
+    vc[0u64].add_class(name)
+}
+pub fn View.attr<M>(mut v: View<M>, name: str, value: str) {
+    let vc = v.core.view_of_mut()
+    vc[0u64].set_attr(name, value)
+}
+pub fn View.value<M>(mut v: View<M>, val: str) {
+    let vc = v.core.view_of_mut()
+    vc[0u64].set_str_prop("value", val)
+}
 
 pub fn View.aria<M>(mut v: View<M>, a: Aria) {
+    let c = v.core.view_of_mut()
     match a {
-        .Label(s) => v.core.set_attr("aria-label", s),
-        .Selected(b) => v.core.set_attr("aria-selected", if b { "true" } else { "false" }),
-        .Checked(b) => v.core.set_attr("aria-checked", if b { "true" } else { "false" }),
-        .Expanded(b) => v.core.set_attr("aria-expanded", if b { "true" } else { "false" }),
-        .Pressed(b) => v.core.set_attr("aria-pressed", if b { "true" } else { "false" }),
-        .Busy(b) => v.core.set_attr("aria-busy", if b { "true" } else { "false" }),
-        .Invalid(b) => v.core.set_attr("aria-invalid", if b { "true" } else { "false" }),
-        .Current(s) => v.core.set_attr("aria-current", s),
-        .Controls(id) => v.core.set_attr("aria-controls", "bw-${id.raw()}"),
-        .LabelledBy(id) => v.core.set_attr("aria-labelledby", "bw-${id.raw()}"),
-        .DescribedBy(id) => v.core.set_attr("aria-describedby", "bw-${id.raw()}"),
-        .Live(u) => v.core.set_attr("aria-live", if u is .Assertive { "assertive" } else { "polite" }),
-        .Other(k, val) => v.core.set_attr("aria-${k}", val),
+        .Label(s) => c[0u64].set_attr("aria-label", s),
+        .Selected(b) => c[0u64].set_attr("aria-selected", if b { "true" } else { "false" }),
+        .Checked(b) => c[0u64].set_attr("aria-checked", if b { "true" } else { "false" }),
+        .Expanded(b) => c[0u64].set_attr("aria-expanded", if b { "true" } else { "false" }),
+        .Pressed(b) => c[0u64].set_attr("aria-pressed", if b { "true" } else { "false" }),
+        .Busy(b) => c[0u64].set_attr("aria-busy", if b { "true" } else { "false" }),
+        .Invalid(b) => c[0u64].set_attr("aria-invalid", if b { "true" } else { "false" }),
+        .Current(s) => c[0u64].set_attr("aria-current", s),
+        .Controls(id) => c[0u64].set_attr("aria-controls", "bw-${id.raw()}"),
+        .LabelledBy(id) => c[0u64].set_attr("aria-labelledby", "bw-${id.raw()}"),
+        .DescribedBy(id) => c[0u64].set_attr("aria-describedby", "bw-${id.raw()}"),
+        .Live(u) => c[0u64].set_attr("aria-live", if u is .Assertive { "assertive" } else { "polite" }),
+        .Other(k, val) => c[0u64].set_attr("aria-${k}", val),
     }
 }
 
-pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
-    if v.route_done() { return }
-    let had_key = v.core.open_el("a", a)
-    v.core.set_attr("href", href)
-    body(mut v)
-    v.core.close_el(had_key)
+priv fn enter_link(mut c: ViewCore, routed: bool, href: str, a: Attrs) -> u8 {
+    let st = enter_el(mut c, routed, "a", a)
+    if st != EL_SKIP { c.set_attr("href", href) }
+    st
 }
 
-pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOptions = ButtonOptions {}) {
-    if v.route_done() { return }
-    let had_key = v.core.open_el("button", Attrs {
+@inline(always)
+pub fn View.link<M>(mut v: View<M>, href: str, a: Attrs = Attrs {}, body: (mut View<M>) -> ()) {
+    let vc = v.core.view_of_mut()
+    let st = enter_link(mut vc[0u64], !v.routed.is_empty(), href, a)
+    if st == EL_SKIP { return }
+    body(mut v)
+    close_box(mut v.core, st == EL_KEYED)
+}
+
+/// The button's element and handler; true when the route pass matched its click.
+@inline(always)
+priv fn button_core(mut c: ViewCore, routed: bool, key: str, text: str, o: ButtonOptions) -> bool {
+    if route_skip(c, routed) { return false }
+    let had_key = c.open_el("button", Attrs {
         key,
         class: o.class,
         label: o.label,
         title: o.title,
         disabled: o.disabled,
     })
-    v.core.set_attr_known("type", "button")
+    c.set_attr_known("type", "button")
     let flags: u8 = if o.stop { 2u8 } else { 0u8 }
-    if v.core.register_handler(EV_CLICK, flags) {
+    let hit = c.register_handler(EV_CLICK, flags)
+    c.push_text(text)
+    c.close_el(had_key)
+    hit
+}
+
+/// Out of line, with `button_core` inlined into it, so a row that calls it stays small
+/// enough to inline into its caller.
+@inline(never)
+pub fn View.button<M>(mut v: View<M>, key: str, text: str, move msg: M, o: ButtonOptions = ButtonOptions {}) {
+    let vc = v.core.view_of_mut()
+    if button_core(mut vc[0u64], !v.routed.is_empty(), key, text, o) {
         v.routed.push(move msg)
     }
-    v.core.push_text(text)
-    v.core.close_el(had_key)
+}
+
+/// The input event a route pass delivered, read from the core's payload in place.
+priv fn input_ev(c: ViewCore) -> InputEv {
+    decode_raw<InputEv>(c.payload) ?? InputEv { value: std.text.from_utf8_lossy(c.payload) }
 }
 
 pub fn View.field<M>(
@@ -223,13 +378,14 @@ pub fn View.field<M>(
     if v.route_done() { return }
     let is_area = o.kind is .Area
     let tag = if is_area { "textarea" } else { "input" }
-    let had_key = v.core.open_el(tag, Attrs {
+    let vc = v.core.view_of_mut()
+    let had_key = vc[0u64].open_el(tag, Attrs {
         key,
         class: o.class,
         label,
         disabled: o.disabled,
     })
-    if !v.core.is_route() {
+    if !v.core.view().is_route() {
         let name = if o.name.is_empty() { key.clone() } else { o.name.to_owned() }
         if !is_area {
             let ty = match o.kind {
@@ -241,35 +397,46 @@ pub fn View.field<M>(
                 .Url => "url",
                 .Date => "date",
             }
-            v.core.set_attr_known("type", ty)
+            let vc = v.core.view_of_mut()
+            vc[0u64].set_attr_known("type", ty)
         }
-        v.core.set_attr_known("name", name)
-        if !o.placeholder.is_empty() { v.core.set_attr("placeholder", o.placeholder.to_owned()) }
-        if !o.autocomplete.is_empty() { v.core.set_attr("autocomplete", o.autocomplete.to_owned()) }
-        if o.required { v.core.set_attr_known("required", "") }
-        if o.readonly { v.core.set_attr_known("readonly", "") }
-        if !o.error.is_empty() { v.core.set_attr_known("aria-invalid", "true") }
-        v.core.set_str_prop("value", value)
+        let vc = v.core.view_of_mut()
+        vc[0u64].set_attr_known("name", name)
+        if !o.placeholder.is_empty() { vc[0u64].set_attr("placeholder", o.placeholder.to_owned()) }
+        if !o.autocomplete.is_empty() { vc[0u64].set_attr("autocomplete", o.autocomplete.to_owned()) }
+        if o.required { vc[0u64].set_attr_known("required", "") }
+        if o.readonly { vc[0u64].set_attr_known("readonly", "") }
+        if !o.error.is_empty() { vc[0u64].set_attr_known("aria-invalid", "true") }
+        vc[0u64].set_str_prop("value", value)
     }
-    if v.core.register_handler(EV_INPUT, 0u8) {
-        let ev = decode_raw<InputEv>(v.core.payload) ?? InputEv { value: std.text.from_utf8_lossy(v.core.payload) }
+    let vc = v.core.view_of_mut()
+    if vc[0u64].register_handler(EV_INPUT, 0u8) {
+        let ev = input_ev(vc[0u64])
         if !ev.composing {
             v.routed.push(send(move ev.value))
         }
     }
-    v.core.close_el(had_key)
+    close_box(mut v.core, had_key)
+}
+
+/// The checkbox's element and handler. 0: nothing routed, 1: routed unchecked, 2: routed checked.
+priv fn checkbox_core(mut c: ViewCore, routed: bool, key: str, label: str, on: bool) -> u8 {
+    if route_skip(c, routed) { return 0u8 }
+    let had_key = c.open_el("input", Attrs { key, label })
+    c.set_attr("type", "checkbox")
+    c.set_bool_prop("checked", on)
+    let got: u8 = if c.register_handler(EV_CHANGE, 0u8) {
+        let ev = decode_raw<InputEv>(c.payload) ?? InputEv { checked: !on }
+        if ev.checked { 2u8 } else { 1u8 }
+    } else { 0u8 }
+    c.close_el(had_key)
+    got
 }
 
 pub fn View.checkbox<M>(mut v: View<M>, key: str, label: str, on: bool, send: bool -> M) {
-    if v.route_done() { return }
-    let had_key = v.core.open_el("input", Attrs { key, label })
-    v.core.set_attr("type", "checkbox")
-    v.core.set_bool_prop("checked", on)
-    if v.core.register_handler(EV_CHANGE, 0u8) {
-        let ev = decode_raw<InputEv>(v.core.payload) ?? InputEv { checked: !on }
-        v.routed.push(send(ev.checked))
-    }
-    v.core.close_el(had_key)
+    let vc = v.core.view_of_mut()
+    let got = checkbox_core(mut vc[0u64], !v.routed.is_empty(), key, label, on)
+    if got != 0u8 { v.routed.push(send(got == 2u8)) }
 }
 
 /// Progressive-enhancement POST form: submits natively with 0 JS, sends `Form` once hydrated.
@@ -281,36 +448,48 @@ pub fn View.form<M>(
     body: (mut View<M>) -> (),
 ) {
     if v.route_done() { return }
-    let had_key = v.core.open_el("form", Attrs { key })
-    v.core.set_attr_known("method", "post")
-    v.core.set_attr("action", action)
-    if v.core.register_handler(EV_SUBMIT, 1u8) {
-        let raw = std.text.from_utf8_lossy(v.core.payload)
+    let vc = v.core.view_of_mut()
+    let had_key = vc[0u64].open_el("form", Attrs { key })
+    vc[0u64].set_attr_known("method", "post")
+    vc[0u64].set_attr("action", action)
+    if vc[0u64].register_handler(EV_SUBMIT, 1u8) {
+        let raw = std.text.from_utf8_lossy(v.core.view().payload)
         let f = Form.from_urlencoded(raw)
         v.routed.push(send(move f))
-        v.core.close_el(had_key)
+        close_box(mut v.core, had_key)
         return
     }
     body(mut v)
-    v.core.close_el(had_key)
+    close_box(mut v.core, had_key)
+}
+
+priv fn submit_core(mut c: ViewCore, label: str, a: Attrs) {
+    if c.is_route() { return }
+    let had_key = c.open_el("button", a)
+    c.set_attr_known("type", "submit")
+    c.push_text(label)
+    c.close_el(had_key)
 }
 
 pub fn View.submit<M>(mut v: View<M>, label: str, a: Attrs = Attrs {}) {
-    if v.core.is_route() { return }
-    let had_key = v.core.open_el("button", a)
-    v.core.set_attr_known("type", "submit")
-    v.core.push_text(label)
-    v.core.close_el(had_key)
+    let vc = v.core.view_of_mut()
+    submit_core(mut vc[0u64], label, a)
 }
 
 pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut View<M>) -> ()) {
     for i in 0..items.len() {
         if v.route_done() { return }
         let k = key(items[i])
-        let _ = v.core.push_scope(k)
+        push_scope_box(mut v.core, k)
         body(items[i], mut v)
-        v.core.pop_scope()
+        pop_scope_box(mut v.core)
     }
+}
+
+@inline(always)
+priv fn scope_spare_back(mut b: std.Box<ViewCore>, move spare: std.Box<ViewCore>) {
+    let c = b.view_of_mut()
+    c[0u64].scope_spares.push(move spare)
 }
 
 /// Draws a child component with its own `Msg` type `C`, adding no markup. Messages the child
@@ -322,45 +501,49 @@ pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut 
 /// when a reducer can address it. A key repeated in one frame records a fault.
 pub fn View.scope<M, C>(mut v: View<M>, key: str, lift: (move C) -> M, body: (mut View<C>) -> ()) {
     if v.route_done() { return }
-    let spare = v.core.scope_spares.pop() ?? ViewCore.hollow()
-    let core = std.mem.replace(mut v.core, move spare)
-    core.enter_scope(key)
-    let child = View<C> { core: move core, routed: [] }
+    let pc = v.core.view_of_mut()
+    let spare = pc[0u64].scope_spares.pop() ?? hollow_cell()
+    let cell = std.mem.replace(mut v.core, move spare)
+    let cc = cell.view_of_mut()
+    cc[0u64].enter_scope(key)
+    let child = View<C> { core: move cell, routed: [] }
     body(mut child)
     let View { core: back, routed } = child
-    back.leave_scope()
+    let bc = back.view_of_mut()
+    bc[0u64].leave_scope()
     let spare_back = std.mem.replace(mut v.core, move back)
-    v.core.scope_spares.push(move spare_back)
+    scope_spare_back(mut v.core, move spare_back)
     for cm in move routed { v.routed.push(lift(move cm)) }
 }
 
 // ── Tier 1 declarative actions (zero WASM) ───────────────────────────────────
 
 pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
-    v.core.has_tap = true
+    let vc = v.core.view_of_mut()
+    vc[0u64].has_tap = true
     match move t {
         .Copy { text, done } => {
-            v.core.set_attr("data-bw-tap", "copy")
-            v.core.set_attr("data-bw-copy", text)
-            v.core.set_attr("data-bw-done", done)
+            vc[0u64].set_attr("data-bw-tap", "copy")
+            vc[0u64].set_attr("data-bw-copy", text)
+            vc[0u64].set_attr("data-bw-done", done)
         },
         .Tab { group, panel, selected, query } => {
-            v.core.set_attr("data-bw-tap", "tab")
-            v.core.set_attr("data-bw-group", group)
-            v.core.set_attr("data-bw-panel", panel)
-            v.core.set_attr("role", "tab")
-            v.core.set_attr("aria-selected", if selected { "true" } else { "false" })
-            if !query.is_empty() { v.core.set_attr("data-bw-query", query) }
+            vc[0u64].set_attr("data-bw-tap", "tab")
+            vc[0u64].set_attr("data-bw-group", group)
+            vc[0u64].set_attr("data-bw-panel", panel)
+            vc[0u64].set_attr("role", "tab")
+            vc[0u64].set_attr("aria-selected", if selected { "true" } else { "false" })
+            if !query.is_empty() { vc[0u64].set_attr("data-bw-query", query) }
         },
         .Toggle { target } => {
-            v.core.set_attr("data-bw-tap", "toggle")
-            v.core.set_attr("data-bw-target", target)
+            vc[0u64].set_attr("data-bw-tap", "toggle")
+            vc[0u64].set_attr("data-bw-target", target)
         },
         .DocAttr { name, value, remember } => {
-            v.core.set_attr("data-bw-tap", "doc-attr")
-            v.core.set_attr("data-bw-name", name)
-            v.core.set_attr("data-bw-value", value)
-            if remember { v.core.set_attr("data-bw-remember", "1") }
+            vc[0u64].set_attr("data-bw-tap", "doc-attr")
+            vc[0u64].set_attr("data-bw-name", name)
+            vc[0u64].set_attr("data-bw-value", value)
+            if remember { vc[0u64].set_attr("data-bw-remember", "1") }
         },
     }
 }
@@ -368,15 +551,16 @@ pub fn View.tap<M>(mut v: View<M>, move t: Tap) {
 // ── Local widget state ───────────────────────────────────────────────────────
 
 pub fn View.local<M, T: Wire>(mut v: View<M>, key: str, move initial: T) -> Local<T> {
-    let id = v.core.scope_id().child("local:${key}")
+    let id = v.core.view().scope_id().child("local:${key}")
     let schema = Wire.schema<T>()
-    if v.core.store.get_local_bytes(id.raw(), schema) is .Some(bytes) {
+    let vc = v.core.view_of_mut()
+    if vc[0u64].store.get_local_bytes(id.raw(), schema) is .Some(bytes) {
         if (try { decode_raw<T>(bytes)? }) is .Ok(val) {
             return Local { id, value: move val }
         }
     }
     let encoded = encode_raw<T>(initial)
-    v.core.store.set_local_bytes(id.raw(), schema, move encoded)
+    vc[0u64].store.set_local_bytes(id.raw(), schema, move encoded)
     Local { id, value: move initial }
 }
 
@@ -387,28 +571,31 @@ pub fn View.on_local<M, E: Wire, T: Wire + Storable>(
     o: Listen = Listen {},
     edit: (mut T, E) -> (),
 ) {
-    if v.core.register_handler(ev.code, o.flags()) {
-        let .Ok(decoded) = try { decode_raw<E>(v.core.payload)? } else { return }
+    let vc = v.core.view_of_mut()
+    if vc[0u64].register_handler(ev.code, o.flags()) {
+        let .Ok(decoded) = try { decode_raw<E>(v.core.view().payload)? } else { return }
         let schema = Wire.schema<T>()
-        let cur_opt = v.core.store.get_local_bytes(l.id.raw(), schema)
+        let vc = v.core.view_of_mut()
+        let cur_opt = vc[0u64].store.get_local_bytes(l.id.raw(), schema)
         let .Some(bytes) = cur_opt else { return }
         let cur_res: Result<T, WireError> = try { decode_raw<T>(bytes)? }
         match move cur_res {
             .Ok(cur) => {
                 edit(mut cur, decoded)
-                v.core.store.set_local_bytes(l.id.raw(), schema, encode_raw<T>(cur))
+                vc[0u64].store.set_local_bytes(l.id.raw(), schema, encode_raw<T>(cur))
             },
             .Err(_) => return,
         }
-        v.core.local_dirty = true
+        vc[0u64].local_dirty = true
     }
 }
 
 // ── Events, timers, routing, fetch, load ─────────────────────────────────────
 
 pub fn View.on<M, E: Wire>(mut v: View<M>, ev: On<E>, o: Listen = Listen {}, f: E -> Option<M>) {
-    if v.core.register_handler(ev.code, o.flags()) {
-        let .Ok(decoded) = try { decode_raw<E>(v.core.payload)? } else { return }
+    let vc = v.core.view_of_mut()
+    if vc[0u64].register_handler(ev.code, o.flags()) {
+        let .Ok(decoded) = try { decode_raw<E>(v.core.view().payload)? } else { return }
         if f(decoded) is .Some(msg) {
             v.routed.push(move msg)
         }
@@ -416,13 +603,15 @@ pub fn View.on<M, E: Wire>(mut v: View<M>, ev: On<E>, o: Listen = Listen {}, f: 
 }
 
 pub fn View.on_click<M>(mut v: View<M>, move msg: M) {
-    if v.core.register_handler(EV_CLICK, 0u8) {
+    let vc = v.core.view_of_mut()
+    if vc[0u64].register_handler(EV_CLICK, 0u8) {
         v.routed.push(move msg)
     }
 }
 
 pub fn View.on_double_tap<M>(mut v: View<M>, move msg: M) {
-    if v.core.register_handler(EV_DBL_CLICK, 0u8) {
+    let vc = v.core.view_of_mut()
+    if vc[0u64].register_handler(EV_DBL_CLICK, 0u8) {
         v.routed.push(move msg)
     }
 }
@@ -437,37 +626,41 @@ pub fn View.on_shortcut<M>(
     o: ShortcutOptions = ShortcutOptions {},
     f: (move KeyEv) -> M,
 ) {
-    if v.core.is_route() {
-        if !v.route_done() && v.core.matches_shortcut(id) {
-            let ev = decode_raw<KeyEv>(v.core.payload) ?? KeyEv { key: key.clone() }
+    if v.core.view().is_route() {
+        if !v.route_done() && v.core.view().matches_shortcut(id) {
+            let ev = decode_raw<KeyEv>(v.core.view().payload) ?? KeyEv { key: key.clone() }
             v.routed.push(f(move ev))
         }
         return
     }
-    v.core.feat_mask = v.core.feat_mask | FEAT_NET
-    if !v.core.is_ssr() {
-        v.core.shortcut_decls.push(ShortcutDecl { id: id.clone(), key: key.clone(), flags: o.flags() })
+    let vc = v.core.view_of_mut()
+    vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_NET
+    if !v.core.view().is_ssr() {
+        let vc = v.core.view_of_mut()
+        vc[0u64].shortcut_decls.push(ShortcutDecl { id: id.clone(), key: key.clone(), flags: o.flags() })
     }
 }
 
 pub fn View.after<M>(mut v: View<M>, key: str, wait: std.time.Duration, move msg: M) {
-    if v.core.is_route() {
-        let hit = if v.core.scope_keys.is_empty() { v.core.matches_timer(key) } else { v.core.matches_timer(v.core.scoped_key(key)) }
+    if v.core.view().is_route() {
+        let hit = if v.core.view().scope_keys.is_empty() { v.core.view().matches_timer(key) } else { v.core.view().matches_timer(v.core.view().scoped_key(key)) }
         if hit {
             v.routed.push(move msg)
         }
         return
     }
-    v.core.feat_mask = v.core.feat_mask | FEAT_NET
-    if v.core.is_ssr() { return }
+    let vc = v.core.view_of_mut()
+    vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_NET
+    if v.core.view().is_ssr() { return }
     let ms: u32 = if wait.ns <= 0i64 { 0u32 } else { (wait.ns / 1_000_000i64).to_u32() }
-    v.core.timer_decls.push(TimerDecl { key: v.core.scoped_key(key), ms })
+    let vc = v.core.view_of_mut()
+    vc[0u64].timer_decls.push(TimerDecl { key: vc[0u64].scoped_key(key), ms })
 }
 
 pub fn View.on_route<R: Route + Storable, M>(mut v: View<M>, _o: NavOptions = NavOptions {}, f: (move R) -> M) {
-    if v.core.is_route() {
-        if v.core.matches_route() {
-            let path = std.text.from_utf8_lossy(v.core.payload)
+    if v.core.view().is_route() {
+        if v.core.view().matches_route() {
+            let path = std.text.from_utf8_lossy(v.core.view().payload)
             let parsed_opt = Route.parse<R>(path)
             match move parsed_opt {
                 .Some(parsed) => {
@@ -479,8 +672,9 @@ pub fn View.on_route<R: Route + Storable, M>(mut v: View<M>, _o: NavOptions = Na
         }
         return
     }
-    v.core.feat_mask = v.core.feat_mask | FEAT_NET
-    v.core.wants_route = true
+    let vc = v.core.view_of_mut()
+    vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_NET
+    vc[0u64].wants_route = true
 }
 
 pub fn decode_fetch_payload(payload: [u8]) -> Result<Reply, FetchErr> {
@@ -504,10 +698,11 @@ pub fn decode_fetch_payload(payload: [u8]) -> Result<Reply, FetchErr> {
 }
 
 pub fn View.on_fetch<M>(mut v: View<M>, key: str, f: (move Result<Reply, FetchErr>) -> M) {
-    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_NET; return }
-    let hit = if v.core.scope_keys.is_empty() { v.core.matches_fetch(key) } else { v.core.matches_fetch(v.core.scoped_key(key)) }
+    let vc = v.core.view_of_mut()
+    if vc[0u64].is_ssr() { vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_NET; return }
+    let hit = if v.core.view().scope_keys.is_empty() { v.core.view().matches_fetch(key) } else { v.core.view().matches_fetch(v.core.view().scoped_key(key)) }
     if hit {
-        let res = decode_fetch_payload(v.core.payload)
+        let res = decode_fetch_payload(v.core.view().payload)
         v.routed.push(f(move res))
     }
 }
@@ -519,18 +714,21 @@ pub fn View.load<T: std.Json + Wire, M>(
     o: ReadOptions = ReadOptions {},
 ) -> Loaded<T> {
     let schema = Wire.schema<T>()
-    let is_ssr = v.core.is_ssr()
-    if is_ssr { v.core.feat_mask = v.core.feat_mask | FEAT_NET }
-    let idx = if v.core.scope_keys.is_empty() {
-        v.core.store.touch_load(key, url, schema, o.seeded, o.fresh, is_ssr)
+    let is_ssr = v.core.view().is_ssr()
+    let vc = v.core.view_of_mut()
+    if is_ssr { vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_NET }
+    let idx = if v.core.view().scope_keys.is_empty() {
+        let vc = v.core.view_of_mut()
+        vc[0u64].store.touch_load(key, url, schema, o.seeded, o.fresh, is_ssr)
     } else {
-        v.core.store.touch_load(v.core.scoped_key(key), url, schema, o.seeded, o.fresh, is_ssr)
+        let vc = v.core.view_of_mut()
+        vc[0u64].store.touch_load(vc[0u64].scoped_key(key), url, schema, o.seeded, o.fresh, is_ssr)
     }
-    let has_val = v.core.store.loads[idx].has_value
-    let loading = v.core.store.loads[idx].loading
-    let err = v.core.store.loads[idx].error.clone()
+    let has_val = v.core.view().store.loads[idx].has_value
+    let loading = v.core.view().store.loads[idx].loading
+    let err = v.core.view().store.loads[idx].error.clone()
     if has_val {
-        let raw = v.core.store.loads[idx].json.clone()
+        let raw = v.core.view().store.loads[idx].json.clone()
         match try { std.json.decode<T>(raw)? } {
             .Ok(val) => Loaded { value: .Some(move val), error: err, loading },
             .Err(_) => Loaded { value: .None, error: .Some(.BadJson(key.clone())), loading },
@@ -543,22 +741,26 @@ pub fn View.load<T: std.Json + Wire, M>(
 // ── Motion ───────────────────────────────────────────────────────────────────
 
 pub fn View.spring<M>(mut v: View<M>, key: str, to: f32, o: MoveOptions = MoveOptions {}) -> Num {
-    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(to) }
-    if v.core.is_route() { return Num.of(to) }
-    let id = v.core.scope_id().child("spring:${key}").raw()
+    let vc = v.core.view_of_mut()
+    if vc[0u64].is_ssr() { vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_MOTION; return Num.of(to) }
+    if v.core.view().is_route() { return Num.of(to) }
+    let id = v.core.view().scope_id().child("spring:${key}").raw()
     let delay_s: f32 = if o.delay.ns <= 0i64 { 0.0 } else { (o.delay.ns.to_f64() / 1_000_000_000.0).to_f32() }
     let sp = if to == 0.0 { o.token.exit } else { o.token.enter }
-    v.core.store.touch_spring(id, to, sp, o.lane, o.from, false, delay_s, false)
+    let vc = v.core.view_of_mut()
+    vc[0u64].store.touch_spring(id, to, sp, o.lane, o.from, false, delay_s, false)
     Num.spring(id)
 }
 
 pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveOptions {}) -> Num {
-    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION; return Num.of(0.0) }
-    if v.core.is_route() { return Num.of(0.0) }
-    let id = v.core.scope_id().child("follow:${key}").raw()
-    v.core.store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
-    v.core.store.set_follow_token(id, o.token)
-    v.core.aims.push(AimReq {
+    let vc = v.core.view_of_mut()
+    if vc[0u64].is_ssr() { vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_MOTION; return Num.of(0.0) }
+    if v.core.view().is_route() { return Num.of(0.0) }
+    let id = v.core.view().scope_id().child("follow:${key}").raw()
+    let vc = v.core.view_of_mut()
+    vc[0u64].store.touch_spring(id, 0.0, o.token.enter, o.lane, o.from, true)
+    vc[0u64].store.set_follow_token(id, o.token)
+    vc[0u64].aims.push(AimReq {
         spring_id: id,
         target_key: aim.target.raw(),
         container_key: aim.container.raw(),
@@ -568,7 +770,8 @@ pub fn View.follow<M>(mut v: View<M>, key: str, aim: Aim, o: MoveOptions = MoveO
 }
 
 pub fn View.bind<M>(mut v: View<M>, move prop: Prop, n: Num) {
-    v.core.add_binding(move prop, n)
+    let vc = v.core.view_of_mut()
+    vc[0u64].add_binding(move prop, n)
 }
 
 pub fn View.animate<M>(mut v: View<M>, move prop: Prop, to: f32, o: AnimateOptions = AnimateOptions {}) {
@@ -587,33 +790,36 @@ pub fn View.show<M>(
     body: (move Presence, mut View<M>) -> (),
 ) {
     if v.route_done() { return }
-    if v.core.is_ssr() {
-        v.core.feat_mask = v.core.feat_mask | FEAT_MOTION
+    if v.core.view().is_ssr() {
+        let vc = v.core.view_of_mut()
+        vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_MOTION
         if !on { return }
         let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
-        let had_key = v.core.open_el(tag, Attrs { key, class: o.class })
+        let had_key = vc[0u64].open_el(tag, Attrs { key, class: o.class })
         body(Presence { progress: Num.of(1.0), signed: Num.of(0.0), leaving: false }, mut v)
-        v.core.close_el(had_key)
+        close_box(mut v.core, had_key)
         return
     }
     let target: f32 = if on { 1.0 } else { 0.0 }
-    let sid = v.core.scope_id().child("show:${key}").raw()
-    let animate_in = v.core.store.hydrated || o.appear
-    if !v.core.is_route() {
+    let sid = v.core.view().scope_id().child("show:${key}").raw()
+    let animate_in = v.core.view().store.hydrated || o.appear
+    if !v.core.view().is_route() {
         let start: f32 = if on && animate_in { 0.0 } else { target }
         let sp = if on { o.token.enter } else { o.token.exit }
-        v.core.store.touch_spring(sid, target, sp, .Fade, .Some(start), false, 0.0, true)
+        let vc = v.core.view_of_mut()
+        vc[0u64].store.touch_spring(sid, target, sp, .Fade, .Some(start), false, 0.0, true)
     }
     let p = Num.spring(sid)
-    let cur = v.core.store.spring_value(p) ?? target
+    let cur = v.core.view().store.spring_value(p) ?? target
     if !on && cur <= 0.002 { return }
     let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
-    let had_key = v.core.open_el(tag, Attrs { key, class: o.class, inert: !on })
-    if o.fit_height { v.core.add_binding(.Collapse, p) }
+    let vc = v.core.view_of_mut()
+    let had_key = vc[0u64].open_el(tag, Attrs { key, class: o.class, inert: !on })
+    if o.fit_height { vc[0u64].add_binding(.Collapse, p) }
     let signed = if on { p.lerp(1.0, 0.0) } else { p.lerp(-1.0, 0.0) }
     let pres = Presence { progress: move p, signed: move signed, leaving: !on }
     body(move pres, mut v)
-    v.core.close_el(had_key)
+    close_box(mut v.core, had_key)
 }
 
 /// Keyed list with interruptible enter/exit springs. Removed items stay mounted (frozen and
@@ -626,27 +832,28 @@ pub fn View.presence<M, T: Wire + Storable>(
     o: PresenceOptions = PresenceOptions {},
     body: (move T, move Presence, mut View<M>) -> (),
 ) {
-    if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_MOTION }
-    let list_id = v.core.scope_id().child("pres:${key}").raw()
+    let vc = v.core.view_of_mut()
+    if vc[0u64].is_ssr() { vc[0u64].feat_mask = vc[0u64].feat_mask | FEAT_MOTION }
+    let list_id = v.core.view().scope_id().child("pres:${key}").raw()
     let schema = Wire.schema<T>()
     let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
-    let is_ssr = v.core.is_ssr()
-    let is_route = v.core.is_route()
-    let animate_in = (v.core.store.hydrated || o.appear) && !is_ssr
+    let is_ssr = v.core.view().is_ssr()
+    let is_route = v.core.view().is_route()
+    let animate_in = (v.core.view().store.hydrated || o.appear) && !is_ssr
     let stagger_s: f32 = if o.stagger.ns <= 0i64 { 0.0 } else { (o.stagger.ns.to_f64() / 1_000_000_000.0).to_f32() }
 
     if is_ssr || is_route {
         if is_route && !v.routed.is_empty() { return }
         for i in 0..items.len() {
             let k = key_of(items[i])
-            let had_key = v.core.open_el(tag, Attrs { key: k, class: o.class })
+            let had_key = open_el_box(mut v.core, tag, Attrs { key: k, class: o.class })
             let item_bytes = encode_raw<T>(items[i])
             let dec: Result<T, WireError> = try { decode_raw<T>(item_bytes)? }
             match move dec {
                 .Ok(owned) => body(move owned, Presence { progress: Num.of(1.0), signed: Num.of(0.0), leaving: false }, mut v),
                 .Err(_) => (),
             }
-            v.core.close_el(had_key)
+            close_box(mut v.core, had_key)
             if is_route && !v.routed.is_empty() { return }
         }
         return
@@ -655,10 +862,10 @@ pub fn View.presence<M, T: Wire + Storable>(
     // Reconcile incoming live items with previously tracked (possibly exiting) items.
     let prev_items: Vec<PresenceItem> = []
     let found_idx: Option<u64> = .None
-    for i in 0..v.core.store.presences.len() {
-        if v.core.store.presences[i].id == list_id {
+    for i in 0..v.core.view().store.presences.len() {
+        if v.core.view().store.presences[i].id == list_id {
             found_idx = .Some(i)
-            prev_items = std.mem.replace(mut v.core.store.presences[i].items, [])
+            prev_items = presence_take(mut v.core, i)
             break
         }
     }
@@ -737,10 +944,10 @@ pub fn View.presence<M, T: Wire + Storable>(
     let enter_rank: u64 = 0u64
     for i in 0..ordered.len() {
         let it = ordered[i]
-        let sid = v.core.scope_id().child("pres:${key}:${it.key}").raw()
+        let sid = v.core.view().scope_id().child("pres:${key}:${it.key}").raw()
         let target: f32 = if it.alive { 1.0 } else { 0.0 }
         let sp = if it.alive { o.token.enter } else { o.token.exit }
-        let was_present = v.core.store.spring_value(Num.spring(sid)) is .Some(_)
+        let was_present = v.core.view().store.spring_value(Num.spring(sid)) is .Some(_)
         let delay = if it.alive && !was_present && animate_in {
             let raw_d = enter_rank.to_f32() * stagger_s
             enter_rank += 1u64
@@ -749,20 +956,20 @@ pub fn View.presence<M, T: Wire + Storable>(
             0.0
         }
         let start: f32 = if it.alive && animate_in { 0.0 } else { target }
-        v.core.store.touch_spring(sid, target, sp, .Fade, .Some(start), false, delay, true)
+        presence_spring(mut v.core, sid, target, sp, start, delay)
         let p = Num.spring(sid)
-        let cur = v.core.store.spring_value(p) ?? target
+        let cur = v.core.view().store.spring_value(p) ?? target
         if !it.alive && cur <= 0.002 {
             continue
         }
         let dec: Result<T, WireError> = try { decode_raw<T>(it.bytes)? }
         match move dec {
             .Ok(owned) => {
-                let had_key = v.core.open_el(tag, Attrs { key: it.key, class: o.class, inert: !it.alive })
-                if o.fit_height { v.core.add_binding(.Collapse, p) }
+                let had_key = open_el_box(mut v.core, tag, Attrs { key: it.key, class: o.class, inert: !it.alive })
+                if o.fit_height { add_binding_box(mut v.core, .Collapse, p) }
                 let signed = if it.alive { p.lerp(1.0, 0.0) } else { p.lerp(-1.0, 0.0) }
                 body(move owned, Presence { progress: p, signed, leaving: !it.alive }, mut v)
-                v.core.close_el(had_key)
+                close_box(mut v.core, had_key)
                 kept.push(PresenceItem {
                     key: it.key.clone(),
                     schema: it.schema,
@@ -775,10 +982,5 @@ pub fn View.presence<M, T: Wire + Storable>(
         }
     }
 
-    if found_idx is .Some(fi) {
-        v.core.store.presences[fi].items = move kept
-        v.core.store.presences[fi].seen = true
-    } else {
-        v.core.store.presences.push(PresenceList { id: list_id, items: move kept, seen: true })
-    }
+    presences_store(mut v.core, found_idx, list_id, move kept)
 }
