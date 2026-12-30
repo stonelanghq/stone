@@ -1302,6 +1302,88 @@ test "blake3 gstack depth constants match derived budget and flush accepts full 
     assert std.hash_tests.eq_cv(h4.stack[53u64], collapse4_to_cv(g4[10u64], IV, 0u32))
 }
 
+/// Plain, keyed and derive-key digests on each side of 16 chunks and at 32, where one-shot hashing
+/// takes the 16-lane kernels on a CPU with AVX-512. The values come from the `blake3` crate
+/// (1.8.2) on the official vectors' input, key and context.
+test "blake3 plain, keyed and derive-key digests at 16383, 16384, 16385 and 32768 bytes" {
+    let ctx: str = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+    let want: [(u64, str, str, str); 4] = [
+        (16383, "7529418ecb789a30254899f229522ccde05234d2019c5ec5072bc4685a57658d", "94a774bca8bbc4b2d6c4ff008c7b52c972be8d75d109c8e9b71198caa5b290a3", "b3e1d778996472c73d49c9801e6ea466212e2580c7435652c48cdc8f62fb730d"),
+        (16384, "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4", "9e9fc4eb7cf081ea7c47d1807790ed211bfec56aa25bb7037784c13c4b707b0d", "160e18b5878cd0df1c3af85eb25a0db5344d43a6fbd7a8ef4ed98d0714c3f7e1"),
+        (16385, "1dabe216be2578830263b049de1639f39f05a4da616b9b78c7a5e4e41662fd1f", "9f1e8750b485576aa8af42e403bfb340665b45a952799d0155756c994db7dfd2", "3e5b2c02a576a65e8c7f37815b7a06a31834df3246441049f2dbf11398271072"),
+        (32768, "162183d1f9184474f5a5c9e6224e66720cdb6523f822e52d9b1efa30893f48f9", "b55ea5b43fc6d975a3084de4a7947e3416bdcfc67f090999f54903e1298e6b0f", "74f1ef1f6e8645f358b879bef080c70ab4acbc05c2b9033757b2d20b996fac88"),
+    ]
+    for (n, plain, keyed, derived) in want {
+        let buf: std.bytes.Bytes = std.hash_tests.make_pattern(n)
+        let view: [u8] = buf.view_of()
+        assert std.hash_tests.eq32(std.hash.blake3(view), std.hash_tests.hex32(plain))
+        assert std.hash_tests.eq32(std.hash.blake3_keyed(std.hash_tests.test_key(), view), std.hash_tests.hex32(keyed))
+        assert std.hash_tests.eq32(std.hash.blake3_derive_key(ctx, view), std.hash_tests.hex32(derived))
+    }
+}
+
+/// The two-batch 8-wide result for sixteen chunks at `counter`, the layout
+/// `compress_16chunks_into` writes.
+priv fn blake3_16chunks_x8(k: [u32; 8], data: [u8], counter: u64, flags: u32) -> [[u32; 16]; 8] {
+    let lo: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(k, data, 0, counter, flags, CHUNK_BLOCKS)
+    let hi: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(k, data, 8 * CHUNK_LEN, counter + 8, flags, CHUNK_BLOCKS)
+    let out: [[u32; 16]; 8] = [[0; 16]; 8]
+    for wi in 0..8 {
+        let a = std.simd.u32x8.to_array(lo[wi])
+        let b = std.simd.u32x8.to_array(hi[wi])
+        for j in 0..8 { out[wi][j] = a[j]; out[wi][8 + j] = b[j] }
+    }
+    out
+}
+
+/// The 16-lane AVX-512 kernels against the 8-wide ones they stand in for: every flag set, and
+/// counters whose low 32 bits carry inside the sixteen lanes. Without AVX-512 only the dispatching
+/// wrappers are checked, since they then take the 8-wide path themselves.
+test "blake3 16-lane AVX-512 chunk and parent kernels match the 8-wide ones" {
+    let buf = Vec.filled(16 * CHUNK_LEN, 0u8)
+    // No two chunks alike, so a kernel that reads the wrong chunk changes the answer.
+    for i in 0..buf.len() { buf[i] = ((i * 167 + (i >> 8) * 101 + 31) & 0xff).to_u8() }
+    let data = buf.view_of()
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = ((i * 53 + 7) & 0xff).to_u8() }
+    let k = key_words(key)
+    let wide = std.cpu.has_avx512_v4()
+    for flags in [0u32, KEYED_HASH, DERIVE_KEY_MATERIAL] {
+        for counter in [0u64, 16u64, 0xffff_fff0u64, 0xffff_fff1u64, 0xffff_fff8u64, 0xffff_ffffu64, (7u64 << 32) | 0xffff_fff9u64] {
+            let want = blake3_16chunks_x8(k, data, counter, flags)
+            let got: [[u32; 16]; 8] = [[0; 16]; 8]
+            compress_16chunks_wide(mut got, k, data, 0, counter, flags)
+            assert got == want
+            if wide {
+                let got16: [[u32; 16]; 8] = [[0; 16]; 8]
+                compress_16chunks_x16_into(mut got16, k, data, 0, counter, flags)
+                assert got16 == want
+            }
+        }
+        let gs: [[[u32; 16]; 8]; 9] = [[[0; 16]; 8]; 9]
+        gs[2] = blake3_16chunks_x8(k, data, 0, flags)
+        gs[3] = blake3_16chunks_x8(k, data, 16, flags)
+        let kv = splat_key_x8(k)
+        let pf = std.simd.u32x8.splat(flags | PARENT)
+        let lo = merge_gstack_half(kv, gs[2], pf)
+        let hi = merge_gstack_half(kv, gs[3], pf)
+        let want: [[u32; 16]; 8] = [[0; 16]; 8]
+        for wi in 0..8 {
+            let a = std.simd.u32x8.to_array(lo[wi])
+            let b = std.simd.u32x8.to_array(hi[wi])
+            for j in 0..8 { want[wi][j] = a[j]; want[wi][8 + j] = b[j] }
+        }
+        let g = gs
+        merge_gstack_top_wide(k, mut g, 2, flags)
+        assert g[2] == want && g[3] == gs[3]
+        if wide {
+            let g16 = gs
+            merge_gstack_top_x16(k, mut g16, 2, flags)
+            assert g16[2] == want && g16[3] == gs[3]
+        }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn blake3_keyed_4chunk_and_collapse_zero_alloc(
     k: [u32; 8], data: [u8], flags: u32,
