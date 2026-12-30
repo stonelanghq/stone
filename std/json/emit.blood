@@ -161,21 +161,33 @@ pub fn std.json.put(mut out: [u8], mut at: u64, s: str) {
 /// never splice broken text — or a second value that injects a member — into a document.
 /// Nothing is written on refusal, so `at` does not move.
 pub fn std.json.put_raw(mut out: [u8], mut at: u64, s: str) fails { std.json.Bad } {
+    check_raw_value(s)?
+    std.json.put(mut out, mut at, s)
+}
+
+/// Appends `s` unquoted when it is one complete JSON value, refusing as [[std.json.put_raw]] does.
+pub fn std.json.push_raw(mut out: std.bytes.Bytes, s: str) fails { std.json.Bad } {
+    check_raw_value(s)?
+    out.push_str(s)
+}
+
+/// Refuses `std.json.Bad` unless `s` is exactly one well-formed JSON value in UTF-8 with nothing
+/// but whitespace after it: the check behind [[std.json.put_raw]] and [[std.json.push_raw]].
+priv fn check_raw_value(s: str) fails { std.json.Bad } {
     let end: u64 = 0
     std.json.skip_value(s, mut end)?
     if std.json.skip_ws(s, end) < s.len || !std.bytes.is_valid_utf8(s) {
         fail std.json.Bad { at: end, field: .None, expected: "one complete JSON value in UTF-8, with only whitespace after it", found: std.json.Token.Str }
     }
-    std.json.put(mut out, mut at, s)
 }
 
-/// The writer `@derive(std.Json)` emits for a `raw` field: [[std.json.put_raw]]'s validated
-/// write, or the JSON literal `null` when the text is not one complete JSON value. `to_json`
+/// The writer `@derive(std.Json)` emits for a `raw` field: [[std.json.push_raw]]'s validated
+/// append, or the JSON literal `null` when the text is not one complete JSON value. `to_json`
 /// cannot fail, so a value the field cannot spell is refused as `null` rather than passed
 /// through as broken or injected JSON.
-@inline @overflow(wrap)
-pub fn std.json.put_raw_or_null(mut out: [u8], mut at: u64, s: str) {
-    let _ = try { std.json.put_raw(mut out, mut at, s)? } catch { std.json.Bad { .. } => { std.json.put(mut out, mut at, "null") } }
+@inline
+pub fn std.json.push_raw_or_null(mut out: std.bytes.Bytes, s: str) {
+    let _ = try { std.json.push_raw(mut out, s)? } catch { std.json.Bad { .. } => push_null(mut out) }
 }
 
 /// Writes the `len <= 8` bytes of a literal packed little-endian in `w` where they do not all
@@ -208,11 +220,6 @@ priv fn put_bool_at(value: bool, mut out: [u8], pos: u64) -> u64 {
 @inline(always) @overflow(wrap)
 priv fn put_null(mut out: [u8], mut at: u64) {
     at = put_null_at(mut out, at)
-}
-
-@inline(always) @overflow(wrap)
-priv fn put_bool(value: bool, mut out: [u8], mut at: u64) {
-    at = put_bool_at(value, mut out, at)
 }
 
 @cold @overflow(wrap)
@@ -307,16 +314,78 @@ pub fn std.json.put_f32(mut out: [u8], mut at: u64, x: f32) {
     put_packed(mut out, mut at, w0, w1, w2, total)
 }
 
-@inline @overflow(wrap)
-priv fn put_u64(mut out: [u8], mut at: u64, x: u64) {
-    if at >= out.len { sat_add_at(mut at, std.text.decimal_len(x)) }
-    else { at = std.text.write_decimal(mut out, at, x) }
+// The `push` writers run the fixed-slice `put` writers straight on `out`'s spare tail. Their
+// tail helpers live in `std.bytes`, where `std.bytes.Bytes`'s fields are open to them.
+namespace std.bytes;
+
+/// The longest text [[std.json.put_f64]] or [[std.json.put_f32]] writes (`-2.2250738585072014e-308`).
+priv const JSON_FLOAT_MAX: u64 = 24
+
+@inline(always) @overflow(wrap)
+priv fn json_push_f64(mut out: Bytes, x: f64) {
+    out.reserve(JSON_FLOAT_MAX)
+    let base: u64 = out.len
+    let dst: [u8] = out.data.slice_u8_mut(base, base + JSON_FLOAT_MAX)
+    let n: u64 = 0
+    std.json.put_f64(mut dst, mut n, x)
+    out.len = base + n
 }
 
-@inline @overflow(wrap)
-priv fn put_i64(mut out: [u8], mut at: u64, x: i64) {
-    if at >= out.len { sat_add_at(mut at, std.text.i64_len(x)) }
-    else { at = std.text.write_i64(mut out, at, x) }
+@inline(always) @overflow(wrap)
+priv fn json_push_f32(mut out: Bytes, x: f32) {
+    out.reserve(JSON_FLOAT_MAX)
+    let base: u64 = out.len
+    let dst: [u8] = out.data.slice_u8_mut(base, base + JSON_FLOAT_MAX)
+    let n: u64 = 0
+    std.json.put_f32(mut dst, mut n, x)
+    out.len = base + n
+}
+
+/// Writes `bytes` quoted with [[put_str_bytes_at]] on `out`'s spare tail, reserving room for the
+/// string with no escapes; one that escapes past the room it got is written again into exactly
+/// the length the first pass counted.
+@inline(always) @overflow(wrap)
+priv fn json_push_str_bytes(mut out: Bytes, bytes: [u8]) {
+    out.reserve(bytes.len + 2)
+    let base: u64 = out.len
+    let room: u64 = out.data.len() - base
+    let dst: [u8] = out.data.slice_u8_mut(base, base + room)
+    let end: u64 = std.put_str_bytes_at(mut dst, 0, bytes)
+    if end > room {
+        out.reserve(end)
+        let fit: [u8] = out.data.slice_u8_mut(base, base + end)
+        let _ = std.put_str_bytes_at(mut fit, 0, bytes)
+    }
+    out.len = base + end
+}
+
+namespace std;
+
+/// Appends `x` as [[std.json.put_f64]] writes it, formatting it once.
+@inline
+pub fn std.json.push_f64(mut out: std.bytes.Bytes, x: f64) {
+    std.bytes.json_push_f64(mut out, x)
+}
+
+/// Appends `x` as [[std.json.put_f32]] writes it, formatting it once.
+@inline
+pub fn std.json.push_f32(mut out: std.bytes.Bytes, x: f32) {
+    std.bytes.json_push_f32(mut out, x)
+}
+
+@inline(always)
+priv fn push_null(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0x6c6c_756eu32)
+}
+
+@inline(always)
+priv fn push_bool(value: bool, mut out: std.bytes.Bytes) {
+    if value {
+        out.push_u32_le(0x6575_7274u32)
+    } else {
+        out.push_u32_le(0x736c_6166u32)
+        out.push_byte('e')
+    }
 }
 
 /// Short-escape second byte for ASCII control bytes `0x00..0x1f` (`\b`, `\t`, `\n`, `\f`, `\r`),
@@ -759,13 +828,6 @@ priv fn spare_write_str_bytes_escaped(mut w: std.bytes.SpareWriter, bytes: [u8],
     w.push('"')
 }
 
-priv fn push_str_bytes_escaped(mut out: std.bytes.Bytes, bytes: [u8], esc0: u64) {
-    let need: u64 = 2 + esc0 + str_encoded_tail_len(bytes, esc0)
-    let _ = out.write_spare(need, { mut w =>
-        spare_write_str_bytes_escaped(mut w, bytes, esc0)
-    })
-}
-
 /// Appends valid UTF-8 `bytes` as a quoted RFC 8259 JSON string (`"..."`) into `w` when its full
 /// encoded length fits in `w.remaining()`, escaping `0x00..0x1f`, `"`, and `\` (leaving `0x7f` and
 /// UTF-8 bytes `>= 0x80` unescaped). Returns `false` without advancing `w` when `w` is too short.
@@ -804,39 +866,11 @@ priv fn std.json.is_plain_json_short(bytes: [u8], n: u64) -> bool {
     }
 }
 
-/// Appends valid UTF-8 `bytes` as a quoted RFC 8259 JSON string (`"..."`) into `out`, using
-/// inline short-string scanning, 128-byte SIMD `find_escape`, and [[std.bytes.SpareWriter]] writes
-/// with zero pre-zeroing.
+/// Appends valid UTF-8 `bytes` as a quoted RFC 8259 JSON string (`"..."`) into `out`, escaping
+/// as [[std.json.put_str_bytes]] does and with its single fused scan-and-copy for short strings.
 @inline
 pub fn std.json.push_str_bytes(mut out: std.bytes.Bytes, bytes: [u8]) {
-    let n: u64 = bytes.len
-    if n <= 16 && std.json.is_plain_json_short(bytes, n) {
-        if n == 2 {
-            let w: u32 = 0x2200_0022u32 | (bytes[0].to_u32() << 8u32) | (bytes[1].to_u32() << 16u32)
-            out.push_u32_le(w)
-            return
-        }
-        if n == 0 {
-            out.push_u16_le(0x2222u16)
-            return
-        }
-        let _ = out.write_spare(n + 2, { mut w =>
-            w.push('"')
-            w.push_bytes(bytes)
-            w.push('"')
-        })
-        return
-    }
-    let esc0: u64 = std.json.find_escape(bytes, 0)
-    if esc0 == n {
-        let _ = out.write_spare(n + 2, { mut w =>
-            w.push('"')
-            if n > 0 { w.push_bytes(bytes) }
-            w.push('"')
-        })
-        return
-    }
-    push_str_bytes_escaped(mut out, bytes, esc0)
+    std.bytes.json_push_str_bytes(mut out, bytes)
 }
 
 /// Appends `s` as a quoted RFC 8259 JSON string (`"..."`) into `out`.
