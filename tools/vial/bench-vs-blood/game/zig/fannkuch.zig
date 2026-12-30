@@ -5,10 +5,18 @@ const game = @import("game.zig");
 
 const most_numbers = 16;
 
+/// The flip that would bring 1 to the front is counted and not made, as in the Rust and C programs.
 fn countFlips(start: [most_numbers]u8) i64 {
     var perm = start;
-    var flips: i64 = 0;
-    while (perm[0] != 0) : (flips += 1) std.mem.reverse(u8, perm[0 .. perm[0] + 1]);
+    var first = perm[0];
+    if (first == 0) return 0;
+    var flips: i64 = 1;
+    while (perm[first] != 0) : (flips += 1) {
+        const next = perm[first];
+        perm[first] = first;
+        std.mem.reverse(u8, perm[1..first]);
+        first = next;
+    }
     return flips;
 }
 
