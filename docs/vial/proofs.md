@@ -220,12 +220,14 @@ The core imports BIR's definitions and nothing from `compiler/prove`. For scale,
 - **Wrapping operations** promise nothing about overflow, but `MIN / -1` traps even under `@overflow(wrap)`.
 - **Atomics and shared cells** are unknown at every read, even twice in a row. A struct that std marks `@interior_mut` changes behind a view with no sign of it, so the core refuses a function that holds one, or anything with one inside.
 - **A copy keeps the number only if the type can hold it.** An `i64` of -1 read as a `u64` is past every length. Blood's verifier refuses a copy, load or cast like that. In the core, the value starts over.
-- **C can call a private function** that's marked `@export` or `@c_fn`. The calls in this program say nothing about those.
+- **C can call a private function** that's marked `@export` or `@c_fn`. The calls in this program say nothing about those, nor about a function whose source can't be read.
 - **A wrong proof is worse than a missing check.** Proven arithmetic becomes LLVM's `nuw` or `nsw`, so a wrong one is undefined behavior in the whole function around it.
 
 ### What you still trust
 
 - Blood's ownership checker. The core assumes two mutable places never overlap.
+- Blood's resolver: a private function is called only from its own namespace. `callers.blood` looks for other callers nowhere else.
+- Blood's verifier, about types. The core assumes that an operation's result has the type of its register, and that a call passes and returns what its callee declares. It checks that a value fits only where the value moves to another register: a copy, a load or a cast.
 - Blood's range prover, for every claim it makes. The report says how many rest on it.
 - The rest of the compiler, LLVM and `std/rt`.
 - C code, and Blood code that needs `std.Unsafe`. One bad `MutPtr.write` can break any fact about memory. The report names the functions that use either.
@@ -293,6 +295,7 @@ Blood's gate stays as it is: `verify_direct_unit` checks the function with its r
 The decisions for a shard's functions, and for each inlined copy of a function from another shard, join its `spec_digest`. `emit_shard_digest_with_buf_facts` already does this for another whole-program fact. So a new unproven caller anywhere changes the decision, the digest and the object, even though the function itself didn't change.
 
 - With no certificate, a stale one or a refused one, the check stays. There's no flag to skip this.
+- Any build whose program has a form with `FormBatch.Test` keeps every check, so `blood test` and `blood bench` do. A test can call a private function in ways the program never does, and no proof has looked at those calls, because tests don't ship.
 - Development builds keep their checks. Their rewrite passes run Blood's prover again, which would refuse Vial's claims.
 
 ## Counting
