@@ -440,15 +440,32 @@ priv fn is_valid_header_value(s: str) -> bool {
     true
 }
 
-/// Builds a `("Mcp-Name", value)` header pair when `name` is non-empty printable ASCII without
-/// leading or trailing spaces (`0x20`), control characters, or bytes `>= 0x80`; returns `.None`
-/// otherwise.
+/// Encodes `value` for an `Mcp-Name` or `Mcp-Param-*` header per MCP `2026-07-28` Value Encoding:
+/// as-is when it is printable ASCII without leading or trailing spaces, otherwise (and when it
+/// already looks like the sentinel) as `=?base64?<Base64 of its UTF-8>?=`.
+pub fn encode_header_value(value: str) -> str {
+    let sentinel_shaped = value.starts_with(HEADER_BASE64_PREFIX) && value.ends_with(HEADER_BASE64_SUFFIX)
+    if is_valid_header_value(value) && !sentinel_shaped {
+        return value.clone()
+    }
+    let bytes = std.bytes.of_str(value)
+    "$HEADER_BASE64_PREFIX${std.enc.base64_str(bytes.view_of(), .Standard)}$HEADER_BASE64_SUFFIX"
+}
+
+/// Builds the `("Mcp-Name", value)` header pair for a non-empty `name`, encoded with
+/// [[encode_header_value]]; `.None` for an empty name.
 pub fn mcp_name_header(name: str) -> Option<(str, str)> {
-    if name.is_empty() || !is_valid_header_value(name) {
+    if name.is_empty() {
         return .None
     }
-    .Some((HEADER_MCP_NAME.clone(), name.clone()))
+    .Some((HEADER_MCP_NAME.clone(), encode_header_value(name)))
 }
+
+priv const HEADER_BASE64_PREFIX: str = "=?base64?"
+priv const HEADER_BASE64_SUFFIX: str = "?="
+/// Largest integer magnitude JavaScript represents exactly (`2^53 - 1`), the bound MCP puts on
+/// `x-mcp-header` integers.
+priv const HEADER_INT_MAX: u64 = 9_007_199_254_740_991u64
 
 /// Validates top-level `x-mcp-header` annotations on a tool's `inputSchema` per MCP `2026-07-28`.
 ///
@@ -527,9 +544,10 @@ pub fn validate_mcp_headers(input_schema: mcp.JsonObject) -> Vec<HeaderParam> fa
 /// Validates `x-mcp-header` annotations on `input_schema` and projects matching primitive values
 /// from `arguments` into `("Mcp-Param-<token>", value)` header pairs.
 ///
-/// Missing arguments are skipped. Runtime values must match the property's declared `HeaderType`,
-/// and string values must be printable ASCII without leading or trailing spaces (`0x20`), control
-/// characters, or bytes `>= 0x80`; violations fail with `Error.Kind.InvalidMessage`.
+/// Missing and `null` arguments are skipped. Runtime values must match the property's declared
+/// `HeaderType`, and integers must lie within `±(2^53 - 1)`; violations fail with
+/// `Error.Kind.InvalidMessage`. Strings that aren't plain header-safe ASCII are sent Base64-encoded
+/// ([[encode_header_value]]).
 pub fn extract_mcp_headers(
     input_schema: mcp.JsonObject,
     arguments: mcp.JsonObject,
@@ -544,6 +562,7 @@ pub fn extract_mcp_headers(
     for i in 0..params.len() {
         let p = params[i]
         let .Some(val) = root.get(p.property) else { continue }
+        if val.is_null() { continue }
         match p.kind {
             .String => {
                 let .Some(s) = val.as_str() else {
@@ -552,13 +571,7 @@ pub fn extract_mcp_headers(
                         .NotStarted,
                     )
                 }
-                if !is_valid_header_value(s) {
-                    fail invalid_message(
-                        "x-mcp-header value for '${p.property}' is not valid printable ASCII",
-                        .NotStarted,
-                    )
-                }
-                out.push((p.header.clone(), s))
+                out.push((p.header.clone(), encode_header_value(s)))
             }
             .Boolean => {
                 let .Some(b) = val.as_bool() else {
@@ -571,13 +584,15 @@ pub fn extract_mcp_headers(
                 out.push((p.header.clone(), text))
             }
             .Integer => {
-                if val.as_i64() is .Some(n) {
-                    out.push((p.header.clone(), "$n"))
-                } else if val.as_u64() is .Some(n) {
+                let safe: Option<i64> = match val.as_i64() {
+                    .Some(n) => if n.unsigned_abs() <= HEADER_INT_MAX { .Some(n) } else { .None },
+                    .None => .None,
+                }
+                if safe is .Some(n) {
                     out.push((p.header.clone(), "$n"))
                 } else {
                     fail invalid_message(
-                        "x-mcp-header value for '${p.property}' must be an integer",
+                        "x-mcp-header value for '${p.property}' must be an integer within 2^53 - 1",
                         .NotStarted,
                     )
                 }
