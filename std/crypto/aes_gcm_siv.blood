@@ -1,0 +1,439 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// AES-GCM-SIV (RFC 8452) with 128- or 256-bit keys, 96-bit nonces and 128-bit tags.
+///
+/// Each message gets its own authentication and encryption keys, derived from the key and the
+/// nonce. The tag is computed from the plaintext and then used as the counter block, so a repeated
+/// nonce reveals only whether two messages under it are equal, never the plaintexts or the key.
+/// That's the difference from AES-GCM, where one repeat breaks the encryption.
+///
+/// POLYVAL runs through the GHASH code in `aes_gcm.blood` by RFC 8452 Appendix A:
+/// `POLYVAL(H, X_1..X_n) = ByteReverse(GHASH(mulX_GHASH(ByteReverse(H)), ByteReverse(X_1)..))`.
+/// Every step is free of secret-dependent branches, table lookups and division, on the hardware
+/// path (AES-NI or ARMv8 AES, PCLMULQDQ or PMULL) and the bitsliced software path.
+namespace std.crypto;
+
+/// Largest plaintext or ciphertext body AES-GCM-SIV accepts, `2^36` bytes (RFC 8452 §6).
+pub const AES_GCM_SIV_MAX_LEN: u64 = 1u64 << 36
+
+/// Largest associated data AES-GCM-SIV accepts, `2^36` bytes (RFC 8452 §6).
+pub const AES_GCM_SIV_MAX_AAD: u64 = 1u64 << 36
+
+/// Bytes reversed per GHASH call; POLYVAL input goes through this many at a time.
+priv const SIV_CHUNK: u64 = 512u64
+
+/// An AES-128-GCM-SIV or AES-256-GCM-SIV key: the expanded key-generating key, zero heap
+/// allocations.
+///
+/// Not `Copy`, so round keys are never copied implicitly. Call [[AesGcmSivKey.wipe]] when finished,
+/// or hold it in a [[Secret]] (via its [[Wipe]] impl). Opening with a wiped key fails closed with
+/// [[AeadError.BadTag]]; sealing with one traps.
+pub struct AesGcmSivKey {
+    priv rk: [u8; 240]
+    priv rounds: u8
+}
+
+@inline
+priv fn AesGcmSivKey.blank() -> AesGcmSivKey {
+    AesGcmSivKey { rk: [0u8; 240], rounds: 0u8 }
+}
+
+/// Expands a 16-byte (AES-128-GCM-SIV) or 32-byte (AES-256-GCM-SIV) `key`. Fails
+/// [[AeadError.InvalidKeyLength]] for any other length.
+pub fn AesGcmSivKey.new(key: [u8]) -> AesGcmSivKey fails { AeadError } {
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    let k = AesGcmSivKey.blank()
+    k.rounds = gcm_expand_rk(key, mut k.rk).to_u8()
+    k
+}
+
+/// Overwrites the round keys with `std.mem.volatile_zero` and marks `k` wiped.
+@inline
+pub fn AesGcmSivKey.wipe(mut k: AesGcmSivKey) {
+    std.mem.volatile_zero(mut k.rk)
+    k.rounds = 0u8
+}
+
+/// Whether `k` is wiped: `rounds` and every round-key byte are zero.
+@inline
+pub fn AesGcmSivKey.is_wiped(k: AesGcmSivKey) -> bool {
+    let acc: u8 = k.rounds
+    for i in 0..240 { acc = acc | k.rk[i] }
+    acc == 0u8
+}
+
+/// Seals `plain` under `k` and `nonce`, appending the ciphertext (as long as `plain`) and then the
+/// 16-byte tag to `out`. Fails [[AeadError.InvalidNonceLength]] unless `nonce` is 12 bytes and
+/// [[AeadError.InputTooLong]] past [[AES_GCM_SIV_MAX_LEN]] or [[AES_GCM_SIV_MAX_AAD]], with `out`
+/// untouched. Traps on a wiped key.
+pub fn AesGcmSivKey.seal(
+    k: AesGcmSivKey,
+    nonce: [u8],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } requires k.rounds == 10u8 || k.rounds == 14u8 {
+    let n12 = aead_nonce_from_slice(nonce)?
+    if aad.len > AES_GCM_SIV_MAX_AAD || plain.len > AES_GCM_SIV_MAX_LEN { fail AeadError.InputTooLong }
+    let start: u64 = out.len()
+    out.resize(start + plain.len + AEAD_TAG_LEN, 0u8)
+    siv_seal(k.rk, k.rounds.to_u64(), n12, aad, plain, true, mut out.slice_mut(start, start + plain.len + AEAD_TAG_LEN))
+}
+
+/// Opens `sealed` (ciphertext then 16-byte tag) under `k` and `nonce`, appending the plaintext to
+/// `out`. The plaintext is decrypted into `out`'s spare room, checked against the tag in constant
+/// time, and wiped before returning if the tag doesn't match, so `out` only ever grows by
+/// authenticated bytes. Fails [[AeadError.InvalidNonceLength]], [[AeadError.InputTooLong]], or
+/// [[AeadError.BadTag]] (mismatch, `sealed.len < 16`, or a wiped key), with `out`'s length
+/// unchanged.
+pub fn AesGcmSivKey.open(
+    k: AesGcmSivKey,
+    nonce: [u8],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } {
+    let n12 = aead_nonce_from_slice(nonce)?
+    if aad.len > AES_GCM_SIV_MAX_AAD { fail AeadError.InputTooLong }
+    if sealed.len < AEAD_TAG_LEN { fail AeadError.BadTag }
+    let n: u64 = sealed.len - AEAD_TAG_LEN
+    if n > AES_GCM_SIV_MAX_LEN { fail AeadError.InputTooLong }
+    if k.rounds != 10u8 && k.rounds != 14u8 { fail AeadError.BadTag }
+    let start: u64 = out.len()
+    out.resize(start + n, 0u8)
+    let ok = siv_open(k.rk, k.rounds.to_u64(), n12, aad, sealed[0..n], sealed[n..sealed.len], true, mut out.slice_mut(start, start + n))
+    if !ok {
+        out.truncate_zeroize(start)
+        fail AeadError.BadTag
+    }
+}
+
+impl Wipe for AesGcmSivKey {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self { AesGcmSivKey.blank() }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        let _ = std.slice.copy_bytes(mut dst.rk, src.rk)
+        dst.rounds = src.rounds
+        src.wipe()
+    }
+}
+
+/// Always appends `"<REDACTED>"`, never inspecting or formatting key material.
+impl std.Show for AesGcmSivKey {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// One-shot AES-GCM-SIV seal: appends the ciphertext and then the 16-byte tag to `out`. `key` must
+/// be 16 or 32 bytes and `nonce` 12 bytes. Fails [[AeadError.InvalidKeyLength]],
+/// [[AeadError.InvalidNonceLength]], or [[AeadError.InputTooLong]] with `out` untouched.
+pub fn aes_gcm_siv_seal(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    plain: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } {
+    let k = AesGcmSivKey.new(key)?
+    defer k.wipe()
+    k.seal(nonce, aad, plain, mut out)?
+}
+
+/// One-shot AES-GCM-SIV open: `sealed` is ciphertext then the 16-byte tag. Appends the plaintext
+/// to `out` only when the tag matches. Fails [[AeadError.InvalidKeyLength]],
+/// [[AeadError.InvalidNonceLength]], [[AeadError.InputTooLong]], or [[AeadError.BadTag]], with
+/// `out`'s length unchanged.
+pub fn aes_gcm_siv_open(
+    key: [u8],
+    nonce: [u8],
+    aad: [u8],
+    sealed: [u8],
+    mut out: std.bytes.Bytes,
+) fails { AeadError } {
+    let k = AesGcmSivKey.new(key)?
+    defer k.wipe()
+    k.open(nonce, aad, sealed, mut out)?
+}
+
+/// Per-message state: the derived keys, both AES schedules for the encryption key, and the GHASH
+/// subkey and power table for POLYVAL. Every field is wiped by [[siv_state_wipe]].
+priv struct SivState {
+    priv auth: [u8; 16]
+    priv enc: [u8; 32]
+    priv erk: [u8; 240]
+    priv planes: [u8; 3840]
+    priv gh: [u8; 272]
+    priv rounds: u64
+    priv hw: bool
+}
+
+@inline
+priv fn siv_state_blank() -> SivState {
+    SivState { auth: [0u8; 16], enc: [0u8; 32], erk: [0u8; 240], planes: [0u8; 3840], gh: [0u8; 272], rounds: 0, hw: false }
+}
+
+priv fn siv_state_wipe(mut st: SivState) {
+    std.mem.volatile_zero(mut st.auth)
+    std.mem.volatile_zero(mut st.enc)
+    std.mem.volatile_zero(mut st.erk)
+    if !st.hw { std.mem.volatile_zero(mut st.planes) }
+    std.mem.volatile_zero(mut st.gh)
+}
+
+/// Encrypts one block `blk` under the schedule in `st` (hardware AES when present, otherwise the
+/// bitsliced batch) into `out[0..16]`.
+priv fn siv_encrypt_block(st: SivState, blk: [u8; 16], mut out: [u8]) requires out.len >= 16 {
+    if st.hw {
+        let _ = gcm_hw_ctr(mut out[0..16], st.erk[0..16 * (st.rounds + 1)], blk, GCM_ZERO80[0..16])
+    } else {
+        let batch: [u8; 256] = [0; 256]
+        let _ = std.slice.copy_bytes(mut batch[0..16], blk)
+        aes_encrypt(st.planes, st.rounds, mut batch)
+        let _ = std.slice.copy_bytes(mut out[0..16], batch[0..16])
+        std.mem.volatile_zero(mut batch)
+    }
+}
+
+/// RFC 8452 §4: derives the per-message authentication key (16 bytes) and encryption key (16 or
+/// 32 bytes) from the key-generating key `rk` and `nonce`, expands the encryption key, and loads
+/// the GHASH form of the authentication key, `mulX_GHASH(ByteReverse(auth))`, into `st.gh`.
+/// `allow_hw: false` takes the software path even where AES instructions exist (tests use it).
+@overflow(wrap)
+priv fn siv_derive(rk: [u8; 240], rounds: u64, nonce: [u8; 12], allow_hw: bool, mut st: SivState) requires rounds == 10 || rounds == 14 {
+    let blocks: u64 = if rounds == 14 { 6 } else { 4 }
+    let ins: [u8; 96] = [0; 96]
+    for i in 0..blocks {
+        std.bytes.store_u32_le_slice(mut ins, 16 * i, i.to_u32())
+        let _ = std.slice.copy_bytes(mut ins[16 * i + 4..16 * i + 16], nonce)
+    }
+    let outs: [u8; 96] = [0; 96]
+    let rkv: [u8] = rk[0..16 * (rounds + 1)]
+    let hw: bool = allow_hw && gcm_hw_ctr(mut outs[0..16], rkv, ins[0..16], GCM_ZERO80[0..16])
+    if hw {
+        for i in 1..blocks {
+            let _ = gcm_hw_ctr(mut outs[16 * i..16 * i + 16], rkv, ins[16 * i..16 * i + 16], GCM_ZERO80[0..16])
+        }
+    } else {
+        let batch: [u8; 256] = [0; 256]
+        let _ = std.slice.copy_bytes(mut batch[0..96], ins)
+        aes_rk_to_planes(rk, rounds, mut st.planes)
+        aes_encrypt(st.planes, rounds, mut batch)
+        let _ = std.slice.copy_bytes(mut outs, batch[0..96])
+        std.mem.volatile_zero(mut batch)
+    }
+    let _ = std.slice.copy_bytes(mut st.auth[0..8], outs[0..8])
+    let _ = std.slice.copy_bytes(mut st.auth[8..16], outs[16..24])
+    for i in 2..blocks {
+        let _ = std.slice.copy_bytes(mut st.enc[8 * (i - 2)..8 * (i - 1)], outs[16 * i..16 * i + 8])
+    }
+    std.mem.volatile_zero(mut outs)
+    std.mem.volatile_zero(mut ins)
+    let key_len: u64 = if rounds == 14 { 32 } else { 16 }
+    st.rounds = gcm_expand_rk(st.enc[0..key_len], mut st.erk)
+    st.hw = hw
+    if !hw { aes_rk_to_planes(st.erk, st.rounds, mut st.planes) }
+    // ByteReverse(auth) read as a big-endian integer is auth read little-endian.
+    let hi: u64 = std.bytes.load_u64_le(st.auth, 8)
+    let lo: u64 = std.bytes.load_u64_le(st.auth, 0)
+    let mask: u64 = ct_mask_u64(lo & 1u64)
+    let out_lo: u64 = (lo >> 1) | (hi << 63)
+    let out_hi: u64 = (hi >> 1) ^ (mask & 0xe100_0000_0000_0000u64)
+    std.bytes.store_u64_be_slice(mut st.gh, 0, out_hi)
+    std.bytes.store_u64_be_slice(mut st.gh, 8, out_lo)
+}
+
+/// Writes `src` (at most [[SIV_CHUNK]] bytes) into `tmp` block by block with each 16-byte block
+/// zero-padded and then byte-reversed, and returns the padded length.
+@inline
+priv fn siv_reverse_into(src: [u8], mut tmp: [u8; 512]) -> u64 requires src.len <= 512 {
+    let full: u64 = src.len & ~15u64
+    let j: u64 = 0
+    while j < full {
+        let a: u64 = std.bytes.load_u64_le(src, j)
+        let b: u64 = std.bytes.load_u64_le(src, j + 8)
+        std.bytes.store_u64_be_slice(mut tmp, j, b)
+        std.bytes.store_u64_be_slice(mut tmp, j + 8, a)
+        j += 16
+    }
+    if full == src.len { return full }
+    let blk: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut blk[0..src.len - full], src[full..src.len])
+    std.bytes.store_u64_be_slice(mut tmp, full, std.bytes.load_u64_le(blk, 8))
+    std.bytes.store_u64_be_slice(mut tmp, full + 8, std.bytes.load_u64_le(blk, 0))
+    std.mem.volatile_zero(mut blk)
+    full + 16
+}
+
+/// The byte-reversed RFC 8452 length block, `ByteReverse(LE64(aad_len * 8) || LE64(msg_len * 8))`.
+@inline
+priv fn siv_len_block(aad_len: u64, msg_len: u64, mut tmp: [u8; 512]) {
+    std.bytes.store_u64_be_slice(mut tmp, 0, msg_len << 3)
+    std.bytes.store_u64_be_slice(mut tmp, 8, aad_len << 3)
+}
+
+/// Hardware POLYVAL over the zero-padded `aad`, the zero-padded `msg` and the length block, into
+/// the GHASH-form accumulator `y`. Answers `false` without hardware carry-less multiply.
+priv fn siv_polyval_hw(gh: [u8], aad: [u8], msg: [u8], mut y: [u8; 16], mut tmp: [u8; 512]) -> bool {
+    let at: u64 = 0
+    while at < aad.len {
+        let n = std.num.min<u64>(SIV_CHUNK, aad.len - at)
+        let padded = siv_reverse_into(aad[at..at + n], mut tmp)
+        if !gcm_hw_ghash(mut y, gh, tmp[0..padded]) { return false }
+        at += n
+    }
+    at = 0
+    while at < msg.len {
+        let n = std.num.min<u64>(SIV_CHUNK, msg.len - at)
+        let padded = siv_reverse_into(msg[at..at + n], mut tmp)
+        if !gcm_hw_ghash(mut y, gh, tmp[0..padded]) { return false }
+        at += n
+    }
+    siv_len_block(aad.len, msg.len, mut tmp)
+    gcm_hw_ghash(mut y, gh, tmp[0..16])
+}
+
+/// Software POLYVAL with constant-time SIMD nibble tables, `powers` matching `tbl`'s size.
+priv fn siv_polyval_sw(tbl: [u8], powers: u64, aad: [u8], msg: [u8], mut y: [u8; 16], mut tmp: [u8; 512])
+    requires (powers == 1 && tbl.len >= 512) || (powers == 4 && tbl.len >= 2048) || (powers == 8 && tbl.len >= 4096) {
+    let red_b: [u8; 64] = [0; 64]
+    let red_out: [u8; 16] = [0; 16]
+    let fold: [u8; 32] = [0; 32]
+    let xor_tmp: [u8; 32] = [0; 32]
+    let acc = std.simd.u8x16.splat(0u8)
+    let at: u64 = 0
+    while at < aad.len {
+        let n = std.num.min<u64>(SIV_CHUNK, aad.len - at)
+        let padded = siv_reverse_into(aad[at..at + n], mut tmp)
+        acc = gcm_feed_tbl(acc, tbl, powers, tmp[0..padded], mut xor_tmp, mut fold, mut red_b, mut red_out)
+        at += n
+    }
+    at = 0
+    while at < msg.len {
+        let n = std.num.min<u64>(SIV_CHUNK, msg.len - at)
+        let padded = siv_reverse_into(msg[at..at + n], mut tmp)
+        acc = gcm_feed_tbl(acc, tbl, powers, tmp[0..padded], mut xor_tmp, mut fold, mut red_b, mut red_out)
+        at += n
+    }
+    siv_len_block(aad.len, msg.len, mut tmp)
+    acc = gcm_feed_tbl(acc, tbl, powers, tmp[0..16], mut xor_tmp, mut fold, mut red_b, mut red_out)
+    std.simd.u8x16.store(acc, mut y, 0)
+    gcm_wipe_vec16(mut acc)
+    std.mem.volatile_zero(mut red_b)
+    std.mem.volatile_zero(mut red_out)
+    std.mem.volatile_zero(mut fold)
+    std.mem.volatile_zero(mut xor_tmp)
+}
+
+/// RFC 8452 §4 tag: `S = POLYVAL(auth, aad, msg)`, XOR the nonce into its first 12 bytes, clear
+/// the top bit of byte 15, and encrypt under the message encryption key.
+priv fn siv_tag(mut st: SivState, nonce: [u8; 12], aad: [u8], msg: [u8], mut tag: [u8; 16]) {
+    let y: [u8; 16] = [0; 16]
+    let tmp: [u8; 512] = [0; 512]
+    let span: u64 = aad.len + msg.len
+    let hw_done: bool = if !st.hw {
+        false
+    } else if span >= 64 && gcm_precompute_ghash_table(mut st.gh) {
+        siv_polyval_hw(st.gh, aad, msg, mut y, mut tmp)
+    } else {
+        siv_polyval_hw(st.gh[0..16], aad, msg, mut y, mut tmp)
+    }
+    if !hw_done {
+        std.mem.volatile_zero(mut y)
+        if span < 64 {
+            let tbl: [u8; 512] = [0; 512]
+            gcm_tbl_from_h(st.gh[0..16], mut tbl, 1)
+            siv_polyval_sw(tbl, 1, aad, msg, mut y, mut tmp)
+            std.mem.volatile_zero(mut tbl)
+        } else if span < 4096 {
+            let tbl: [u8; 2048] = [0; 2048]
+            gcm_tbl_from_h(st.gh[0..16], mut tbl, 4)
+            siv_polyval_sw(tbl, 4, aad, msg, mut y, mut tmp)
+            std.mem.volatile_zero(mut tbl)
+        } else {
+            let tbl: [u8; 4096] = [0; 4096]
+            gcm_tbl_from_h(st.gh[0..16], mut tbl, 8)
+            siv_polyval_sw(tbl, 8, aad, msg, mut y, mut tmp)
+            std.mem.volatile_zero(mut tbl)
+        }
+    }
+    // S = ByteReverse(y); XOR in the nonce; clear the top bit.
+    let s: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut s, 0, std.bytes.load_u64_le(y, 8))
+    std.bytes.store_u64_be_slice(mut s, 8, std.bytes.load_u64_le(y, 0))
+    for i in 0..12 { s[i] = s[i] ^ nonce[i] }
+    s[15] = s[15] & 0x7fu8
+    siv_encrypt_block(st, s, mut tag)
+    std.mem.volatile_zero(mut s)
+    std.mem.volatile_zero(mut y)
+    std.mem.volatile_zero(mut tmp)
+}
+
+/// RFC 8452 §4 CTR: XORs `src` with `E(cb_0), E(cb_1), ...` into `dst`, where `cb_0` is `tag` with
+/// the top bit of byte 15 set and `cb_i` adds `i` to its first four bytes as a little-endian
+/// `u32`, wrapping mod `2^32`.
+@overflow(wrap)
+priv fn siv_ctr(st: SivState, tag: [u8; 16], src: [u8], mut dst: [u8]) requires dst.len == src.len {
+    let cb: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut cb, tag)
+    cb[15] = cb[15] | 0x80u8
+    let c0: u32 = std.bytes.load_u32_le(cb, 0)
+    let at: u64 = 0
+    let i: u32 = 0
+    if st.hw {
+        let rkv: [u8] = st.erk[0..16 * (st.rounds + 1)]
+        while at < src.len {
+            let n = std.num.min<u64>(16, src.len - at)
+            std.bytes.store_u32_le_slice(mut cb, 0, c0 + i)
+            let _ = gcm_hw_ctr(mut dst[at..at + n], rkv, cb, src[at..at + n])
+            at += n
+            i += 1
+        }
+    } else {
+        let batch: [u8; 256] = [0; 256]
+        while at < src.len {
+            for b in 0..16 {
+                let _ = std.slice.copy_bytes(mut batch[16 * b..16 * b + 16], cb)
+                std.bytes.store_u32_le_slice(mut batch, 16 * b, c0 + i + b.to_u32())
+            }
+            aes_encrypt(st.planes, st.rounds, mut batch)
+            let n = std.num.min<u64>(256, src.len - at)
+            cc_xor_exact(src[at..at + n], batch[0..n], mut dst[at..at + n])
+            at += n
+            i += 16
+        }
+        std.mem.volatile_zero(mut batch)
+    }
+    std.mem.volatile_zero(mut cb)
+}
+
+/// Seals into `out`: the ciphertext in `out[0..plain.len]`, the tag after it.
+priv fn siv_seal(rk: [u8; 240], rounds: u64, nonce: [u8; 12], aad: [u8], plain: [u8], allow_hw: bool, mut out: [u8])
+    requires (rounds == 10 || rounds == 14) && out.len == plain.len + 16 {
+    let st = siv_state_blank()
+    siv_derive(rk, rounds, nonce, allow_hw, mut st)
+    let tag: [u8; 16] = [0; 16]
+    siv_tag(mut st, nonce, aad, plain, mut tag)
+    siv_ctr(st, tag, plain, mut out[0..plain.len])
+    let _ = std.slice.copy_bytes(mut out[plain.len..plain.len + 16], tag)
+    std.mem.volatile_zero(mut tag)
+    siv_state_wipe(mut st)
+}
+
+/// Decrypts `cipher` into `out`, recomputes the tag over it and compares in constant time. On a
+/// mismatch `out` is wiped and the answer is `false`.
+priv fn siv_open(rk: [u8; 240], rounds: u64, nonce: [u8; 12], aad: [u8], cipher: [u8], tag: [u8], allow_hw: bool, mut out: [u8]) -> bool
+    requires (rounds == 10 || rounds == 14) && out.len == cipher.len && tag.len == 16 {
+    let st = siv_state_blank()
+    siv_derive(rk, rounds, nonce, allow_hw, mut st)
+    let given: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut given, tag)
+    siv_ctr(st, given, cipher, mut out)
+    let want: [u8; 16] = [0; 16]
+    siv_tag(mut st, nonce, aad, out, mut want)
+    let ok = ct_eq16(want, given)
+    if !ok { std.mem.volatile_zero(mut out) }
+    std.mem.volatile_zero(mut want)
+    siv_state_wipe(mut st)
+    ok
+}
