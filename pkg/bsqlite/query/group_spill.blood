@@ -1,0 +1,146 @@
+namespace bsqlite
+
+// GROUP BY past the memory cap. Partial aggregates can't be split across runs
+// (group_concat order, DISTINCT aggregates, bare columns), so the query scans
+// again with the group map off: each row goes to runs sorted by its GROUP BY
+// key under SQLite's comparison, then by input order, and a merge feeds one
+// group at a time, rows in their original order, to the usual group finish.
+// Groups come out in key order, as SQLite's sorter returns them.
+
+priv struct GroupSpill {
+    priv on: bool = false,
+    priv at: u64 = 0,
+    priv batch: Vec<OutRow> = [],
+    priv bytes: u64 = 0,
+    priv runs: Vec<Spool> = [],
+    priv seq: u64 = 0,
+    priv coll: Vec<Option<Collation>> = [],
+    priv hash_key: std.crypto.SipKey = default_hash_key(),
+    /// Where a reader opens its unlinked sort spool (reader_sort_dir).
+    priv dir: str = "",
+}
+
+/// Whether running the scan a second time is invisible: no expression whose
+/// value or effect depends on being called once.
+priv fn group_rerun_safe(q: Query) -> bool {
+    if q.has_per_row_sub { return false }
+    for node in q.exprs {
+        if node.kind is .Call(c) && c.func is .Core(.Random | .RandomBlob | .Changes | .TotalChanges | .LastInsertRowid) { return false }
+    }
+    true
+}
+
+/// Queue one table row for the group spill: its GROUP BY values, rowid, the
+/// payload the scan loaded and the serial types and offsets it read them by,
+/// in input order. An overflowing row's payload is the loaded prefix with
+/// only the needed fields packed after it (load_row), so the offsets travel
+/// with it instead of being read back from a header that no longer matches.
+priv fn group_spill_row(mut w: Workspace, q: Query, row: RowView, mut g: GroupSpill, mut tmp: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    // Only rows read straight from a table record can be rebuilt from it.
+    if row.values.len != 0 || row.missing { fail Error.ResourceLimit }
+    let vals: Vec<OwnedVal> = Vec.with_capacity(q.group_by.len() + 3)
+    let mark: u64 = tmp.len()
+    let bytes: u64 = 128 + row.payload.len + 16 * row.types.len
+    for e in q.group_by {
+        let v: Val = eval_expr(q, row, e, mut tmp)?
+        let buf: Buf = row.buf(q, tmp)
+        bytes += 32 + val_bytes(v, buf).len
+        vals.push(owned_of(v, buf))
+    }
+    tmp.truncate(mark)
+    vals.push(.Int(row.rowid))
+    vals.push(.Blob(own_bytes(row.payload)))
+    if row.offsets.len != row.types.len { fail Error.Corrupt }
+    let layout = std.bytes.Bytes.new()
+    for i in 0..row.types.len {
+        layout.push_u64_le(row.types[i])
+        layout.push_u64_le(row.offsets[i])
+    }
+    vals.push(.Blob(own_bytes(layout.view_of())))
+    g.batch.push(OutRow { vals: move vals, keys: [], ord: g.seq, bytes })
+    g.seq += 1
+    g.bytes += bytes
+    if g.bytes >= g.at { group_spill_flush(mut w, mut g)? }
+}
+
+/// Write the queued rows as a run, sorted by group key then input order.
+priv fn group_spill_flush(mut w: Workspace, mut g: GroupSpill) needs { std.sys.Fs } fails { Error } {
+    if g.batch.len() == 0 { return }
+    // A reader sorts through an unlinked spool beside its database, as the
+    // ORDER BY spill does; without one the groups stop at the limit as before.
+    if w.policy is .ReadOnly && ws_slot(w, .Spool) is .None {
+        if g.dir.len() == 0 { fail Error.ResourceLimit }
+        match try { ws_unlinked(g.dir, ws_leaf(.Spool))? } {
+            .Ok(f) => w.spool_file = .Some(f),
+            .Err(_) => fail Error.ResourceLimit,
+        }
+    }
+    let cv: [Option<Collation>] = g.coll.view_of()
+    g.batch.sort_by(|a: OutRow, b: OutRow| -> Ordering {
+        let c: Ordering = set_compare(cv, a, b)
+        if c is .Equal { a.ord.cmp(b.ord) } else { c }
+    })
+    let run = spool_new()
+    let buf = std.bytes.Bytes.new()
+    for row in g.batch {
+        encode_rel_row(row, mut buf)
+        spool_row(mut w, mut run, buf.view_of())?
+    }
+    bk_spool_flush(mut w, mut run)?
+    g.batch.clear()
+    g.bytes = 0
+    g.runs.push(move run)
+}
+
+/// Finish one group: its rows went through emit_group into `gb`; results take
+/// ordinal `n` so ORDER BY ties keep key order, and may spill like any rows.
+priv fn group_spill_close(mut p: Pager, q: Query, t: TableRef, mut gb: Buckets, mut acc: Acc, mut n: u64) needs { std.sys.Fs } fails { Error } {
+    gb.ord_base = n
+    finish_groups(q, t, mut gb, mut acc.results)?
+    n += 1
+    gb = new_buckets_with_key(acc.gspill.hash_key)
+    if acc.spill.on && order_spill_due(q, acc.results, acc.spill) { order_spill_run(mut p.work, q, mut acc.results, mut acc.spill)? }
+}
+
+/// Merge the runs and aggregate group by group, rebuilding each row as the scan
+/// saw it, so only one group's state is in memory at a time.
+priv fn group_spill_finish(mut p: Pager, q: Query, t: TableRef, mut acc: Acc) needs { std.sys.Fs } fails { Error } {
+    group_spill_flush(mut p.work, mut acc.gspill)?
+    let runs: Vec<Spool> = std.mem.replace(mut acc.gspill.runs, [])
+    let coll: Vec<Option<Collation>> = acc.gspill.coll.clone()
+    let nk: u64 = coll.len()
+    let m = set_merge_start(mut p.work, q, mut runs, coll.view_of())?
+    let gb = new_buckets_with_key(acc.gspill.hash_key)
+    let none: Vec<OutRow> = []
+    let types: Vec<u64> = []
+    let offs: Vec<u64> = []
+    let prev: Option<OutRow> = .None
+    let n: u64 = 0
+    while merge_pop(mut p.work, q, mut m, mut runs, mut none)? is .Some(row) {
+        if prev is .Some(pr) && !(set_compare(coll.view_of(), pr, row) is .Equal) {
+            group_spill_close(mut p, q, t, mut gb, mut acc, mut n)?
+        }
+        if row.vals.len() != nk + 3 { fail Error.Corrupt }
+        let .Int(rowid) = row.vals[nk] else { fail Error.Corrupt }
+        let .Blob(payload) = row.vals[nk + 1] else { fail Error.Corrupt }
+        let .Blob(layout) = row.vals[nk + 2] else { fail Error.Corrupt }
+        if layout.len() % 16 != 0 { fail Error.Corrupt }
+        types.clear()
+        offs.clear()
+        let at: u64 = 0
+        while at < layout.len() {
+            types.push(std.bytes.load_u64_le(layout.view_of(), at))
+            offs.push(std.bytes.load_u64_le(layout.view_of(), at + 8))
+            at += 16
+        }
+        let rv = RowView {
+            table: t, payload: payload.view_of(), types: types.view_of(), offsets: offs.view_of(),
+            rowid, values: [], aggs: [], sql: live_sql(p),
+        }
+        emit_group(q, rv, mut acc.tmp, mut gb)?
+        acc.tmp.clear()
+        prev = .Some(move row)
+    }
+    if prev is .Some { group_spill_close(mut p, q, t, mut gb, mut acc, mut n)? }
+    acc.gspill.on = false
+}
