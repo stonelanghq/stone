@@ -28,11 +28,14 @@ pub struct TrapPads {
     spans: Vec<PadSpan> = Vec.new()
     /// The pad each distinct set of owned slots and registers got.
     ids: Map<str, u64> = Map.new<str, u64>()
-    text: str = ""
+    bodies: Vec<PadBody> = []
     regs: Vec<u32> = Vec.new()
     /// Owned registers live into each block, from the first predecessor emitted.
     entry: Map<u32, Vec<u32>> = Map.new<u32, Vec<u32>>()
     lends: TrapLends = TrapLends {}
+    defers: DeferRuns = DeferRuns {}
+    /// The copy of a `defer`'s action that the last instruction was part of.
+    open: Option<u32> = .None
 }
 
 /// The pads of `f`'s body: off where a trap ends the process anyway.
@@ -52,10 +55,17 @@ pub fn TrapPads.enter(mut pads: TrapPads, id: u32, dropped: Vec<u32>) {
 /// owns, and any other exit hands it on.
 pub fn cover_term(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, out: str, start: u64, b: u64) fails { BodyGap } {
     if !run.pads.on { return }
+    let block = run.ctx.f.blocks[b].id
+    run.close_copy(block, start, .None)
+    let next = successors(run.ctx.f.blocks[b].term)
+    if run.ctx.f.waiting.runs.len() != 0 && !run.ctx.f.blocks[b].insts.any(|i| i.defer_mark is .Some) { run.pads.defers.gap(block, start, out.len(), next) }
+    run.pads.defers.end_block(block, out.len(), next)
     let term = run.ctx.f.blocks[b].term
     if term is .Trap {
         let regs = run.pads.regs.clone()
-        let pad = pad_for(mut run, m, mut memo, [], [], regs, .None)?
+        let insts = run.ctx.f.blocks[b].insts.len()
+        let mark: Option<BirDeferMark> = if insts != 0 { run.mark_of(run.ctx.f.blocks[b].insts[insts - 1]) } else { .None }
+        let pad = pad_for(mut run, m, mut memo, [], [], regs, .None, mark)?
         if pad is .Some { run.pads.spans.push(PadSpan { start, end: out.len(), trap: pad, call: pad }) }
     }
     for to in successors(term) {
@@ -70,14 +80,25 @@ pub fn cover_inst(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, out: str, s
     if !run.pads.on { return }
     let op = run.ops[at]
     let own = run.ctx.ownership.blocks[b].insts[j]
+    let mark = run.mark_of(run.ctx.f.blocks[b].insts[j])
+    let part_of: Option<u32> = if mark is .Some(k) { k.run } else { .None }
+    let block = run.ctx.f.blocks[b].id
+    run.close_copy(block, start, part_of)
+    if run.ctx.f.waiting.runs.len() != 0 {
+        let slots = touched_slots(op, own)
+        let shared = for s in slots { if borrower_changes(m, run.ctx.f.slots[s.to_u64()].ty, mut memo) { break true } } else { false }
+        if part_of is .Some(copy) {
+            run.pads.defers.cover(copy, block, start, slot_codes(run.state.states), slots, shared)
+        } else if mark is .None { run.pads.defers.cover_loose(block, start, slots, shared) }
+    }
     if may_trap(run.pads.free_sym, out, start) {
         let regs = run.pads.regs.clone()
         let kept = regs.clone()
         kept.retain(|r| !own.dead_uses.contains(r) || lent_to_call(op, own, r))
         let lent = run.pads.lends.during(op)
         let making: Option<InstPosition> = if op is .MakeStackFn { run.state.at } else { .None }
-        let call = pad_for(mut run, m, mut memo, own.changes, lent, kept, making)?
-        let trap = pad_for(mut run, m, mut memo, own.changes, lent, if only_reads(op) { regs } else { kept }, making)?
+        let call = pad_for(mut run, m, mut memo, own.changes, lent, kept, making, mark)?
+        let trap = pad_for(mut run, m, mut memo, own.changes, lent, if only_reads(op) { regs } else { kept }, making, mark)?
         if trap is .Some { run.pads.spans.push(PadSpan { start, end: out.len(), trap, call }) }
     }
     run.pads.regs.retain(|r| !own.dead_uses.contains(r))
@@ -120,8 +141,13 @@ priv fn owns_reg(run: FnEmit, m: BirModule, mut memo: EmitMemo, reg: u32) -> boo
 /// Whether a value of `ty` owns memory that nobody can have changed through a plain borrow. A `Mutex`
 /// or another `@interior_mut` value could be half changed at any call that sees it.
 priv fn frees_after_trap(m: BirModule, ty: u32, mut memo: EmitMemo) -> bool {
-    let inner = if m.types[ty.to_u64()] is .RuntimeCell { elem, .. } { elem } else { ty }
-    owns_buf(m, ty, mut memo.abi) && !interior_mut(m, mut memo.abi, inner)
+    owns_buf(m, ty, mut memo.abi) && !borrower_changes(m, ty, mut memo)
+}
+
+/// Whether whoever borrows a value of `ty`, however plainly, may change it: a `Mutex` or another
+/// `@interior_mut` value.
+priv fn borrower_changes(m: BirModule, ty: u32, mut memo: EmitMemo) -> bool {
+    interior_mut(m, mut memo.abi, if m.types[ty.to_u64()] is .RuntimeCell { elem, .. } { elem } else { ty })
 }
 
 /// The slots owned whichever way the current instruction ends. One it fills or empties is left out:
@@ -149,22 +175,64 @@ priv fn owned_slots(run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<
     slots
 }
 
-/// The pad that frees the owned slots and `regs`, or `None` when the body owns nothing.
-priv fn pad_for(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<SlotChange>, lent: Vec<u32>, regs: Vec<u32>, making: Option<InstPosition>) -> Option<u64> fails { BodyGap } {
+/// The pad that runs the `defer`s waiting at `mark` and frees the owned slots and `regs`, or `None`
+/// when there's nothing to do.
+priv fn pad_for(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<SlotChange>, lent: Vec<u32>, regs: Vec<u32>, making: Option<InstPosition>, mark: Option<BirDeferMark>) -> Option<u64> fails { BodyGap } {
     let slots = owned_slots(run, m, mut memo, changes, lent)
     let caps = run.state.stack_caps.len()
-    if slots.is_empty() && regs.is_empty() && caps == 0 { return .None }
+    let waits: Option<u32> = if mark is .Some(k) { k.waits } else { .None }
+    if slots.is_empty() && regs.is_empty() && caps == 0 && waits is .None { return .None }
     let key = "$slots $regs $caps${if making is .Some(at) { " ${at.block}_${at.index}" } else { "" }}"
+    if waits is .Some(row) { key.push(" $row ${slot_codes(run.state.states)} ${[c.slot for c in changes]} $lent") }
     if run.pads.ids.lookup(key) is .Some(id) { return .Some(id) }
     let id = run.pads.ids.len()
     run.pads.ids.insert(key, id)
-    let pad = "trap_pad_$id:\n  %trap_lp_$id = landingpad { ptr, i32 } cleanup\n"
-    for r in regs { drop_reg(mut pad, mut run.state, run.ctx, m, mut memo, r)? }
-    for s in slots { free_slot(mut pad, mut run.state, run.ctx, m, mut memo, s)? }
-    drop_stack_caps(mut pad, mut run.state, run.ctx, m, mut memo, making)?
-    pad.push("  resume { ptr, i32 } %trap_lp_$id\n")
-    run.pads.text.push(pad)
+    let body = PadBody { regs: "", slots: [], caps: "" }
+    for r in regs { drop_reg(mut body.regs, mut run.state, run.ctx, m, mut memo, r)? }
+    for s in slots {
+        let text = ""
+        free_slot(mut text, mut run.state, run.ctx, m, mut memo, s)?
+        body.slots.push(PadFree { slot: s, text })
+    }
+    drop_stack_caps(mut body.caps, mut run.state, run.ctx, m, mut memo, making)?
+    run.pads.bodies.push(body)
+    if waits is .Some(innermost) {
+        let unsure: Vec<u32> = [c.slot for c in changes]
+        unsure.append_copy(lent)
+        unsure.append_copy(run.pads.lends.kept)
+        run.pads.defers.pads.push(PadDefers { pad: id, innermost, states: slot_codes(run.state.states), unsure })
+    }
     .Some(id)
+}
+
+/// What `inst` says about the `defer`s around it.
+priv fn FnEmit.mark_of(run: FnEmit, inst: BirInst) -> Option<BirDeferMark> {
+    let at = inst.defer_mark ?? return .None
+    .Some(run.ctx.f.waiting.marks[at.to_u64()])
+}
+
+/// `block`'s text from `start` on belongs to copy `now` of a `defer`'s action, or to none.
+priv fn FnEmit.close_copy(mut run: FnEmit, block: u32, start: u64, now: Option<u32>) {
+    if run.pads.open is .Some(copy) { run.pads.defers.close(copy, block, start, slot_codes(run.state.states)) }
+    run.pads.open = now
+}
+
+/// Pad `id` in full: `defers` first, then what's left to free.
+fn PadBody.render(b: PadBody, id: u64, plan: DeferText) -> str {
+    let out = "trap_pad_$id:\n  %trap_lp_$id = landingpad { ptr, i32 } cleanup\n"
+    let runs = false
+    let used: Vec<u32> = []
+    if plan.pads.get_view(id) is .Some(steps) {
+        out.push(steps.text)
+        used = steps.used.clone()
+        runs = steps.runs
+    }
+    out.push(b.regs)
+    for s in b.slots { if !used.contains(s.slot) { out.push(s.text) } }
+    out.push(b.caps)
+    let back = if runs { out.push("  %trap_was_$id = load { ptr, i32 }, ptr %trap_exn, align 8\n"); "%trap_was_$id" } else { "%trap_lp_$id" }
+    out.push("  resume { ptr, i32 } $back\n")
+    out
 }
 
 /// Frees slot `id`, asking its `%full_` flag when it has one.
@@ -209,27 +277,61 @@ pub fn write_trap_personality(mut out: str, link: str, target: LlvmTarget) {
 }
 
 /// Finishes `def`: every covered call leaves through its pad, and the pads follow the last block.
-pub fn free_on_trap(mut traps: TrapSiteTable, mut def: IrFnDef, pads: TrapPads) {
+/// `waiting` holds its function's `defer`s and `sites` the place of each ([[defer_sites]]).
+pub fn free_on_trap(mut traps: TrapSiteTable, mut def: IrFnDef, pads: TrapPads, waiting: BirWaiting, sites: Vec<str>) {
     if pads.spans.is_empty() { return }
-    def.body = invoke_covered_calls(pads, def.body)
+    let cells: Set<str> = Set.new<str>()
+    for a in def.allocas { cells.insert(a.name[1..].clone()) }
+    for part in def.params.split("%")[1..] { cells.insert(part[0..part.find(",") ?? part.len()].clone()) }
+    let plan = pads.defers.plan(waiting, def.body, cells, sites)
+    if plan.copies.len() != 0 {
+        def.allocas.append_move(defer_cells())
+        traps.sites.push(decl_row("@__blood_defer_enter", "declare hidden void @__blood_defer_enter(ptr)"))
+        traps.sites.push(decl_row("@__blood_defer_leave", "declare hidden void @__blood_defer_leave(ptr)"))
+    }
+    if !pads.defers.pads.is_empty() { traps.sites.push(decl_row("@__blood_defer_skipped", "declare hidden void @__blood_defer_skipped(ptr)")) }
+    def.body = invoke_covered_calls(pads, plan, def.body)
     def.dbg = " personality ptr $TRAP_PERSONALITY${def.dbg}"
     traps.sites.push(decl_row(TRAP_PERSONALITY, "declare i32 $TRAP_PERSONALITY(...)"))
 }
 
-/// `body` with every covered call turned into an `invoke` and the pads after its last block.
-/// `invoke` ends a block, so a later `phi` names the block the call's continuation opened.
-priv fn invoke_covered_calls(pads: TrapPads, body: str) -> str {
-    let out = Vec.with_capacity<str>(16)
-    let moved: Map<str, str> = Map.new<str, str>()
-    let (block, at, next, count): (str, u64, u64, u64) = ("", 0, 0, 0)
-    for line in body.lines() {
+/// `body` with every covered call turned into an `invoke` and the pads after its last block, with the
+/// `defer`s they run.
+priv fn invoke_covered_calls(pads: TrapPads, plan: DeferText, body: str) -> str {
+    let next: u64 = 0
+    let count: u64 = 0
+    let lines = split_calls(body, mut count, |at, line| {
         while next < pads.spans.len() && pads.spans[next].end <= at { next += 1 }
         let pad: Option<u64> = if next < pads.spans.len() && pads.spans[next].start <= at {
             match pad_call(pads.free_sym, line) { .Trap => pads.spans[next].trap, .Call => pads.spans[next].call, .None => .None }
         } else { .None }
+        if pad is .Some(id) { .Some("trap_pad_$id") } else { .None }
+    })
+    let text = std.text.join(lines, "\n")
+    // The pads go inside the function, before the brace that closes it.
+    let last = ""
+    for i in 0..pads.bodies.len() { last.push(pads.bodies[i].render(i, plan)) }
+    for c in plan.copies {
+        // Each trap in one leaves this body for good: what it owned by then isn't known.
+        let out = "defer_out_${c.id}"
+        last.push(std.text.join(split_calls(c.text, mut count, |_, line| if pad_call(pads.free_sym, line) is .None { .None } else { .Some(out.clone()) }), "\n"))
+        last.push("\n$out:\n  %defer_lp_${c.id} = landingpad { ptr, i32 } cleanup\n${c.names}  resume { ptr, i32 } %defer_lp_${c.id}\n")
+    }
+    "${text[0..text.len() - 1]}$last}\n"
+}
+
+/// The lines of `text`, where each call that `pad` names a pad for is an `invoke`. That ends a block,
+/// so a later `phi` names the block the call's continuation opened. `count` numbers those blocks.
+priv fn split_calls(text: str, mut count: u64, pad: |u64, str| -> Option<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(16)
+    let moved: Map<str, str> = Map.new<str, str>()
+    let block = ""
+    let at: u64 = 0
+    for line in text.lines() {
+        let to = pad(at, line)
         at += line.len() + 1
-        if pad is .Some(id) {
-            out.push(invoke_line(line, id, count))
+        if to is .Some(name) {
+            out.push(invoke_line(line, name, count))
             out.push("trap_ok_$count:")
             if block != "" { moved.insert(block.clone(), "trap_ok_$count") }
             count += 1
@@ -241,19 +343,17 @@ priv fn invoke_covered_calls(pads: TrapPads, body: str) -> str {
     for i in 0..out.len() {
         if out[i].contains(" = phi ") { out[i] = follow_blocks(out[i], moved) }
     }
-    let text = std.text.join(out, "\n")
-    // The pads go inside the function, before the brace that closes it.
-    "${text[0..text.len() - 1]}${pads.text}}\n"
+    out
 }
 
 /// `line`'s call as an `invoke` that goes on at `trap_ok_<n>`. Metadata follows the targets.
-priv fn invoke_line(line: str, pad: u64, n: u64) -> str {
+priv fn invoke_line(line: str, pad: str, n: u64) -> str {
     let cut = line.find(", !") ?? line.len()
     let at = line.find("call ") ?? cut
     // `tail` and `notail` say how to place a call that returns here, which an `invoke` can't say.
     let head = line[0..at].clone()
     for word in ["notail ", "tail "] { if head.ends_with(word) { head = head[0..head.len() - word.len()].clone(); break } }
-    "${head}invoke ${line[at + 5..cut]}\n          to label %trap_ok_$n unwind label %trap_pad_$pad${line[cut..]}"
+    "${head}invoke ${line[at + 5..cut]}\n          to label %trap_ok_$n unwind label %$pad${line[cut..]}"
 }
 
 /// `phi` with each predecessor that a call split renamed to the block it now ends in.

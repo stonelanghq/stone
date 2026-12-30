@@ -121,6 +121,80 @@ pub fn main() {
 }
 """
 
+priv const DEFERS_SRC: str = """
+/// Traps where `defer`s wait. `say` is what one leaves behind when it runs.
+namespace catch_trap_e2e
+
+fn item(items: Vec<u64>, at: u64) -> u64 { items[at] }
+fn words(n: u64) -> Vec<str> { ["one $$n is long enough for the heap", "two $$n is long enough for the heap"] }
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("ran: $$text") }
+fn count(move all: Vec<str>) -> u64 { all.len() }
+
+fn out_and_back(mut all: Vec<str>, at: u64) -> u64 {
+    let held = move all
+    let n = item([1], at)
+    all = move held
+    n
+}
+
+fn in_order(at: u64) -> u64 needs { std.sys.Stdio } { defer say("first in"); defer say("last in"); item([1], at) }
+fn reads(at: u64) -> u64 needs { std.sys.Stdio } { let all = words(at); defer say("reads $${all.len()}"); item([1], at) + all.len() }
+fn uses_up(at: u64) -> u64 needs { std.sys.Stdio } { let all = words(at); defer say("uses up $${count(move all)}"); item([1], at) }
+fn on_one_branch(at: u64) -> u64 needs { std.sys.Stdio } {
+    if at > 1 { defer say("in the branch"); return item([1], at) }
+    defer say("not here")
+    at
+}
+fn in_a_loop(at: u64) -> u64 needs { std.sys.Stdio } { let n: u64 = 0; for i in 0..3 { defer say("pass $$i"); n += item([1], i) }; n + at }
+fn over(at: u64) -> u64 needs { std.sys.Stdio } { { defer say("over"); let _ = at }; item([1], at) }
+fn lent(at: u64) -> u64 needs { std.sys.Stdio } { let all = words(at); defer say("lent $${all.len()}"); out_and_back(mut all, at) }
+fn locked(at: u64) -> u64 needs { std.sys.Stdio } { let m = std.sync.Mutex.new(at); defer say("locked $${std.sync.Mutex.into_inner(move m)}"); item([1], at) }
+fn traps_too(at: u64) -> u64 needs { std.sys.Stdio } { defer say("after a trap"); defer { let _ = item([1, 2], at) }; item([1], at) }
+fn outside(at: u64) -> u64 needs { std.sys.Stdio } { defer say("outside"); traps_too(at) }
+fn holds_a_file(at: u64) -> u64 needs { std.sys.Fs } {
+    let .Ok(file) = try std.sys.Fs.open("/dev/null", .Read) else { return 0 }
+    defer { std.sys.Fs.close(move file) ?? () }
+    item([1], at)
+}
+
+/// The closure changes a value of its caller's, which `again` can't know.
+fn again(f: () -> u64) -> u64 needs { std.sys.Stdio } { defer say("again $${f()}"); f() }
+fn by_closure(at: u64) -> u64 needs { std.sys.Stdio } {
+    let all = words(at)
+    let calls: u64 = 0
+    again({ => { calls += 1; if calls == 1 { out_and_back(mut all, at) } else { all[0].len() } } }) + all.len()
+}
+/// A trap ends the task, so there's nothing left to join.
+fn joins(at: u64) -> u64 needs { std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let task = fork { words(at) }
+        defer say("joined $${(task.join_ok()).len()}")
+        item([1], at)
+    }
+}
+
+pub fn main() {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let caught: u64 = 0
+        let files: u64 = 0
+        for _ in 0..2000 { if std.catch_trap(7u64, { mut n => holds_a_file(n) }) is .Err(_) { files += 1 } }
+        std.sys.Stdio.eprintln("held a file $$files times")
+        if std.catch_trap(7u64, { mut n => in_order(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => reads(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => uses_up(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => on_one_branch(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => in_a_loop(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => over(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => lent(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => locked(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => outside(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => by_closure(n) }) is .Err(_) { caught += 1 }
+        if std.catch_trap(7u64, { mut n => joins(n) }) is .Err(_) { caught += 1 }
+        std.sys.Stdio.eprintln("caught $$caught")
+    }
+}
+"""
+
 /// `main` around `body`, for closures the compiler refuses.
 priv fn catch_trap_refused_src(body: str) -> str {
     "namespace catch_trap_e2e;\n\nfn call(f: () -> u64, g: (mut ()) -> u64 from {}) -> u64 needs { std.tasks.Tasks } { $body }\n\npub fn main() { provide { std.tasks.Tasks = std.tasks.PoolTasks } { let _ = call({ => 1 }, { mut _: () => 1 }) } }\n"
@@ -173,9 +247,9 @@ test "drive e2e: only a guarded call catches a trap, and its closure can't chang
     }
 }
 
-@timeout(ms: 600000)
-test "drive e2e: a trap frees nothing twice when a value is out of its place" {
-    if std.os.target() is .Windows | .Wasm { return }
+/// Builds the one-file program `src` and runs it. A second free aborts it at once: freed blocks go back
+/// to the system, overwritten.
+priv fn run_trap_app(src: str) -> std.sys.Output needs { std.r#test.Asserts } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, blood.emit.EmitFault, std.sys.IoError, std.os.Errno } {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         let dir = ro_scratch()?
@@ -183,18 +257,39 @@ test "drive e2e: a trap frees nothing twice when a value is out of its place" {
         std.os.mkdir_all("$dir/src")?
         let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
         ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
-        ro_write("$dir/package.blood", "Package {\n    name: \"catch_trap_e2e\"\n    src: \"src\"\n    caps: [.Stdio]\n}\n")?
-        ro_write("$dir/src/app.blood", HALF_MOVED_SRC)?
+        ro_write("$dir/package.blood", "Package {\n    name: \"catch_trap_e2e\"\n    src: \"src\"\n    caps: [.Clock, .Fs, .Scheduler, .Stdio]\n}\n")?
+        ro_write("$dir/src/app.blood", src)?
         let bin = "$dir/app"
         let built = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "catch_trap_e2e.main", out: bin.clone() }), dir, mut std_lib, std_id)?
         if built.code != 0 { std.os.eprint(built.text)? }
         assert built.code == 0
-        // A second free aborts at once: freed blocks go back to the system, overwritten.
         let run = std.sys.command(bin)
         run.env = .Some(["BLOOD_RT_NOCACHE=1", "BLOOD_RT_SCRUB=1"])
         std.sys.timeout(mut run, 60_000_000_000)
-        let ended = std.sys.Process.run_status(run)?
-        assert ended.stderr.contains("caught 900\n")
-        assert blood.drive_core.exit_code(ended.status) == 0
+        std.sys.Process.run_status(run)?
     }
+}
+
+@timeout(ms: 600000)
+test "drive e2e: a trap frees nothing twice when a value is out of its place" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let ended = run_trap_app(HALF_MOVED_SRC)?
+    assert ended.stderr.contains("caught 900\n")
+    assert blood.drive_core.exit_code(ended.status) == 0
+}
+
+@timeout(ms: 600000)
+test "drive e2e: a caught trap runs each defer that touches nothing the trap could have changed, and names the others" {
+    if std.os.target() is .Windows | .Wasm { return }
+    let ended = run_trap_app(DEFERS_SRC)?
+    let ran = [line[5..].clone() for line in ended.stderr.lines() if line.starts_with("ran: ")]
+    assert ran == ["last in", "first in", "reads 2", "uses up 2", "in the branch", "pass 0", "pass 1", "over", "outside"]
+    // Far more than a program may have open at once.
+    assert ended.stderr.contains("held a file 2000 times\n")
+    // The value lent to the call that trapped, the lock, what waited behind the `defer` that trapped, the
+    // closure and the task.
+    assert std.text.count(ended.stderr, "blood trap: skipped the defer at ") == 5
+    assert std.text.count(ended.stderr, "index 7 out of bounds for len 2") == 1
+    assert ended.stderr.contains("caught 11\n")
+    assert blood.drive_core.exit_code(ended.status) == 0
 }

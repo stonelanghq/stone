@@ -1,0 +1,373 @@
+/// Runs the `defer`s that a caught trap would skip. The function already has their code, on the exits
+/// that run them (`blood.cfg.WaitingDefers`), so its landing pads share one more copy of that text,
+/// under names of its own. They run only what touches nothing the trapped call could have changed, and
+/// say which they leave out.
+namespace compiler;
+
+/// The part of one block that belongs to a copy of a `defer`'s action: its text from `start` to `end`.
+/// The rest of the block, with its terminator, goes on to `stop`.
+pub struct CopyPiece {
+    block: u32
+    start: u64
+    end: u64
+    stop: u64
+    next: Vec<u32>
+    /// The state of every slot at `start`, and at `end` ([[slot_codes]]).
+    before: Vec<u8>
+    after: Vec<u8>
+}
+
+/// One copy of a `defer`'s action in the body text. Its blocks needn't be next to each other.
+pub struct DeferCopy {
+    id: u32
+    pieces: Vec<CopyPiece> = []
+    /// The slots it reads or changes.
+    slots: Vec<u32> = []
+    /// Whether it's never safe after a trap: it reads a value that any borrower can change.
+    shared: bool = false
+}
+
+/// An instruction whose text starts at `start` in `block`, and what [[DeferRuns.cover]] needs of it.
+priv struct LooseInst { priv block: u32, priv start: u64, priv slots: Vec<u32>, priv shared: bool }
+
+/// Where a pad can enter a copy and where the copy is done.
+@derive(Copy)
+priv struct CopyEnds { priv id: u32, priv first: u64, priv last: u64 }
+
+/// The `defer`s that wait where a trap leaves through pad `pad`.
+pub struct PadDefers {
+    pad: u64
+    innermost: u32
+    states: Vec<u8>
+    /// The slots that the trap may have come in the middle of changing.
+    unsure: Vec<u32>
+}
+
+/// A slot is empty (0), full (1), or either (2), which the code after it then checks as it runs.
+pub fn slot_codes(states: Vec<SlotState>) -> Vec<u8> {
+    [match s { .Uninit => 0, .Init => 1, .Maybe => 2 } for s in states]
+}
+
+/// The slots a pad frees, each with the text that does it, so that one a `defer` used up is left out.
+pub struct PadFree { slot: u32, text: str }
+
+/// What one landing pad frees, in order.
+pub struct PadBody { regs: str, slots: Vec<PadFree>, caps: str }
+
+/// What one body needs to run `defer`s, and which of them it can.
+pub struct DeferRuns {
+    copies: Vec<DeferCopy> = []
+    /// The blocks without an instruction that says whether it's part of a copy.
+    gaps: Vec<CopyPiece> = []
+    /// The instructions that don't say so: the graph has no operation for the drop at the end of a scope.
+    loose: Vec<LooseInst> = []
+    pads: Vec<PadDefers> = []
+}
+
+/// The slots that `op` reads or changes.
+pub fn touched_slots(op: BirOp, own: InstOwnership) -> Vec<u32> {
+    let out: Vec<u32> = [c.slot for c in own.changes]
+    for_each_op_place(op, |place, _| out.push(place.root))
+    out
+}
+
+/// Takes in an instruction of copy `run` in `block`, whose text starts at `start` and which touches
+/// `slots`. `shared` says that a borrower may change one of them.
+pub fn DeferRuns.cover(mut d: DeferRuns, run: u32, block: u32, start: u64, states: Vec<u8>, slots: Vec<u32>, shared: bool) {
+    let at = for i in 0..d.copies.len() { if d.copies[i].id == run { break i } } else {
+        d.copies.push(DeferCopy { id: run })
+        d.copies.len() - 1
+    }
+    if !d.copies[at].pieces.any(|p| p.block == block) {
+        d.copies[at].pieces.push(CopyPiece { block, start, end: start, stop: start, next: [], before: states.clone(), after: states.clone() })
+    }
+    for s in slots { if !d.copies[at].slots.contains(s) { d.copies[at].slots.push(s) } }
+    if shared { d.copies[at].shared = true }
+}
+
+/// Ends the piece of copy `run` in `block` at `end`, for now: an instruction that isn't the action's may
+/// sit in it.
+pub fn DeferRuns.close(mut d: DeferRuns, run: u32, block: u32, end: u64, states: Vec<u8>) {
+    for c in mut d.copies {
+        if c.id != run { continue }
+        for p in mut c.pieces { if p.block == block { p.end = end; p.after = states.clone() } }
+    }
+}
+
+/// Block `block` ends at `stop` and goes on to `next`.
+pub fn DeferRuns.end_block(mut d: DeferRuns, block: u32, stop: u64, next: Vec<u32>) {
+    for c in mut d.copies { for p in mut c.pieces { if p.block == block { p.stop = stop; p.next = next.clone() } } }
+}
+
+/// Takes in an instruction that doesn't say whether it's part of a copy.
+pub fn DeferRuns.cover_loose(mut d: DeferRuns, block: u32, start: u64, slots: Vec<u32>, shared: bool) {
+    d.loose.push(LooseInst { block, start, slots: slots.clone(), shared })
+}
+
+/// Takes in `block`, where no instruction says so. Its terminator's text goes from `start` to `stop`.
+pub fn DeferRuns.gap(mut d: DeferRuns, block: u32, start: u64, stop: u64, next: Vec<u32>) {
+    d.gaps.push(CopyPiece { block, start, end: stop, stop, next: next.clone(), before: [], after: [] })
+}
+
+/// Gives each copy the gaps and the loose instructions between its pieces. Runs once the body is
+/// written: a gap may come ahead of the pieces around it.
+pub fn DeferRuns.settle(mut d: DeferRuns) {
+    for i in 0..d.copies.len() {
+        for k in 0..d.copies[i].pieces.len() {
+            for to in d.copies[i].pieces[k].next.clone() {
+                let found = gaps_from(d.copies[i], to, d.gaps)
+                d.copies[i].pieces.append_move(found)
+            }
+        }
+        let .Some(ends) = copy_ends(d.copies[i]) else { continue }
+        for l in d.loose.clone() {
+            let k = d.copies[i].pieces.find_index(|p| p.block == l.block) ?? continue
+            let p = d.copies[i].pieces[k].clone()
+            if k == ends.first && l.start < p.start || k == ends.last && l.start >= p.end { continue }
+            for s in l.slots { if !d.copies[i].slots.contains(s) { d.copies[i].slots.push(s) } }
+            if l.shared { d.copies[i].shared = true }
+        }
+    }
+}
+
+/// The gaps on the ways from block `to` to pieces of `c`, or none if a way leads elsewhere.
+priv fn gaps_from(c: DeferCopy, to: u32, gaps: Vec<CopyPiece>) -> Vec<CopyPiece> {
+    let found: Vec<CopyPiece> = []
+    let open: Vec<u32> = [to]
+    while (try open.pop()).ok() is .Some(block) {
+        if c.pieces.any(|p| p.block == block) || found.any(|p| p.block == block) { continue }
+        let i = gaps.find_index(|p| p.block == block) ?? return []
+        if gaps[i].next.is_empty() { return [] }
+        open.append_copy(gaps[i].next)
+        found.push(gaps[i].clone())
+    }
+    found
+}
+
+/// The copy among `whole` of `defer` `row` that can run where the slots are in `states` and those in
+/// `unsure` may be half changed.
+priv fn DeferRuns.copy_for(d: DeferRuns, w: BirWaiting, row: u32, states: Vec<u8>, unsure: Vec<u32>, whole: Vec<CopyEnds>) -> Option<CopyEnds> {
+    for ends in whole {
+        if w.runs[ends.id.to_u64()] != row { continue }
+        let c = d.find_copy(ends.id)
+        let before = c.pieces[ends.first].before
+        let same = for s in c.slots {
+            let i = s.to_u64()
+            if unsure.contains(s) || states[i] != before[i] { break false }
+        } else { true }
+        if same { return .Some(ends) }
+    }
+    .None
+}
+
+priv fn DeferRuns.find_copy(d: DeferRuns, id: u32) -> view DeferCopy {
+    for i in 0..d.copies.len() { if d.copies[i].id == id { return d.copies[i] } }
+    d.copies[0]
+}
+
+/// The copies that one piece leads into and one piece leads out of, and that use nothing made outside
+/// them but `cells`, the parameters and stack cells, and what `body` makes ahead of its first block.
+priv fn DeferRuns.whole(d: DeferRuns, body: str, cells: Set<str>) -> Vec<CopyEnds> {
+    let out: Vec<CopyEnds> = []
+    let known = made_in(body[0..(try body.find("bb_")).ok() ?? 0])
+    for name in cells.items() { known.insert(name.clone()) }
+    for c in d.copies {
+        if c.shared { continue }
+        let .Some(ends) = copy_ends(c) else { continue }
+        let text = copy_text(c, ends, body, "")
+        let made = made_in(text)
+        made.insert("bb_${c.pieces[ends.first].block}")
+        if stands_alone(text, made, known) { out.push(ends) }
+    }
+    out
+}
+
+/// The piece that no other leads to and the piece that leads to no other, if there's one of each and
+/// every other goes on only to pieces of the copy.
+priv fn copy_ends(c: DeferCopy) -> Option<CopyEnds> {
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for i in 0..c.pieces.len() {
+        let block = c.pieces[i].block
+        if !c.pieces.any(|p| p.next.contains(block)) {
+            if first is .Some { return .None }
+            first = .Some(i)
+        }
+        let inside: u64 = 0
+        for to in c.pieces[i].next { if c.pieces.any(|p| p.block == to) { inside += 1 } }
+        if inside == 0 {
+            if last is .Some { return .None }
+            last = .Some(i)
+        } else if inside != c.pieces[i].next.len() { return .None }
+    }
+    .Some(CopyEnds { id: c.id, first: first ?? return .None, last: last ?? return .None })
+}
+
+/// The text a run of `c` goes through: its first piece from where it starts, its last up to where it
+/// ends and then `done`, and any other block in full.
+priv fn copy_text(c: DeferCopy, ends: CopyEnds, body: str, done: str) -> str {
+    let out = "defer_run_${c.id}:\n"
+    let p = c.pieces[ends.first]
+    out.push(body[p.start..if ends.first == ends.last { p.end } else { p.stop }])
+    if ends.first == ends.last { out.push(done) }
+    for i in 0..c.pieces.len() {
+        if i == ends.first { continue }
+        let p = c.pieces[i]
+        let from = (try body[0..p.start].rfind("bb_${p.block}:\n")).ok() ?? p.start
+        out.push(body[from..if i == ends.last { p.end } else { p.stop }])
+        if i == ends.last { out.push(done) }
+    }
+    out
+}
+
+/// The labels and values that `text` makes.
+priv fn made_in(text: view str) -> Set<str> {
+    let made: Set<str> = Set.new<str>()
+    for line in text.lines() {
+        if line.ends_with(":") && !line.starts_with(" ") { made.insert(line[0..line.len() - 1].clone()) }
+        if line.starts_with("  %") && (try line.find(" = ")).ok() is .Some(end) { made.insert(line[3..end].clone()) }
+    }
+    made
+}
+
+/// Whether `text` leaves the function nowhere and names nothing but what's in `made` or in `known`.
+priv fn stands_alone(text: view str, made: Set<str>, known: Set<str>) -> bool {
+    for line in text.lines() {
+        if line.starts_with("  ret ") { return false }
+        for (from, to) in names_in(line) {
+            let name = line[from..to]
+            if !names_type(name) && !made.contains(name.clone()) && !known.contains(name.clone()) { return false }
+        }
+    }
+    true
+}
+
+/// Where each `%name` of `line` starts and ends, without the `%`.
+priv fn names_in(line: view str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while (try line[at..].find("%")).ok() is .Some(k) {
+        let from = at + k + 1
+        let to = from
+        while to < line.len() && vec_lit_ident_byte(line.byte(to)) { to += 1 }
+        out.push((from, to))
+        at = to
+    }
+    out
+}
+
+/// `text` with every name in `made` changed, so that it can stand beside the original. The block it
+/// starts in is called `first`.
+priv fn renamed(text: str, made: Set<str>, block: str, first: str) -> str {
+    let out = ""
+    for line in text.lines() {
+        if line.ends_with(":") && !line.starts_with(" ") {
+            let label = line[0..line.len() - 1]
+            out.push(if label != first && made.contains(label.clone()) { "$label.again:\n" } else { "$label:\n" })
+            continue
+        }
+        let at: u64 = 0
+        for (from, to) in names_in(line) {
+            out.push(line[at..from])
+            let name = line[from..to]
+            if name == block { out.push(first) } else if made.contains(name.clone()) { out.push("$name.again") } else { out.push(name) }
+            at = to
+        }
+        out.push(line[at..])
+        out.push("\n")
+    }
+    out
+}
+
+/// Whether `%name` is one of the module's named types.
+priv fn names_type(name: view str) -> bool { name.starts_with("S_") || name.starts_with("E_") || name.starts_with("EV_") }
+
+/// The stack cells of a body that runs `defer`s from its pads: where to go on after one, the exception
+/// it came with, and the frame that catches a trap in it.
+pub fn defer_cells() -> Vec<IrAlloca> {
+    [
+        IrAlloca { name: "%trap_after", ty: "i32", align: 4 },
+        IrAlloca { name: "%trap_exn", ty: "{ ptr, i32 }", align: 8 },
+        IrAlloca { name: "%trap_frame", ty: "[$EXPORT_FRAME_WORDS x i64]", align: 8 },
+    ]
+}
+
+/// A pad's `defer` part: its text, the slots those `defer`s used up, and whether any runs at all.
+pub struct PadSteps { text: str, used: Vec<u32>, runs: bool }
+
+/// The text the pads share for one copy, whose first line is its label. `names` says that the `defer`s
+/// waiting around it are left out, for when it traps in turn.
+pub struct PadCopy { id: u32, text: str, names: str }
+
+/// What the pads of a finished body say about its `defer`s.
+pub struct DeferText {
+    pads: Map<u64, PadSteps> = Map.new()
+    copies: Vec<PadCopy> = []
+}
+
+/// Decides every pad's `defer`s, innermost first. `sites` names the place of one that's left out
+/// ([[defer_sites]]).
+pub fn DeferRuns.plan(d: DeferRuns, w: BirWaiting, body: str, cells: Set<str>, sites: Vec<str>) -> DeferText {
+    let out = DeferText {}
+    if d.pads.is_empty() { return out }
+    let whole = d.whole(body, cells)
+    let step: u64 = 0
+    // The copies in use, each with the steps that go on after it.
+    let after: Map<u32, Vec<u64>> = Map.new()
+    for p in d.pads {
+        let text = ""
+        let first = step
+        let used: Vec<u32> = []
+        let states = p.states.clone()
+        let next: Option<u32> = .Some(p.innermost)
+        while next is .Some(row) {
+            next = w.defers[row.to_u64()].outer
+            let .Some(copy) = d.copy_for(w, row, states, p.unsure, whole) else {
+                text.push(left_out(sites, row))
+                continue
+            }
+            text.push("  call void @__blood_defer_enter(ptr %trap_frame)\n  store i32 $step, ptr %trap_after, align 4\n  br label %defer_run_${copy.id}\ntrap_step_$step:\n  call void @__blood_defer_leave(ptr %trap_frame)\n")
+            let steps = after.get(copy.id) ?? []
+            steps.push(step)
+            after.insert(copy.id, steps)
+            step += 1
+            let c = d.find_copy(copy.id)
+            for s in c.slots {
+                let i = s.to_u64()
+                let after = c.pieces[copy.last].after[i]
+                if c.pieces[copy.first].before[i] != after { used.push(s); states[i] = after }
+            }
+        }
+        let runs = step != first
+        let keep = if runs { "  store { ptr, i32 } %trap_lp_${p.pad}, ptr %trap_exn, align 8\n" } else { "" }
+        out.pads.insert(p.pad, PadSteps { text: "$keep$text", used, runs })
+    }
+    for ends in whole { if after.get_view(ends.id) is .Some(steps) { out.copies.push(d.pad_copy(w, ends, body, steps, sites)) } }
+    out
+}
+
+/// The line that names `defer` `row` as left out, or nothing where it has no place to name.
+priv fn left_out(sites: Vec<str>, row: u32) -> str {
+    let i = row.to_u64()
+    if i < sites.len() && sites[i] != "" { "  call void @__blood_defer_skipped(ptr ${sites[i]})\n" } else { "" }
+}
+
+/// The copy at `ends` as the pads run it, going on to one of `steps` when it's done.
+priv fn DeferRuns.pad_copy(d: DeferRuns, w: BirWaiting, ends: CopyEnds, body: str, steps: Vec<u64>, sites: Vec<str>) -> PadCopy {
+    let (id, c) = (ends.id, d.find_copy(ends.id))
+    let arms = std.text.join([" i32 $s, label %trap_step_$s" for s in steps], "")
+    let done = "  %defer_to_$id = load i32, ptr %trap_after, align 4\n  switch i32 %defer_to_$id, label %defer_lost_$id [$arms ]\ndefer_lost_$id:\n  unreachable\n"
+    let made = made_in(copy_text(c, ends, body, ""))
+    let text = renamed(copy_text(c, ends, body, done), made, "bb_${c.pieces[ends.first].block}", "defer_run_$id")
+    let names = ""
+    let next = w.defers[w.runs[id.to_u64()].to_u64()].outer
+    while next is .Some(row) { names.push(left_out(sites, row)); next = w.defers[row.to_u64()].outer }
+    PadCopy { id, text, names }
+}
+
+/// The place of each `defer` of a body whose pads leave some out, for the line that says so. Empty for
+/// `std`'s own, which nobody else can act on.
+pub fn defer_sites(mut fe: FnEmitter, pads: TrapPads, w: BirWaiting, sym: str) -> Vec<str> {
+    if pads.defers.pads.is_empty() || sym.contains("blood$$std.") { return [] }
+    [if d.origin is .Some { emitter_site(mut fe, d.origin) } else { "" } for d in w.defers]
+}
