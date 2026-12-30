@@ -84,6 +84,15 @@ priv fn live_rows_set_ids(mut r: LiveRows, p: u64, ids: Vec<u64>) {
     r.count[p] = ids.len().to_u32()
 }
 
+/// Sets point `p`'s row to `ids`, which are ascending and distinct.
+priv fn live_rows_set_ids32(mut r: LiveRows, p: u64, ids: Vec<u32>) {
+    // A row starts at a u32 offset: past 4 billion ids in one body the offsets would wrap.
+    assert r.ids.len() <= std.u32.MAX_U64
+    r.start[p] = r.ids.len().to_u32()
+    for id in ids { r.ids.push(id) }
+    r.count[p] = ids.len().to_u32()
+}
+
 /// `.Some(p)` when point `p` has a row.
 pub fn live_row_at(r: LiveRows, p: u64) -> Option<u64> {
     if r.width == 0u64 || p >= r.start.len() { .None } else { .Some(p) }
@@ -140,7 +149,7 @@ impl LiveSink for LiveBits {
         live_or(mut s.bits, 0, words, 0, w)
     }
 }
-/// Bits that record each change they take as a flip of `kind` (see `live_replay_flips`), so a walk can
+/// Bits that record each change they take as a flip of `kind` (see `lc_replay_flips`), so a walk can
 /// keep what each op changed instead of a copy of the row before it.
 priv struct LiveFlipBits { priv bits: Vec<u64>, priv kind: u64, priv flips: Vec<u64> }
 impl LiveSink for LiveFlipBits {
@@ -426,115 +435,6 @@ priv fn live_holder_words(cur: StateCursor, holders: Vec<u64>, ho: u64) -> u64 {
     let hw = (cur.origins.slot_off.len() + 63u64) / 64u64
     if ho >= holders.len() { return 0u64 }
     if hw < holders.len() - ho { hw } else { holders.len() - ho }
-}
-@inline
-priv fn live_active_base_w1(cur: StateCursor, holders: Vec<u64>, ho: u64, pending: Vec<u64>, po: u64) -> u64 {
-    let acc = pending[po]
-    let hw = live_holder_words(cur, holders, ho)
-    if hw < cur.origins.touched.len() {
-        for wi in 0..hw {
-            let word = holders[ho + wi]
-            while word != 0u64 {
-                let si = wi * 64u64 + word.trailing_zeros()
-                word = word & (word - 1u64)
-                let off = cur.origins.slot_off[si]
-                if off != std.u32.MAX { for li in cur.origins.rows[off.to_u64()] { acc = acc | (1u64 << li.to_u64()) } }
-            }
-        }
-    } else {
-        for ti in 0..cur.origins.touched.len() {
-            let si = blood.Ordinal.index(cur.origins.touched[ti])
-            if (holders[ho + (si >> 6)] & (1u64 << (si & 63))) != 0 {
-                let off = cur.origins.slot_off[si]
-                if off != std.u32.MAX { for li in cur.origins.rows[off.to_u64()] { acc = acc | (1u64 << li.to_u64()) } }
-            }
-        }
-    }
-    for vi in 0..cur.vacancies.len() {
-        acc = acc | (1u64 << (blood.Ordinal.index(cur.vacancies[vi].guard_loan) & 63))
-    }
-    acc
-}
-@inline
-priv fn live_active_base_wn(cur: StateCursor, holders: Vec<u64>, ho: u64, pending: Vec<u64>, po: u64, w: u64, mut out: Vec<u64>) {
-    for k in 0..w { out[k] = pending[po + k] }
-    let hw = live_holder_words(cur, holders, ho)
-    if hw < cur.origins.touched.len() {
-        for wi in 0..hw {
-            let word = holders[ho + wi]
-            while word != 0u64 {
-                let si = wi * 64u64 + word.trailing_zeros()
-                word = word & (word - 1u64)
-                let off = cur.origins.slot_off[si]
-                if off != std.u32.MAX { origin_row_or_into(cur.origins, off.to_u64(), mut out, 0u64) }
-            }
-        }
-    } else {
-        for ti in 0..cur.origins.touched.len() {
-            let si = blood.Ordinal.index(cur.origins.touched[ti])
-            if (holders[ho + (si >> 6)] & (1u64 << (si & 63))) != 0 {
-                let off = cur.origins.slot_off[si]
-                if off != std.u32.MAX { origin_row_or_into(cur.origins, off.to_u64(), mut out, 0u64) }
-            }
-        }
-    }
-    for vi in 0..cur.vacancies.len() {
-        let b = blood.Ordinal.index(cur.vacancies[vi].guard_loan)
-        out[b >> 6] = out[b >> 6] | (1u64 << (b & 63))
-    }
-}
-priv fn live_active_into(flow: FlowResult, read_loans: Vec<(u64, u64)>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
-    let w = out.len()
-    if w == 1 {
-        let acc = live_active_base_w1(cur, holders, ho, pending, po)
-        for ri in 0..read_loans.len() {
-            let (vbit, lbit) = read_loans[ri]
-            if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0 { acc = acc | (1u64 << (lbit & 63)) }
-        }
-        out[0] = live_expand_w1(flow.loans, acc)
-        return
-    }
-    live_active_base_wn(cur, holders, ho, pending, po, w, mut out)
-    for ri in 0..read_loans.len() {
-        let (vbit, lbit) = read_loans[ri]
-        if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0 { out[lbit >> 6] = out[lbit >> 6] | (1u64 << (lbit & 63)) }
-    }
-    live_expand(flow.loans, mut out)
-}
-/// `live_active_into` with `read_loan` temps grouped by value-liveness word.
-priv fn live_active_bucketed_into(flow: FlowResult, read_words: Vec<LiveReadWord>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
-    let w = out.len()
-    let nloc = flow.slabs.num_locals.to_u64()
-    if w == 1 {
-        let acc = live_active_base_w1(cur, holders, ho, pending, po)
-        for wi in 0..read_words.len() {
-            let rw = read_words[wi]
-            let rem = values[vo + rw.vword.to_u64()] & rw.mask
-            let base = rw.vword.to_u64() << 6
-            while rem != 0 {
-                let b = rem.trailing_zeros()
-                if flow.loans.read_loan[base + b - nloc] is .Some(loan) { acc = acc | (1u64 << (blood.Ordinal.index(loan) & 63)) }
-                rem = rem & (rem - 1)
-            }
-        }
-        out[0] = live_expand_w1(flow.loans, acc)
-        return
-    }
-    live_active_base_wn(cur, holders, ho, pending, po, w, mut out)
-    for wi in 0..read_words.len() {
-        let rw = read_words[wi]
-        let rem = values[vo + rw.vword.to_u64()] & rw.mask
-        let base = rw.vword.to_u64() << 6
-        while rem != 0 {
-            let b = rem.trailing_zeros()
-            if flow.loans.read_loan[base + b - nloc] is .Some(loan) {
-                let lbit = blood.Ordinal.index(loan)
-                out[lbit >> 6] = out[lbit >> 6] | (1u64 << (lbit & 63))
-            }
-            rem = rem & (rem - 1)
-        }
-    }
-    live_expand(flow.loans, mut out)
 }
 /// Packs an Euler interval `[tin, tout]` so ascending `u64` order sorts by `tin` ascending,
 /// then `tout` descending (an outer covering interval precedes any inner one).
