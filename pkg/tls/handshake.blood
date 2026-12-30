@@ -19,8 +19,10 @@ priv struct HelloPlan {
 /// A ClientHello that is out and unanswered.
 priv struct HelloSent {
     priv plan: HelloPlan
-    /// The group the hello carries its one share for.
+    /// The group the hello carries its first share for.
     priv group: Group
+    /// The X25519 share the first hello carries beside a hybrid one (`client_second_share`).
+    priv second: Option<Group> = .None
     /// The transcript so far as bytes, since ServerHello picks its hash: the ClientHello, or
     /// after a HelloRetryRequest the synthetic `message_hash` message (§4.4.1), the request and
     /// the second ClientHello.
@@ -339,6 +341,9 @@ priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut 
     if group != .Secp384r1 { zeroize_bytes(mut out[32..48]) }
     match group {
         .X25519 => hkdf_expand(.Sha256, seed, if role is .Client { "x25519" } else { "server x25519" }, mut out[0..32])
+        // The hybrid's X25519 half; its ML-KEM half comes from `hs_mlkem_client_keys` or
+        // `hs_server_exchange`.
+        .X25519MLKEM768 => hkdf_expand(.Sha256, seed, if role is .Client { "x25519mlkem768 x25519" } else { "server x25519mlkem768 x25519" }, mut out[0..32])
         .Secp256r1 => {
             loop (i: u64 = 0) {
                 let label = if role is .Client { "p256 $i" } else { "server p256 $i" }
@@ -364,10 +369,11 @@ priv fn hs_private_into(seed: [u8; 32], group: Group, role: ConnectionRole, mut 
     }
 }
 
-/// Writes the public key_exchange (§4.2.8.2) into `out` and returns its length (32, 65 or 97).
+/// Writes the public (EC)DH key_exchange (§4.2.8.2) into `out` and returns its length (32, 65 or
+/// 97); for the hybrid, its X25519 half.
 priv fn hs_share_into(k: [u8; 48], group: Group, mut out: [u8; 97]) -> u64 {
     match group {
-        .X25519 => {
+        .X25519 | .X25519MLKEM768 => {
             let d: [u8; 32] = [0; 32]
             copy_array_exact(mut d, k[0..32])
             let p = std.crypto.x25519_public(d)
@@ -386,20 +392,22 @@ priv fn hs_share_into(k: [u8; 48], group: Group, mut out: [u8; 97]) -> u64 {
     }
 }
 
-/// Check the peer's share (§7.4) and return the secret length (32 or 48). Clear the scalar
-/// on both exits, the unused tail on success and the entire output on failure.
+/// Check the peer's (EC)DH share (§7.4), for the hybrid its X25519 half, and return the secret
+/// length (32 or 48). Clear the scalar on both exits, the unused tail on success and the entire
+/// output on failure.
 priv fn hs_shared_into(
-    mut k: [u8; 48], group: Group, peer: [u8], mut out: Secret48,
+    mut k: [u8; 48], group: Group, peer: [u8], mut out: Secret64,
 ) -> u64 fails { RuleBroken } {
     defer zeroize_bytes(mut k)
     errdefer out.zeroize()
-    if peer.len != group.share_len() { fail RuleBroken { rule: .BadKeyShare } }
+    let expect: u64 = if group == .X25519MLKEM768 { 32 } else { group.client_share_len() }
+    if peer.len != expect { fail RuleBroken { rule: .BadKeyShare } }
     match group {
-        .X25519 | .Secp256r1 => {
+        .X25519 | .Secp256r1 | .X25519MLKEM768 => {
             let d: [u8; 32] = [0; 32]
             copy_array_exact(mut d, k[0..32])
             defer zeroize_bytes(mut d)
-            if group == .X25519 {
+            if group != .Secp256r1 {
                 std.crypto.x25519_shared_into(d, array32(peer), mut out.bytes[0..32]) catch {
                     std.crypto.X25519Error.LowOrderPoint => fail RuleBroken { rule: .BadKeyShare }
                 }
@@ -408,16 +416,126 @@ priv fn hs_shared_into(
                     BadKeyShare => fail RuleBroken { rule: .BadKeyShare }
                 }
             }
-            zeroize_bytes(mut out.bytes[32..48])
+            zeroize_bytes(mut out.bytes[32..64])
             32u64
         }
         .Secp384r1 => {
-            p384_shared_into(k, peer, mut out) catch {
-                BadKeyShare => fail RuleBroken { rule: .BadKeyShare }
-            }
+            let s48 = Secret48.from_array([0; 48])
+            let ok: bool = try {
+                p384_shared_into(k, peer, mut s48)?
+                true
+            } catch { BadKeyShare { .. } => false }
+            if ok { copy_array_exact(mut out.bytes[0..48], s48.bytes) }
+            s48.wipe()
+            if !ok { fail RuleBroken { rule: .BadKeyShare } }
+            zeroize_bytes(mut out.bytes[48..64])
             48u64
         }
     }
+}
+
+/// The groups a first ClientHello carries shares for beyond its first: X25519 beside the hybrid,
+/// when X25519 is configured too, so a server without the hybrid needs no HelloRetryRequest. A
+/// second ClientHello carries only the group the server asked for.
+priv fn client_second_share(groups: [Group], first: Group) -> Option<Group> {
+    if first != .X25519MLKEM768 { return .None }
+    if (std.slice.any(client_groups(groups)) { g => g == Group.X25519 }) { .Some(Group.X25519) } else { .None }
+}
+
+/// The client's ML-KEM-768 key pair for the hybrid, generated from 64 bytes of
+/// `HKDF-Expand(seed, "x25519mlkem768 mlkem")`. The caller wipes `dk`.
+priv fn hs_mlkem_client_keys(seed: [u8; 32], mut ek: [u8; 1184], mut dk: [u8; 2400]) {
+    let dz: [u8; 64] = [0; 64]
+    hkdf_expand(.Sha256, seed, "x25519mlkem768 mlkem", mut dz)
+    let d: [u8; 32] = [0; 32]
+    let z: [u8; 32] = [0; 32]
+    copy_array_exact(mut d, dz[0..32])
+    copy_array_exact(mut z, dz[32..64])
+    zeroize_bytes(mut dz)
+    std.crypto.mlkem768_keygen_from_seed(d, z, mut ek, mut dk)
+    zeroize_bytes(mut d)
+    zeroize_bytes(mut z)
+}
+
+/// The client's key_exchange for `group` (§4.2.8.2) into `out`, returning its length. The
+/// hybrid's is the ML-KEM-768 encapsulation key, then the X25519 public key.
+priv fn hs_client_share_into(seed: [u8; 32], group: Group, mut out: [u8; 1216]) -> u64 {
+    let k: [u8; 48] = [0; 48]
+    hs_private_into(seed, group, .Client, mut k)
+    let public_buf: [u8; 97] = [0; 97]
+    let n = hs_share_into(k, group, mut public_buf)
+    zeroize_bytes(mut k)
+    if group != .X25519MLKEM768 {
+        copy_array_exact(mut out[0..n], public_buf[0..n])
+        return n
+    }
+    let ek: [u8; 1184] = [0; 1184]
+    let dk: [u8; 2400] = [0; 2400]
+    hs_mlkem_client_keys(seed, mut ek, mut dk)
+    zeroize_bytes(mut dk)
+    copy_array_exact(mut out[0..1184], ek)
+    copy_array_exact(mut out[1184..1216], public_buf[0..32])
+    1216
+}
+
+/// The client's shared secret for `group` from the server's share, returning its length (32, 48,
+/// or 64 for the hybrid: the ML-KEM-768 shared secret, then the X25519 one).
+priv fn hs_client_shared_into(seed: [u8; 32], group: Group, peer: [u8], mut out: Secret64) -> u64 fails { RuleBroken } {
+    let k: [u8; 48] = [0; 48]
+    hs_private_into(seed, group, .Client, mut k)
+    if group != .X25519MLKEM768 { return hs_shared_into(mut k, group, peer, mut out)? }
+    if peer.len != group.server_share_len() {
+        zeroize_bytes(mut k)
+        out.zeroize()
+        fail RuleBroken { rule: .BadKeyShare }
+    }
+    let _ = hs_shared_into(mut k, group, peer[1088..1120], mut out)?
+    for i in 0..32 { out.bytes[32 + i] = out.bytes[i] }
+    let ek: [u8; 1184] = [0; 1184]
+    let dk: [u8; 2400] = [0; 2400]
+    hs_mlkem_client_keys(seed, mut ek, mut dk)
+    defer zeroize_bytes(mut dk)
+    std.crypto.mlkem768_decaps(dk, peer[0..1088], mut out.bytes[0..32]) catch {
+        _ => {
+            out.zeroize()
+            fail RuleBroken { rule: .BadKeyShare }
+        }
+    }
+    64u64
+}
+
+/// The server's key_exchange for `group` into `share` and the shared secret into `out`, as
+/// `(share length, secret length)`. For the hybrid the server encapsulates to the client's
+/// ML-KEM-768 key (§7.2 checks it: a bad key is `BadKeyShare`) with randomness from
+/// `HKDF-Expand(seed, "server x25519mlkem768 mlkem")`; its share is the ciphertext, then its
+/// X25519 public key.
+priv fn hs_server_exchange(seed: [u8; 32], group: Group, peer: [u8], mut share: [u8; 1120], mut out: Secret64) -> (u64, u64) fails { RuleBroken } {
+    let k: [u8; 48] = [0; 48]
+    hs_private_into(seed, group, .Server, mut k)
+    let public_buf: [u8; 97] = [0; 97]
+    let n = hs_share_into(k, group, mut public_buf)
+    if group != .X25519MLKEM768 {
+        copy_array_exact(mut share[0..n], public_buf[0..n])
+        return (n, hs_shared_into(mut k, group, peer, mut out)?)
+    }
+    if peer.len != group.client_share_len() {
+        zeroize_bytes(mut k)
+        out.zeroize()
+        fail RuleBroken { rule: .BadKeyShare }
+    }
+    let _ = hs_shared_into(mut k, group, peer[1184..1216], mut out)?
+    for i in 0..32 { out.bytes[32 + i] = out.bytes[i] }
+    let m: [u8; 32] = [0; 32]
+    hkdf_expand(.Sha256, seed, "server x25519mlkem768 mlkem", mut m)
+    defer zeroize_bytes(mut m)
+    std.crypto.mlkem768_encaps_from_seed(peer[0..1184], m, mut share[0..1088], mut out.bytes[0..32]) catch {
+        _ => {
+            out.zeroize()
+            fail RuleBroken { rule: .BadKeyShare }
+        }
+    }
+    copy_array_exact(mut share[1088..1120], public_buf[0..32])
+    (1120u64, 64u64)
 }
 
 /// Appends the ClientHello handshake message (§4.1.2), header included, with a share for `group`
@@ -458,14 +576,14 @@ priv fn client_hello(mut st: HelloSent, cookie: [u8]) {
     st.transcript.push_byte(1)
     st.transcript.push_byte(0)
     let exts: u64 = hs_open_len(mut st.transcript, 2)
-    hs_push_extensions(st.plan, st.group, cookie, mut st.transcript)
+    hs_push_extensions(st.plan, st.group, st.second, cookie, mut st.transcript)
     hs_close_len(mut st.transcript, exts, 2)
     hs_close_len(mut st.transcript, body, 3)
 }
 
 /// Appends the extensions of a ClientHello in the order `client_hello` gives, each as its type, a
 /// 16-bit length and its body (§4.2).
-priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out: std.bytes.Bytes) {
+priv fn hs_push_extensions(plan: HelloPlan, group: Group, second: Option<Group>, cookie: [u8], mut out: std.bytes.Bytes) {
     match plan.cfg.server_name {
         ServerName.Dns { name } => {
             let ext: u64 = hs_open_ext(mut out, HsExt.ServerName)
@@ -503,15 +621,8 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
     hs_close_len(mut out, sigs, 2)
     let key_share: u64 = hs_open_ext(mut out, HsExt.KeyShare)
     let shares: u64 = hs_open_len(mut out, 2)
-    push_be16(mut out, group.code())
-    let share: u64 = hs_open_len(mut out, 2)
-    let scalar: [u8; 48] = [0; 48]
-    hs_private_into(plan.seed, group, .Client, mut scalar)
-    let public_buf: [u8; 97] = [0; 97]
-    let n = hs_share_into(scalar, group, mut public_buf)
-    zeroize_bytes(mut scalar)
-    out.push_bytes(public_buf[0..n])
-    hs_close_len(mut out, share, 2)
+    hs_push_share(plan.seed, group, mut out)
+    if second is .Some(g) { hs_push_share(plan.seed, g, mut out) }
     hs_close_len(mut out, shares, 2)
     hs_close_len(mut out, key_share, 2)
     if plan.cfg.alpn.len() > 0 {
@@ -532,6 +643,16 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, cookie: [u8], mut out:
         hs_close_len(mut out, held, 2)
         hs_close_len(mut out, ext, 2)
     }
+}
+
+/// Appends one KeyShareEntry (§4.2.8): the group, then its key_exchange led by a 16-bit length.
+priv fn hs_push_share(seed: [u8; 32], group: Group, mut out: std.bytes.Bytes) {
+    push_be16(mut out, group.code())
+    let share: u64 = hs_open_len(mut out, 2)
+    let public_buf: [u8; 1216] = [0; 1216]
+    let n = hs_client_share_into(seed, group, mut public_buf)
+    out.push_bytes(public_buf[0..n])
+    hs_close_len(mut out, share, 2)
 }
 
 /// Whether `cfg` yields a valid ClientHello for `group`: a `ServerName.Dns` is a non-empty DNS
@@ -569,8 +690,9 @@ priv fn hs_cfg_valid(cfg: ClientHandshakeConfig, group: Group) -> bool {
     if group_count > 0x7fff { return false }
     let cert_only_bytes: u64 = 2 * SIG_CERT_ONLY.len
     if scheme_count > (0xfff9 - cert_only_bytes) / 2 { return false }
-    let fixed: u64 = 7 + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + group.share_len())
-    sni_ext + fixed + alpn_ext <= 0xffff
+    let fixed: u64 = 7 + (6 + 2 * group_count) + (6 + 2 * (scheme_count + SIG_CERT_ONLY.len)) + (10 + group.client_share_len())
+    let second: u64 = match client_second_share(cfg.groups, group) { .Some(g) => 4 + g.client_share_len(), .None => 0 }
+    sni_ext + fixed + second + alpn_ext <= 0xffff
 }
 
 /// Precomputed RFC 8446 §7.1 non-PSK `KeySchedule` constants (Early Secret,

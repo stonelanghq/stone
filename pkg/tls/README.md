@@ -14,7 +14,7 @@ widens from `.Fs` because manifests have no dedicated `.TlsRoots` word; the mani
 permits `.Fs`, though no non-test function in `pkg/tls` requests `std.sys.Fs` or any other host
 service).
 
-Both roles support all three RFC 8446 §B.4 suites, X25519/P-256/P-384, at most one HelloRetryRequest and
+Both roles support all three RFC 8446 §B.4 suites, X25519MLKEM768/X25519/P-256/P-384, at most one HelloRetryRequest and
 ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
 Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512`) for
 2048–4096-bit two-prime keys. RSA-PSS signing is blinded and post-checked (a failed post-check wipes the candidate signature before returning `BadSignature`); signing failures (blinding
@@ -64,10 +64,20 @@ fn connect(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut 
 `TlsHandshake.client` consumes its configuration without copying the trust store. To reuse one
 configuration for several connections, build a `Client.from_config(move cfg)`, start each with
 `client.handshake(seed, now)`, and call `client.close()` when done. In-flight handshakes keep the
-shared roots alive independently of the client owner. Default ClientHello bytes still offer
-X25519/P-256; `ClientConfig.groups` controls custom ordering and opt-in P-384 offers, with a key
-share for the first group only. Servers with empty `ServerConfig.groups` now accept P-384 as
-well as X25519 and P-256. Set `groups: [.X25519, .Secp256r1]` on the server to opt out.
+shared roots alive independently of the client owner. The default ClientHello offers
+X25519MLKEM768, X25519 and P-256, with key shares for X25519MLKEM768 and X25519. A server that
+only knows X25519 picks the second share, so there's no extra round trip. `ClientConfig.groups`
+sets a custom order and opts in to P-384. When the first group is X25519MLKEM768 and X25519 is
+listed too, the client sends both shares; otherwise it sends one share, for the first group.
+Servers with empty `ServerConfig.groups` accept all four groups and prefer X25519MLKEM768. Set
+`groups: [.X25519, .Secp256r1]` on the server to opt out of the hybrid and P-384.
+
+X25519MLKEM768 (group 0x11EC) follows draft-ietf-tls-ecdhe-mlkem: the client share is the
+1,184-byte ML-KEM-768 encapsulation key followed by the X25519 public key, the server share is the
+1,088-byte ciphertext followed by the server's X25519 key, and the shared secret is the 32-byte
+ML-KEM secret followed by the 32-byte X25519 secret. The session stays secret as long as either
+X25519 or ML-KEM-768 holds. A server refuses a client share whose encapsulation key fails the
+FIPS 203 modulus check or whose X25519 half gives an all-zero secret.
 
 Call `tx.reserve(tls.sealed_len(plain.len))` before `session.seal(plain, mut tx)`. Writes become
 records of at most 16,384 content bytes. The receiver checks the 16,640-byte ciphertext ceiling
@@ -179,7 +189,7 @@ To verify a `pkg/tls` server against OpenSSL 3 on loopback, run a `pkg/tls/io` `
 
 ```sh
 for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
-  for group in X25519 P-256 P-384 P-521:P-256; do
+  for group in X25519MLKEM768 X25519 P-256 P-384 P-521:P-256; do
     timeout 5s openssl s_client -connect 127.0.0.1:8443 -tls1_3 \
       -ciphersuites "$suite" -groups "$group" -alpn http/1.1 \
       -servername example.test -verify_hostname example.test \
@@ -188,5 +198,5 @@ for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305
 done
 ```
 
-`P-384` succeeds directly with the default server groups. `P-521:P-256` sends an unsupported
+`X25519MLKEM768` needs OpenSSL 3.5 or later. `P-384` succeeds directly with the default server groups. `P-521:P-256` sends an unsupported
 P-521 share first, so the server requests P-256 with a HelloRetryRequest.
