@@ -250,3 +250,36 @@ test "a per-row LIKE refolds an outer pattern on every run, as GLOB and ESCAPE m
         }
     }
 }
+
+test "a per-row subquery over FTS5, a CTE, a view or a derived table never reuses its bind" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse-src.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('apple pie'),('banana split'),('cherry tart'); CREATE TABLE o(k INTEGER PRIMARY KEY, q TEXT); INSERT INTO o VALUES (1,'apple'),(2,'banana'),(3,'kiwi'); CREATE TABLE b(x INT, y INT); INSERT INTO b VALUES (1,10),(1,11),(2,20),(3,30),(3,31),(3,32); CREATE VIEW vb AS SELECT x, y FROM b WHERE y > 10;")?
+        // sqlite3 3.55.0's answers. These sources are prepared before bind
+        // with the outer row in scope (FTS5 evaluates MATCH there), so a kept
+        // bind would carry row 1's MATCH into every row.
+        let cases: [(str, str)] = [
+            ("SELECT k, (SELECT count(*) FROM ft WHERE ft MATCH o.q) FROM o ORDER BY k", "1,1;2,1;3,0;"),
+            ("SELECT k, EXISTS (SELECT 1 FROM ft WHERE body MATCH o.q) FROM o ORDER BY k", "1,1;2,1;3,0;"),
+            ("SELECT group_concat(k) FROM o WHERE EXISTS (SELECT 1 FROM ft WHERE ft MATCH o.q)", "1,2;"),
+            ("WITH c AS (SELECT x, y FROM b) SELECT k, (SELECT count(*) FROM c WHERE c.x = o.k) FROM o ORDER BY k", "1,2;2,1;3,3;"),
+            ("WITH c AS (SELECT x, y FROM b WHERE y > 10) SELECT k, (SELECT max(c.y) FROM c WHERE c.x = o.k + 0) FROM o ORDER BY k", "1,11;2,20;3,32;"),
+            ("SELECT k, (SELECT count(*) FROM vb WHERE vb.x = o.k) FROM o ORDER BY k", "1,1;2,1;3,3;"),
+            ("SELECT k, (SELECT max(y) FROM vb WHERE vb.x < o.k + 1) FROM o ORDER BY k", "1,11;2,20;3,32;"),
+            ("SELECT k, (SELECT count(*) FROM (SELECT x FROM b WHERE y > 10) d WHERE d.x = o.k) FROM o ORDER BY k", "1,1;2,1;3,3;"),
+        ]
+        for i in 0..cases.len {
+            let (sql, want) = cases[i]
+            let (off, _, _) = br_run(mut db, sql, false)
+            let (on, reused, _) = br_run(mut db, sql, true)
+            assert "$sql => $off" == "$sql => $want"
+            assert "$sql => $on" == "$sql => $want"
+            assert "$sql => $reused" == "$sql => 0"
+        }
+        // The same shape over the stored table still reuses.
+        let (on, reused, _) = br_run(mut db, "SELECT k, (SELECT max(y) FROM b WHERE b.x < o.k + 1) FROM o ORDER BY k", true)
+        assert on == "1,11;2,20;3,32;"
+        assert reused == 2
+    }
+}
