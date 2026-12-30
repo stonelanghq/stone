@@ -239,3 +239,128 @@ test "DISTINCT past the spill point merges keyed runs and keeps the first-seen r
         assert os_same(mut ro, "SELECT DISTINCT b, c FROM t", 75000)? == first
     }
 }
+
+test "a derived table or CTE past 128 MiB is read back from the spill file" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/derived.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB); BEGIN;")?
+        let st = db.prepare("INSERT INTO big VALUES (?1, ?2)")?
+        let filled = try {
+            // 3,400 rows x 40 KiB: 132.8 MiB, past MAX_RETAINED as one relation.
+            for i in 0..3400u64 {
+                let b: Vec<u8> = Vec.filled(40_960, 0x41u8)
+                let v: u64 = 3400 - i
+                b[0] = (v >> 8).to_u8()
+                b[1] = (v & 0xff).to_u8()
+                st.reset(mut db)?
+                st.bind(1, .Int(i.to_i64() + 1))?
+                st.bind(2, .Blob(move b))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        // Each read gives its spill space back when it ends.
+        let floor = db.session.pager.work.spool_top
+        for _ in 0..3 {
+            let r = db.query("SELECT count(*), sum(length(x)) FROM (SELECT x FROM big)")?
+            assert r.rows[0].vals[0] is .Int(3400) && r.rows[0].vals[1] is .Int(139_264_000)
+            assert db.session.pager.work.spool_top == floor
+        }
+        let c = db.query("WITH c AS (SELECT id, x FROM big) SELECT count(*), max(id) FROM c WHERE length(x) = 40960")?
+        assert c.rows[0].vals[0] is .Int(3400) && c.rows[0].vals[1] is .Int(3400)
+        // An ORDER BY child too big for the top-k scan falls back to sorted runs,
+        // merged into the relation's spool.
+        let o = db.query("SELECT id FROM (SELECT id, x FROM big ORDER BY x DESC) LIMIT 3")?
+        assert o.rows.len() == 3 && o.rows[0].vals[0] is .Int(1) && o.rows[2].vals[0] is .Int(3)
+        // A join indexes its sources in memory, so this one still stops at the limit.
+        assert (try db.query("SELECT count(*) FROM (SELECT id, x FROM big) d JOIN big ON big.id = d.id")) is .Err(.ResourceLimit)
+        assert db.session.pager.work.spool_top == floor
+    }
+}
+
+test "a spooled derived table that a join reads back gives the in-memory answer" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-derived-unspool")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/unspool.db", "")?
+        defer Database.close(move db)
+        os_fill(mut db, 7000)?
+        let qs: [str] = [
+            // Read back into memory by a join.
+            "SELECT d.id, t.name FROM (SELECT id, g, pad FROM t) d JOIN t ON t.id = d.id WHERE d.g = 3",
+            // Read from the spill file, inside an IN subquery.
+            "SELECT count(*) FROM t WHERE id IN (SELECT id FROM (SELECT id, pad FROM t WHERE g = 5))",
+            "SELECT * FROM (SELECT g, name, pad FROM t ORDER BY name, id) WHERE g IS NULL",
+            // Row order without an ORDER BY, a CTE scanned twice, and MATERIALIZED.
+            "SELECT * FROM (SELECT g, name, pad FROM t)",
+            "WITH c AS (SELECT id, g, pad FROM t) SELECT (SELECT count(*) FROM c), (SELECT sum(g) FROM c WHERE id % 2 = 0)",
+            "WITH c AS MATERIALIZED (SELECT id, name, pad FROM t) SELECT * FROM c",
+        ]
+        for sql in qs {
+            let _ = db.exec("PRAGMA cache_size = -2000000;")?
+            let (whole, _) = os_tsv(mut db, sql)?
+            let _ = db.exec("PRAGMA cache_size = -1024;")?
+            let (spilled, _) = os_tsv(mut db, sql)?
+            assert spilled == whole
+        }
+    }
+}
+
+test "a write that runs a subquery over a derived table keeps its spools in memory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-derived-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/write.db", "")?
+        defer Database.close(move db)
+        // 10,000 small rows with their own g (a target list past the 64 KiB
+        // spool buffer), then 4 rows of 300 KB sharing g = 0, whose derived
+        // table passes a 1 MiB spill point while the target spool is in use.
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, pad TEXT); CREATE INDEX tg ON t(g); BEGIN;")?
+        let st = db.prepare("INSERT INTO t VALUES (?1, CASE WHEN ?1 > 10000 THEN 0 ELSE ?1 END, printf('%.*c', CASE WHEN ?1 > 10000 THEN 300000 ELSE 8 END, 'p'))")?
+        let filled = try {
+            for i in 1i64..10005 {
+                st.reset(mut db)?
+                st.bind(1, .Int(i))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT; PRAGMA cache_size = -1024;")?
+        let _ = db.exec("UPDATE t SET g = g + 1 WHERE id IN (SELECT id FROM (SELECT id, pad FROM t WHERE g >= 0));")?
+        let u = db.query("SELECT count(*), sum(g) FROM t")?
+        assert u.rows[0].vals[0] is .Int(10004) && u.rows[0].vals[1] is .Int(50_015_004)
+        let _ = db.exec("DELETE FROM t WHERE (SELECT count(*) FROM (SELECT pad FROM t u WHERE u.g = t.g)) > 0;")?
+        let d = db.query("SELECT count(*) FROM t")?
+        assert d.rows[0].vals[0] is .Int(0)
+    }
+}
+
+test "a derived table between 64 and 128 MiB stays in memory without a PRAGMA" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/band.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB); BEGIN;")?
+        let st = db.prepare("INSERT INTO big VALUES (?1, zeroblob(40960))")?
+        let filled = try {
+            // 1,750 rows x 40 KiB: about 68 MiB, past the 64 MiB ORDER BY point but
+            // under MAX_RETAINED.
+            for i in 1i64..1751 {
+                st.reset(mut db)?
+                st.bind(1, .Int(i))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        assert ws_slot(db.session.pager.work, .Spool) is .None
+        let r = db.query("SELECT count(*), sum(length(x)) FROM (SELECT x FROM big)")?
+        assert r.rows[0].vals[0] is .Int(1750) && r.rows[0].vals[1] is .Int(71_680_000)
+        // Nothing reached the spill file, so it was never opened.
+        assert ws_slot(db.session.pager.work, .Spool) is .None
+    }
+}

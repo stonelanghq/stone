@@ -29,6 +29,15 @@ priv struct Relation {
     fts_missing: Vec<i64> = [],
     retained: u64 = 0,
     skipped: u64 = 0,
+    /// Rows that went to the spill file instead of `rows` (then empty). Only a
+    /// lone FROM source is read from here; any other reader keeps the limit.
+    spooled: Option<RelSpool> = .None,
+}
+
+/// How many rows a relation holds, in memory or spooled.
+@inline
+priv fn rel_len(rel: Relation) -> u64 {
+    match rel.spooled { .Some(rs) => rs.rows, .None => rel.rows.len() }
 }
 
 @inline
@@ -56,6 +65,9 @@ priv struct Run {
     priv key_proj: KeyProj = .None,
     /// Outer equality predicates forwarded into a `UNION ALL` compound source.
     priv pushed: PushedRef = .Absent,
+    /// A FROM source (derived table, view or CTE body) whose rows may go to the
+    /// spill file past the statement's spill point.
+    priv spill_rel: bool = false,
 }
 
 priv fn column_label(c: ProjCol) -> str {
@@ -538,9 +550,10 @@ priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: s
 }
 
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    // ORDER BY runs spilled before a failure give their file space back.
+    // ORDER BY runs spilled before a failure give their file space back, but
+    // not relation chunks the statement still holds (env.rel_pin).
     let spill_floor = p.work.spool_top
-    errdefer rewind_spool(mut p.work, spill_floor)
+    errdefer rewind_spool(mut p.work, std.num.max(spill_floor, env.rel_pin))
     // Seek the rightmost rowid directly for an unfiltered, ungrouped `max(rowid)`
     // (or rowid alias). Ungated on `p.fast_paths` and ahead of `try_fast_agg` so
     // both modes share one plan without scanning the table.
@@ -581,9 +594,18 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
-    if !(mode.destination is .Typed) && (q.order.len() > 0 || q.distinct) && q.limit is .None {
-        acc.spill.on = true
-        acc.spill.keyed = q.distinct
+    let typed = mode.destination is .Typed
+    if (!typed || mode.spill_rel) && q.limit is .None {
+        if q.order.len() > 0 || q.distinct {
+            acc.spill.on = true
+            acc.spill.keyed = q.distinct
+        } else if typed && q.offset == 0 && !q.has_agg && !has_win(q) {
+            acc.spill.on = true
+            acc.spill.append = true
+        }
+        // A rendered ORDER BY or DISTINCT keeps the #227 spill point; only FROM
+        // sources count what the statement's other relations hold.
+        acc.spill.at = if typed { order_spill_rel_at(p, env.retained) } else { order_spill_at(p) }
         if p.files.main is .Some { acc.spill.dir = reader_sort_dir(p.files.path) }
     }
     let wr_disj: Option<DisjunctiveIndex> = if t.without_rowid && q.filter is .Some(fe) &&
@@ -680,8 +702,15 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
         Plan.NoTable
     }
+    if acc.spill.runs.len() > 0 && mode.destination is .Typed {
+        let rs = order_spill_relation(mut p.work, q, mode, mut acc.results, mut acc.spill, mut out)?
+        let n = rs.rows
+        rel.spooled = .Some(move rs)
+        env.rel_pin = std.num.max(env.rel_pin, p.work.spool_top)
+        return Outcome { plan, rows: n, peak_rows: acc.results.peak }
+    }
     if acc.spill.runs.len() > 0 {
-        let shown = order_spill_deliver(mut p.work, q, mode, mut acc.results, mut acc.spill, order_spill_at(p), mut out)?
+        let shown = order_spill_deliver(mut p.work, q, mode, mut acc.results, mut acc.spill, acc.spill.at, env.rel_pin, mut out)?
         return Outcome { plan, rows: shown, peak_rows: acc.results.peak }
     }
     finish(q, t, plan, mode, move acc, mut rel, mut out)?
@@ -858,8 +887,11 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
 }
 
 priv fn run(mut p: Pager, mut q: Query, s: Schema, mode: Run, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
-    let env: Scope = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: s.hash_key }
+    let env: Scope = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: s.hash_key, spill_ok: true }
     let rel: Relation = relation()
+    // Spilled FROM sources live only while this read runs.
+    let spill_floor = p.work.spool_top
+    defer rewind_spool(mut p.work, spill_floor)
     run_query(mut p, mut q, s, mut env, mode, mut rel, mut out)?
 }
 

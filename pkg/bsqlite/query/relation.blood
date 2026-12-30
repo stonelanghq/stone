@@ -23,6 +23,12 @@ priv enum LexicalProbe { Off, Active, InView }
 /// distinct source numbers and can borrow the same rows.
 priv struct Scope {
     priv tables: Vec<Relation>,
+    /// Set only where a read starts (never in a write, whose own spools must
+    /// stay last in the spill file): FROM sources may spill their rows.
+    priv spill_ok: bool = false,
+    /// Live relation chunks sit below this spill-file offset, so a spill rewind
+    /// stops here until the read ends and gives the space back.
+    priv rel_pin: u64 = 0,
     priv bindings: Vec<CteBinding> = [],
     priv visible: Option<CteId> = .None,
     priv view_stack: Vec<u64> = [],
@@ -126,6 +132,12 @@ priv fn apply_relation_real_affinity(mut rel: Relation) {
         if c.affinity is .Real { break true }
     } else { false }
     if !has_real { return }
+    if rel.spooled is .Some {
+        let .Some(rs) = std.mem.replace(mut rel.spooled, .None) else { return }
+        rs.real_aff = true
+        rel.spooled = .Some(move rs)
+        return
+    }
     for row in mut rel.rows {
         let n = std.num.min(row.vals.len(), rel.cols.len())
         for k in 0..n {
@@ -139,7 +151,11 @@ priv fn apply_relation_real_affinity(mut rel: Relation) {
 priv fn child_result(mut p: Pager, s: Schema, mut env: Scope, depth: u64, move q: Query, pushed: PushedRef) -> Relation needs { std.sys.Fs } fails { Error } {
     let rel: Relation = relation()
     let sink = Output.memory()
-    let _ = run_query(mut p, mut q, s, mut env, Run { destination: .Typed, depth, pushed }, mut rel, mut sink)?
+    // Every caller builds a FROM source, which a lone-source scan can read back
+    // from the spill file. Inside a correlated query the source is rebuilt for
+    // each outer row, so it stays in memory there.
+    let spill_rel: bool = env.spill_ok && env.outer is .None && env.outer_extra.len() == 0
+    let _ = run_query(mut p, mut q, s, mut env, Run { destination: .Typed, depth, pushed, spill_rel }, mut rel, mut sink)?
     apply_relation_real_affinity(mut rel)
     rel
 }
