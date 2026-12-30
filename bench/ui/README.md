@@ -37,6 +37,7 @@ frame folds its counts and transition/pick state into an observable `sink` check
 | `adversarial` | 292 | 16-level alternating `col`/`row` nesting, 3-track grid, rounded/shadowed clipped wrapping cards, virtual list window, embedded surface slot, and alternating dirty resize/clean idle frames. |
 | `noop_warm_frame` | 121 | Idle ticks on a warmed `typical` scene asserting `FrameKind.Idle` and 0 warm heap allocations/bytes. |
 | `steady_hover` | 121 | Alternating pointer hover moves + `Scene.pick` on a warmed `typical` scene asserting 0 rebuilds and 0 warm heap allocations/bytes. |
+| `steady_hover_no_a11y` | 121 | `steady_hover` on a window that builds no a11y tree (`--suite warm`). |
 | `wheel_probe_long` | `1..=8` probed | Batched (16) `ui.Input.Wheel` events over the `body` container of the `probe_long` scene (`on_input` returns `.Take`); checks `FrameKind.Idle`, no scroll move, and 0 warm heap allocations/bytes. |
 | `on_input_move_long` | `1..=8` probed | Batched (16) alternating `ui.Input.Move` events over `body` (`on_input` returns `.Pass`); checks 0 rebuilds, `input_hover` stays on `body`, and 0 warm heap allocations/bytes. |
 | `drag_probe_long` | `1..=8` probed | Batched (16) alternating `ui.Input.Move` events while dragging the probe shell's `grip`; checks 0 rebuilds, active drag/press on `grip`, and 0 warm heap allocations/bytes. |
