@@ -7,13 +7,15 @@ priv const ORDER_SPILL_AT: u64 = 64 << 20
 /// The least a run holds, so every run leaves the spool's 64 KiB memory buffer
 /// for the file.
 priv const ORDER_SPILL_MIN: u64 = 1 << 20
-/// At this many runs they are merged into one, bounding read buffers and the heap.
+/// At this many runs of one level they are merged into one run a level up, so
+/// each row is rewritten once per level (log32 of the run count) and the final
+/// merge reads at most 32 runs per level.
 priv const ORDER_SPILL_FANIN: u64 = 32
 
 /// Sorted runs of ORDER BY result rows, each in its own spool. `on` only for a
 /// top-level query whose rows are rendered (typed results stay in memory);
 /// `dir` is where a reader may open its unlinked sort spool.
-priv struct OrderSpill { priv runs: Vec<Spool> = [], priv floor: u64 = 0, priv on: bool = false, priv off: bool = false, priv dir: str = "" }
+priv struct OrderSpill { priv runs: Vec<Spool> = [], priv levels: Vec<u32> = [], priv floor: u64 = 0, priv on: bool = false, priv off: bool = false, priv dir: str = "" }
 
 /// The directory beside a database file, where a reader sorts through an unlinked spool.
 priv fn reader_sort_dir(path: str) -> str {
@@ -68,33 +70,45 @@ priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: Order
     }
     if wrote is .Err(e) {
         rewind_spool(mut w, top)
-        if !(e is .Unsupported | .Io) { fail e }
+        if !(e is .Unsupported | .Io | .Full) { fail e }
         s.off = true
         return
     }
     r.rows.clear()
     r.retained = 0
     s.runs.push(move run)
-    if s.runs.len() >= ORDER_SPILL_FANIN {
-        let compacted = try { order_spill_compact(mut w, q, mut s)? }
-        if compacted is .Err(e) { rewind_spool(mut w, s.floor); s.runs.clear(); fail e }
-    }
+    s.levels.push(0)
+    let compacted = try { order_spill_compact(mut w, q, mut s)? }
+    if compacted is .Err(e) { rewind_spool(mut w, s.floor); s.runs.clear(); s.levels.clear(); fail e }
 }
 
-/// Merge every run into one new run past them in the spill file. Their space
-/// is not reused until the statement ends; the fan-in only bounds buffers.
+/// While the last ORDER_SPILL_FANIN runs share a level, merge them into one run
+/// a level up, past them in the spill file. Their space comes back only when
+/// the statement's spill watermark moves back after delivery.
 priv fn order_spill_compact(mut w: Workspace, q: Query, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
-    let merged = spool_new()
-    let none: Vec<OutRow> = []
-    let m = merge_new(mut w, q, mut s.runs, mut none)?
-    let buf = std.bytes.Bytes.new()
-    while merge_pop(mut w, q, mut m, mut s.runs, mut none)? is .Some(row) {
-        encode_out_row(row, mut buf)
-        spool_row(mut w, mut merged, buf.view_of())?
+    loop {
+        let n = s.runs.len()
+        if n < ORDER_SPILL_FANIN { return }
+        let level = s.levels[n - 1]
+        for i in (n - ORDER_SPILL_FANIN)..n { if s.levels[i] != level { return } }
+        let group: Vec<Spool> = []
+        for _ in 0..ORDER_SPILL_FANIN {
+            let .Some(r) = (try s.runs.pop()).ok() else { fail Error.Corrupt }
+            group.push(move r)
+            s.levels.truncate(s.levels.len() - 1)
+        }
+        let merged = spool_new()
+        let none: Vec<OutRow> = []
+        let m = merge_new(mut w, q, mut group, mut none)?
+        let buf = std.bytes.Bytes.new()
+        while merge_pop(mut w, q, mut m, mut group, mut none)? is .Some(row) {
+            encode_out_row(row, mut buf)
+            spool_row(mut w, mut merged, buf.view_of())?
+        }
+        bk_spool_flush(mut w, mut merged)?
+        s.runs.push(move merged)
+        s.levels.push(level + 1)
     }
-    bk_spool_flush(mut w, mut merged)?
-    s.runs.clear()
-    s.runs.push(move merged)
 }
 
 /// A k-way merge over the runs and the sorted in-memory rows (source `runs.len()`),
@@ -189,6 +203,7 @@ priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Result
     r.rows.clear()
     r.retained = 0
     s.runs.clear()
+    s.levels.clear()
     rewind_spool(mut w, s.floor)
     match delivered {
         .Ok(n) => n,

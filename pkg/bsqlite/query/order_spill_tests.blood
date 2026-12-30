@@ -90,3 +90,66 @@ test "an in-memory database sorts ORDER BY in memory instead of spilling" {
         assert o.peak_rows == 7000
     }
 }
+
+test "ORDER BY spill compaction merges by level and keeps order across two levels" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/compact.db", "/")?
+        defer Database.close(move db)
+        let q = b7_order_query(false, .Native, .Binary, 1)
+        let s = OrderSpill { on: true }
+        s.floor = db.session.pager.work.spool_top
+        // 1,100 one-row runs with falling keys, so every merge reorders.
+        for i in 0u64..1100 {
+            let run = spool_new()
+            let buf = std.bytes.Bytes.new()
+            encode_out_row(b7_row(i.to_i64(), OwnedVal.Int(5000 - i.to_i64()), i), mut buf)
+            spool_row(mut db.session.pager.work, mut run, buf.view_of())?
+            bk_spool_flush(mut db.session.pager.work, mut run)?
+            s.runs.push(move run)
+            s.levels.push(0)
+            order_spill_compact(mut db.session.pager.work, q, mut s)?
+        }
+        // 1,100 = 1,024 (one level-2 run) + 2 x 32 (level 1) + 12 (level 0).
+        assert s.levels.len() == 15 && s.levels[0] == 2 && s.levels[1] == 1 && s.levels[2] == 1 && s.levels[3] == 0 && s.levels[14] == 0
+        let none: Vec<OutRow> = []
+        let m = merge_new(mut db.session.pager.work, q, mut s.runs, mut none)?
+        let count: i64 = 0
+        while merge_pop(mut db.session.pager.work, q, mut m, mut s.runs, mut none)? is .Some(row) {
+            assert row.keys[0] is .Int(k) && k == 5000 - 1099 + count
+            count += 1
+        }
+        assert count == 1100
+        rewind_spool(mut db.session.pager.work, s.floor)
+    }
+}
+
+test "an unbounded ORDER BY past 128 MiB on the fast top-k scan falls back to spilling" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/topk-fallback.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB); BEGIN;")?
+        let st = db.prepare("INSERT INTO big VALUES (?1, ?2)")?
+        let filled = try {
+            // 1,700 rows x 40 KiB: past MAX_RETAINED once the scan holds key and value.
+            for i in 0..1700u64 {
+                let b: Vec<u8> = Vec.filled(40_960, 0x41u8)
+                let v: u64 = 1700 - i
+                b[0] = (v >> 8).to_u8()
+                b[1] = (v & 0xff).to_u8()
+                st.reset(mut db)?
+                st.bind(1, .Int(i.to_i64() + 1))?
+                st.bind(2, .Blob(move b))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        // Typed results still stop at the limit; rendered ones finish.
+        assert (try db.query("SELECT x FROM big ORDER BY x")) is .Err(.ResourceLimit)
+        let out = Output.memory()
+        defer out.release()
+        let o = execute_one(mut db.session, "SELECT x FROM big ORDER BY x", false, mut out)?
+        assert o.rows == 1700 && out.buf.len() == 1700 * 40_961
+    }
+}
