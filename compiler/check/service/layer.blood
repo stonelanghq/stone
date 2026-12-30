@@ -123,7 +123,8 @@ priv fn layer_check_steps(
     st.b.g.header.fails = hdr_fails
     let fields = blood.layer_state_fields(saved_own)
     let pcount = layer_state_param_count(fields)
-    let scope: Vec<Binding> = []
+    let scope = Scope {}
+    let lets: u64 = 0
     let param_tys: Vec<blood.TyId> = []
     let final_moved: Vec<bool> = Vec.filled(base, false)
     let moved: Vec<bool> = Vec.filled(base, false)
@@ -144,7 +145,7 @@ priv fn layer_check_steps(
                 _ => blood.Binder.View
             }
             let lid = new_user_local(mut st, pty, binder, Option.Some(p.to_u32()))
-            scope.push(Binding { name: blood.codec.expr_local_name(p), local: lid, binder })
+            scope_bind(mut st, mut scope, Binding { name: blood.codec.expr_local_name(p), local: lid, binder })
             param_tys.push(pty)
             if binder is blood.Binder.Move && layer_param_state_index(fields, p) is Option.None {
                 final_moved[p] = true
@@ -158,15 +159,12 @@ priv fn layer_check_steps(
                         fail reject(blood.Site.Expr { id: eid.to_u32() }, blood.Code.UseAfterMove, [blood.DiagArg.Word { text: "param $mp" }, blood.DiagArg.Word { text: "this layer constructor parameter was already moved by an earlier `let` step" }])
                     }
                     let fty = annotation(st_ctx, mut st, f.ty, at)?
-                    // The parameters and fields made so far are the step's whole scope: its request
-                    // holds them while it is checked and hands them back.
                     st.tries.push(TryFrame { raised: [] })
                     let req = Request { expr: f.value, scope, ctx: checking(fty, .Binding { site: at }) }
                     let v = try { expr(st_ctx, mut st, req)? } catch {
                         blood.Rejected { diags } => fail stage_fail_diags(st_ctx, mut st, diags)?
                         _ => ?
                     }
-                    scope = req.scope
                     let frame = st.tries.pop() ?? fail missing(at, blood.Construct.Malformed)
                     let step_failed = frame.raised.len() != 0
                     for rp in frame.raised { raise_path(st_ctx, mut st, rp, at)? }
@@ -178,8 +176,8 @@ priv fn layer_check_steps(
                     elab_refresh_lit_blames(st_ctx, mut st)
                     stage_check_recovered(mut st)?
                     if st.holes.len() > 0 { fail blood.Rejected { diags: stage_hole_diags(mut st)? } }
-                    let slot = scope.len()
-                    let lk = slot - base
+                    let lk = lets
+                    let slot = base + lk
                     let fi = pcount + lk
                     // A provider writes this step from the signature: closed data, a parameter, or one call.
                     if fi >= fields.len() { fail missing(at, .LayerStep) }
@@ -200,7 +198,7 @@ priv fn layer_check_steps(
                         if mp < base {
                             let copyable = provide_is_plain_bits(st_ctx, mut st, fty, at)? && provide_is_plain_bits(st_ctx, mut st, param_tys[mp], at)?
                             if !copyable {
-                                if scope[mp].binder is blood.Binder.Move {
+                                if layer_params[mp].binder is .Move {
                                     fail reject(at, blood.Code.ConventionMismatch, [blood.DiagArg.Word { text: "write `move` to move a `move` layer parameter into a `let` step" }])
                                 }
                                 fail reject(at, blood.Code.MovedReadParam, [blood.DiagArg.Num { n: mp }])
@@ -212,14 +210,20 @@ priv fn layer_check_steps(
                     layer_state_ended(st_ctx, mut st, owner_path, saved_own, slot.to_u32(), f.name, fty, at)?
                     if ref_linear(st_ctx, mut st, fty, at)? { linear_lets.push((lk, f.name.clone(), at)) }
                     let lid = new_user_local(mut st, fty, blood.Binder.Move, st_ctx.pres_locals.layer_let_at(lk))
-                    scope.push(Binding { name: blood.codec.expr_local_name(slot), local: lid, binder: blood.Binder.View })
+                    scope_bind(mut st, mut scope, Binding { name: blood.codec.expr_local_name(slot), local: lid, binder: blood.Binder.View })
+                    lets += 1
                 }
                 blood.LayerStep.Cleanup { kind, action } => {
                     if layer_expr_local_use(st_ctx.d, action, final_moved)? is Option.Some((mp, eid)) {
                         fail reject(blood.Site.Expr { id: eid.to_u32() }, blood.Code.UseAfterMove, [blood.DiagArg.Word { text: "param $mp" }, blood.DiagArg.Word { text: "this layer constructor parameter is moved by a `let` step and cannot be used in a cleanup" }])
                     }
                     // A cleanup ends the `let` fields it takes; `view` constructor parameters stay read-only.
-                    let owned: Vec<Binding> = [Binding { name: scope[i].name.clone(), local: scope[i].local, binder: if i < base { scope[i].binder } else { blood.Binder.Move } } for i in 0..scope.len()]
+                    let owned = Scope {}
+                    for row in scope_rows(st, scope) {
+                        let kept = st.names[row].binding.clone()
+                        if blood.codec.expr_level(kept.name, 0u64, base) == base { kept.binder = .Move }
+                        scope_bind(mut st, mut owned, move kept)
+                    }
                     let save = defer_action_enter(mut st, kind, DeferErrMode.Keep)
                     let _ = try {
                         let a = expr(st_ctx, mut st, statement(Request { expr: action, scope: owned, ctx: ordinary(Option<blood.TyId>.None, site(action)) }, action))?
@@ -240,7 +244,7 @@ priv fn layer_check_steps(
             }
         }
         for p in 0..base {
-            if scope[p].binder is .Move && !final_moved[p] {
+            if layer_params[p].binder is .Move && !final_moved[p] {
                 layer_state_ended(st_ctx, mut st, owner_path, saved_own, p.to_u32(), "param $p", param_tys[p], header_at)?
             }
         }
@@ -248,7 +252,7 @@ priv fn layer_check_steps(
             if saved_own.node is blood.SigNode.Layer { cleanups, .. } {
                 let fl0 = fallible_lets[0]
                 for p in 0..base {
-                    if scope[p].binder is blood.Binder.Move && !final_moved[p] && ref_linear(st_ctx, mut st, param_tys[p], header_at)? {
+                    if layer_params[p].binder is .Move && !final_moved[p] && ref_linear(st_ctx, mut st, param_tys[p], header_at)? {
                         for c in cleanups {
                             let (made, call, kind) = blood.SigCleanup.parts(c)
                             if kind is blood.DeferKind.Always && made.to_u64() > fl0 && layer_call_takes_slot(st_ctx, owner_path, saved_own, call, p.to_u32(), header_at)? {
@@ -390,23 +394,24 @@ priv fn layer_op_state(
             fail reject(blood.Site.Expr { id: eid.to_u32() }, blood.Code.UseAfterMove, [blood.DiagArg.Word { text: "param $mp" }, blood.DiagArg.Word { text: "this layer constructor parameter was moved by a `let` step during construction and cannot be used in an operation" }])
         }
         let explicit = params.len()
-        let scope: Vec<Binding> = []
+        let scope = Scope {}
         let live_params: u64 = 0
         for p in 0..base {
             if layer_param_state_index(sig_state, p) is Option.Some {
                 let pty = annotation(op_ctx, mut s, sn_param_ty(layer_params[p]), at)?
                 let lid = new_user_local(mut s, pty, blood.Binder.View, Option.Some { value: p.to_u32() })
-                scope.push(Binding { name: blood.codec.expr_local_name(p), local: lid, binder: blood.Binder.View })
+                scope_bind(mut s, mut scope, Binding { name: blood.codec.expr_local_name(p), local: lid, binder: blood.Binder.View })
                 live_params += 1u64
             }
         }
         for k in 0..state.len() {
             let st_ty = annotation(op_ctx, mut s, state[k].ty, at)?
             let lid = new_user_local(mut s, st_ty, blood.Binder.View, op_ctx.pres_locals.layer_let_at(k))
-            scope.push(Binding { name: blood.codec.expr_local_name(base + k), local: lid, binder: blood.Binder.View })
+            scope_bind(mut s, mut scope, Binding { name: blood.codec.expr_local_name(base + k), local: lid, binder: blood.Binder.View })
         }
         for j in 0..explicit {
-            scope.push(Binding { name: blood.codec.expr_local_name(base + state.len() + j), local: j.to_u32(), binder: s.b.g.locals.rows[j].binder })
+            let binder = s.b.g.locals.rows[j].binder
+            scope_bind(mut s, mut scope, Binding { name: blood.codec.expr_local_name(base + state.len() + j), local: j.to_u32(), binder })
         }
         stage_params(mut s, explicit + live_params + state.len())
         stage_scoped(op_ctx, mut s, body, scope)?
