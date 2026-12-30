@@ -2046,31 +2046,32 @@ test "a memory move behind a steps check doesn't make a test native-only" {
 
 test "inst_unit_tier reuses planned or decoded BirFunction and fails closed on corrupt body" {
     let id = blood.Hash { a: 9101u64, b: 0u64, c: 0u64, d: 0u64 }
+    let env = lean_tier_env([], [])
     let det_ops: Vec<compiler.BirOp> = [compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Unit }]
     let det_fn = si_nondet_probe_fn([0u32], det_ops.clone(), compiler.BirTerminator.Return { value: 0, origin: Option.None }, 0u32)
     let nondet_fn = si_nondet_probe_fn([0u32], det_ops, compiler.BirTerminator.Interrupt { origin: Option.None }, 0u32)
 
-    let (nondet_a, held_a) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), Option.Some(det_fn.clone()))
+    let (nondet_a, held_a, _) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), env, Option.Some(det_fn.clone()))
     assert nondet_a is .Pure && held_a is .Some(_)
 
-    let (nondet_b, held_b) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), Option.Some(nondet_fn.clone()))
+    let (nondet_b, held_b, _) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), env, Option.Some(nondet_fn.clone()))
     assert nondet_b is .HostEffectful && held_b is .Some(_)
 
     let det_strings: Vec<str> = []
     let det_idx = Map.new<str, u64>()
     let det_body = blood.link.write_function_indexed(det_fn, mut det_strings, mut det_idx, compiler.WIRE_VERSION)?
-    let (nondet_c, held_c) = inst_unit_tier(si_nondet_probe_lu(id, move det_strings, move det_body), Option.None)
+    let (nondet_c, held_c, _) = inst_unit_tier(si_nondet_probe_lu(id, move det_strings, move det_body), env, Option.None)
     let .Some(decoded_det) = held_c else { fail std.NotFound {} }
     assert nondet_c is .Pure && decoded_det.blocks.len() == det_fn.blocks.len() && decoded_det.blocks[0].insts.len() == det_fn.blocks[0].insts.len()
 
     let nondet_strings: Vec<str> = []
     let nondet_idx = Map.new<str, u64>()
     let nondet_body = blood.link.write_function_indexed(nondet_fn, mut nondet_strings, mut nondet_idx, compiler.WIRE_VERSION)?
-    let (nondet_d, held_d) = inst_unit_tier(si_nondet_probe_lu(id, move nondet_strings, move nondet_body), Option.None)
+    let (nondet_d, held_d, _) = inst_unit_tier(si_nondet_probe_lu(id, move nondet_strings, move nondet_body), env, Option.None)
     let .Some(decoded_nondet) = held_d else { fail std.NotFound {} }
     assert nondet_d is .HostEffectful && decoded_nondet.blocks.len() == nondet_fn.blocks.len() && decoded_nondet.blocks[0].term is compiler.BirTerminator.Interrupt
 
-    let (nondet_e, held_e) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), Option.None)
+    let (nondet_e, held_e, _) = inst_unit_tier(si_nondet_probe_lu(id, [], [0xffu8]), env, Option.None)
     assert nondet_e is .HostEffectful && held_e is .None
 }
 
@@ -2247,6 +2248,62 @@ priv fn si_vec_cap_gate_bits(
         }
     }
     fail std.NotFound {}
+}
+
+test "a test stays cached when std reads a local back as itself, and not when it reads the address or the raw bytes" {
+    let std_src = """
+pub fn std.rt.cell_load_at<T>(addr: u64) -> T = @intrinsic("cell_load_at")
+@derive(Copy)
+priv struct Find<T> { n: u64, x: T }
+@derive(Copy)
+priv struct Pin<T> { find: Find<T> }
+@derive(Copy)
+priv struct Two<T> { find: Find<T>, n: u64 }
+priv fn pin_addr<T>(p: Pin<T>) -> u64 = @intrinsic("atomic_addr")
+priv fn two_addr<T>(p: Two<T>) -> u64 = @intrinsic("atomic_addr")
+pub fn std.as_itself(n: u64) -> u64 { let p = Pin<u32> { find: Find<u32> { n, x: 1 } }; std.rt.cell_load_at<Pin<u32>>(pin_addr<u32>(p)).find.n }
+pub fn std.as_only_field(n: u64) -> u64 { let p = Pin<u32> { find: Find<u32> { n, x: 1 } }; std.rt.cell_load_at<Find<u32>>(pin_addr<u32>(p)).n }
+pub fn std.as_other_args(n: u64) -> u64 { let p = Pin<u32> { find: Find<u32> { n, x: 1 } }; std.rt.cell_load_at<Find<i32>>(pin_addr<u32>(p)).n }
+pub fn std.as_first_of_two(n: u64) -> u64 { let p = Two<u32> { find: Find<u32> { n, x: 1 }, n }; std.rt.cell_load_at<Find<u32>>(two_addr<u32>(p)).n }
+pub fn std.as_number(n: u64) -> u64 { let p = Pin<u32> { find: Find<u32> { n, x: 1 } }; std.rt.cell_load_at<u64>(pin_addr<u32>(p)) }
+@overflow(wrap)
+pub fn std.past_start(n: u64) -> u64 { let p = Pin<u32> { find: Find<u32> { n, x: 1 } }; std.rt.cell_load_at<Pin<u32>>(pin_addr<u32>(p) + 0).find.n }
+pub fn std.address(n: u64) -> u64 { let p = Pin<u32> { find: Find<u32> { n, x: 1 } }; pin_addr<u32>(p) }
+"""
+    let cases: Vec<(str, TestTier)> = [
+        ("as_itself", .Pure), ("as_only_field", .Pure), ("as_other_args", .RunDependent), ("as_first_of_two", .RunDependent),
+        ("as_number", .RunDependent), ("past_start", .RunDependent), ("address", .RunDependent),
+    ]
+    let app_src = "namespace app\n"
+    for (name, _) in cases { app_src.push("test \"$name\" { let _ = std.$name(3) }\n") }
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            cct_init_store("/store")?
+            let pkgs: Vec<(str, blood.PkgMeta)> = [
+                ("std", cct_pkg("std", false, .Std, "")), ("app", cct_pkg("app", true, .User, "")),
+            ]
+            let units: Vec<(str, str, str)> = [
+                ("std/find.blood", "std", "${CCT_STD_ASSERTS}${std_src}"), ("app/main.blood", "app", app_src),
+            ]
+            let (owner, ids) = cct_prepare("/store", pkgs, units)?
+            let tests: Vec<blood_core.Product> = []
+            for (name, _) in cases { tests.push(member_product(ids.get_cloned("app:app.$name") ?? fail std.NotFound {}, .Test)) }
+            let req = cct_req(.Roots(tests.clone()), pkgs, "/cache", .Incremental, 1)
+            req.index = .Selection
+            let cs = QuerySession.check(move owner, req)?
+            defer cs.close()
+            assert cs.is_clean()
+            let (got, want) = ("", "")
+            for i in 0..cases.len() {
+                let link = cs.selected_link(tests[i])?
+                assert link.cones.len() == 1
+                got.push("${cases[i].0} ${link.cones[0].tier.cacheable()}, ")
+                want.push("${cases[i].0} ${cases[i].1.cacheable()}, ")
+            }
+            assert got == want
+        }
+    }
 }
 
 test "stage_inst classifies authenticated trusted std.Vec.cap as TargetPure and gates trust, visibility, ABI, and ops" {
