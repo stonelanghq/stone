@@ -97,28 +97,92 @@ test "a large byte literal bakes with the right contents after a same-length edi
     }
 }
 
-test "a const cycle bakes in one VM run and never rings two bakes" {
+/// What asking for the value of const number `root` answers for every const it settles, a line for each: its
+/// value, or the reason there is none. Consts waiting for a refused one say nothing. The numbers count
+/// the names of `src` in order.
+fn bake_answers(src: str, root: u64) -> str fails { QueryFault, blood_core.ReadFault, NotFound, std.sys.IoError, std.Malformed, blood.store_v2.DiskFault, blood.drive.ImportFault } {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Process.Test } {
             std.sys.Fs.make_dir_all("/cache")?
             let cuts = blood.store_v2.Cuts {}
             blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
-            let a = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
-            let b = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
-            let src = "const A: u64 = B + 1\nconst B: u64 = A + 1\n"
-            let ev = run_query(real_owner(src)?, QueryStage<WaveRecorder> {}, image_request(a, .Bake), .WhenClean)?
-            let failed = false
+            let id = blood_core.DefId { hi: IMAGE_WRITER, lo: root }
+            let ev = run_query(real_owner(src)?, QueryStage<WaveRecorder> {}, image_request(id, .Bake), .WhenClean)?
+            let out: Vec<(u64, str)> = []
             for entry in ev.result.answers {
-                assert entry.product != member_product(b, .Bake)
-                if entry.product == member_product(a, .Bake) && entry.outputs[0].answer is .Failed(raw) {
-                    let fault = blood_core.unpacked<blood.drive_core.Fault>(raw.view_of())?
-                    let .Rejected { diags } = fault.why else { assert false; return }
-                    assert diags.len() == 1 && diags[0].code is blood.Code.InvalidConstExpression
-                    assert diags[0].args.len() == 1 && diags[0].args[0] is .Word { text } && text.contains("const cycle")
-                    failed = true
+                if !(entry.product.phase is .Bake) { continue }
+                let .Member(member) = entry.product.subject else { fail NotFound {} }
+                let text = match entry.outputs[0].answer {
+                    .Failed(raw) => {
+                        let fault = blood_core.unpacked<blood.drive_core.Fault>(raw.view_of())?
+                        let .Rejected { diags } = fault.why else { fail NotFound {} }
+                        assert diags.len() == 1 && diags[0].code is .InvalidConstExpression
+                        let .Word { text } = diags[0].args[0] else { fail NotFound {} }
+                        text.clone()
+                    }
+                    .Blocked => continue
+                    _ => "${dep_bake_bits(entry.outputs[0].answer)?}"
                 }
+                out.push((member.lo, "${member.lo}: $text"))
             }
-            assert failed
+            out.sort_by_key { line => line.0 }
+            std.text.join([line.1.clone() for line in out], "\n")
+        }
+    }
+}
+
+test "consts that read each other are refused, each with the cycle as it starts there" {
+    assert bake_answers("const A: u64 = B + 1\nconst B: u64 = A + 1\n", 1)? ==
+        "1: const cycle: main:app.A -> main:app.B -> main:app.A\n2: const cycle: main:app.B -> main:app.A -> main:app.B"
+    assert bake_answers("const A: u64 = B + 1\nconst B: u64 = C + 1\nconst C: u64 = A + 1\n", 2)? ==
+        "1: const cycle: main:app.A -> main:app.B -> main:app.C -> main:app.A\n2: const cycle: main:app.B -> main:app.C -> main:app.A -> main:app.B\n3: const cycle: main:app.C -> main:app.A -> main:app.B -> main:app.C"
+    assert bake_answers("const A: u64 = up()\nfn up() -> u64 { A + 1 }\n", 1)? == "1: const cycle: main:app.A -> main:app.A"
+}
+
+test "a chain of consts that ends in a cycle is refused at the cycle" {
+    let src = "const A: u64 = B + 1\nconst B: u64 = A + 1\nconst C0: u64 = A + 1\n"
+    for i in 1u64..100 { src.push("const C$i: u64 = C${i - 1} + 1\n") }
+    assert bake_answers(src, 102)? == "1: const cycle: main:app.A -> main:app.B -> main:app.A\n2: const cycle: main:app.B -> main:app.A -> main:app.B"
+}
+
+test "consts that read each other have values when running them never goes round" {
+    let src = "const A: u64 = if on() { B } else { 1 }\nconst B: u64 = A + 1\nfn on() -> bool { false }\n"
+    assert bake_answers(src, 2)? == "1: 1\n2: 2"
+}
+
+/// Looks at what `last` needs from inside its own bake.
+@derive(Copy)
+struct ChainEndStage { last: blood_core.DefId }
+
+impl blood_core.Stage<WaveRecorder> for ChainEndStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        if product == member_product(stage.last, .Bake) {
+            let target = close_target(mut ctx)?
+            let cone = try { bake_walk(mut ctx, stage.last, target)? } catch {
+                InstLimit.Budget | InstLimit.ProviderCycle => fail blood_core.ReadFault.Inconsistent
+                _ => ?
+            }
+            // Its own initializer and the runtime's helpers.
+            assert cone.constants.len() == 1 && cone.units.len() <= 1 + cone.bindings.len()
+        }
+        blood_core.Stage.produce(QueryStage<WaveRecorder> {}, mut ctx, product)?
+    }
+}
+
+test "the last const of a long chain needs only the value before it" {
+    let src = "const C1000: u64 = one()\n"
+    for i in 1001u64..1200 { src.push("const C$i: u64 = C${i - 1} + 1\n") }
+    src.push("fn one() -> u64 { 1 }\n")
+    let lines = bake_answers(src, 200)?.split("\n")
+    assert "${lines.len()} values, ${lines[lines.len() - 1]}" == "200 values, 200: 200"
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let last = blood_core.DefId { hi: IMAGE_WRITER, lo: 200 }
+            let ev = run_query(real_owner(src)?, ChainEndStage { last }, image_request(last, .Bake), .WhenClean)?
+            assert ev.result.issues.len() == 0
         }
     }
 }
