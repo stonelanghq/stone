@@ -21,9 +21,9 @@ Inside an `@ct` function, a secret, or anything computed from one, may not:
 - index an array or slice, or give a load or store offset (`secret_index`)
 - take part in `/` or `%` (`secret_divide`)
 - feed checked arithmetic, whose overflow check is a branch: use `@overflow(wrap)` (`secret_trap`)
-- be a float (`secret_float`)
-- reach a parameter the callee doesn't list as secret, a function that isn't `@ct`, a closure, a `return` without `return` listed, or a `fail` (`secret_escape`)
+- be a float, or be converted to or from one (`secret_float`)
+- reach a parameter the callee doesn't list as secret, a function that isn't `@ct`, a closure, a `return` without `return` listed, a `fail`, a `mut` parameter you don't list, or memory the check can't follow, such as an arena or a dereference (`secret_escape`)
 
-Wrapping arithmetic, casts, rotates, multiply-high, carry chains, little-endian loads and stores at public offsets, `black_box` and `volatile_zero` take secrets. Calling a function whose result is secret is only allowed inside `@ct`.
+Wrapping arithmetic, casts, rotates, multiply-high, carry chains, little-endian loads and stores at public offsets, `black_box` and `volatile_zero` take secrets. A `mut` parameter listed in `secret: [..]` comes back secret. Calling a function whose result or listed `mut` parameter is secret is only allowed inside `@ct`, and such a function can't be taken as a value, since a call through the value isn't checked.
 
-What it doesn't cover: the machine code LLVM produces (see above), speculative execution, and power or frequency side channels. Constant time is claimed for release builds only: `--dev` builds lower `black_box` as a plain copy.
+What it doesn't cover: the machine code LLVM produces (see above), speculative execution, and power or frequency side channels. `--dev` builds lower `black_box` as a plain copy, so they're never constant-time, whatever the check says.
