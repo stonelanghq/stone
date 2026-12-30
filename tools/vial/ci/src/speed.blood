@@ -1,0 +1,99 @@
+/// The speed gate's verdict on a sync. The benchmarks run Anomaly's code, so they run on a machine
+/// without our token, and only their result comes here. See `docs/vial/sync.md`.
+namespace vial_ci;
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Speed { Level, Slower }
+
+/// How a comment says that it's the verdict on `head`.
+priv fn speed_mark(head: str, speed: Speed) -> str {
+    let word = match speed { .Level => "level", .Slower => "slower" }
+    "<!-- vial-speed $head $word -->"
+}
+
+/// The last verdict on `head` in `notes`, or `.None` before there's one.
+priv fn speed_of(head: str, notes: Vec<str>) -> Option<Speed> {
+    let last: Option<Speed> = .None
+    for note in notes {
+        for speed in [Speed.Level, Speed.Slower] {
+            if note.starts_with(speed_mark(head, speed)) { last = .Some(speed) }
+        }
+    }
+    last
+}
+
+/// What an exit code of `vial-bench --before main --after HEAD` says. A run that couldn't judge every row
+/// is no verdict.
+priv fn speed_of_exit(code: u64) -> Speed fails { Error } {
+    match code {
+        0 => .Level
+        1 => .Slower
+        _ => fail Error { message: "vial-bench ended with $code, so it didn't judge the speed" }
+    }
+}
+
+/// Posts `table` as the verdict on the open sync, which has to end in `head`, and lets it merge when no
+/// row got slower.
+priv fn post_speed(repo: str, head: str, exit_code: u64, table: str) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let speed = speed_of_exit(exit_code)?
+    let pull = open_pull(repo)? ?? fail Error { message: "no sync is open" }
+    if pull.head != head { fail Error { message: "#${pull.number} ends in ${pull.head} now, not $head" } }
+    let _ = gh(repo, ["pr", "comment", "${pull.number}", "--body", "${speed_mark(head, speed)}\n$table"])?
+    if speed == .Level { merge_when_green(repo, pull)? }
+}
+
+/// Whether `text` is a commit's full ID, and so safe to put in a shell line.
+priv fn is_commit_id(text: str) -> bool {
+    text.len() == 40 && !std.bytes.of_str(text).any { b => !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') }
+}
+
+/// The shell line that measures `head` against `main` on another machine. The benchmark tool comes from
+/// `main`. It prints `vial-bench`'s exit code, then its table.
+priv fn gate_line(main: str, head: str) -> str {
+    let steps: [str; 7] = [
+        "set -e",
+        "[ -d vial-gate ] || git clone --quiet https://github.com/vial-lang/vial.git vial-gate",
+        "cd vial-gate",
+        "git fetch --quiet origin $main $head",
+        "git checkout --quiet --detach $main",
+        "(cd tools/vial/bench && blood build vial_bench.main -o ../../../target/vial-bench) >&2",
+        "code=0; target/vial-bench --before $main --after $head --runs 3 --markdown-out target/speed.md >&2 || code=$$?; echo $$code; cat target/speed.md",
+    ]
+    std.text.join(steps.to_vec(), "; ")
+}
+
+/// Has `line` run by `machine`, a command such as `ssh bench` that takes a shell line as its last word,
+/// and returns what it printed. That command starts without the tokens `gh` uses, because what it runs is
+/// Anomaly's.
+priv fn run_on(machine: str, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let words = machine.split_whitespace()
+    if words.is_empty() { fail Error { message: "--on needs a command" } }
+    let cmd = std.sys.command("env")
+    for word in ["-u", "GH_TOKEN", "-u", "GITHUB_TOKEN"] { std.sys.arg(mut cmd, word) }
+    for word in words { std.sys.arg(mut cmd, word) }
+    std.sys.arg(mut cmd, line)
+    cmd.stderr = .Inherit
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is .Code(0)) { fail Error { message: "`$machine` couldn't measure the speed" } }
+    out.stdout
+}
+
+/// Measures the open sync against `main` on `machine`, unless its head has a verdict or can't land
+/// anyway, and posts the result. Returns what somebody has to look at.
+priv fn run_gate(repo: str, main: str, machine: str) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let .Some(pull) = open_pull(repo)? else {
+        std.sys.Stdio.write_out("no sync is open\n")?
+        return []
+    }
+    if pull_state(pull) != .Unmeasured {
+        std.sys.Stdio.write_out("#${pull.number} doesn't need measuring\n")?
+        return []
+    }
+    let base = git(repo, ["rev-parse", "--verify", "--end-of-options", "$main^{commit}"])?.trim()
+    if !is_commit_id(pull.head) || !is_commit_id(base) { fail Error { message: "expected full commit IDs, not ${pull.head} and $base" } }
+    let printed = run_on(machine, gate_line(base, pull.head))?
+    let parts = std.text.split_once(printed, "\n") ?? fail Error { message: "`$machine` printed no result" }
+    let code = std.num.parse_u64(parts.before.trim()) ?? fail Error { message: "`$machine` printed `${parts.before}`, not an exit code" }
+    post_speed(repo, pull.head, code, parts.after)?
+    if code == 0 { [] } else { ["#${pull.number} makes a benchmark slower"] }
+}

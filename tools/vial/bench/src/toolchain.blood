@@ -1,0 +1,118 @@
+/// The compilers the scoreboard compares: opening them, and building both sides from the right commits.
+namespace vial_bench
+
+priv const ANOMALY: str = "https://github.com/anomalyco/blood.git"
+
+/// The commits a toolchain was built from, as [[build_toolchain]] writes them to `source.json`.
+@derive(Eq, std.Json)
+priv struct Source {
+    priv commit: str,
+    /// The newest commit it shares with Anomaly's Blood: `commit` itself, for Blood. `None` where the
+    /// comparison isn't about Blood.
+    priv anomaly_commit: Option<str>,
+}
+
+/// What tables call a side of the comparison, and what the names of its files start with.
+priv struct SideName {
+    priv table: str,
+    priv files: str,
+}
+
+/// A compiler folder laid out as a release is: `blood` beside its `std-store`.
+priv struct Toolchain {
+    priv side: SideName,
+    priv folder: str,
+    priv version: str,
+    /// `None` for a folder [[build_toolchain]] didn't make, such as a release.
+    priv source: Option<Source>,
+}
+
+priv fn open_toolchain(move side: SideName, path: str) -> Toolchain needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    let folder = resolved(path)
+    let version = run_checked(command_of([std.path.join(folder, "blood"), "--version"]))?.stdout
+    let source = std.path.join(folder, "source.json")
+    Toolchain {
+        side,
+        version: version.trim().clone(),
+        source: if file_id(source) is .Some(_) { .Some(read_json<Source>(source)?) } else { .None },
+        folder,
+    }
+}
+
+/// Builds `folder/blood` from the newest commit `revision` shares with Anomaly's Blood, and
+/// `folder/vial` from `revision` itself. Only committed files count, so the commits say exactly what
+/// was compared.
+priv fn build_toolchains(repo: str, folder: str, revision: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let vial = git(repo, ["rev-parse", "--verify", "${revision}^{commit}"])?
+    let _ = git(repo, ["fetch", "--quiet", ANOMALY, "dev"])?
+    let anomaly = git(repo, ["merge-base", vial.clone(), "FETCH_HEAD"])?
+    make_folder(folder)?
+    build_toolchain(repo, std.path.join(resolved(folder), "blood"), Source { commit: anomaly.clone(), anomaly_commit: .Some(anomaly.clone()) })?
+    build_toolchain(repo, std.path.join(resolved(folder), "vial"), Source { commit: vial, anomaly_commit: .Some(anomaly) })?
+}
+
+/// The commit `revision` names.
+priv fn commit_of(repo: str, revision: str) -> str needs { std.sys.Process } fails { Error } {
+    git(repo, ["rev-parse", "--verify", "${revision}^{commit}"]) catch { Error { .. } => fail usage_error("no commit called ${revision}") }
+}
+
+/// `sides` with each revision replaced by the commit it names now, so that all of a comparison is about the same two.
+priv fn exact_sides(repo: str, sides: Sides) -> Sides needs { std.sys.Process } fails { Error } {
+    match sides {
+        .Commits { before, after } => .Commits { before: commit_of(repo, before)?, after: commit_of(repo, after)? },
+        .Folders { blood, vial } => .Folders { blood: blood.clone(), vial: vial.clone() },
+    }
+}
+
+/// The toolchain of `commit`, built on first use. Each commit has a folder of its own, so a later
+/// comparison with it starts at once.
+priv fn commit_toolchain(repo: str, move side: SideName, commit: str) -> Toolchain needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let folder = std.path.join(resolved(repo), "target/toolchains/$commit")
+    build_toolchain(repo, folder, Source { commit: commit.clone(), anomaly_commit: .None })?
+    open_toolchain(move side, folder)?
+}
+
+/// The two compilers of `sides`, the one to compare with first.
+priv fn open_sides(repo: str, sides: Sides) -> (Toolchain, Toolchain) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    match sides {
+        .Folders { blood, vial } => (open_toolchain(SideName { table: "Blood", files: "blood" }, blood)?, open_toolchain(SideName { table: "Vial", files: "vial" }, vial)?),
+        .Commits { before, after } => (commit_toolchain(repo, SideName { table: "Before", files: "before" }, before)?, commit_toolchain(repo, SideName { table: "After", files: "after" }, after)?),
+    }
+}
+
+/// Builds the compiler and std of `source` into `folder` with the `blood` on `PATH`, unless they're
+/// there already. `source.json` comes last, so a build that stopped halfway doesn't pass for one.
+priv fn build_toolchain(repo: str, folder: str, source: Source) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    alone_in(folder, { => try build_alone(repo, folder, source) })?
+}
+
+priv fn build_alone(repo: str, folder: str, source: Source) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+    let record = std.path.join(folder, "source.json")
+    if file_id(record) is .Some(_) {
+        if read_json<Source>(record)? == source { return }
+        fail Error { code: 2, message: "${folder} was built from another commit: remove it, or use another folder" }
+    }
+    let work = "$folder.work"
+    claim_folder(repo, folder)?
+    claim_folder(repo, work)?
+    std.sys.Stdio.eprintln("building ${folder} from ${source.commit}")
+    let checkout = std.path.join(work, "checkout")
+    make_folder(checkout)?
+    let archive = std.path.join(work, "checkout.tar")
+    let _ = git(repo, ["archive", "--output", archive.clone(), source.commit.clone()])?
+    let _ = run_checked(command_of(["tar", "-x", "-f", archive, "-C", checkout.clone()]))?
+    // The compiler's own sources and what they need: the whole repository takes far longer to load.
+    let sources = std.path.join(work, "compiler")
+    let _ = run_checked(command_of(["sh", std.path.join(checkout, "tools/stage-bootstrap-ws.sh"), sources.clone(), checkout.clone()]))?
+    let compiler = std.path.join(folder, "blood")
+    run_in(sources, ["blood", "--db", std.path.join(work, "store"), "build", "--dev", "blood.drive.main", "-o", compiler.clone()])?
+    run_in(sources, [compiler, "build", "--std-store", std.path.join(folder, "std-store")])?
+    write_file(record, std.json.encode(source))?
+    drop_folder(work)?
+}
+
+priv fn run_in(folder: str, argv: Vec<str>) needs { std.sys.Process } fails { Error } {
+    let command = command_of(argv)
+    command.cwd = folder.clone()
+    let _ = run_checked(command)?
+}

@@ -15,6 +15,13 @@
 | `vial-ci compiler-key` | Prints a hash of everything the compiler build reads, so CI can reuse a build of the same sources. |
 | `vial-ci verdict KNOWN REPORT...` | Fails on any test problem that [`known-gaps.tsv`](../../tools/vial/ci/known-gaps.tsv) doesn't list. |
 | `vial-ci jobs WORKFLOW RESULTS [JOB...]` | Fails unless every job of the workflow succeeded, or was skipped and is one of `JOB`. It decides `vial-ci ok`, the one check a pull request has to pass. |
+| `vial-ci nightly-title WORKFLOW JOBS` | Prints the title of the issue for a nightly run that didn't succeed: that it's failing, or that it got no runner. |
+| `vial-ci sync MAIN UPSTREAM --branch NAME --now SECONDS` | Merges Anomaly's new commits towards `main` through one pull request. This and the next five are described in [Keeping up with Anomaly](sync.md). |
+| `vial-ci gate MAIN --on COMMAND` | Has another machine benchmark the open sync against `main`, and posts the result as `speed` does. |
+| `vial-ci speed HEAD TABLE --exit-code CODE` | Posts a benchmark of the open sync, and lets that commit merge unless a row got slower. |
+| `vial-ci landing REF UPSTREAM...` | Fails if `HEAD`, which the merge queue built on the branch `REF`, brings commits from any `UPSTREAM` without a benchmark that vialhq posted and that found them level. |
+| `vial-ci release --now SECONDS` | Opens an issue when Anomaly's newest release is over 12 hours old and doesn't build Vial yet. |
+| `vial-ci pace MAIN UPSTREAM --now SECONDS --day DAY [--header]` | Prints the week's commits on both sides and how long theirs took to reach `main`, as a Markdown table row. |
 
 Build and try it from the repository root:
 
@@ -39,12 +46,19 @@ Build and try it from the repository root:
    | Only `docs/vial/` or Vial's other tools | None |
    | Anything else | All |
 
+   A [sync](sync.md) runs none here. It needs all of them, and the queue runs those anyway.
+
 2. Once `vial-ci ok` passes, the pull request can join the merge queue. The queue merges it with main and
    whatever is ahead of it, then runs all tests and the compiler's self-build on that commit. This is
    where a std change that breaks the compiler's tests shows up.
 3. If everything passes, that commit becomes main, and the push builds the compiler from nothing and has it
    build itself. If something fails, the pull request leaves the queue.
-4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens.
+4. Every night at 07:17 UTC the full suite runs on main. If it fails, an issue opens. A run
+   that never got a runner is noted in a standing issue of its own.
+
+`vial-macos` runs std's tests, and those of the packages that talk to the system, on Apple silicon every
+night at 08:47 UTC. It doesn't run on pull requests, because GitHub rarely has such a machine free and drops
+the jobs untested, so start it by hand for a change to macOS code.
 
 To run the full suite on a branch, start `vial-ci` by hand from the repository's Actions page.
 
