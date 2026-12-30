@@ -286,6 +286,13 @@ pub enum IntrinsicId {
     /// `linear_not_consumed` when the substituted buffer type is still linear. Appended after
     /// `SimdBitcast` so existing `IntrinsicId` wire ordinals stay unchanged.
     BufDropFromDiscard,
+    /// AVX-512 IFMA 52-bit multiply-add, low half (`(acc, b, c: simd<u64, N>) -> simd<u64, N>`, N in
+    /// {4, 8}): each lane is `acc + lo52(lo52(b) * lo52(c))`, wrapping modulo 2^64. Lowered only
+    /// inside an `avx512_ifma` function or for a target with IFMA; any other site is refused.
+    /// Appended after `BufDropFromDiscard` so existing `IntrinsicId` wire ordinals stay unchanged.
+    SimdMadd52Lo,
+    /// High half of the same 104-bit product: `acc + hi52(lo52(b) * lo52(c))`.
+    SimdMadd52Hi,
 }
 
 pub struct Row {
@@ -344,6 +351,12 @@ pub fn simd_compress_shape_ok(lane_bits: u64, width: u64) -> bool {
         64u64 => width == 2u64 || width == 4u64 || width == 8u64
         _ => false
     }
+}
+
+/// Whether `width` is a supported `@intrinsic("simd_madd52_lo")` / `"simd_madd52_hi"` lane count
+/// for `simd<u64, width>` (256- or 512-bit, the shapes `vpmadd52luq`/`vpmadd52huq` take).
+pub fn simd_madd52_width_ok(width: u64) -> bool {
+    width == 4 || width == 8
 }
 
 /// Whether `width` is a supported `@intrinsic("simd_from_bitmask")` mask lane count
@@ -575,8 +588,10 @@ priv const ROW_CRC32C_RAW_U64: Row = Row { id: .Crc32cRawU64, total: true, deter
 priv const ROW_SIMD_FROM_BITMASK: Row = Row { id: .SimdFromBitmask, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.MaskBits], ret: .SimdMask }
 priv const ROW_SIMD_BITCAST: Row = Row { id: .SimdBitcast, total: true, deterministic: true, result: .Absent, args: [.AnyView], types: [.SimdAny], ret: .SimdAny }
 priv const ROW_BUF_DROP_FROM_DISCARD: Row = Row { id: .BufDropFromDiscard, ..ROW_BUF_DROP_FROM }
+priv const ROW_SIMD_MADD52_LO: Row = Row { id: .SimdMadd52Lo, total: true, deterministic: true, result: .Absent, args: [.AnyView, .AnyView, .AnyView], types: [.SimdAny, .SimdAny, .SimdAny], ret: .SimdAny }
+priv const ROW_SIMD_MADD52_HI: Row = Row { id: .SimdMadd52Hi, ..ROW_SIMD_MADD52_LO }
 
-pub const ROWS: [Row; 182] = [
+pub const ROWS: [Row; 184] = [
     ROW_SIZE_OF, ROW_ALIGN_OF, ROW_ATOMIC_ADDR, ROW_ATOMIC_COMPARE_EXCHANGE, ROW_ATOMIC_COMPARE_EXCHANGE_AT, ROW_ATOMIC_FENCE,
     ROW_ATOMIC_FETCH_ADD, ROW_ATOMIC_FETCH_ADD_AT, ROW_ATOMIC_FETCH_AND, ROW_ATOMIC_FETCH_AND_AT, ROW_ATOMIC_FETCH_OR, ROW_ATOMIC_FETCH_OR_AT,
     ROW_ATOMIC_FETCH_SUB, ROW_ATOMIC_FETCH_SUB_AT, ROW_ATOMIC_INTO_INNER, ROW_ATOMIC_LOAD, ROW_ATOMIC_LOAD_AT, ROW_ATOMIC_STORE,
@@ -617,6 +632,7 @@ pub const ROWS: [Row; 182] = [
     ROW_SIMD_FROM_BITMASK,
     ROW_SIMD_BITCAST,
     ROW_BUF_DROP_FROM_DISCARD,
+    ROW_SIMD_MADD52_LO, ROW_SIMD_MADD52_HI,
 ]
 
 /// Packed copy metadata word per intrinsic row, derived at compile time from `ROWS` so
@@ -634,11 +650,11 @@ priv const META_TOTAL: u64 = 1 << 8
 priv const META_DETERMINISTIC: u64 = 1 << 9
 priv const META_TARGET_ABI: u64 = 1 << 10
 
-priv const ROW_META: [u64; 182] = {
-    let out: [u64; 182] = [0; 182]
+priv const ROW_META: [u64; 184] = {
+    let out: [u64; 184] = [0; 184]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
-    for k in 0..182 {
+    for k in 0..184 {
         let r = rows[k]
         let argc = r.args.len()
         let _ = out[if argc <= 10 { 0 } else { out.len }]
@@ -668,8 +684,8 @@ priv const ROW_META: [u64; 182] = {
 
 /// Pure copy 1-byte ordinal-to-id table derived at compile time from `ROWS`, so `from_ordinal`
 /// reads `.rodata` directly without copying or retaining the non-copy `ROWS` array.
-priv const ROW_IDS: [IntrinsicId; 182] = {
-    let out: [IntrinsicId; 182] = [.SizeOf; 182]
+priv const ROW_IDS: [IntrinsicId; 184] = {
+    let out: [IntrinsicId; 184] = [.SizeOf; 184]
     let rows = ROWS
     let _ = out[if rows.len == out.len { 0 } else { out.len }]
     for k in 0..out.len {
@@ -766,6 +782,7 @@ pub fn row_at(id: IntrinsicId) -> Row {
         .SimdFromBitmask => ROW_SIMD_FROM_BITMASK,
         .SimdBitcast => ROW_SIMD_BITCAST,
         .BufDropFromDiscard => ROW_BUF_DROP_FROM_DISCARD,
+        .SimdMadd52Lo => ROW_SIMD_MADD52_LO, .SimdMadd52Hi => ROW_SIMD_MADD52_HI,
     }
 }
 
@@ -897,6 +914,7 @@ pub fn id_of(text: str) -> Option<IntrinsicId> {
             "atomic_load_at" => Option.Some(IntrinsicId.AtomicLoadAt), "atomic_swap_at" => Option.Some(IntrinsicId.AtomicSwapAt),
             "buf_copy_bytes" => Option.Some(IntrinsicId.BufCopyBytes), "rt_bind_borrow" => Option.Some(IntrinsicId.RtBindBorrow), "str_slice_copy" => Option.Some(IntrinsicId.StrSliceCopy),
             "crc32c_raw_u64" => .Some(.Crc32cRawU64), "target_os_enum" => Option.Some(IntrinsicId.TargetOsEnum), "trailing_zeros" => Option.Some(IntrinsicId.TrailingZeros),
+            "simd_madd52_lo" => .Some(.SimdMadd52Lo), "simd_madd52_hi" => .Some(.SimdMadd52Hi),
             _ => Option.None
         },
         15 => match text {

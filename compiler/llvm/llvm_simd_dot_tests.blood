@@ -1150,3 +1150,164 @@ test "dot and madd deduplicate shared x86 pmadd.wd declarations in a standalone 
         let _ = dot_compile_asm(cc, "dot_madd_dedup_v3", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], ir)?
     }
 }
+
+priv fn madd52_wire(hi: bool, w: u32, target: str, sym_id: u64) -> BirWire {
+    let kind = if hi { LaneOpKind.Madd52Hi } else { LaneOpKind.Madd52Lo }
+    simd_lane_leaf_wire(kind, [BirTypeNode.Simd { lane: BirScalar.U64, width: w }], [0u32, 0u32, 0u32], 0u32, target, sym_id)
+}
+
+priv fn madd52_emit(hi: bool, w: u32, sym_id: u64, cpu: str, features: str, isa: SimdIsa, fn_features: u16) -> str fails { Malformed, BodyGap } {
+    let u = ir_probe_unit(madd52_wire(hi, w, "x86_64-unknown-linux-gnu", sym_id), [])?
+    u.simd_isa = isa; u.target_attrs = TargetCpuAttrs { cpu: cpu.clone(), features: features.clone() }
+    u.function.target_features = fn_features
+    emit_fn_unit(u)?
+}
+
+priv fn madd52_refused(hi: bool, w: u32, sym_id: u64, cpu: str, features: str, isa: SimdIsa, fn_features: u16) -> bool fails { Malformed } {
+    try { let _ = madd52_emit(hi, w, sym_id, cpu, features, isa, fn_features)?; false }
+    catch { BodyGap { reason } => reason.contains("avx512_ifma"), _ => ? }
+}
+
+test "Madd52Lo/Hi emit vpmadd52luq/huq only inside an avx512_ifma function or on an IFMA target, and are refused anywhere else" {
+    let x64 = "x86_64-unknown-linux-gnu"
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let sid = 0x9600u64
+        for hi in [false, true] {
+            let half = if hi { "h" } else { "l" }
+            for w in [4u32, 8u32] {
+                let bits = w * 64u32
+                let intr = "llvm.x86.avx512.vpmadd52${half}.uq.${bits}"
+                let insn = "vpmadd52${half}uq"
+                let tag = "${half}${w}"
+                // An IFMA CPU target: one intrinsic call, no portable arithmetic around it.
+                for cpu in ["icelake-server", "znver4", "sapphirerapids"] {
+                    let ir = madd52_emit(hi, w, sid, cpu, "", .X86Avx512Bw, 0u16)?
+                    sid += 1
+                    assert ir.contains("declare <${w} x i64> @${intr}(<${w} x i64>, <${w} x i64>, <${w} x i64>)")
+                    assert std.text.count(ir, "call <${w} x i64> @${intr}(") == 1
+                    assert !ir.contains(" mul ") && !ir.contains("zext <${w} x i64>")
+                    let asm = dot_compile_asm(cc, "m52_${cpu}_${tag}", x64, ["-O3", "-march=$cpu"], ir)?
+                    assert asm.contains(insn)
+                }
+                // x86-64-v3 baseline, @target_feature(x86: "avx512_ifma") on the function: the
+                // attribute row carries +avx512ifma and the v4 base, so clang selects the instruction.
+                let ir_tf = madd52_emit(hi, w, sid, "x86-64-v3", "", .X86Avx2, TARGET_FEATURE_AVX512_IFMA)?
+                sid += 1
+                assert std.text.count(ir_tf, "call <${w} x i64> @${intr}(") == 1 && ir_tf.contains("+avx512ifma")
+                let asm_tf = dot_compile_asm(cc, "m52_tf_${tag}", x64, ["-O3", "-march=x86-64-v3"], ir_tf)?
+                assert asm_tf.contains(insn)
+
+                // Refused: no IFMA on the function or the target.
+                assert madd52_refused(hi, w, sid, "x86-64-v4", "", .X86Avx512Bw, 0u16)?
+                assert madd52_refused(hi, w, sid + 1, "x86-64-v3", "", .X86Avx2, 0u16)?
+                assert madd52_refused(hi, w, sid + 2, "skx", "", .X86Avx512Bw, 0u16)?
+                assert madd52_refused(hi, w, sid + 3, "x86-64-v4", "", .X86Avx512Bw, TARGET_FEATURE_AVX512_V4)?
+                assert madd52_refused(hi, w, sid + 4, "znver4", "-avx512ifma", .X86Avx512Bw, 0u16)?
+                assert madd52_refused(hi, w, sid + 5, "", "", .Generic, 0u16)?
+                // Width gating on an IFMA CPU: 256-bit needs avx512vl, 512-bit needs evex512.
+                let no_vl = madd52_refused(hi, w, sid + 6, "icelake-server", "-avx512vl", .X86Avx512Bw, 0u16)?
+                let no_512 = madd52_refused(hi, w, sid + 7, "icelake-server", "-evex512", .X86Avx2, 0u16)?
+                assert no_vl == (w == 4u32) && no_512 == (w == 8u32)
+                sid += 8
+            }
+        }
+        // Off x86-64 there is no lowering at all.
+        for (triple, isa) in [("aarch64-unknown-linux-gnu", SimdIsa.Neon), ("wasm32-unknown-unknown", SimdIsa.WasmSimd128)] {
+            let u = ir_probe_unit(madd52_wire(false, 4u32, triple, sid), [])?
+            sid += 1
+            u.simd_isa = isa
+            let refused = try { let _ = emit_fn_unit(u)?; false } catch { BodyGap { reason } => reason.contains("avx512_ifma"), Malformed { .. } => false }
+            assert refused
+        }
+    }
+}
+
+test "host clang execution of Madd52Lo/Hi (N=4,8) matches a 128-bit scalar reference on IFMA hosts" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        if !(std.os.host_cpu() is std.os.CpuArch.X86_64) || std.os.target_os() == 2u8 { return }
+        let host = ir_judge_host_target()
+        let dir = std.os.temp_dir("/tmp", "blood-simd-madd52")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let c_src: str = ""
+        c_src.push("#include <stdint.h>\n")
+        c_src.push("typedef void (*m52_fn)(uint64_t *, const uint64_t *, const uint64_t *, const uint64_t *);\n")
+        let names: Vec<str> = []
+        for mode in ["cpu", "tf"] {
+            for half in ["l", "h"] {
+                for w in [4u32, 8u32] { names.push("run_m52_${mode}_${half}${w}") }
+            }
+        }
+        for nm in names.clone() { c_src.push("extern void ${nm}(uint64_t *, const uint64_t *, const uint64_t *, const uint64_t *);\n") }
+        c_src.push("static uint64_t rng = 0x9e3779b97f4a7c15ull;\n")
+        c_src.push("static uint64_t next(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }\n")
+        c_src.push("static int check(m52_fn fn, int w, int hi) {\n")
+        c_src.push("  const uint64_t m52 = (1ull << 52) - 1, edge[6] = { 0, 1, (1ull << 52) - 1, 1ull << 51, ~0ull, 0xfff0000000000001ull };\n")
+        c_src.push("  _Alignas(64) uint64_t acc[8], b[8], c[8], out[8];\n")
+        c_src.push("  for (int s = 0; s < 2000; s++) {\n")
+        c_src.push("    for (int i = 0; i < w; i++) {\n")
+        c_src.push("      if (s < 36) { b[i] = edge[(s + i) % 6]; c[i] = edge[(s / 6 + i) % 6]; acc[i] = edge[(s + 2 * i) % 6]; }\n")
+        c_src.push("      else { b[i] = next(); c[i] = next(); acc[i] = next(); }\n")
+        c_src.push("    }\n")
+        c_src.push("    fn(out, acc, b, c);\n")
+        c_src.push("    for (int i = 0; i < w; i++) {\n")
+        c_src.push("      unsigned __int128 p = (unsigned __int128)(b[i] & m52) * (c[i] & m52);\n")
+        c_src.push("      uint64_t part = hi ? (uint64_t)(p >> 52) : ((uint64_t)p & m52);\n")
+        c_src.push("      if (out[i] != acc[i] + part) return 1 + i;\n")
+        c_src.push("    }\n")
+        c_src.push("  }\n")
+        c_src.push("  return 0;\n")
+        c_src.push("}\n")
+        c_src.push("int main(void) {\n")
+        c_src.push("  __builtin_cpu_init();\n")
+        c_src.push("  if (!__builtin_cpu_supports(\"avx512ifma\") || !__builtin_cpu_supports(\"avx512vl\")) return 0;\n")
+        c_src.push("  int e;\n")
+        let k = 0u64
+        for mode in ["cpu", "tf"] {
+            for half in ["l", "h"] {
+                for w in [4u32, 8u32] {
+                    let hi: u64 = if half == "h" { 1u64 } else { 0u64 }
+                    c_src.push("  if ((e = check(run_m52_${mode}_${half}${w}, ${w}, ${hi}))) return ${k * 10u64 + 10u64} + e;\n")
+                    k += 1
+                }
+            }
+        }
+        c_src.push("  return 0;\n}\n")
+        shard_test_write("$dir/main.c", c_src)?
+        dot_run_cc(cc, ["-O2", "-c", "$dir/main.c", "-o", "$dir/main.o"], "compile madd52 main")?
+        let link_args: Vec<str> = ["-O2", "$dir/main.o"]
+        let sid = 0x9700u64
+        for mode in ["cpu", "tf"] {
+            for half in ["l", "h"] {
+                for w in [4u32, 8u32] {
+                    let u = ir_probe_unit(madd52_wire(half == "h", w, host, sid), [])?
+                    let march = if mode == "cpu" { "icelake-server" } else { "x86-64-v3" }
+                    if mode == "cpu" {
+                        u.simd_isa = .X86Avx512Bw; u.target_attrs = TargetCpuAttrs { cpu: "icelake-server", features: "" }
+                    } else {
+                        u.simd_isa = .X86Avx2; u.target_attrs = TargetCpuAttrs { cpu: "x86-64-v3", features: "" }
+                        u.function.target_features = TARGET_FEATURE_AVX512_IFMA
+                    }
+                    let ir = std.text.replace(emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0")
+                    let sym = fn_symbol(tsym(sid))
+                    let ps = "ptr noalias nonnull align 16 %out, ptr readonly align 16 %acc, ptr readonly align 16 %b, ptr readonly align 16 %c"
+                    let nm = "run_m52_${mode}_${half}${w}"
+                    ir.push("\ndefine void @${nm}(${ps}) nounwind {\nentry:\n  call fastcc void ${sym}(${ps})\n  ret void\n}\n")
+                    shard_test_write("$dir/${nm}.ll", ir)?
+                    dot_run_cc(cc, ["-O2", "-march=$march", "-Wno-override-module", "-x", "ir", "-c", "$dir/${nm}.ll", "-o", "$dir/${nm}.o"], "compile $nm")?
+                    link_args.push("$dir/${nm}.o")
+                    sid += 1
+                }
+            }
+        }
+        link_args.push("-o"); link_args.push("$dir/run_m52")
+        dot_run_cc(cc, link_args, "link madd52")?
+        let run = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run_m52"))? }
+        match run.status {
+            std.sys.Exit.Code { code: 0 } => (),
+            std.sys.Exit.Code { code } => { std.os.print("madd52 run exit=${code}\n")?; assert false },
+            _ => { std.os.print("madd52 run signaled\n")?; assert false },
+        }
+    }
+}
