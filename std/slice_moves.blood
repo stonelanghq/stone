@@ -1,0 +1,240 @@
+/// The stable sort for long lists of items of up to [[MOVE_ITEM_MAX]] bytes: it moves copies of the items themselves,
+/// where [[sort_indexed_core]] sorts their indexes and then reads the items in index order, which misses the cache once
+/// a list is longer than it.
+///
+/// A copy is split around pivots into a second copy, smaller items to the front and the rest to the back, which keeps
+/// equal items in order and never waits on one comparison to know where the next item is. Short parts are inserted one
+/// by one, and a list whose pivots keep landing badly is merged instead. Only once the copy is sorted is the list
+/// written, so a comparison that fails leaves the list as it was. Two copies of scratch, so it's only for lists whose
+/// two copies fit [[MOVE_SCRATCH_MAX]].
+namespace std;
+
+/// The largest item this sorts by moving it.
+priv const MOVE_ITEM_MAX: u64 = 32;
+
+/// The most scratch it takes: two copies of the list.
+priv const MOVE_SCRATCH_MAX: u64 = 33554432;
+
+/// Parts this short are inserted one by one.
+priv const MOVE_INSERT_MAX: u64 = 20;
+
+/// Whether [[sort_by_moving]] sorts `n` items of `T`. Not in the interpreter, which has no addresses to copy through.
+@inline(always)
+priv fn sorts_by_moving<T: ?Discard>(n: u64) -> bool {
+    let size: u64 = std.mem.size_of<T>();
+    size >= 8 && size <= MOVE_ITEM_MAX && size % 8 == 0 && n <= MOVE_SCRATCH_MAX / (2 * size) && std.perf.steps() == 0
+}
+
+/// Where the two copies are: each as the address of a slice header for comparisons, and of its first item for copies.
+@derive(Copy)
+priv struct MoveCopies {
+    first: u64,
+    first_at: u64,
+    second: u64,
+    second_at: u64,
+    /// A slice header for two items at `held_at`: the pivot that the part being split is known not to be less than, and
+    /// room to compare another item with it.
+    held: u64,
+    held_at: u64,
+}
+
+/// Sorts `xs`, which has more than [[SORT_SMALL_MAX]] items and isn't [[mostly_ordered]], keeping equal items in order.
+@overflow(wrap)
+priv fn sort_by_moving<T, O: SortOrder<T>>(mut xs: [T], ord: O, cmp: |T, T| -> Ordering fails E) fails E requires xs.len > SORT_SMALL_MAX {
+    let n: u64 = xs.len;
+    let size: u64 = std.mem.size_of<T>();
+    let words: u64 = n * size / 8;
+    let scratch: buf<u64> = std.buf.filled<u64>(2 * words + 8, 0);
+    let slot: SlSliceSlot<u64> = SlSliceSlot<u64> { slice: scratch.slice_mut(0, 2 * words + 8) };
+    let first_at: u64 = sl_slice_ptr<u64>(slot.slice);
+    let second_at: u64 = first_at + n * size;
+    let held_at: u64 = second_at + n * size;
+    // A slice of `T` for each copy and for the held item, as slice headers: where it starts, then its length.
+    let heads: [u64; 6] = [first_at, n, second_at, n, held_at, 2];
+    let at: u64 = sl_slice_ptr<u64>(heads[0..6]);
+    let c: MoveCopies = MoveCopies { first: at, first_at, second: at + 16, second_at, held: at + 32, held_at };
+    sl_memcpy(first_at, 0, sl_slice_ptr<T>(xs), 0, n * size);
+    let limit: u64 = 2 * (64 - n.leading_zeros());
+    split_moving<T, O>(c, 0, n, limit, false, ord, cmp)?;
+    sl_memcpy(sl_slice_ptr<T>(xs), 0, first_at, 0, n * size);
+    let _ = (slot.slice.len, heads[0], scratch.len())
+}
+
+/// How many neighbours [[mostly_ordered]] compares.
+priv const MOVE_LOOKS: u64 = 32;
+
+/// Whether `xs` is mostly in order, rising or falling, which [[sort_indexed_core]]'s merges finish faster than splitting:
+/// fewer than 1 in 4 of [[MOVE_LOOKS]] neighbours spread over it go the other way from the rest. Shuffled lists have
+/// about half.
+@overflow(wrap)
+priv fn mostly_ordered<T, O: SortOrder<T>>(xs: [T], ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E requires xs.len > MOVE_LOOKS {
+    let step: u64 = (xs.len - 1) / MOVE_LOOKS;
+    let falls: u64 = 0;
+    for look in 0..MOVE_LOOKS {
+        let at: u64 = look * step;
+        if order_cmp<T, O>(ord, xs[at + 1], xs[at], cmp)? is Ordering.Less { falls = falls + 1 }
+    };
+    falls < MOVE_LOOKS / 4 || falls > MOVE_LOOKS - MOVE_LOOKS / 4
+}
+
+/// Sorts items `lo..hi` of the first copy. With `bounded`, every one of them is at least the held item.
+@overflow(wrap)
+priv fn split_moving<T, O: SortOrder<T>>(c: MoveCopies, lo: u64, hi: u64, limit: u64, bounded: bool, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let size: u64 = std.mem.size_of<T>();
+    let (lo, hi, limit, bounded): (u64, u64, u64, bool) = (lo, hi, limit, bounded);
+    while hi - lo > MOVE_INSERT_MAX {
+        if limit == 0 {
+            merge_sort_moving<T, O>(c, lo, hi, ord, cmp)?;
+            return
+        };
+        limit = limit - 1;
+        let p: u64 = pick_pivot<T, O>(std.rt.rt_slice_mut_at<T>(c.first), lo, hi, ord, cmp)?;
+        // Equal to the held item, which none of them is less than: the items equal to it go first, and are done.
+        let all_equal: bool = bounded && !held_less<T, O>(c, p, ord, cmp)?;
+        let pivot: [u64; 4] = [0; 4];
+        let pivot_at: u64 = sl_slice_ptr<u64>(pivot[0..4]);
+        sl_memcpy(pivot_at, 0, c.first_at, p * size, size);
+        let mid: u64 = partition_moving<T, O>(c, lo, hi, p, all_equal, ord, cmp)?;
+        if all_equal {
+            lo = mid;
+            continue
+        };
+        // The items from `mid` on are not less than the pivot: hold it while that part is sorted.
+        let low_first: bool = mid - lo < hi - mid;
+        if low_first {
+            split_moving<T, O>(c, lo, mid, limit, bounded, ord, cmp)?;
+            sl_memcpy(c.held_at, 0, pivot_at, 0, size);
+            lo = mid;
+            bounded = true
+        } else {
+            let saved: [u64; 4] = [0; 4];
+            let saved_at: u64 = sl_slice_ptr<u64>(saved[0..4]);
+            sl_memcpy(saved_at, 0, c.held_at, 0, size);
+            sl_memcpy(c.held_at, 0, pivot_at, 0, size);
+            split_moving<T, O>(c, mid, hi, limit, true, ord, cmp)?;
+            sl_memcpy(c.held_at, 0, saved_at, 0, size);
+            hi = mid
+        }
+    };
+    insert_moving<T, O>(c.first, c.first_at, lo, hi, ord, cmp)?
+}
+
+/// Whether the held item is less than item `p` of the first copy.
+@overflow(wrap)
+priv fn held_less<T, O: SortOrder<T>>(c: MoveCopies, p: u64, ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E {
+    let size: u64 = std.mem.size_of<T>();
+    sl_memcpy(c.held_at, size, c.first_at, p * size, size);
+    let pair: [T] = std.rt.rt_slice_mut_at<T>(c.held);
+    order_cmp<T, O>(ord, pair[0], pair[1], cmp)? is Ordering.Less
+}
+
+/// The median of three items, or of three medians of three in long parts.
+@overflow(wrap)
+priv fn pick_pivot<T, O: SortOrder<T>>(xs: [T], lo: u64, hi: u64, ord: O, cmp: |T, T| -> Ordering fails E) -> u64 fails E {
+    let n: u64 = hi - lo;
+    let step: u64 = n / 8;
+    let (a, b, c): (u64, u64, u64) = (lo + step, lo + 4 * step, lo + 7 * step);
+    if n < 64 { return median_of<T, O>(xs, a, b, c, ord, cmp)? };
+    let s: u64 = step / 2;
+    let x: u64 = median_of<T, O>(xs, a - s, a, a + s, ord, cmp)?;
+    let y: u64 = median_of<T, O>(xs, b - s, b, b + s, ord, cmp)?;
+    let z: u64 = median_of<T, O>(xs, c - s, c, c + s, ord, cmp)?;
+    median_of<T, O>(xs, x, y, z, ord, cmp)?
+}
+
+@inline(always)
+priv fn median_of<T, O: SortOrder<T>>(xs: [T], a: u64, b: u64, c: u64, ord: O, cmp: |T, T| -> Ordering fails E) -> u64 fails E {
+    let ab: bool = order_cmp<T, O>(ord, xs[b], xs[a], cmp)? is Ordering.Less;
+    let bc: bool = order_cmp<T, O>(ord, xs[c], xs[b], cmp)? is Ordering.Less;
+    let ac: bool = order_cmp<T, O>(ord, xs[c], xs[a], cmp)? is Ordering.Less;
+    if ab == bc { b } else if ab == ac { c } else { a }
+}
+
+/// Splits items `lo..hi` of the first copy by the one at `p`: those less than it go first, in order, through the second
+/// copy. With `or_equal`, those not greater than it go first. Answers where the rest starts.
+@overflow(wrap)
+priv fn partition_moving<T, O: SortOrder<T>>(c: MoveCopies, lo: u64, hi: u64, p: u64, or_equal: bool, ord: O, cmp: |T, T| -> Ordering fails E) -> u64 fails E {
+    let size: u64 = std.mem.size_of<T>();
+    let xs: [T] = std.rt.rt_slice_mut_at<T>(c.first);
+    // Those that go first fill the second copy from `lo` up, and the rest from `hi` down, so they end up turned around.
+    let (front, back): (u64, u64) = (lo, hi);
+    for i in lo..hi {
+        let first: bool = if or_equal { !(order_cmp<T, O>(ord, xs[p], xs[i], cmp)? is Ordering.Less) } else { order_cmp<T, O>(ord, xs[i], xs[p], cmp)? is Ordering.Less };
+        let to: u64 = if first { front } else { back - 1 };
+        sl_memcpy(c.second_at, to * size, c.first_at, i * size, size);
+        front = front + (if first { 1 } else { 0 });
+        back = back - (if first { 0 } else { 1 })
+    };
+    sl_memcpy(c.first_at, lo * size, c.second_at, lo * size, (front - lo) * size);
+    for k in 0..(hi - front) { sl_memcpy(c.first_at, (front + k) * size, c.second_at, (hi - 1 - k) * size, size) };
+    front
+}
+
+/// Inserts items `lo + 1..hi` of the copy whose slice is at `slot` and whose items start at `at`, one by one into the
+/// run before them.
+@overflow(wrap)
+priv fn insert_moving<T, O: SortOrder<T>>(slot: u64, at: u64, lo: u64, hi: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let size: u64 = std.mem.size_of<T>();
+    let xs: [T] = std.rt.rt_slice_mut_at<T>(slot);
+    let held: [u64; 4] = [0; 4];
+    let held_at: u64 = sl_slice_ptr<u64>(held[0..4]);
+    for i in (lo + 1)..hi {
+        let to: u64 = i;
+        while to > lo && order_cmp<T, O>(ord, xs[i], xs[to - 1], cmp)? is Ordering.Less { to = to - 1 };
+        if to < i {
+            sl_memcpy(held_at, 0, at, i * size, size);
+            let k: u64 = i;
+            while k > to { sl_memcpy(at, k * size, at, (k - 1) * size, size); k = k - 1 };
+            sl_memcpy(at, to * size, held_at, 0, size)
+        }
+    }
+}
+
+/// Sorts items `lo..hi` of the first copy by inserting runs and merging them through the second copy, for parts whose
+/// pivots kept landing badly.
+@overflow(wrap)
+priv fn merge_sort_moving<T, O: SortOrder<T>>(c: MoveCopies, lo: u64, hi: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let size: u64 = std.mem.size_of<T>();
+    let at: u64 = lo;
+    while at < hi {
+        insert_moving<T, O>(c.first, c.first_at, at, std.num.min(at + MOVE_INSERT_MAX, hi), ord, cmp)?;
+        at = at + MOVE_INSERT_MAX
+    };
+    let width: u64 = MOVE_INSERT_MAX;
+    let in_first: bool = true;
+    while width < hi - lo {
+        let (src, src_at, dst_at): (u64, u64, u64) = if in_first { (c.first, c.first_at, c.second_at) } else { (c.second, c.second_at, c.first_at) };
+        let at: u64 = lo;
+        while at < hi {
+            let mid: u64 = std.num.min(at + width, hi);
+            let end: u64 = std.num.min(at + 2 * width, hi);
+            merge_moving<T, O>(src, src_at, dst_at, at, mid, end, ord, cmp)?;
+            at = end
+        };
+        in_first = !in_first;
+        width = width * 2
+    };
+    if !in_first { sl_memcpy(c.first_at, lo * size, c.second_at, lo * size, (hi - lo) * size) }
+}
+
+/// Merges the runs `lo..mid` and `mid..hi` of the copy whose slice is at `slot` and whose items start at `src_at`, into
+/// the same places from `dst_at`. Two runs already in order are copied whole.
+@overflow(wrap)
+priv fn merge_moving<T, O: SortOrder<T>>(slot: u64, src_at: u64, dst_at: u64, lo: u64, mid: u64, hi: u64, ord: O, cmp: |T, T| -> Ordering fails E) fails E {
+    let size: u64 = std.mem.size_of<T>();
+    let src: [T] = std.rt.rt_slice_mut_at<T>(slot);
+    if mid >= hi || !(order_cmp<T, O>(ord, src[mid], src[mid - 1], cmp)? is Ordering.Less) {
+        sl_memcpy(dst_at, lo * size, src_at, lo * size, (hi - lo) * size);
+        return
+    };
+    let (i, j, k): (u64, u64, u64) = (lo, mid, lo);
+    while i < mid && j < hi {
+        let right: bool = order_cmp<T, O>(ord, src[j], src[i], cmp)? is Ordering.Less;
+        sl_memcpy(dst_at, k * size, src_at, (if right { j } else { i }) * size, size);
+        j = j + (if right { 1 } else { 0 });
+        i = i + (if right { 0 } else { 1 });
+        k = k + 1
+    };
+    if i < mid { sl_memcpy(dst_at, k * size, src_at, i * size, (mid - i) * size) };
+    if j < hi { sl_memcpy(dst_at, k * size, src_at, j * size, (hi - j) * size) }
+}
