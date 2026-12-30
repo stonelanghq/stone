@@ -255,16 +255,30 @@ priv fn mix_cv_x4(
     mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
     c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
 ) -> [simd<u32, 4>; 2] {
-    // The wasm32 split of [[mix_rows]], repeated here rather than called, so the round chain under
-    // an AVX-512 caller stays within the compiler's 5-level cross-unit copy depth
-    // (`compiler.DIRECT_LEAF_MAX_DEPTH`): one level deeper and [[mix_round]] runs out of line on the
-    // baseline build.
-    let r: [simd<u32, 4>; 4] = if std.os.target_os() == 3u8 {
-        mix_rows_scalar(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
-    } else {
-        mix_rows_x4(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
-    };
-    [r[0] ^ r[2], r[1] ^ r[3]]
+    // The wasm32 split of [[mix_rows]] and the body of [[mix_rows_x4]], repeated here rather than
+    // called, so the round chain under an AVX-512 caller is as short as it can be: the compiler
+    // copies inline bodies into another unit only a few levels deep (`compiler.DIRECT_LEAF_MAX_DEPTH`,
+    // and fewer in some units), and past that [[mix_round]] runs out of line on the baseline build.
+    if std.os.target_os() == 3u8 {
+        let rs: [simd<u32, 4>; 4] = mix_rows_scalar(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
+        return [rs[0] ^ rs[2], rs[1] ^ rs[3]]
+    }
+    let m0: [u32; 4] = std.simd.u32x4.to_array(mv0)
+    let m1: [u32; 4] = std.simd.u32x4.to_array(mv1)
+    let m2: [u32; 4] = std.simd.u32x4.to_array(mv2)
+    let m3: [u32; 4] = std.simd.u32x4.to_array(mv3)
+    let r0: simd<u32, 4> = cv0
+    let r1: simd<u32, 4> = cv1
+    let r2: simd<u32, 4> = std.simd.u32x4.from_array([INITIAL_0, INITIAL_1, INITIAL_2, INITIAL_3])
+    let r3: simd<u32, 4> = std.simd.u32x4.from_array([c_lo, c_hi, block_len, flags])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m0[0], m0[1], m0[2], m0[3], m1[0], m1[1], m1[2], m1[3], m2[0], m2[1], m2[2], m2[3], m3[0], m3[1], m3[2], m3[3])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m0[2], m1[2], m0[3], m2[2], m1[3], m0[0], m1[0], m3[1], m0[1], m2[3], m3[0], m1[1], m2[1], m3[2], m3[3], m2[0])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m0[3], m1[0], m2[2], m3[0], m3[1], m0[2], m1[3], m3[2], m1[2], m1[1], m2[1], m0[0], m2[3], m3[3], m2[0], m0[1])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m2[2], m1[3], m3[0], m2[1], m3[2], m0[3], m3[1], m3[3], m1[0], m0[0], m2[3], m0[2], m1[1], m2[0], m0[1], m1[2])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m3[0], m3[1], m2[1], m2[3], m3[3], m2[2], m3[2], m2[0], m1[3], m0[2], m1[1], m0[3], m0[0], m0[1], m1[2], m1[0])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m2[1], m3[2], m2[3], m1[1], m2[0], m3[0], m3[3], m0[1], m3[1], m0[3], m0[0], m2[2], m0[2], m1[2], m1[0], m1[3])
+    mix_round(mut r0, mut r1, mut r2, mut r3, m2[3], m3[3], m1[1], m0[0], m0[1], m2[1], m2[0], m1[2], m3[2], m2[2], m0[2], m3[0], m0[3], m1[0], m1[3], m3[1]);
+    [r0 ^ r2, r1 ^ r3]
 }
 
 @inline(always)
@@ -292,39 +306,6 @@ priv fn mix_block(cv: [u32; 8], m: [u32; 16], c_lo: u32, c_hi: u32, block_len: u
         o0[0], o0[1], o0[2], o0[3], o1[0], o1[1], o1[2], o1[3],
         o2[0], o2[1], o2[2], o2[3], o3[0], o3[1], o3[2], o3[3],
     ]
-}
-
-/// Byte-aligned 16-bit lane rotate right on `simd<u32, 4>` via an explicit constant byte
-/// permutation (`shufflevector`): lowers to `vpshufb` on AVX2, `pshuflw`/`pshufhw` on SSE2/SSSE3,
-/// and `i8x16.shuffle` on wasm32 SIMD without invoking `simd_swizzle` (whose `SimdIsa.Generic`
-/// fallback is a 16-way lane sweep).
-@inline(always)
-priv fn rot16_x4(v: simd<u32, 4>) -> simd<u32, 4> {
-    let tmp: [u8; 16] = [0u8; 16]
-    std.simd.u32x4.store(v, mut tmp, 0u64)
-    let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(tmp, 0u64))
-    let r: simd<u8, 16> = std.simd.u8x16.from_array([
-        b[2], b[3], b[0], b[1], b[6], b[7], b[4], b[5],
-        b[10], b[11], b[8], b[9], b[14], b[15], b[12], b[13],
-    ])
-    std.simd.u8x16.store(r, mut tmp, 0u64)
-    std.simd.u32x4.load(tmp, 0u64)
-}
-
-/// Byte-aligned 8-bit lane rotate right on `simd<u32, 4>` via an explicit constant byte
-/// permutation (`shufflevector`): lowers to `vpshufb`/`pshufb` on AVX2/SSSE3, shift-or on SSE2,
-/// and `i8x16.shuffle` on wasm32 SIMD without invoking `simd_swizzle`.
-@inline(always)
-priv fn rot8_x4(v: simd<u32, 4>) -> simd<u32, 4> {
-    let tmp: [u8; 16] = [0u8; 16]
-    std.simd.u32x4.store(v, mut tmp, 0u64)
-    let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(tmp, 0u64))
-    let r: simd<u8, 16> = std.simd.u8x16.from_array([
-        b[1], b[2], b[3], b[0], b[5], b[6], b[7], b[4],
-        b[9], b[10], b[11], b[8], b[13], b[14], b[15], b[12],
-    ])
-    std.simd.u8x16.store(r, mut tmp, 0u64)
-    std.simd.u32x4.load(tmp, 0u64)
 }
 
 /// Interleaves 64-bit halves of `(a, b)` into canonical `zip1.2d` (`0..7,16..23`) and
@@ -371,7 +352,9 @@ priv fn transpose_u32x4(
 }
 
 /// One 4-wide SIMD BLAKE3 quarter-round. Computes `(a + x) + b` and `(a + y) + b` so the
-/// message addition overlaps with `b`'s previous rotate off the critical dependency path.
+/// message addition overlaps with `b`'s previous rotate off the critical dependency path. The
+/// rotates are the `rotate_right` intrinsic, not helper calls, so nothing here can be left out of
+/// line under an AVX-512 caller (see [[mix_cv_x4]]); with AVX-512 each is one `vprord`.
 @inline(always)
 @overflow(wrap)
 priv fn g4(
@@ -379,15 +362,13 @@ priv fn g4(
     x: simd<u32, 4>, y: simd<u32, 4>,
 ) {
     a = (a + x) + b
-    d = rot16_x4(d ^ a)
+    d = std.simd.u32x4.rotate_right(d ^ a, 16u32)
     c = c + d
-    let bc1: simd<u32, 4> = b ^ c
-    b = (bc1 >> std.simd.u32x4.splat(12u32)) | (bc1 << std.simd.u32x4.splat(20u32))
+    b = std.simd.u32x4.rotate_right(b ^ c, 12u32)
     a = (a + y) + b
-    d = rot8_x4(d ^ a)
+    d = std.simd.u32x4.rotate_right(d ^ a, 8u32)
     c = c + d
-    let bc2: simd<u32, 4> = b ^ c
-    b = (bc2 >> std.simd.u32x4.splat(7u32)) | (bc2 << std.simd.u32x4.splat(25u32))
+    b = std.simd.u32x4.rotate_right(b ^ c, 7u32)
 }
 
 /// One full 4-wide `simd<u32, 4>` BLAKE3 round (4 columns + 4 diagonals).
@@ -2185,8 +2166,7 @@ priv fn compress_4chunks_x4_v4_into(mut out: [simd<u32, 4>; 8], kv: [simd<u32, 4
 /// exactly 8 chunks go to [[hash_8chunks_v4]], and here they would be hashed with an empty ninth. Built for AVX-512, since only
 /// callers that checked `std.cpu.has_avx512_v4()` reach it, so its inlined helpers are too. 8 whole
 /// chunks and a partial one take the 8-wide kernel and [[fold8_unkeyed]] instead of the streaming
-/// hasher's one-at-a-time parents. The compiler doesn't copy `mix_rows_x4` into this function's
-/// shard yet, so the fold, the partial chunk and the root still run the baseline round code.
+/// hasher's one-at-a-time parents.
 @target_feature(x86: "avx512_v4")
 @overflow(wrap)
 priv fn hash_few_chunks_wide(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32]
@@ -2203,6 +2183,29 @@ priv fn hash_few_chunks_wide(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32]
             let buf: [u8; 4096] = [0u8; 4096]
             let _ = std.slice.copy_from(mut buf[0..whole], bytes[0..whole])
             compress_4chunks_x4_v4_into(mut v, splat_key_x4(key), buf, 0, flags)
+        }
+        if full == 4 {
+            // Parents (0, 1) and (2, 3) don't depend on each other, so they compress together in
+            // one 4-lane block (two lanes used); then the root, or, with a partial chunk 4 after
+            // them, the subtree and that chunk joined under the root.
+            let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+            let kv: [simd<u32, 4>; 8] = [z; 8]
+            let m: [simd<u32, 4>; 16] = [z; 16]
+            for wi in 0..8 {
+                let a: [u32; 4] = std.simd.u32x4.to_array(v[wi])
+                kv[wi] = std.simd.u32x4.splat(key[wi])
+                m[wi] = std.simd.u32x4.from_array([a[0], a[2], 0u32, 0u32])
+                m[wi + 8] = std.simd.u32x4.from_array([a[1], a[3], 0u32, 0u32])
+            }
+            let p: [simd<u32, 4>; 8] = mix_block_x4(kv, m, z, z, std.simd.u32x4.splat(PARENT))
+            let q: [[u32; 4]; 8] = [[0u32; 4]; 8]
+            for wi in 0..8 { q[wi] = std.simd.u32x4.to_array(p[wi]) }
+            let pm: [u32; 16] = [q[0][0], q[1][0], q[2][0], q[3][0], q[4][0], q[5][0], q[6][0], q[7][0], q[0][1], q[1][1], q[2][1], q[3][1], q[4][1], q[5][1], q[6][1], q[7][1]]
+            if whole == len { return words_to_bytes32(compress_cv_body(key, pm, 0, BLOCK_LEN.to_u32(), PARENT | ROOT)) }
+            let left: [u32; 8] = compress_cv_body(key, pm, 0, BLOCK_LEN.to_u32(), PARENT)
+            let right: [u32; 8] = compress_partial_chunk_body(key, 0, bytes[whole..len], 4, 0)
+            let rm: [u32; 16] = [left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7], right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7]]
+            return words_to_bytes32(compress_cv_body(key, rm, 0, BLOCK_LEN.to_u32(), PARENT | ROOT))
         }
         for wi in 0..8 {
             let a: [u32; 4] = std.simd.u32x4.to_array(v[wi])
