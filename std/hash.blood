@@ -1936,6 +1936,9 @@ pub fn std.hash.Blake3.finish_into(h: std.hash.Blake3, mut out: [u8]) {
 @overflow(wrap)
 priv fn hash_multi_chunk(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32] {
     let len: u64 = bytes.len
+    if flags == 0u32 && len >= 2 * CHUNK_LEN && len < 16 * CHUNK_LEN && len != 8 * CHUNK_LEN && std.cpu.has_avx512_v4() {
+        return hash_few_chunks_wide(key, flags, bytes)
+    }
     if len > CHUNK_LEN && len <= 2 * CHUNK_LEN {
         let c0: [u32; 8] = compress_chunk(key, bytes, 0, 0, flags)
         let c1: [u32; 8] = compress_partial_chunk(key, flags, bytes[CHUNK_LEN..len], 1, 0)
@@ -2080,6 +2083,86 @@ priv fn hash_multi_chunk(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32] {
     }
     h.update(bytes[at..len])
     h.finish()
+}
+
+/// [[compress_4chunks_x4_blocks]] over all 16 blocks with AVX-512: the same `simd<u32, 4>` code,
+/// where the 12- and 7-bit rotates become one `vprord` each. AVX-512 only:
+/// [[hash_few_chunks_wide]] calls it after `std.cpu.has_avx512_v4()`.
+@target_feature(x86: "avx512_v4")
+@overflow(wrap)
+priv fn compress_4chunks_x4_v4_into(mut out: [simd<u32, 4>; 8], kv: [simd<u32, 4>; 8], bytes: [u8], counter: u64, flags: u32)
+    requires 4 * CHUNK_LEN <= bytes.len {
+    let win: [u8] = bytes[0..4 * CHUNK_LEN]
+    let cv: [simd<u32, 4>; 8] = kv
+    let c_lo: simd<u32, 4> = counters_lo_x4(counter)
+    let c_hi: simd<u32, 4> = counters_hi_x4(counter)
+    for b in 0..CHUNK_BLOCKS {
+        let p: u64 = b << 6
+        let bf: u32 = flags | (if b == 0 { CHUNK_START } else { 0 }) | (if b == CHUNK_BLOCKS - 1 { CHUNK_END } else { 0 })
+        let q0: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p), std.simd.u32x4.load(win, p + 1024), std.simd.u32x4.load(win, p + 2048), std.simd.u32x4.load(win, p + 3072))
+        let q1: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p + 16), std.simd.u32x4.load(win, p + 1040), std.simd.u32x4.load(win, p + 2064), std.simd.u32x4.load(win, p + 3088))
+        let q2: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p + 32), std.simd.u32x4.load(win, p + 1056), std.simd.u32x4.load(win, p + 2080), std.simd.u32x4.load(win, p + 3104))
+        let q3: [simd<u32, 4>; 4] = transpose_u32x4(std.simd.u32x4.load(win, p + 48), std.simd.u32x4.load(win, p + 1072), std.simd.u32x4.load(win, p + 2096), std.simd.u32x4.load(win, p + 3120))
+        cv = mix_block_x4(
+            cv,
+            [q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3],
+             q2[0], q2[1], q2[2], q2[3], q3[0], q3[1], q3[2], q3[3]],
+            c_lo, c_hi, std.simd.u32x4.splat(bf))
+    }
+    out = cv
+    if blake3_is_keyed(flags) { blake3_wipe_x4(mut cv) }
+}
+
+/// One-shot BLAKE3 of 2 to 15 whole chunks and at most one partial chunk after them, on a CPU
+/// with AVX-512: the whole chunks are compressed together instead of one after another, up to 4
+/// in [[compress_4chunks_x4_v4_into]] and more in [[compress_16chunks_x16_into]], from a
+/// zero-padded copy so the unused lanes read inside it. Their chaining values then go up the tree
+/// as in [[push_cv]]; a partial last chunk goes through the streaming hasher, and otherwise the
+/// last whole chunk's value folds the stack into the root. Only one-shot `std.hash.blake3`, which has
+/// no key, reaches it (through [[hash_multi_chunk]]), so nothing here is wiped. `flags == 0` is part
+/// of its contract: a keyed caller stops with `requires_violation`.
+@overflow(wrap)
+priv fn hash_few_chunks_wide(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32]
+    requires flags == 0u32 && 2 * CHUNK_LEN <= bytes.len && bytes.len < 16 * CHUNK_LEN {
+    let len: u64 = bytes.len
+    let full: u64 = len / CHUNK_LEN
+    let whole: u64 = full * CHUNK_LEN
+    let g: [[u32; 16]; 8] = [[0u32; 16]; 8]
+    if full <= 4 {
+        let v: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0u32); 8]
+        if full == 4 {
+            compress_4chunks_x4_v4_into(mut v, splat_key_x4(key), bytes, 0, flags)
+        } else {
+            let buf: [u8; 4096] = [0u8; 4096]
+            let _ = std.slice.copy_from(mut buf[0..whole], bytes[0..whole])
+            compress_4chunks_x4_v4_into(mut v, splat_key_x4(key), buf, 0, flags)
+        }
+        for wi in 0..8 {
+            let a: [u32; 4] = std.simd.u32x4.to_array(v[wi])
+            for j in 0..4 { g[wi][j] = a[j] }
+        }
+    } else {
+        let buf: [u8; 16384] = [0u8; 16384]
+        let _ = std.slice.copy_from(mut buf[0..whole], bytes[0..whole])
+        compress_16chunks_x16_into(mut g, key, buf, 0, 0, flags)
+    }
+    let h: std.hash.Blake3 = hasher(key, flags)
+    let out: [u8; 32] = [0u8; 32]
+    if whole < len {
+        for i in 0..full { push_cv(mut h, extract_cv16_lane(g, i)) }
+        h.update(bytes[whole..len])
+        out = h.finish()
+    } else {
+        for i in 0..full - 1 { push_cv(mut h, extract_cv16_lane(g, i)) }
+        let cv: [u32; 8] = extract_cv16_lane(g, full - 1)
+        while h.depth > 1 {
+            h.depth = h.depth - 1
+            cv = parent_cv(h.stack[h.depth], cv, key, flags)
+        }
+        let o: Blake3Output = parent_output(h.stack[0], cv, key, flags)
+        out = words_to_bytes32(compress_cv(o.cv, o.block, 0, o.block_len, o.flags | ROOT))
+    }
+    out
 }
 
 /// Loads `count <= 64` bytes from `bytes[at..at + count]` into a zero-padded 4x`u32x4` block and

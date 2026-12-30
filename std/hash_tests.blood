@@ -1295,6 +1295,73 @@ priv fn blake3_16chunks_x8(k: [u32; 8], data: [u8], counter: u64, flags: u32) ->
     out
 }
 
+/// One-shot `blake3` of 2 to 15 chunks, whole and with a partial chunk after them, against the
+/// `blake3` crate (1.8.2) on the official vectors' input. With AVX-512 these lengths take the
+/// 4-lane or 16-lane kernels; exactly 8 chunks keeps its 8-wide path.
+test "blake3 matches the blake3 crate from 2 to 15 chunks" {
+    let want: [(u64, str); 15] = [
+        (2048, "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"),
+        (2049, "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"),
+        (3072, "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2"),
+        (3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
+        (4096, "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"),
+        (4097, "9b4052b38f1c5fc8b1f9ff7ac7b27cd242487b3d890d15c96a1c25b8aa0fb995"),
+        (5000, "ee78d92070de3df1c57c37002abf0a6b1a6589acdeef4d8ffac7cf3d9e8f2836"),
+        (5120, "9cadc15fed8b5d854562b26a9536d9707cadeda9b143978f319ab34230535833"),
+        (7168, "61da957ec2499a95d6b8023e2b0e604ec7f6b50e80a9678b89d2628e99ada77a"),
+        (7169, "a003fc7a51754a9b3c7fae0367ab3d782dccf28855a03d435f8cfe74605e7817"),
+        (9216, "e5ef79624045ef3e98fd23342e61d7eb965997b32928f9de591cd0d465a223fb"),
+        (12288, "2333a43f70b71752a5b3c0cbae3f68a054de8f183c34b55ba883d92faa6c4199"),
+        (15360, "dc62f909be1b86aeffb12594b22fd9756540022f0ac9a050730d6989a036f6b0"),
+        (15361, "0d1ebcb99b783dfd4bd6f1864b71b465d35105bf8d6af2ef275d4a4850d84049"),
+        (16383, "7529418ecb789a30254899f229522ccde05234d2019c5ec5072bc4685a57658d"),
+    ]
+    let big: std.bytes.Bytes = std.hash_tests.make_pattern(16383)
+    for (n, hex) in want {
+        assert std.hash_tests.eq32(std.hash.blake3(big.view_of()[0..n]), std.hash_tests.hex32(hex))
+    }
+}
+
+/// One-shot `blake3` against the streaming hasher, which never takes the 4- or 16-lane path, at
+/// every whole count of 2 to 15 chunks, and with 1 and 1,023 bytes of a partial chunk after each.
+test "blake3 one-shot matches streaming at every count of 2 to 15 chunks, whole and partial" {
+    let big: std.bytes.Bytes = std.hash_tests.make_pattern(16383)
+    let v: [u8] = big.view_of()
+    for c in 2..16u64 {
+        for extra in [0u64, 1, 1023] {
+            let n: u64 = c * 1024u64 + extra
+            if n > 16383u64 { continue }
+            let h: std.hash.Blake3 = std.hash.Blake3.new()
+            h.update(v[0..n])
+            assert std.hash.blake3(v[0..n]) == h.finish()
+        }
+    }
+}
+
+/// The 4-lane AVX-512 chunk kernel against the plain `simd<u32, 4>` one: every flag set, and
+/// counters whose low 32 bits carry inside the four lanes. Skipped on a CPU without AVX-512.
+test "blake3 4-lane AVX-512 chunk kernel matches the simd<u32, 4> one" {
+    if !std.cpu.has_avx512_v4() {
+        std.test.skip("no AVX-512 on this CPU, so the 4-lane AVX-512 kernel was not run")
+        return
+    }
+    let buf = Vec.filled(4 * CHUNK_LEN, 0u8)
+    for i in 0..buf.len() { buf[i] = ((i * 167 + (i >> 8) * 101 + 31) & 0xff).to_u8() }
+    let data = buf.view_of()
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = ((i * 53 + 7) & 0xff).to_u8() }
+    let k = key_words(key)
+    for flags in [0u32, KEYED_HASH, DERIVE_KEY_MATERIAL] {
+        for counter in [0u64, 4u64, 0xffff_fffcu64, 0xffff_fffdu64, 0xffff_ffffu64, (3u64 << 32) | 0xffff_fffeu64] {
+            let want: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0u32); 8]
+            compress_4chunks_x4_blocks(mut want, splat_key_x4(k), data, 0, counter, flags, CHUNK_BLOCKS)
+            let got: [simd<u32, 4>; 8] = [std.simd.u32x4.splat(0u32); 8]
+            compress_4chunks_x4_v4_into(mut got, splat_key_x4(k), data, counter, flags)
+            for wi in 0..8 { assert std.simd.u32x4.to_array(got[wi]) == std.simd.u32x4.to_array(want[wi]) }
+        }
+    }
+}
+
 /// The 16-lane AVX-512 kernels against the 8-wide ones they stand in for: every flag set, and
 /// counters whose low 32 bits carry inside the sixteen lanes. Without AVX-512 only the dispatching
 /// wrappers are checked, since they then take the 8-wide path themselves.
@@ -1341,6 +1408,7 @@ test "blake3 16-lane AVX-512 chunk and parent kernels match the 8-wide ones" {
             assert g16[2] == want && g16[3] == gs[3]
         }
     }
+    if !wide { std.test.skip("no AVX-512 on this CPU: the 8-wide kernels passed, the 16-lane ones were not run") }
 }
 
 @budget(max_heap_allocs: 0)
