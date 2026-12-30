@@ -18,8 +18,8 @@ gh workflow run vial-release.yml -f adds='`simd_madd` for bytes'
 
 1. Checks that this commit passed the merge queue, picks the tag and writes the notes.
 2. Builds the Linux files with Anomaly's own release script, in the container they pin. See [`linux.sh`](../../tools/vial/release/linux.sh).
-3. Has each file build the compiler again, on a machine of its own kind. See [`verify.sh`](../../tools/vial/release/verify.sh).
-4. Attests both files and puts them in a draft, which only people who can write to this repository see.
+3. Runs a smoke test on a machine of each kind: the file starts on old systems and builds the compiler again. See [`verify.sh`](../../tools/vial/release/verify.sh).
+4. Checks that the tag is still free, attests both files and puts them in a draft, which only people who can write to this repository see.
 
 No job has a secret. The only one that can write to the repository runs nothing that was built, and it checks each file against the digest from the job that built it.
 
@@ -31,4 +31,4 @@ tools/vial/release/macos.sh /tmp/seed-release
 vial-ci release-publish seed-v0.0.28-1 --macos /tmp/seed-release/dist
 ```
 
-`release-publish` checks GitHub's attestation of the Linux files, adds the macOS file to `SHA256SUMS.txt` and makes the release public. It prints the new [`seed.json`](../../.github/release/seed.json). `/tmp/seed-release` is over 10 GB and can go then. If you don't want the draft, `gh release delete` removes it.
+`release-publish` checks GitHub's attestation of the Linux files, adds the macOS file to `SHA256SUMS.txt` and makes the release public. It refuses a tag that names another commit, and looks again afterwards. Then it prints a `seed.json` for the release, which `seed.sh` can't use yet because it doesn't know `repo`. `/tmp/seed-release` is about 6 GB and can go then. If you don't want the draft, `gh release delete` removes it.

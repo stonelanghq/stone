@@ -1,8 +1,8 @@
 #!/bin/sh
-# tools/vial/release/verify.sh FILE DIR: checks a Linux release file on a machine of its own kind, using the new
-# folder DIR.
+# tools/vial/release/verify.sh FILE DIR: a smoke test for a Linux release file, on a machine of its own kind, using
+# the new folder DIR. It doesn't look at digests or attestations.
 #
-# It has to start on the oldest systems that Anomaly supports, and to build the compiler in this checkout, which is
+# The file has to start on the oldest systems that Anomaly supports, and to build the compiler in this checkout, which is
 # what a seed is for. The compiler that comes out builds, tests and runs a new program.
 set -eu
 

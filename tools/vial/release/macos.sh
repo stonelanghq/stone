@@ -3,7 +3,7 @@
 #
 # The steps are those of the macOS job in Anomaly's compiler-release.yml: PGO, ThinLTO, an ad-hoc signature and their
 # own checks. It needs about 18 GB of memory and Apple's command line tools. The file ends up in OUT/dist, and the
-# rest of OUT is about 10 GB that can go.
+# rest of OUT is about 6 GB that can go.
 set -euo pipefail
 
 out=${1:?usage: macos.sh OUT}
