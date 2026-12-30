@@ -32,9 +32,10 @@ priv enum LoopOp {
     End
     Continue
     Return
-    /// Gives `a` as many items as `b`, one more, or one less.
+    /// Gives `a` as many items as `b`, one more by a method, one more by a call that takes it `mut`, or one less.
     Share { owned: bool }
     Push
+    Stretch
     Trim
 }
 
@@ -74,6 +75,7 @@ priv fn LoopOp.text(op: LoopOp) -> str {
         .Return => "return t"
         .Share { owned } => if owned { "a = b.clone()" } else { "a = b" }
         .Push => "a.push(1)"
+        .Stretch => "stretch(mut a)"
         .Trim => "trim(mut a)"
     }
 }
@@ -111,6 +113,12 @@ priv fn random_let(mut dice: std.rand.Rng, mut body: Vec<LoopOp>, mut scope: Vec
     name
 }
 
+/// Something that changes how long `a` is.
+priv fn random_change(mut dice: std.rand.Rng, owned: bool) -> LoopOp {
+    if !owned { return .Share { owned } }
+    match dice.below(4) { 0 => .Push, 1 => .Stretch, 2 => .Trim, _ => .Share { owned } }
+}
+
 /// Adds a few pieces to `body`, at most two blocks deep. `scope` has what can be used there.
 priv fn random_body(mut dice: std.rand.Rng, mut body: Vec<LoopOp>, scope: Vec<str>, owned: bool, depth: u64) {
     let known = scope.clone()
@@ -136,10 +144,8 @@ priv fn random_body(mut dice: std.rand.Rng, mut body: Vec<LoopOp>, scope: Vec<st
             }
             6 => body.push(.Set { name: pick_place(mut dice, known), value: random_sum(mut dice, known) })
             7 => body.push(.Bump { name: pick_place(mut dice, known) })
-            8 => {
-                let change: LoopOp = match dice.below(3) { 0 if owned => .Push, 1 if owned => .Trim, _ => .Share { owned } }
-                body.push(change)
-            }
+            8 => body.push(random_change(mut dice, owned))
+            11 | 12 if owned => body.push(random_change(mut dice, owned))
             9 | 10 => {
                 let row: LoopSum = if dice.below(4) == 0 { random_sum(mut dice, known) } else { .Ahead { name: pick(mut dice, scope), by: dice.below(2) } }
                 body.push(.ReadRow { row, at: random_sum(mut dice, known) })
@@ -158,7 +164,12 @@ priv fn random_block(mut dice: std.rand.Rng, mut body: Vec<LoopOp>, scope: Vec<s
 priv fn random_loop(mut dice: std.rand.Rng, owned: bool) -> RandomLoop {
     let (a, b) = if owned { ("a.len()", "b.len()") } else { ("a.len", "b.len") }
     let l = RandomLoop { owned, wraps: dice.below(4) == 0, start: dice.below(3) / 2, end: pick(mut dice, ["n", "n", "k", "q.left", a, b]) }
-    random_body(mut dice, mut l.body, ["n", "k", "w", "q.left", "q.len()", "q.peek()", "i"], owned, 0)
+    // Where lists grow and shrink, only that is tried, or `q.len()` would find every mistake first.
+    let calls: Vec<str> = if owned { ["q.peek()"] } else { ["q.peek()", "q.len()"] }
+    let scope: Vec<str> = ["n", "k", "w", "q.left"]
+    scope.append_cloned(calls)
+    scope.push("i")
+    random_body(mut dice, mut l.body, scope, owned, 0)
     l
 }
 
@@ -240,7 +251,7 @@ priv fn LoopRun.turn(mut r: LoopRun, body: Vec<LoopOp>) -> TurnEnd {
             .Continue => return .Done
             .Return => return .Returned
             .Share => r.a = r.b
-            .Push => r.a += 1
+            .Push | .Stretch => r.a += 1
             .Trim => r.a = r.a.saturating_sub(1)
         }
         at += 1
@@ -293,8 +304,9 @@ priv fn LoopRun.passes(mut r: LoopRun, line: str) -> bool fails { std.Overflow }
 priv struct LineCount {
     /// How many got a line.
     loops: u64 = 0
-    /// How often one failed, and how often it did though the loop would have finished.
+    /// How often one failed.
     failed: u64 = 0
+    /// How often one failed though the loop would have finished, or changed a number.
     wrong: u64 = 0
 }
 
@@ -304,7 +316,7 @@ fails { std.os.Errno, std.sys.IoError, NotFound, blood.emit.EmitFault, blood.dri
     let dice = std.rand.seeded(seed)
     let loops = [random_loop(mut dice, owned) for _ in 0..count]
     let functions: Vec<str> = [QUEUE]
-    if owned { functions.push("fn trim(mut v: Vec<u64>) { let _ = v.pop() ?? 0 }") }
+    if owned { functions.push("fn stretch(mut v: Vec<u64>) { v.push(1) }\n\nfn trim(mut v: Vec<u64>) { let _ = v.pop() ?? 0 }") }
     for at in 0..count { functions.push(loops[at].text("f$at")) }
     let out = LineCount {}
     for (name, lines) in if owned { lines_beside_std(functions)? } else { lines_for(functions)? } {
@@ -317,8 +329,12 @@ fails { std.os.Errno, std.sys.IoError, NotFound, blood.emit.EmitFault, blood.dri
             let run = LoopRun { names, wraps: l.wraps, a: dice.below(14), b: dice.below(14), rows: [dice.below(10) for _ in 0..dice.below(6)] }
             let end = run.get(l.end)
             if l.start >= end || end > 100 { continue }
-            let first = run.clone()
-            if std.text.split(lines, "; ").all({ line => first.passes(line) ?? false }) { continue }
+            // The lines run on a copy, because the loop is judged as it is without them. They may not change anything.
+            let after = run.clone()
+            let goes_on = std.text.split(lines, "; ").all({ line => after.passes(line) ?? false })
+            after.names.truncate(run.names.len())
+            if after.names != run.names { out.wrong += 1 }
+            if goes_on { continue }
             out.failed += 1
             if run.finishes(l, end) { out.wrong += 1 }
         }
