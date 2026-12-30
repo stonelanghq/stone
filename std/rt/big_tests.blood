@@ -1,0 +1,338 @@
+/// Big buffer blocks (`std/rt/big.blood`): which blocks become mappings, how every way a block
+/// leaves finds its kind by its address, growth by `mremap` with every byte kept, the per-thread
+/// cache's cap, and its return at thread exit. Tests that read the radix after a mapping went back
+/// run in a child, where no other test can map the same range in between.
+namespace std.rt;
+
+/// Latched flags of a plain run: sanitizers looked at, none on, no profiler.
+priv const BT_PLAIN: u64 = CACHE_SAN_INIT;
+
+priv const BT_MIB: u64 = 1048576u64;
+
+priv fn bt_linux() -> bool { std.os.target_os() == 0u8 && std.os.linux() }
+
+/// This thread's `%BufCacheExt` with its freed-mapping cache emptied, so a test starts from none.
+priv fn bt_fresh() -> u64 {
+    let table: u64 = cache_ext()
+    big_cache_flush(table)
+    table
+}
+
+/// Writes one word into every 4 KiB page of the `bytes` at `addr`, from its page index.
+priv fn bt_fill(addr: u64, bytes: u64) {
+    for p in 0..(bytes >> 12u64) { rt_store_u64(addr, p << 12u64, p ^ 0x5A5Au64) }
+}
+
+/// Whether every page word [[bt_fill]] wrote in the first `bytes` at `addr` is still there.
+priv fn bt_intact(addr: u64, bytes: u64) -> bool {
+    for p in 0..(bytes >> 12u64) {
+        if rt_load_u64(addr, p << 12u64) != (p ^ 0x5A5Au64) { return false }
+    }
+    true
+}
+
+/// [[buf_resize_aligned]] on a 1-byte-item block, as `Vec<u8>` growth and shrink call it.
+priv fn bt_resize(data: u64, cap: u64, new_cap: u64) -> u64 {
+    let keep: u64 = if cap < new_cap { cap } else { new_cap }
+    buf_resize_aligned(data, cap, keep, new_cap, class_of(new_cap + BUF_GUARD_BYTES), 1u64, 16u64, 0u64, BT_PLAIN)
+}
+
+test "a 4 MiB buffer block is a mapping of its own, and its free goes to the thread's cache" {
+    if !bt_linux() { return }
+    let table: u64 = bt_fresh()
+    let a: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+    assert big_holds(a) && (a & (BT_MIB - 1u64)) == BIG_HEAD
+    assert rt_load_u64(a - BIG_HEAD, BIG_MAP_AT) == big_span(BIG_MIN_BYTES)
+    // One byte under, with no cached mapping to take, stays a `malloc` block.
+    let below: u64 = buf_block_flags(BIG_MIN_BYTES - 1u64, 16u64, BT_PLAIN)
+    assert below != 0u64 && !big_holds(below)
+    rt_host_free(below)
+    buf_free_bytes(a, BIG_MIN_BYTES)
+    assert rt_load_u64(table, BIG_CACHE_AT) == a - BIG_HEAD
+    // The next one takes the cached mapping, warm, and so does a 64 KiB one once a mapping waits.
+    let b: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+    assert b == a && rt_load_u64(table, BIG_CACHE_AT) == 0u64
+    rt_host_free(b)
+    let small: u64 = buf_block_flags(BIG_TAKE_MIN, 16u64, BT_PLAIN)
+    assert small == a
+    rt_free(small)
+    assert rt_load_u64(table, BIG_CACHE_AT) == a - BIG_HEAD
+    big_cache_flush(table)
+    assert rt_load_u64(table, BIG_CACHE_AT) == 0u64
+}
+
+test "a malloc block is never read as big, even on a 1 MiB boundary plus the header" {
+    if !bt_linux() { return }
+    // The offset alone is not enough: only this runtime's own mappings carry the radix bit.
+    let p: u64 = rt_host_alloc_aligned(8u64 * BT_MIB, BT_MIB)
+    assert p != 0u64 && (p & (BT_MIB - 1u64)) == 0u64
+    assert !big_holds(p + BIG_HEAD)
+    rt_host_free(p)
+    // A block a C caller made with `malloc` goes back to `free` by every runtime exit.
+    let c1: u64 = rt_alloc_host(8u64 * BT_MIB)
+    assert c1 != 0u64 && !big_holds(c1)
+    rt_free(c1)
+    let c2: u64 = rt_alloc_host(8u64 * BT_MIB)
+    rt_host_free(c2)
+    let c3: u64 = rt_alloc_host(8u64 * BT_MIB)
+    buf_free_bytes(c3, 8u64 * BT_MIB)
+    let c4: u64 = rt_alloc_host(8u64 * BT_MIB)
+    block_release(BUF_CLASS_UNCACHED, c4, 8u64 * BT_MIB, false)
+}
+
+test "only a plain run on Linux makes big blocks: guard, scrub, no-cache and profiler keep the host's" {
+    if !bt_linux() { return }
+    assert big_wants(BIG_MIN_BYTES, 16u64, BT_PLAIN) && big_wants(BIG_MIN_BYTES, BUF_BLOCK_ALIGN, BT_PLAIN)
+    assert !big_wants(BIG_MIN_BYTES, 128u64, BT_PLAIN)
+    assert !big_wants(BIG_MIN_BYTES, 16u64, 0u64)
+    for f in [CACHE_GUARD_ON, CACHE_SCRUB_ON, CACHE_NOCACHE_ON, CACHE_PROF_SITES_ON, CACHE_PROF_LIVE_ON] {
+        assert !big_wants(BIG_MIN_BYTES, 16u64, BT_PLAIN | f) && !big_may(BIG_MIN_BYTES, 16u64, BT_PLAIN | f)
+    }
+    // `--asan` and `--tsan` runs set `BLOOD_RT_NOCACHE=1`; a scrub run frees through the release path.
+    let scrubbed: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN | CACHE_SCRUB_ON)
+    assert scrubbed != 0u64 && !big_holds(scrubbed)
+    block_release(BUF_CLASS_UNCACHED, scrubbed, BIG_MIN_BYTES, true)
+    let uncached: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN | CACHE_NOCACHE_ON)
+    assert uncached != 0u64 && !big_holds(uncached)
+    rt_host_free(uncached)
+    // The guarded vault keeps its own blocks, exact to the byte.
+    let guarded: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN | CACHE_GUARD_ON)
+    assert guarded != 0u64 && !big_holds(guarded)
+    rt_host_free(guarded)
+}
+
+test "growth from 2 MiB moves into a mapping, mremap grows it, and a shrink below the take size moves back" {
+    if !bt_linux() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report({ =>
+            let table: u64 = bt_fresh()
+            let cap0: u64 = 2u64 * BT_MIB
+            let h: u64 = buf_alloc_checked(cap0, 1u64, 0u64)
+            assert !big_holds(h)
+            bt_fill(h, cap0)
+            // Up across 4 MiB: a fresh mapping, the 2 MiB copied once.
+            let cap1: u64 = 6u64 * BT_MIB
+            let g1: u64 = bt_resize(h, cap0, cap1)
+            assert big_holds(g1) && bt_intact(g1, cap0) && rt_load_u64(g1, cap1) == 0u64
+            bt_fill(g1, cap1)
+            // Big to big: `mremap`, in place or moved to a fresh range; the old range keeps no bit.
+            let cap2: u64 = 40u64 * BT_MIB
+            let g2: u64 = bt_resize(g1, cap1, cap2)
+            assert big_holds(g2) && bt_intact(g2, cap1) && rt_load_u64(g2, cap2) == 0u64
+            assert rt_load_u64(g2 - BIG_HEAD, BIG_MAP_AT) == big_span(cap2 + BUF_GUARD_BYTES)
+            if g2 != g1 { assert !big_marked(g1 - BIG_HEAD) }
+            bt_fill(g2, cap2)
+            // A shrink that stays big gives the tail back in place.
+            let cap3: u64 = 5u64 * BT_MIB
+            let g3: u64 = bt_resize(g2, cap2, cap3)
+            assert g3 == g2 && bt_intact(g3, cap3)
+            assert rt_load_u64(g3 - BIG_HEAD, BIG_MAP_AT) == big_span(cap3 + BUF_GUARD_BYTES)
+            // Down below the take size: a `malloc` block again, the mapping to the cache.
+            let cap4: u64 = 32768u64
+            let g4: u64 = bt_resize(g3, cap3, cap4)
+            assert !big_holds(g4) && bt_intact(g4, cap4)
+            assert rt_load_u64(table, BIG_CACHE_AT) == g3 - BIG_HEAD
+            assert rt_load_u64(g3 - BIG_HEAD, BIG_STATE_AT) == BIG_FREED
+            buf_free_bytes(g4, cap4 + BUF_GUARD_BYTES)
+            big_cache_flush(table)
+            assert !big_marked(g3 - BIG_HEAD)
+        })?
+        assert status == 0
+    }
+}
+
+test "a buffer growing past 256 KiB moves into a mapping, a fresh one of that size does not" {
+    if !bt_linux() { return }
+    let table: u64 = bt_fresh()
+    let fresh: u64 = buf_block_flags(BIG_GROW_MIN, 16u64, BT_PLAIN)
+    assert fresh != 0u64 && !big_holds(fresh)
+    rt_host_free(fresh)
+    let cap0: u64 = 131072u64
+    let h: u64 = buf_alloc_checked(cap0, 1u64, 0u64)
+    assert !big_holds(h)
+    bt_fill(h, cap0)
+    let g: u64 = bt_resize(h, cap0, 2u64 * cap0)
+    assert big_holds(g) && bt_intact(g, cap0)
+    rt_host_free(g)
+    assert rt_load_u64(table, BIG_CACHE_AT) == g - BIG_HEAD
+    big_cache_flush(table)
+}
+
+test "a malloc block that shrinks stays a malloc block, shrunk by realloc" {
+    if !bt_linux() { return }
+    let table: u64 = bt_fresh()
+    let cap0: u64 = 3000000u64
+    let h: u64 = buf_alloc_checked(cap0, 1u64, 0u64)
+    assert !big_holds(h)
+    bt_fill(h, cap0)
+    let g: u64 = bt_resize(h, cap0, 300000u64)
+    assert !big_holds(g) && bt_intact(g, 300000u64)
+    buf_free_bytes(g, 300000u64 + BUF_GUARD_BYTES)
+    assert rt_load_u64(table, BIG_CACHE_AT) == 0u64
+}
+
+test "big_left_malloc releases only whole host pages inside the block" {
+    if !bt_linux() { return }
+    let pg: u64 = rt_page_bytes()
+    assert pg >= 4096u64 && (pg & (pg - 1u64)) == 0u64
+    // A block whose end falls mid-page: the bytes past it on that page must survive the release,
+    // and so must the first page, which holds the block's start. 16 pages is 64 KiB or more.
+    let p: u64 = rt_host_alloc_aligned(20u64 * pg, pg)
+    assert p != 0u64
+    let data: u64 = p + 64u64
+    let bytes: u64 = 16u64 * pg + 100u64
+    assert bytes >= BIG_TAKE_MIN
+    rt_store_u64(p, 0u64, 7u64)
+    rt_store_u64(data + bytes, 0u64, 9u64)
+    rt_store_u64(p, 2u64 * pg, 5u64)
+    big_left_malloc(data, bytes)
+    assert rt_load_u64(p, 0u64) == 7u64 && rt_load_u64(data + bytes, 0u64) == 9u64
+    // A whole page inside the block went back and reads zero.
+    assert rt_load_u64(p, 2u64 * pg) == 0u64
+    rt_host_free(p)
+}
+
+test "the main thread is told from the threads it starts by the raw thread id" {
+    if !bt_linux() { return }
+    assert big_gettid_nr() != 0i64
+    provide { std.os.Libc, std.test.TrapChild, std.sys.Threads.Live } {
+        let (status, _) = std.test.child_report({ =>
+            assert big_on_main_thread()
+            let spawned = std.sys.Thread.spawn(0u64, { move _z => if big_on_main_thread() { 1u64 } else { 0u64 } })
+            match spawned {
+                .Ok(thread) => assert std.sys.Thread.join(move thread) == 0u64
+                .Err(_) => assert false
+            }
+        })?
+        assert status == 0
+    }
+}
+
+test "a malloc block already past 4 MiB keeps growing by realloc, never copied into a mapping" {
+    if !bt_linux() { return }
+    let table: u64 = bt_fresh()
+    // `calloc` hands out zeroed buffers this big from the host, not from a mapping.
+    let z: u64 = buf_alloc_zeroed_buf(6u64 * BT_MIB, 1u64, 0u64)
+    assert z != 0u64 && !big_holds(z)
+    bt_fill(z, 6u64 * BT_MIB)
+    let g: u64 = bt_resize(z, 6u64 * BT_MIB, 12u64 * BT_MIB)
+    assert !big_holds(g) && bt_intact(g, 6u64 * BT_MIB)
+    buf_free_bytes(g, 12u64 * BT_MIB + BUF_GUARD_BYTES)
+    assert rt_load_u64(table, BIG_CACHE_AT) == 0u64
+}
+
+/// Builds a 6 MiB `Bytes`, hands it to a `Vec<u8>` that grows past 10 MiB, and hands that back
+/// to a `Bytes`: every step keeps the one block, and the last owner frees it.
+priv fn bt_handoffs() -> u64 {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 * BT_MIB)
+    for i in 0..(6u64 * BT_MIB) { b.push_byte((i & 255u64).to_u8()) }
+    let v: Vec<u8> = b.into_vec()
+    for i in 0..(4u64 * BT_MIB) { v.push((i & 127u64).to_u8()) }
+    let sum: u64 = v[6u64 * BT_MIB - 1u64].to_u64() + v[10u64 * BT_MIB - 1u64].to_u64()
+    let back: std.bytes.Bytes = std.bytes.Bytes.from_vec(move v)
+    sum + back.len()
+}
+
+/// A 4 MiB string built by `Builder` and handed to `Bytes`.
+priv fn bt_text() -> u64 {
+    let t: std.text.Builder = std.text.Builder.new()
+    for _ in 0..65536u64 { t.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    let bytes: std.bytes.Bytes = t.into_bytes()
+    bytes.len()
+}
+
+test "Bytes, Vec and str handoffs keep a big block and free it by its address" {
+    let plain: bool = bt_linux() && big_may(BIG_MIN_BYTES, 16u64, rt_sanitize_flags())
+    let table: u64 = bt_fresh()
+    assert bt_handoffs() == 255u64 + 127u64 + 10u64 * BT_MIB
+    // In a plain run the block went to the cache: freed as big, not handed to `free`.
+    assert !plain || rt_load_u64(table, BIG_CACHE_AT) != 0u64
+    big_cache_flush(table)
+    assert bt_text() == 4u64 * BT_MIB
+    assert !plain || rt_load_u64(table, BIG_CACHE_AT) != 0u64
+    big_cache_flush(table)
+}
+
+test "a second free of a big block traps double_free" {
+    if !bt_linux() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("double_free", || {
+            let a: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+            assert big_holds(a)
+            rt_host_free(a)
+            rt_host_free(a)
+        });
+    }
+}
+
+test "the freed-mapping cache keeps at most 64 MiB, oldest out first, and flush hands back the rest" {
+    if !bt_linux() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        let (status, _) = std.test.child_report({ =>
+            let table: u64 = bt_fresh()
+            let a: u64 = buf_block_flags(24u64 * BT_MIB, 16u64, BT_PLAIN)
+            let b: u64 = buf_block_flags(24u64 * BT_MIB, 16u64, BT_PLAIN)
+            let c: u64 = buf_block_flags(24u64 * BT_MIB, 16u64, BT_PLAIN)
+            assert big_holds(a) && big_holds(b) && big_holds(c)
+            rt_host_free(a)
+            rt_host_free(b)
+            rt_host_free(c)
+            // 3 x 24 MiB is over the cap: the oldest, `a`, went back to the host.
+            assert rt_load_u64(table, BIG_CACHE_AT) == c - BIG_HEAD
+            assert rt_load_u64(c - BIG_HEAD, BIG_NEXT_AT) == b - BIG_HEAD
+            assert rt_load_u64(b - BIG_HEAD, BIG_NEXT_AT) == 0u64
+            assert !big_marked(a - BIG_HEAD)
+            // One mapping over the cap alone never waits in it.
+            let huge: u64 = buf_block_flags(80u64 * BT_MIB, 16u64, BT_PLAIN)
+            assert big_holds(huge)
+            rt_host_free(huge)
+            assert !big_marked(huge - BIG_HEAD) && rt_load_u64(table, BIG_CACHE_AT) == c - BIG_HEAD
+            // Idle trim empties it.
+            slab_trim_pool(table, SLAB_KEEP_IDLE)
+            assert rt_load_u64(table, BIG_CACHE_AT) == 0u64
+            assert !big_marked(b - BIG_HEAD) && !big_marked(c - BIG_HEAD)
+        })?
+        assert status == 0
+    }
+}
+
+test "a thread's freed mappings go back to the host when it ends" {
+    if !bt_linux() { return }
+    provide { std.os.Libc, std.test.TrapChild, std.sys.Threads.Live } {
+        let (status, _) = std.test.child_report({ =>
+            // The thread answers its block's address, or zero when the block was not big or its
+            // free did not reach the thread's cache.
+            let spawned = std.sys.Thread.spawn(0u64, { move _z =>
+                let a: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+                let was_big: bool = big_holds(a)
+                rt_host_free(a)
+                if was_big && rt_load_u64(cache_ext(), BIG_CACHE_AT) == a - BIG_HEAD { a } else { 0u64 }
+            })
+            match spawned {
+                .Ok(thread) => {
+                    let a: u64 = std.sys.Thread.join(move thread)
+                    assert a != 0u64 && !big_marked(a - BIG_HEAD)
+                }
+                .Err(_) => assert false
+            }
+        })?
+        assert status == 0
+    }
+}
+
+test "the main thread's exit flush leaves its cached mappings to process teardown" {
+    if !bt_linux() { return }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // A forked child runs on its only thread, whose id is the process id.
+        let (status, _) = std.test.child_report({ =>
+            let table: u64 = bt_fresh()
+            let a: u64 = buf_block_flags(BIG_MIN_BYTES, 16u64, BT_PLAIN)
+            rt_host_free(a)
+            assert big_on_main_thread()
+            buf_flush()
+            assert rt_load_u64(table, BIG_CACHE_AT) == a - BIG_HEAD && big_marked(a - BIG_HEAD)
+            assert tls_get(TLS_BUF_EXT) == table
+        })?
+        assert status == 0
+    }
+}

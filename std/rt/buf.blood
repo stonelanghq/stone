@@ -98,20 +98,26 @@ pub fn rt_alloc(bytes: u64) -> u64 {
 }
 
 /// Frees a block [[rt_alloc]] returned: one the page-guarded vault handed out goes back to the vault
-/// (which turns its pages `PROT_NONE` at once), any other to the host's `free`.
+/// (which turns its pages `PROT_NONE` at once), a big block ([[big_holds]]) to its mapping cache,
+/// any other to the host's `free`.
 @overflow(trap)
 pub fn rt_free(addr: u64) {
-    if std.os.target_os() != 3u8 && rt_guard_holds(addr) { rt_guard_free(addr) } else { rt_free_host(addr) }
+    if std.os.target_os() != 3u8 && rt_guard_holds(addr) { rt_guard_free(addr) }
+    else if std.os.target_os() == 0u8 && big_holds(addr) { big_free(addr) }
+    else { rt_free_host(addr) }
 }
 
-/// Frees a non-slab block from [[rt_host_alloc_aligned]] or [[block_fresh]]: a guarded block goes
-/// back to the vault, any other to `_aligned_free` on Windows or `free` elsewhere.
+/// Frees a non-slab block from [[rt_host_alloc_aligned]], [[block_fresh]] or [[big_alloc]]: a
+/// guarded block goes back to the vault, a big block ([[big_holds]], decided by its address) to its
+/// mapping cache, any other to `_aligned_free` on Windows or `free` elsewhere.
 @inline
 @overflow(trap)
 priv fn rt_host_free(addr: u64) {
     if addr != 0u64 {
         if std.os.target_os() != 3u8 && rt_guard_holds(addr) {
             rt_guard_free(addr)
+        } else if std.os.target_os() == 0u8 && big_holds(addr) {
+            big_free(addr)
         } else if std.os.target_os() == 2u8 {
             provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr(addr)) }
         } else {
@@ -1938,7 +1944,15 @@ priv fn buf_block_flags(total: u64, align: u64, flags: u64) -> u64 {
     // would move the trailing guard page away from the last requested byte.
     if (flags & CACHE_GUARD_ON) != 0u64 { return block_fresh_guarded(total, align) }
     let k: u64 = class_of(total);
-    if k >= BUF_CACHE_CLASSES { maybe_tune_glibc_mmap(total, flags); rt_host_alloc_aligned(total, align) } else { cache_take(k, align, flags) }
+    if k >= BUF_CACHE_CLASSES {
+        // On Linux, 4 MiB and up, or 64 KiB and up when the thread holds a freed mapping: a mapping
+        // of its own, grown by `mremap` (`std/rt/big.blood`).
+        if std.os.target_os() == 0u8 && big_wants(total, align, flags) {
+            let big: u64 = big_alloc(total);
+            if big != 0u64 { return big }
+        }
+        maybe_tune_glibc_mmap(total, flags); rt_host_alloc_aligned(total, align)
+    } else { cache_take(k, align, flags) }
 }
 
 /// A block of at least `total` bytes aligned to `align`: the smallest cached class that holds it,
@@ -2857,6 +2871,9 @@ pub fn buf_flush() {
     let scrub: bool = rt_scrub_enabled();
     box_flush_16(scrub);
     for k: u64 in 0..BUF_CACHE_CLASSES { buf_flush_class(k, table, scrub) }
+    if std.os.target_os() == 0u8 && table >= 8u64 && rt_load_u64(table, BIG_CACHE_AT) != 0u64 && !big_on_main_thread() {
+        big_cache_flush(table)
+    }
     if table >= 8u64 { slab_abandon_all(table) }
     if table >= 8u64 && buf_cache_ext_unused(table) {
         tls_set(TLS_BUF_EXT, 0)
@@ -3364,7 +3381,7 @@ priv fn buf_resize_aligned(data: u64, cap: u64, keep: u64, new_cap: u64, k: u64,
             let warm: u64 = buf_resize_take_warm(data, cap, keep, new_cap, k, elem_size, site);
             if warm != 0u64 { return warm }
         }
-        buf_resize_realloc(data, new_cap, k, elem_size, site, flags)
+        buf_resize_realloc(data, std.u64.wrapping_mul(cap, elem_size), new_cap, k, elem_size, site, flags)
     } else {
         let fresh: u64 = buf_alloc_class_aligned(k, new_cap, elem_size, elem_align, site, flags);
         if data != 0u64 {
@@ -3387,9 +3404,11 @@ priv fn buf_resize_aligned(data: u64, cap: u64, keep: u64, new_cap: u64, k: u64,
 /// the host can remap its pages instead of copying them. A cached class keeps the block's full
 /// class span (`alloc_size(k)`) through `realloc`, charge and guard placement, or the class's
 /// guard word and later full-span writes would run past the shorter `items_bytes + guard` block;
-/// the logical guard word still sits at `items_bytes`.
+/// the logical guard word still sits at `items_bytes`. A big block, or a resize to a big span, takes
+/// [[buf_resize_big]] instead, so a mapping never reaches `realloc`. `old_items` is the old block's
+/// item bytes, which a move between a big block and a `malloc` block copies.
 @overflow(trap)
-priv fn buf_resize_realloc(data: u64, new_cap: u64, k: u64, elem_size: u64, site: u64, flags: u64) -> u64 {
+priv fn buf_resize_realloc(data: u64, old_items: u64, new_cap: u64, k: u64, elem_size: u64, site: u64, flags: u64) -> u64 {
     if std.os.target_os() == 2u8 {
         rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site);
         return 0u64
@@ -3401,7 +3420,15 @@ priv fn buf_resize_realloc(data: u64, new_cap: u64, k: u64, elem_size: u64, site
     maybe_tune_glibc_mmap(span, flags);
     // Remove old `data` before `realloc` so a concurrent thread reusing the freed block cannot race.
     if std.os.target_os() < 2u8 && (flags & CACHE_PROF_LIVE_ON) != 0u64 { rt_prof_live_free(data) }
-    let fresh: u64 = provide { std.rt.RtSys } { std.rt.RtSys.realloc(data, span) };
+    // A `malloc` block moves into a mapping only when it grows ([[big_grows]]: past 256 KiB, or 64
+    // KiB with a cached mapping to take), a copy of under 4 MiB; a shrink keeps `realloc`, which
+    // shrinks in place, and so does a block already past 4 MiB (`calloc`'s, or a C caller's).
+    let grows: bool = span > std.u64.wrapping_add(old_items, BUF_GUARD_BYTES)
+    let fresh: u64 = if std.os.target_os() == 0u8 && (big_holds(data) || (grows && old_items < BIG_MIN_BYTES && big_grows(span, flags))) {
+        buf_resize_big(data, old_items, span, flags)
+    } else {
+        provide { std.rt.RtSys } { std.rt.RtSys.realloc(data, span) }
+    };
     if fresh == 0u64 {
         if std.os.target_os() < 2u8 && (flags & CACHE_PROF_LIVE_ON) != 0u64 { prof_mark_incomplete() }
         rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site)
@@ -3412,6 +3439,47 @@ priv fn buf_resize_realloc(data: u64, new_cap: u64, k: u64, elem_size: u64, site
     }
     rt_store_u64(fresh, items_bytes, 0u64);
     fresh
+}
+
+/// [[buf_resize_realloc]] when `data` is a big block or `span` should be one ([[big_wants]]): big
+/// to big by [[big_resize]] (`mremap`, no copy) while `span` stays [[BIG_TAKE_MIN]] or more, and
+/// otherwise into a fresh block of the other kind, `old_items` bytes copied and `data` freed by its
+/// own kind. Zero when the host refuses; a `malloc` block no big block can be had for still tries
+/// `realloc`.
+@overflow(trap)
+priv fn buf_resize_big(data: u64, old_items: u64, span: u64, flags: u64) -> u64 {
+    let was_big: bool = big_holds(data)
+    if was_big && big_may(span, 16u64, flags) { return big_resize(data, old_items, span) }
+    let fresh: u64 = if was_big { rt_alloc_host(span) } else { big_alloc_from(span, BIG_GROW_MIN, true) }
+    if fresh == 0u64 {
+        return if was_big { 0u64 } else { provide { std.rt.RtSys } { std.rt.RtSys.realloc(data, span) } }
+    }
+    let moved: u64 = if old_items < span { old_items } else { span }
+    if !was_big { big_populate(fresh, moved) }
+    rt_memcpy(fresh, 0u64, data, 0u64, moved)
+    if was_big { big_free(data) } else { big_left_malloc(data, old_items); rt_host_free(data) }
+    fresh
+}
+
+/// Gives the host back the whole pages inside the `bytes`-long `malloc` block at `data`, which a
+/// buffer just left for a big block. glibc keeps a freed block's pages under [[tune_glibc_mmap]]'s
+/// trim threshold, so without this the copied-out block would stay resident beside the mapping that
+/// replaced it. Only pages strictly inside the block go: its header sits before `data` and the
+/// next chunk's header after `data + bytes`, and glibc reads no other byte of a free block. A block
+/// under [[BIG_TAKE_MIN]] keeps its pages: it is the one the next round's buffer starts in before
+/// it moves to the cached mapping, and releasing it would fault the same pages in every round.
+/// The range is rounded to the host's real page size ([[rt_page_bytes]]), as `madvise` rounds it:
+/// on a 16 or 64 KiB page kernel a 4 KiB rounding would reach into the next chunk's page.
+@overflow(wrap)
+priv fn big_left_malloc(data: u64, bytes: u64) {
+    if bytes < BIG_TAKE_MIN { return () }
+    let pg: u64 = rt_page_bytes()
+    if pg == 0u64 || (pg & (pg - 1u64)) != 0u64 { return () }
+    let lo: u64 = (data + pg - 1u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (pg - 1u64))
+    let hi: u64 = (data + bytes) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (pg - 1u64))
+    if hi > lo {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.madvise(lo, hi - lo, SLAB_MADV_RELEASE) }
+    }
 }
 
 /// Growth mode decoded from `(used_or_elem, flag)`: `Bytes` grows `std.bytes` (`elem_size = 1`,
