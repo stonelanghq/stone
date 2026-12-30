@@ -794,6 +794,7 @@ priv fn serve_router_on(
     router: Router,
     options: ServeOptions,
     on_tick: u64 -> TickAction,
+    opened: () -> bool,
 ) needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let max_conns = effective_max_conns(options.max_conns)
     // On Linux, prefer io_uring only when both Net (native socket fd) and Poll (kernel-backed
@@ -801,7 +802,7 @@ priv fn serve_router_on(
     let r: Reactor = if std.os.linux() && has_native {
         match probe_poll()? {
             .System => {
-                let ur = serve_router_uring_core(lraw, mut owned, router, options, on_tick)?
+                let ur = serve_router_uring_core(lraw, mut owned, router, options, on_tick, opened)?
                 if ur == .Stopped { return }
                 Reactor.open(options.config, lraw, max_conns)?
             }
@@ -812,6 +813,7 @@ priv fn serve_router_on(
     }
     let t: SocketTransport = SocketTransport { listener: lraw }
     defer r.close_sockets(t)
+    if !opened() { return }
     let date_cache: DateCache = DateCache.new()
     let eff_tick: Option<u64> = normalize_tick_ms(options.tick_ms)
     let next_tick_ms: u64 = match eff_tick {
@@ -857,7 +859,7 @@ pub fn serve_with(port: u16, options: ServeOptions, on_tick: |u64| -> TickAction
     let owned: Option<std.os.Fd> = .Some(move listener)
     defer drop_owned_listener(move owned)
     if owned is .Some(fd) { std.sys.Net.set_nonblocking(fd, true)? }
-    serve_router_on(lraw, has_native, mut owned, router, options, on_tick)?
+    serve_router_on(lraw, has_native, mut owned, router, options, on_tick, { => true })?
 }
 
 /// Serves the provided [[App]] on caller-owned `listener` under `options`, invoking `on_tick` once
@@ -878,7 +880,229 @@ pub fn serve_on(listener: std.os.Fd, options: ServeOptions, on_tick: |u64| -> Ti
     let has_native = std.sys.Net.native_fd(listener) is .Some
     let none: Option<std.os.Fd> = .None
     defer drop_owned_listener(move none)
-    serve_router_on(listener.borrow().raw_fd(), has_native, mut none, router, options, on_tick)?
+    serve_router_on(listener.borrow().raw_fd(), has_native, mut none, router, options, on_tick, { => true })?
+}
+
+/// Serves on every core the task pool may use. Opens one listener per core on `options.addr:port`
+/// and calls `serve_one` once per listener, each on its own thread, with that core's [[Core]].
+/// `serve_one` provides the core's [[App]] and returns what [[serve_core]] returns:
+///
+/// ```blood
+/// http.serve_cores(8080, options, { move core =>
+///     provide { App.Hello } { http.serve_core(move core, options, { _ => .Continue }) }
+/// })?
+/// ```
+///
+/// No core serves until every core has opened its reactor. If one can't (its routes conflict, or
+/// the kernel refuses a reactor), none serves and this fails with that core's error. Each core
+/// waits for the others on its own carrier thread; the core count stays below the pool's carrier
+/// limit, but tasks elsewhere that hold carriers for long can delay a core's start, and the cores
+/// already open wait for it. Once serving,
+/// a core that stops or fails leaves the others serving, and this returns when every core has
+/// stopped. It fails only when no core stopped cleanly, with the first failed core's error.
+///
+/// On Linux the listeners share the port through `SO_REUSEPORT`, and the kernel spreads new
+/// connections across them. Elsewhere `SO_REUSEPORT` doesn't balance (macOS, BSD) or isn't there
+/// (Windows), so this serves one core. Each core runs its own copy of the App layer, so state the
+/// cores share belongs in a `std.sync.Shared`. [[std.mem.prepare_heap_for_threads]] runs before the
+/// cores start. `@inline` lets the checker see the layer each core uses, so a layer whose state
+/// can't cross threads is refused.
+@inline
+pub fn serve_cores(port: u16, options: ServeOptions, serve_one: |move Core| -> Served)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, RouteConflict } {
+    let shards: ListenerShards = listen_shards(options.addr, port, serve_core_count())?
+    std.mem.prepare_heap_for_threads()
+    let ListenerShards { fds, port: _ } = move shards
+    let raws: Vec<i32> = Vec.new()
+    for fd in move fds { raws.push(std.os.into_raw(move fd)) }
+    let gate: std.sync.Shared<CoreGate> = std.sync.Shared.new<CoreGate>(core_gate_new(raws.len()))
+    let ends: Vec<Served> = scope {
+        let tasks: Vec<std.tasks.Task<Served, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Served, std.tasks.NoError>>()
+        for i in 0..raws.len() {
+            let raw: i32 = raws[i]
+            let t: std.tasks.Task<Served, std.tasks.NoError> = fork {
+                core_gate_set(gate, i, CORE_TAKEN)
+                serve_one(Core { listener: std.os.from_raw(raw), gate: gate.share(), slot: i })
+            }
+            tasks.push_linear(move t)
+        }
+        let out: Vec<Served> = Vec.new()
+        for t in move tasks { out.push(std.tasks.Task.join_ok<Served>(move t)) }
+        out
+    }
+    // A core whose task never ran, because the scope was cancelled first, still holds its listener.
+    for i in 0..raws.len() {
+        if core_gate_state(gate, i) == CORE_IDLE { std.sys.Net.close(std.os.from_raw(raws[i])) ?? () }
+    }
+    std.sync.Shared.release<CoreGate>(move gate)
+    let clean: bool = false
+    let first: Option<CoreEnd> = .None
+    let i: u64 = 0
+    for served in move ends {
+        let Served { end, slot, listener } = move served
+        // A Served made for another core (or another run's) says nothing about this one.
+        let mine: CoreEnd = if slot == i && listener == raws[i] {
+            move end
+        } else {
+            CoreEnd.Io(std.sys.io(.Invalid, "serve_cores: serve_one returned another core's Served"))
+        }
+        i += 1
+        if mine is .Clean {
+            clean = true
+        } else if !(mine is .Idle) && first is .None {
+            first = .Some(move mine)
+        }
+    }
+    if clean { return }
+    match move first {
+        .Some(.Io(err)) => fail err,
+        .Some(.Route(err)) => fail err,
+        _ => (),
+    }
+}
+
+/// One core of [[serve_cores]]: its listener and its place among the cores waiting to start.
+/// Only `serve_cores` makes one, and [[serve_core]] consumes it.
+pub linear struct Core {
+    priv listener: std.os.Fd,
+    priv gate: std.sync.Shared<CoreGate>,
+    priv slot: u64,
+}
+
+/// What [[serve_core]] returns to [[serve_cores]]: how that core ended. Only `serve_core` makes
+/// one, so every core's `serve_one` serves its core exactly once. It names its core, and
+/// [[serve_cores]] counts one that names another core (or another run's) as that core failing.
+pub struct Served {
+    priv end: CoreEnd,
+    priv slot: u64,
+    /// The core's listener descriptor; this run's are all open while it runs, so no other run
+    /// alive at the same time has the same one.
+    priv listener: i32,
+}
+
+/// Whether the core stopped because it failed, with the error [[serve_cores]] reports when no core
+/// stopped cleanly.
+pub fn Served.failed(s: Served) -> bool {
+    s.end is .Io || s.end is .Route
+}
+
+/// The port `core` listens on: the one [[serve_cores]] bound, which tells a caller that passed
+/// port `0` where it is serving.
+pub fn Core.port(core: Core) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.local_port(core.listener)?
+}
+
+/// Serves the provided [[App]] on `core`, a core of [[serve_cores]], like [[serve_on]] does on a
+/// listener. Opens the core's reactor and waits until every core has opened its own; if any core
+/// couldn't, returns without serving. When `on_tick` returns [[TickAction.Stop]], the core closes
+/// its listener at once, so the kernel sends new connections to the cores still serving, and
+/// finishes its open connections for up to `options.drain_ms`. `options.addr` is ignored. An
+/// error ends this core and goes back to `serve_cores` in the returned [[Served]].
+pub fn serve_core(move core: Core, options: ServeOptions, on_tick: |u64| -> TickAction) -> Served
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Core { listener, gate, slot } = move core
+    defer std.sync.Shared.release<CoreGate>(move gate)
+    let lraw: i32 = listener.borrow().raw_fd()
+    let has_native: bool = std.sys.Net.native_fd(listener) is .Some
+    let blocking: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+    let owned: Option<std.os.Fd> = .Some(move listener)
+    defer drop_owned_listener(move owned)
+    let end: CoreEnd = if blocking is .Err(err) {
+        CoreEnd.Io(err)
+    } else {
+        match try compile_app() {
+            .Err(err) => CoreEnd.Route(err),
+            .Ok(router) => {
+                let ran: Result<(), std.sys.IoError> = try serve_router_on(lraw, has_native, mut owned, router, options, on_tick, { => core_gate_arrive(gate, slot, true) })
+                match ran {
+                    .Err(err) => CoreEnd.Io(err),
+                    .Ok(()) => if core_gate_state(gate, slot) == CORE_UP && std.sync.Shared.with<CoreGate, bool>(gate, { g => core_gate_open(g) }) { CoreEnd.Clean } else { CoreEnd.Idle },
+                }
+            },
+        }
+    }
+    // A core that fails before its reactor opens must not leave the others waiting.
+    if !(end is .Clean) { let _ = core_gate_arrive(gate, slot, false) }
+    Served { end, slot, listener: lraw }
+}
+
+/// How one core of [[serve_cores]] ended.
+priv enum CoreEnd {
+    /// Served, then stopped without an error.
+    Clean,
+    /// Never served, because another core failed to start or the task scope was cancelled.
+    Idle,
+    Io(std.sys.IoError),
+    Route(RouteConflict),
+}
+
+priv const CORE_IDLE: u8 = 0u8
+priv const CORE_TAKEN: u8 = 1u8
+priv const CORE_UP: u8 = 2u8
+priv const CORE_DOWN: u8 = 3u8
+
+/// The start barrier [[serve_cores]] shares with its cores: each core reports whether its reactor
+/// opened, and none serves until all have reported.
+priv struct CoreGate {
+    priv cores: u64,
+    priv arrived: std.sync.Atomic<u64>,
+    priv failed: std.sync.Atomic<u64>,
+    priv go: std.sync.WaitFlag,
+    priv slots: Vec<std.sync.Atomic<u8>>,
+}
+
+priv fn core_gate_new(cores: u64) -> CoreGate {
+    let slots: Vec<std.sync.Atomic<u8>> = Vec.new()
+    for _ in 0..cores { slots.push(std.sync.Atomic.new<u8>(CORE_IDLE)) }
+    CoreGate {
+        cores,
+        arrived: std.sync.Atomic.new<u64>(0u64),
+        failed: std.sync.Atomic.new<u64>(0u64),
+        go: std.sync.WaitFlag.new(),
+        slots,
+    }
+}
+
+priv fn core_gate_set(gate: std.sync.Shared<CoreGate>, slot: u64, state: u8) {
+    std.sync.Shared.with<CoreGate, ()>(gate, { g => std.sync.Atomic.store(g.slots[slot], state, std.sync.Ordering.Release) })
+}
+
+priv fn core_gate_state(gate: std.sync.Shared<CoreGate>, slot: u64) -> u8 {
+    std.sync.Shared.with<CoreGate, u8>(gate, { g => std.sync.Atomic.load(g.slots[slot], std.sync.Ordering.Acquire) })
+}
+
+/// Whether every core reported an open reactor.
+priv fn core_gate_open(g: CoreGate) -> bool {
+    g.go.is_set() && std.sync.Atomic.load(g.failed, std.sync.Ordering.Acquire) == 0u64
+}
+
+/// Reports core `slot` as started (`ok`) or failed, once; later reports repeat the first answer.
+/// A started core then waits for the rest and returns whether every core started. Returns `false`
+/// at once for a failed core, or when the task scope is cancelled while waiting.
+priv fn core_gate_arrive(gate: std.sync.Shared<CoreGate>, slot: u64, ok: bool) -> bool {
+    std.sync.Shared.with<CoreGate, bool>(gate, { g =>
+        let want: u8 = if ok { CORE_UP } else { CORE_DOWN }
+        let prev: u8 = std.sync.Atomic.swap(g.slots[slot], want, std.sync.Ordering.AcqRel)
+        if prev == CORE_UP || prev == CORE_DOWN {
+            std.sync.Atomic.store(g.slots[slot], prev, std.sync.Ordering.Release)
+            prev == CORE_UP && core_gate_open(g)
+        } else {
+            if !ok { let _ = std.sync.Atomic.fetch_add(g.failed, 1u64, std.sync.Ordering.AcqRel) }
+            if std.sync.Atomic.fetch_add(g.arrived, 1u64, std.sync.Ordering.AcqRel) + 1u64 == g.cores { g.go.notify_all() }
+            if ok { let _ = g.go.wait_cancel(.None) }
+            ok && core_gate_open(g)
+        }
+    })
+}
+
+/// How many cores [[serve_cores]] serves: the pool's width, kept below its carrier limit so the
+/// thread waiting for the cores never takes the last carrier, and one where `SO_REUSEPORT`
+/// doesn't spread connections across listeners.
+priv fn serve_core_count() -> u64 needs { std.tasks.Tasks } {
+    if !std.os.linux() { return 1u64 }
+    let limit: u64 = std.tasks.Tasks.carrier_limit()
+    let cap: u64 = if limit > 1u64 { limit - 1u64 } else { 1u64 }
+    std.num.max<u64>(std.num.min<u64>(std.tasks.Tasks.width(), cap), 1u64)
 }
 
 /// Serves like [[serve_on]], draining as soon as `signals` delivers a signal or `on_tick` returns
