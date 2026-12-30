@@ -29,6 +29,8 @@ priv struct OrderSpill {
     /// takes them; `runs` holds the chunks and `count` their rows.
     priv append: bool = false,
     priv count: u64 = 0,
+    /// The chunks' row bytes, for RelSpool.bytes.
+    priv rel_bytes: u64 = 0,
     /// The spill point, less what the statement's other relations already hold.
     priv at: u64 = 0,
     priv dir: str = "",
@@ -37,10 +39,12 @@ priv struct OrderSpill {
 /// A derived table's or CTE's rows in the spill file, as chunks read in order.
 /// Each chunk is written in one go, so chunks never interleave with another
 /// spool's rows. They stay until the statement ends.
-priv struct RelSpool { priv chunks: Vec<Spool> = [], priv rows: u64 = 0, priv real_aff: bool = false }
+/// A relation's rows on disk: its chunks, how many rows, and their bytes as
+/// rel_load charges them, so whether they fit is known without reading them.
+priv struct RelSpool { priv chunks: Vec<Spool> = [], priv rows: u64 = 0, priv real_aff: bool = false, priv bytes: u64 = 0 }
 
 /// Where merged rows go: rendered to the output, or (`on`) into a relation's spool.
-priv struct RelSink { priv on: bool = false, priv spool: Spool, priv buf: std.bytes.Bytes }
+priv struct RelSink { priv on: bool = false, priv spool: Spool, priv buf: std.bytes.Bytes, priv bytes: u64 = 0 }
 
 /// The directory beside a database file, where a reader sorts through an unlinked spool.
 priv fn reader_sort_dir(path: str) -> str {
@@ -180,9 +184,11 @@ priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: Order
 priv fn order_spill_chunk(mut w: Workspace, mut r: Results, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
     let top = w.spool_top
     let chunk = spool_new()
+    let nb: u64 = 0
     let wrote = try {
         let buf = std.bytes.Bytes.new()
         for row in r.rows {
+            nb = nb.saturating_add(row.bytes)
             encode_rel_row(row, mut buf)
             spool_row(mut w, mut chunk, buf.view_of())?
         }
@@ -197,6 +203,7 @@ priv fn order_spill_chunk(mut w: Workspace, mut r: Results, mut s: OrderSpill) n
     }
     if s.runs.len() == 0 { s.floor = top }
     s.count += r.rows.len()
+    s.rel_bytes = s.rel_bytes.saturating_add(nb)
     r.rows.clear()
     r.retained = 0
     s.runs.push(move chunk)
@@ -213,7 +220,7 @@ priv fn order_spill_relation(mut w: Workspace, q: Query, mode: Run, mut r: Resul
             if r.rows.len() > 0 { fail Error.Corrupt }
         }
         s.levels.clear()
-        return RelSpool { chunks: std.mem.replace(mut s.runs, []), rows: s.count }
+        return RelSpool { chunks: std.mem.replace(mut s.runs, []), rows: s.count, bytes: s.rel_bytes }
     }
     let sink = RelSink { on: true, spool: spool_new(), buf: std.bytes.Bytes.new() }
     let n: u64 = if s.keyed {
@@ -227,8 +234,9 @@ priv fn order_spill_relation(mut w: Workspace, q: Query, mode: Run, mut r: Resul
     s.runs.clear()
     s.levels.clear()
     let chunks: Vec<Spool> = []
+    let bytes = sink.bytes
     chunks.push(move sink.spool)
-    RelSpool { chunks: move chunks, rows: n }
+    RelSpool { chunks: move chunks, rows: n, bytes }
 }
 
 /// A fresh read cursor over a relation chunk, so every scan of a CTE starts at
@@ -279,13 +287,16 @@ priv fn rel_unspool(mut w: Workspace, mut env: Scope, id: u64) needs { std.sys.F
 
 /// rel_unspool for a join that can stream the relation instead: when its rows
 /// don't fit beside the statement's others, it stays spooled, untouched, and
-/// the answer is false.
+/// the answer is false. RelSpool.bytes answers that without a read; the
+/// per-row check stays for any spool that didn't count them.
 priv fn rel_unspool_fits(mut w: Workspace, mut env: Scope, id: u64) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(rs) = env.tables[id].spooled else { return true }
-    let buf = std.bytes.Bytes.new()
-    let rows: Vec<OutRow> = []
     let bytes: u64 = env.tables[id].retained
     let stmt: u64 = env.retained
+    // The spool knows its rows' bytes; past the limit nothing is read.
+    if rs.bytes > MAX_RETAINED - bytes || rs.bytes > MAX_RETAINED - stmt { return false }
+    let buf = std.bytes.Bytes.new()
+    let rows: Vec<OutRow> = []
     for chunk in rs.chunks {
         let cur = spool_cursor(chunk)
         while spool_next(mut w, mut cur, mut buf)? {
@@ -314,36 +325,41 @@ priv fn spooled_source(env: Scope, ids: [u64]) -> Option<u64> {
 
 /// Move a relation's rows into `chunks`: its spooled chunks as they are, or
 /// its in-memory rows written as one more chunk.
-priv fn rel_take_chunks(mut w: Workspace, mut rel: Relation, mut chunks: Vec<Spool>) -> u64 needs { std.sys.Fs } fails { Error } {
+priv fn rel_take_chunks(mut w: Workspace, mut rel: Relation, mut chunks: Vec<Spool>) -> (u64, u64) needs { std.sys.Fs } fails { Error } {
     if rel.spooled is .Some {
         let .Some(rs) = std.mem.replace(mut rel.spooled, .None) else { fail Error.Corrupt }
         let n = rs.rows
+        let bytes = rs.bytes
         chunks.append_move(move rs.chunks)
-        return n
+        return (n, bytes)
     }
     let n = rel.rows.len()
-    if n == 0 { return 0 }
+    if n == 0 { return (0, 0) }
+    let bytes: u64 = 0
     let chunk = spool_new()
     let buf = std.bytes.Bytes.new()
     for row in rel.rows {
+        bytes = bytes.saturating_add(row.bytes)
         encode_rel_row(row, mut buf)
         spool_row(mut w, mut chunk, buf.view_of())?
     }
     bk_spool_flush(mut w, mut chunk)?
     rel.rows.clear()
     chunks.push(move chunk)
-    n
+    (n, bytes)
 }
 
 /// UNION ALL when either side is spooled: left's rows, then right's, as
 /// chunks. Column affinities and collations still merge as for in-memory arms.
 priv fn rel_concat(mut w: Workspace, mut left: Relation, move right: Relation, op: SetOp) needs { std.sys.Fs } fails { Error } {
     let chunks: Vec<Spool> = []
-    let n: u64 = rel_take_chunks(mut w, mut left, mut chunks)?
-    n += rel_take_chunks(mut w, mut right, mut chunks)?
+    let (n, bytes) = rel_take_chunks(mut w, mut left, mut chunks)?
+    let (rn, rb) = rel_take_chunks(mut w, mut right, mut chunks)?
+    n += rn
+    bytes = bytes.saturating_add(rb)
     combine_rows(mut left, move right, op, false)?
     left.retained = 0
-    left.spooled = .Some(RelSpool { chunks: move chunks, rows: n })
+    left.spooled = .Some(RelSpool { chunks: move chunks, rows: n, bytes })
 }
 
 /// SQLite's REAL affinity on a derived column, applied as a spooled row is read.
@@ -543,6 +559,7 @@ priv fn order_spill_render(mut w: Workspace, q: Query, mode: Run, mut r: Results
     while merge_pop(mut w, q, mut m, mut s.runs, mut r.rows)? is .Some(row) {
         if skip > 0 { skip -= 1; continue }
         if sink.on {
+            sink.bytes = sink.bytes.saturating_add(row.bytes)
             encode_rel_row(row, mut sink.buf)
             spool_row(mut w, mut sink.spool, sink.buf.view_of())?
         } else {
