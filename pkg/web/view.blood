@@ -16,18 +16,26 @@ pub struct Cmds<M> {
     pub host: Vec<HostCmd>
     pub refreshes: Vec<str>
     pub skip: bool
+    /// `Cmds.scope` keys from the root reducer to this one.
+    pub path: Vec<str>
 }
 
 pub fn Cmds.new<M>() -> Cmds<M> {
-    Cmds { queued: [], host: [], refreshes: [], skip: false }
+    Cmds { queued: [], host: [], refreshes: [], skip: false, path: [] }
 }
 
 pub fn Cmds.send<M>(mut c: Cmds<M>, move msg: M) {
     c.queued.push(move msg)
 }
 
-pub fn Cmds.child_id<M>(_c: Cmds<M>, key: str) -> Id {
-    Id.root().child(key)
+/// The id of the element keyed `key` directly inside the current component: the root, or
+/// the `View.scope` this reducer runs under through `Cmds.scope`. It matches when each scope
+/// on the path sits directly under its parent scope, and the target directly inside the last
+/// one: a keyed element, `each` item or memo in between changes the id. Scopes inside list
+/// rows are such a case, so their elements can't be addressed this way, and neither can a
+/// numbered repeat of a key (the second `v.scope("a")` in one frame).
+pub fn Cmds.child_id<M>(c: Cmds<M>, key: str) -> Id {
+    scope_path_id(c.path).child(key)
 }
 
 pub fn Cmds.focus<M>(mut c: Cmds<M>, id: Id) {
@@ -46,7 +54,7 @@ pub fn Cmds.fetch<M>(mut c: Cmds<M>, key: str, url: str, move o: FetchOptions = 
     }
     c.host.push(HostCmd {
         kind: 1u8,
-        key: key.clone(),
+        key: scope_key_join(c.path, key),
         method: o.method.as_str(),
         url: url.clone(),
         content_type: ct,
@@ -59,12 +67,12 @@ pub fn Cmds.fetch<M>(mut c: Cmds<M>, key: str, url: str, move o: FetchOptions = 
 
 pub fn Cmds.abort<M>(mut c: Cmds<M>, key: str) {
     c.host.push(HostCmd {
-        kind: 2u8, key: key.clone(), method: "", url: "", content_type: "", body: [], id: 0u64, flag: false,
+        kind: 2u8, key: scope_key_join(c.path, key), method: "", url: "", content_type: "", body: [], id: 0u64, flag: false,
     })
 }
 
 pub fn Cmds.refresh<M>(mut c: Cmds<M>, key: str) {
-    c.refreshes.push(key.clone())
+    c.refreshes.push(scope_key_join(c.path, key))
 }
 
 pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavOptions = NavOptions {}) {
@@ -95,14 +103,18 @@ pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
     c.skip = true
 }
 
-/// Runs a child reducer's commands and lifts the child's queued messages into `M`, so a
-/// component's `on` can take its own `Cmds<C>`. Fetches, refreshes and other host commands
-/// pass through unchanged. A child's `skip_draw()` does not reach the parent; the parent
-/// decides whether to skip rendering. Same signature as upstream blood-web PR #55.
-pub fn Cmds.scope<M, C>(mut c: Cmds<M>, lift: (move C) -> M, body: (mut Cmds<C>) -> ()) {
-    let child = Cmds.new<C>()
+/// Runs a child component's reducer under `key`, the same key its `View.scope` uses in
+/// `draw`, and lifts the child's queued messages into `M`. Fetch, abort and refresh keys and
+/// `Cmds.child_id` ids inside get the key path in front, so they match what the child's
+/// `draw` declares. A parent can reach a child's keys without `Cmds.scope` by writing the
+/// prefixed key itself: `c.refresh("b/count")` refreshes the `"count"` load in scope `"b"`. A child's `skip_draw()` does not reach the parent; the parent decides
+/// whether to skip rendering.
+pub fn Cmds.scope<M, C>(mut c: Cmds<M>, key: str, lift: (move C) -> M, body: (mut Cmds<C>) -> ()) {
+    let path = c.path.clone()
+    path.push(key.clone())
+    let child = Cmds<C> { queued: [], host: [], refreshes: [], skip: false, path: move path }
     body(mut child)
-    let Cmds { queued, host, refreshes, skip: _ } = child
+    let Cmds { queued, host, refreshes, skip: _, path: _ } = child
     for hc in move host { c.host.push(move hc) }
     for r in move refreshes { c.refreshes.push(move r) }
     for cm in move queued { c.queued.push(lift(move cm)) }
@@ -302,19 +314,21 @@ pub fn View.each<M, T>(mut v: View<M>, items: [T], key: T -> str, body: (T, mut 
 }
 
 /// Draws a child component with its own `Msg` type `C`, adding no markup. Messages the child
-/// routes reach the parent through `lift`; handle them in `on` with `Cmds.scope` and the same lift.
-/// `key` namespaces the child's handler ids, `View.local`, springs and memo scopes, so instances
-/// under different keys don't collide. Two scopes with the same key in one parent do collide.
-/// Fetch and SSE keys, and ids from `Cmds.child_id`, are not namespaced: they stay global.
+/// routes reach the parent through `lift`; handle them in `on` with `Cmds.scope` and the same
+/// key and lift. The chain of scope keys from the root namespaces fetch, SSE, timer and load
+/// keys on both sides, so give each instance in a list its own key, like
+/// `v.scope("row-${id}", ...)`. Handler ids, `View.local`, springs and memo scopes are
+/// namespaced too; see `ViewCore.enter_scope` for how the id is built and `Cmds.child_id` for
+/// when a reducer can address it. A key repeated in one frame records a fault.
 pub fn View.scope<M, C>(mut v: View<M>, key: str, lift: (move C) -> M, body: (mut View<C>) -> ()) {
     if v.route_done() { return }
     let spare = v.core.scope_spares.pop() ?? ViewCore.hollow()
     let core = std.mem.replace(mut v.core, move spare)
-    let _ = core.push_scope(key)
+    core.enter_scope(key)
     let child = View<C> { core: move core, routed: [] }
     body(mut child)
     let View { core: back, routed } = child
-    back.pop_scope()
+    back.leave_scope()
     let spare_back = std.mem.replace(mut v.core, move back)
     v.core.scope_spares.push(move spare_back)
     for cm in move routed { v.routed.push(lift(move cm)) }
@@ -438,7 +452,8 @@ pub fn View.on_shortcut<M>(
 
 pub fn View.after<M>(mut v: View<M>, key: str, wait: std.time.Duration, move msg: M) {
     if v.core.is_route() {
-        if v.core.matches_timer(key) {
+        let hit = if v.core.scope_keys.is_empty() { v.core.matches_timer(key) } else { v.core.matches_timer(v.core.scoped_key(key)) }
+        if hit {
             v.routed.push(move msg)
         }
         return
@@ -446,7 +461,7 @@ pub fn View.after<M>(mut v: View<M>, key: str, wait: std.time.Duration, move msg
     v.core.feat_mask = v.core.feat_mask | FEAT_NET
     if v.core.is_ssr() { return }
     let ms: u32 = if wait.ns <= 0i64 { 0u32 } else { (wait.ns / 1_000_000i64).to_u32() }
-    v.core.timer_decls.push(TimerDecl { key: key.clone(), ms })
+    v.core.timer_decls.push(TimerDecl { key: v.core.scoped_key(key), ms })
 }
 
 pub fn View.on_route<R: Route + Storable, M>(mut v: View<M>, _o: NavOptions = NavOptions {}, f: (move R) -> M) {
@@ -490,7 +505,8 @@ pub fn decode_fetch_payload(payload: [u8]) -> Result<Reply, FetchErr> {
 
 pub fn View.on_fetch<M>(mut v: View<M>, key: str, f: (move Result<Reply, FetchErr>) -> M) {
     if v.core.is_ssr() { v.core.feat_mask = v.core.feat_mask | FEAT_NET; return }
-    if v.core.matches_fetch(key) {
+    let hit = if v.core.scope_keys.is_empty() { v.core.matches_fetch(key) } else { v.core.matches_fetch(v.core.scoped_key(key)) }
+    if hit {
         let res = decode_fetch_payload(v.core.payload)
         v.routed.push(f(move res))
     }
@@ -505,7 +521,11 @@ pub fn View.load<T: std.Json + Wire, M>(
     let schema = Wire.schema<T>()
     let is_ssr = v.core.is_ssr()
     if is_ssr { v.core.feat_mask = v.core.feat_mask | FEAT_NET }
-    let idx = v.core.store.touch_load(key, url, schema, o.seeded, o.fresh, is_ssr)
+    let idx = if v.core.scope_keys.is_empty() {
+        v.core.store.touch_load(key, url, schema, o.seeded, o.fresh, is_ssr)
+    } else {
+        v.core.store.touch_load(v.core.scoped_key(key), url, schema, o.seeded, o.fresh, is_ssr)
+    }
     let has_val = v.core.store.loads[idx].has_value
     let loading = v.core.store.loads[idx].loading
     let err = v.core.store.loads[idx].error.clone()
