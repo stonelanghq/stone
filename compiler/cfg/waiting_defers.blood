@@ -1,0 +1,103 @@
+/// Which `defer`s wait at each op of a graph. A trap caught at that op skips the exits that run them,
+/// so its landing pad does (`compiler/llvm/body/trap_defers.blood`). Only a `defer` that somebody
+/// wrote is here: what the compiler adds to a scope's end, the runtime does itself after a trap.
+namespace blood.cfg;
+
+/// One `defer`. `outer` is the one that waits around it, and `span` where it was written.
+@derive(bind.Pack, Eq, Copy)
+pub struct WaitingDefer { outer: Option<u32>, span: Option<u32> }
+
+/// What [[WaitingDefers]] says about one op: the innermost `defer` that waits there, and the copy of
+/// an action that the op is part of.
+@derive(bind.Pack, Eq, Copy)
+pub struct DeferMark { op: OpId, waits: Option<u32>, run: Option<u32> }
+
+/// An op without a mark has no `defer` waiting. A pass that writes an op anew may lose its mark, and
+/// a trap there skips the `defer`s as if there were none.
+@derive(bind.Pack, Eq)
+pub struct WaitingDefers {
+    defers: Vec<WaitingDefer> = []
+    /// Which `defer` each copy of an action runs.
+    runs: Vec<u32> = []
+    marks: Vec<DeferMark> = []
+}
+
+pub fn WaitingDefers.mark_of(w: WaitingDefers, op: OpId) -> Option<DeferMark> {
+    for m in w.marks { if m.op == op { break .Some(m) } } else { .None }
+}
+
+/// Follows a renumbering: a mark goes with its op, and a dropped op's mark is dropped.
+pub fn WaitingDefers.renumber(mut w: WaitingDefers, ops: Vec<Option<OpId>>) {
+    let kept: Vec<DeferMark> = Vec.with_capacity(w.marks.len())
+    for m in w.marks { if new_op(ops, m.op) is .Some(op) { kept.push(DeferMark { op, ..m }) } }
+    w.marks = kept
+}
+
+/// Takes in a copy of another graph's `body`, spliced in where the call marked `at` was. The
+/// `defer`s that waited at the call wait around the copy's own. Inside a `defer`'s action the whole
+/// copy is part of that run, and its own `defer`s don't count.
+pub fn WaitingDefers.splice(mut w: WaitingDefers, body: WaitingDefers, ops: Vec<Option<OpId>>, at: Option<DeferMark>) {
+    let around: Option<u32> = if at is .Some(m) { m.waits } else { .None }
+    let run: Option<u32> = if at is .Some(m) { m.run } else { .None }
+    if run is .None && body.defers.len() != 0 {
+        let first = w.defers.len().to_u32()
+        let first_run = w.runs.len().to_u32()
+        for d in body.defers {
+            w.defers.push(WaitingDefer { outer: if d.outer is .Some(o) { .Some(o + first) } else { around }, span: d.span })
+        }
+        for d in body.runs { w.runs.push(d + first) }
+        for m in body.marks {
+            let .Some(op) = new_op(ops, m.op) else { continue }
+            w.marks.push(DeferMark {
+                op, waits: if m.waits is .Some(d) { .Some(d + first) } else { around },
+                run: if m.run is .Some(r) { .Some(r + first_run) } else { .None },
+            })
+        }
+    }
+    if at is .None { return }
+    let marked = Set.new<OpId>()
+    if run is .None { for m in body.marks { marked.insert(m.op) } }
+    for i in 0..ops.len() {
+        if ops[i] is .Some(op) && !marked.contains(blood.Ordinal.of(i)) { w.marks.push(DeferMark { op, waits: around, run }) }
+    }
+}
+
+priv fn new_op(ops: Vec<Option<OpId>>, op: OpId) -> Option<OpId> {
+    let i = blood.Ordinal.index(op)
+    if i < ops.len() { ops[i] } else { .None }
+}
+
+/// Carries a graph's marks over to the instructions written for its ops.
+pub struct InstDefers {
+    rows: compiler.BirWaiting
+    /// By op, its row in `rows.marks`. Empty when the graph has no `defer`.
+    priv of_op: Vec<Option<u32>>
+}
+
+pub fn InstDefers.of(g: Cfg) -> InstDefers {
+    let w = g.waiting
+    let rows = compiler.BirWaiting {}
+    if w.marks.len() == 0 { return InstDefers { rows, of_op: [] } }
+    for d in w.defers { rows.defers.push(compiler.BirDefer { outer: d.outer, origin: d.span }) }
+    rows.runs = w.runs.clone()
+    let of_op: Vec<Option<u32>> = Vec.filled(g.ops.rows.len(), .None)
+    let known: Map<(Option<u32>, Option<u32>), u32> = Map.new()
+    for m in w.marks {
+        let i = blood.Ordinal.index(m.op)
+        if i >= of_op.len() { continue }
+        let row = known.get((m.waits, m.run)) ?? rows.marks.len().to_u32()
+        if row.to_u64() == rows.marks.len() {
+            rows.marks.push(compiler.BirDeferMark { waits: m.waits, run: m.run })
+            known.insert((m.waits, m.run), row)
+        }
+        of_op[i] = .Some(row)
+    }
+    InstDefers { rows, of_op }
+}
+
+/// Marks the instructions from `start` on, which were written for `op`.
+pub fn InstDefers.mark(d: InstDefers, op: OpId, mut insts: Vec<compiler.BirInst>, start: u64) {
+    if d.of_op.len() == 0 { return }
+    let row = d.of_op[blood.Ordinal.index(op)]
+    for i in start..insts.len() { insts[i].defer_mark = row }
+}
