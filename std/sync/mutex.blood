@@ -92,6 +92,22 @@ priv fn mutex_into_inner_any<T: ?Discard + std.Portable>(move m: Mutex<T>) -> T 
 }
 pub fn Mutex.new<T: ?Discard + std.Portable>(move value: T) -> Mutex<T> { mutex_new_any<T>(move value) }
 pub fn Mutex.into_inner<T: ?Discard + std.Portable>(move m: Mutex<T>) -> T { mutex_into_inner_any<T>(move m) }
+/// Drops `m` without reading its value, which may already be moved out.
+priv fn mutex_forget<T: ?Discard + std.Portable>(move m: Mutex<T>) {
+    let off = std.rt.shared_off_for(std.mem.align_of<Mutex<T>>())
+    let ptr = shared_alloc_box(off, std.mem.size_of<Mutex<T>>())
+    std.rt.cell_store_at<Mutex<T>>(ptr + off, move m)
+    let _ = shared_reclaim_poisoned_mutex_at<T>(ptr, off, MUTEX_POISONED)
+}
+/// [[Mutex.into_inner]], but fails with `Poisoned` where that traps because the lock is poisoned.
+/// The value is gone then: it may have been moved out when the trap came.
+pub fn Mutex.checked_into_inner<T: ?Discard + std.Portable>(move m: Mutex<T>) -> T fails { Poisoned } {
+    if Mutex.is_poisoned<T>(m) {
+        mutex_forget<T>(move m)
+        fail Poisoned {}
+    }
+    mutex_into_inner_any<T>(move m)
+}
 /// The lock word, owner word and guarded value's addresses, sealed to `std.sync`: `Shared` and
 /// `Channel` read them in this namespace, and no other namespace can take a handle on the cell.
 @inline priv fn mutex_state_addr<T: ?Discard + std.Portable>(m: Mutex<T>) -> u64 { atomic_addr_of(m.state) }
@@ -203,39 +219,51 @@ pub fn std.rt.mutex_unlock_raw(state_a: u64) {
     }
 }
 
-/// Takes the lock at `state_a` for this thread. The lock checker's path stays out of line, so an
-/// unwatched lock costs one compare-and-swap.
+/// What a lock does about a cell that a trap left poisoned.
+@derive(Copy)
+priv enum OnPoison { Trap, Refuse }
+
+/// Traps on a poisoned cell, unless `on` says to refuse the lock instead.
+priv fn mutex_refuse_poisoned(on: OnPoison) -> bool {
+    mutex_trap_unrecoverable(on is .Trap)
+    false
+}
+
+/// Takes the lock at `state_a` for this thread, or answers `false` when it's poisoned and `on` is
+/// `Refuse`. The lock checker's path stays out of line, so an unwatched lock costs one
+/// compare-and-swap.
 @inline(always)
-priv fn mutex_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool) {
-    if std.rt.lockdep_maybe_on() { mutex_lock_watched(state_a, owner_a, id_a, suspendable); return () }
+priv fn mutex_lock_impl(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool, on: OnPoison) -> bool {
+    if std.rt.lockdep_maybe_on() { return mutex_lock_watched(state_a, owner_a, id_a, suspendable, on) }
     let (cur, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
     if won {
         std.rt.atomic_store_at<u64>(owner_a, if suspendable { mutex_self_tid() } else { mutex_os_tid() }, Ordering.Release);
-        return ()
+        return true
     }
-    mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable);
+    mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable, on)
 }
 
 /// [[mutex_lock_impl]] while the lock checker may be on: reports the wait, then the lock.
 @cold
-priv fn mutex_lock_watched(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool) {
+priv fn mutex_lock_watched(state_a: u64, owner_a: u64, id_a: u64, suspendable: bool, on: OnPoison) -> bool {
     let started = if id_a != 0u64 { std.rt.lockdep_before_lock_id(id_a, std.dbg_site()) }
         else { std.rt.lockdep_before_lock(state_a, std.dbg_site()) };
     let (cur, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, MUTEX_LOCKED, Ordering.Acquire, Ordering.Relaxed);
     if won {
         std.rt.atomic_store_at<u64>(owner_a, if suspendable { mutex_self_tid() } else { mutex_os_tid() }, Ordering.Release)
-    } else {
-        mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable)
+    } else if !mutex_lock_slow_inner(state_a, owner_a, cur, true, suspendable, on) {
+        return false
     }
     if started != 0u64 {
         let key = if id_a != 0u64 { std.rt.lockdep_read_id_key(id_a) } else { state_a };
         if key != 0u64 { std.rt.lockdep_after_acquire(started, key, std.dbg_site()) }
     }
+    true
 }
 
 @inline
 pub fn std.rt.mutex_lock_at(state_a: u64, owner_a: u64) {
-    mutex_lock_impl(state_a, owner_a, 0u64, false)
+    let _ = mutex_lock_impl(state_a, owner_a, 0u64, false, .Trap)
 }
 
 /// Hint-free, non-allocating runtime mutex acquisition for unwind paths (including VM-reachable
@@ -253,15 +281,15 @@ pub fn std.rt.mutex_lock_no_hint_at(state_a: u64, owner_a: u64) {
         if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
         return ()
     }
-    mutex_lock_slow_inner(state_a, owner_a, cur, false, false);
+    let _ = mutex_lock_slow_inner(state_a, owner_a, cur, false, false, .Trap);
     if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
 }
 
 @cold
-priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bool, suspendable: bool) {
+priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bool, suspendable: bool, on: OnPoison) -> bool {
     let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
     mutex_trap_deadlock(mutex_same_thread(std.rt.atomic_load_at<u64>(owner_a, Ordering.Acquire), tid));
-    mutex_trap_unrecoverable(mutex_is_poisoned_state(initial));
+    if mutex_is_poisoned_state(initial) { return mutex_refuse_poisoned(on) }
     let cur = initial;
     if std.perf.steps() == 0 {
         let spins: u32 = 0;
@@ -280,12 +308,12 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
             let (prev, won) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_UNLOCKED, want, Ordering.Acquire, Ordering.Relaxed);
             if won {
                 std.rt.atomic_store_at<u64>(owner_a, tid, Ordering.Release);
-                break ()
+                break true
             }
             cur = prev;
             continue
         }
-        mutex_trap_unrecoverable(mutex_is_poisoned_state(cur));
+        if mutex_is_poisoned_state(cur) { break mutex_refuse_poisoned(on) }
         if cur == MUTEX_LOCKED {
             let (prev, swapped) = std.rt.atomic_cas_at<u32>(state_a, MUTEX_LOCKED, MUTEX_LOCKED_CONTENDED, Ordering.Relaxed, Ordering.Relaxed);
             if !swapped { cur = prev; continue }
@@ -499,12 +527,21 @@ pub fn std.rt.mutex_unwind_leave(token: u64) {
 priv fn mutex_lock_linked(
     state_a: u64, owner_a: u64, id_a: u64, node_a: u64, depth: u64,
 ) -> u64 {
-    mutex_lock_impl(state_a, owner_a, id_a, true)
+    let _ = mutex_lock_impl(state_a, owner_a, id_a, true, .Trap)
     if depth != 0 {
         mutex_unwind_link_slot(node_a, state_a, owner_a, depth)
     } else {
         MUTEX_UNWIND_SKIP
     }
+}
+
+/// [[mutex_lock_linked]], or `.None` when the lock is poisoned.
+@inline
+priv fn mutex_checked_lock_linked(
+    state_a: u64, owner_a: u64, id_a: u64, node_a: u64, depth: u64,
+) -> Option<u64> {
+    if !mutex_lock_impl(state_a, owner_a, id_a, true, .Refuse) { return .None }
+    .Some(if depth != 0 { mutex_unwind_link_slot(node_a, state_a, owner_a, depth) } else { MUTEX_UNWIND_SKIP })
 }
 
 /// Non-blocking counterpart of [[mutex_lock_linked]]: traps on a poisoned lock, returns
@@ -540,7 +577,7 @@ priv fn mutex_unlock_linked(state_a: u64, owner_a: u64, id_a: u64, tok: u64) {
 /// Non-suspendable counterpart of [[mutex_lock_linked]] for raw `(state_a, owner_a)` runtime locks.
 @inline
 priv fn mutex_lock_at_linked(state_a: u64, owner_a: u64, node_a: u64, depth: u64) -> u64 {
-    mutex_lock_impl(state_a, owner_a, 0, false)
+    let _ = mutex_lock_impl(state_a, owner_a, 0, false, .Trap)
     if depth != 0 {
         mutex_unwind_link_slot(node_a, state_a, owner_a, depth)
     } else {
@@ -627,6 +664,26 @@ pub fn Mutex.with<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>, bod
     let depth = mutex_unwind_depth()
     let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
     let tok = mutex_lock_linked(sa, oa, ia, node_a, depth)
+    defer mutex_unlock_linked(sa, oa, ia, tok)
+    let val: T = std.rt.cell_load_at<T>(va)
+    defer std.rt.cell_store_at<T>(va, move val)
+    body(mut val)?
+}
+
+/// What the `checked_` calls of `Mutex` and `Semaphore` fail with when a trap that [[std.catch_trap]]
+/// or an `@export` caught stopped somebody inside `with` or `with_permit`.
+@derive(Copy, Eq, Show)
+pub struct Poisoned {}
+
+/// [[Mutex.with]] for code that has to go on after a caught trap: fails with `Poisoned`, for good,
+/// where `with` traps.
+@inline
+pub fn Mutex.checked_with<T: ?Discard + std.Portable, R: ?Discard>(m: view Mutex<T>, body: (mut T) -> R from { body } fails E) -> R fails { Poisoned, E } {
+    let (sa, oa, va, ia) = mutex_parts_addrs<T>(m.slot, m.state, m.ld_id, m.owner_tid)
+    let node = mutex_unwind_blank()
+    let depth = mutex_unwind_depth()
+    let node_a = if depth != 0 { mutex_unwind_node_addr(node) } else { 0 }
+    let tok = mutex_checked_lock_linked(sa, oa, ia, node_a, depth) ?? fail Poisoned {}
     defer mutex_unlock_linked(sa, oa, ia, tok)
     let val: T = std.rt.cell_load_at<T>(va)
     defer std.rt.cell_store_at<T>(va, move val)

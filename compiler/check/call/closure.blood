@@ -204,8 +204,10 @@ pub fn call_closure_arg(env: Env, mut s: State, r: Request, t: Target, mut inf: 
     // `std.tasks.fiber_spawn` stays `Isolated` because its VM fiber can outlive `provide`.
     let no_ambient = plain || r.in_plain_fn || isolated
     let inner = child_scoped(r, c.body, move scope, Mode.Check { expected: result, origin: ExpectOrigin.CallbackResult { site: site(c.body) } })
-    if parallel {
-        // The worker inherits cancellation, never a lexical right to fork on the caller's frame.
+    let caught = call_closure_caught_by(env, t)
+    if parallel || caught is .Some {
+        // The worker inherits cancellation, never a lexical right to fork on the caller's frame. A
+        // task forked there from a guarded closure would outlive the guard that has to catch it.
         let local_scope = [b.clone() for b in inner.scope if b.name != "@conc:scope"]
         inner.scope = local_scope
     }
@@ -235,7 +237,7 @@ pub fn call_closure_arg(env: Env, mut s: State, r: Request, t: Target, mut inf: 
     } else { .None }
     let val = call_closure_run_in(
         env, mut s, inner, result, unit_default, first, locals, callable,
-        mode, snapshot, ambient, want_fwd, objc_block, on_fail_hint,
+        mode, snapshot, ambient, want_fwd, objc_block, on_fail_hint, move caught,
     )?
     infer_sync_vars(mut s, mut inf)?
     if has_open {
@@ -262,6 +264,13 @@ priv fn call_closure_objc_block_kind(t: Target, param: u64) -> Option<compiler.O
 /// `BodyAmbient.Isolated` (no ambient services, while still allowing local captures).
 priv fn call_closure_is_fiber_spawn(env: Env, t: Target) -> bool {
     t.sig.node is blood.SigNode.Fn && vouched_std_row(env, t.path, "std.tasks.fiber_spawn", true, true)
+}
+
+/// The name of `t` if it's a function that catches traps, whose callback a trap can stop halfway.
+pub fn call_closure_caught_by(env: Env, t: Target) -> Option<str> {
+    if !(t.sig.node is .Fn) { return .None }
+    for name in ["std.catch_trap", "std.catch_trap_in_place"] { if vouched_std_row(env, t.path, name, true, false) { return .Some(name.clone()) } }
+    .None
 }
 
 /// Whether `t` is the vouched `std.sys.Thread.spawn` entry point, whose callback runs on a
@@ -418,7 +427,7 @@ priv fn call_closure_run_in(
     env: Env, mut s: State, r: Request, ret: blood.TyId, unit_default: Option<blood.UVarId>,
     first: u64, params: Vec<u32>, callable: blood.TyId, mode: InlineMode, snapshot: bool,
     ambient: BodyAmbient, want_fwd: bool, objc_block: Option<compiler.ObjcBlockKind> = .None,
-    on_fail_hint: Option<(blood.TyId, blood.TyId)> = .None,
+    on_fail_hint: Option<(blood.TyId, blood.TyId)> = .None, move caught: Option<str> = .None,
 ) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let inline = !(mode is InlineMode.None); let forward_fx = mode is InlineMode.Once || mode is InlineMode.Loop; let is_loop = mode is InlineMode.Loop
     let kind = if inline { BodyKind.Inline { stubs: [], rerun: is_loop } } else { BodyKind.Lifted }
@@ -428,6 +437,7 @@ priv fn call_closure_run_in(
     let id = v_open_body(mut s, ret, first, params, callable, kind, ambient, r.expr)?
     s.bodies[id.to_u64()].snapshot_bits = snapshot
     s.bodies[id.to_u64()].objc_block = objc_block
+    s.bodies[id.to_u64()].caught = move caught
     if want_fwd { s.bodies[id.to_u64()].adapter = blood.cfg.CallbackAdapter.Infallible }
     let pre_pub: Option<PendingGap> = if allow_slots && !s.b.is_dead() { Option.Some(s.b.pending_gap(unit_ty)?) } else { Option.None }
     let open_h: Option<HandlerFrame> = if allow_slots { Option.Some(s.b.open_handler()) } else { Option.None }

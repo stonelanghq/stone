@@ -126,7 +126,7 @@ test "a new note can be read back" {
 }
 ```
 
-- **Errors:** For derived handlers, typed `fails` errors stay scoped to the request: `std.NotFound` answers 404, `std.Malformed` and `std.Overflow` answer 400, `std.sys.IoError` answers 500, and a body that isn't the expected JSON answers 422. For your own error type, write an `impl http.Status`. Runtime traps are not caught; see [Traps and recoverable failures](#traps-and-recoverable-failures).
+- **Errors:** For derived handlers, typed `fails` errors stay scoped to the request: `std.NotFound` answers 404, `std.Malformed` and `std.Overflow` answer 400, `std.sys.IoError` answers 500, and a body that isn't the expected JSON answers 422. For your own error type, write an `impl http.Status`. A runtime trap answers 500; see [Traps and recoverable failures](#traps-and-recoverable-failures).
 - **Tests:** `http.Call.Loopback` hands the client's requests straight to the app, without a socket. `http.call(.Get, "/notes")` does the same for a raw request.
 - **Address:** `http.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, call `http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?`. The server calls the last argument while it runs, and stops once it returns `.Stop`. `blood show http.ServeOptions` says how often.
 
@@ -167,7 +167,12 @@ layer App.Hello: http.App {
 
 ### Traps and recoverable failures
 
-A [runtime trap](../../docs/guide/traps.md) in a handler or server callback exits the entire server process with status `101`, even on a `WorkerPool`. The runtime prints the trap to stderr and skips `defer` and graceful drain. All open connections close. A process supervisor can restart the server, but in-flight requests are lost.
+A [runtime trap](../../docs/guide/traps.md) in an `App` handler, or in a task it started, fails that request: the client gets a 500, its connection closes and the trap is printed to stderr. Every other connection stays open.
+
+- **It leaks what the request held.** Its memory isn't freed, and its `defer`s don't run, so a file it had open stays open. A handler that holds 50 strings leaks about 4.7 KB each time.
+- **What it was using can stay unusable.** After a trap inside `Mutex.with` or `Semaphore.with_permit`, every later request that needs that `Mutex` or `Semaphore` gets a 500 too. A request that already holds another permit of that `Semaphore` can also get one, when it gives the permit back. So does one that needs a `Latch` or `Barrier` whose own call trapped (they have no checked calls, since none of a handler's code runs inside theirs), and one that is waiting for a `SingleFlight` the handler was running. A receiver from `Channel.with_receiver` is never released, so a sender waiting for room in that channel waits forever.
+- **Outside a handler, using one of them ends the server,** for example in `on_tick` or after `serve` returns. Call `checked_with`, `checked_with_mutex`, `checked_into_inner` or `checked_with_permit` there. They fail with `std.sync.Poisoned` instead.
+- **Some traps still end the server** with status `101`: in an `Exchange`, `StreamApp` or `Handler`, in a callback such as `on_tick`, on a `WorkerPool`, in a function that C called, on WebAssembly, and when memory or the stack runs out. All open connections then close, without `defer` or a graceful drain.
 
 For request data that might be invalid, use operations that return recoverable errors. For example, `checked_add` reports `std.Overflow` where `+` would trap on overflow in both dev and release builds. For a `Vec`, `v.get(i)?` reports `std.NotFound` and clones the element on success. Use `v.get_view(i)` to borrow it as an `Option` instead.
 

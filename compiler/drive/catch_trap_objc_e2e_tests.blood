@@ -1,0 +1,57 @@
+/// Builds a macOS program in which an Objective-C exception leaves a guarded call, to see that the
+/// guard is gone afterwards. `catch_trap_e2e_tests.blood` covers programs without exceptions.
+namespace blood.drive;
+
+priv const SKIPPED_GUARD_SRC: str = """
+namespace skipped_guard
+
+extern service Ops {
+    @c_symbol("skipped_guard_throw")
+    fn throw_cb() -> std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>;
+    fn run_try(body: std.ffi.CFn<fn(Option<std.ffi.Ptr<u8>>) -> ()>, arg: Option<std.ffi.Ptr<u8>>, mut thrown: Option<std.ffi.Ptr<u8>>) -> i32 = "blood_objc_try";
+    fn get_class(name: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "objc_getClass";
+    fn throw_object(obj: Option<std.ffi.Ptr<u8>>) = "objc_exception_throw";
+}
+
+fn item(items: Vec<u64>, at: u64) -> u64 { items[at] }
+
+/// Throws a class object, which is an object like any other.
+fn throw_it() -> u64 needs { Ops } { Ops.throw_object(Ops.get_class(std.ffi.cstr_static("NSObject"))); 1 }
+
+@c_fn("skipped_guard_throw")
+pub fn guarded_throw(_arg: Option<std.ffi.Ptr<u8>>) needs { Ops } { let _ = std.catch_trap((), { mut _: () => throw_it() }) }
+
+pub fn main() {
+    provide { Ops, std.sys.SystemStdio } {
+        let thrown: Option<std.ffi.Ptr<u8>> = .None
+        std.sys.Stdio.eprintln("thrown $${Ops.run_try(Ops.throw_cb(), .None, mut thrown)}")
+        if std.catch_trap((), { mut _: () => item([1], 5) }) is .Err(_) { std.sys.Stdio.eprintln("caught") }
+        std.sys.Stdio.eprintln("item $${item([1], 9)}")
+    }
+}
+"""
+
+@timeout(ms: 600000)
+test "drive e2e: a trap after an Objective-C exception skipped a guard ends the program as any other does" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = ro_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        ro_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        ro_write("$dir/package.blood", "Package {\n    name: \"skipped_guard\"\n    src: \"src\"\n    caps: [.Stdio]\n    ffi: Ffi { symbols: [\"skipped_guard_*\", \"blood_objc_try\", \"objc_getClass\", \"objc_exception_throw\"], macos: Link { frameworks: [\"Foundation\"] } }\n}\n")?
+        ro_write("$dir/src/app.blood", SKIPPED_GUARD_SRC)?
+        let bin = "$dir/app"
+        let built = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "skipped_guard.main", out: bin.clone() }), dir, mut std_lib, std_id)?
+        if built.code != 0 { std.os.eprint(built.text)? }
+        assert built.code == 0
+        let run = std.sys.command(bin)
+        std.sys.timeout(mut run, 30_000_000_000)
+        let ended = std.sys.Process.run_status(run)?
+        assert ended.stderr.contains("thrown 1\n")
+        assert ended.stderr.contains("caught\n")
+        assert ended.stderr.contains("index 9 out of bounds for len 1")
+        assert blood.drive_core.exit_code(ended.status) == 101
+    }
+}

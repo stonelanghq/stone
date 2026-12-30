@@ -1,0 +1,90 @@
+/// Tests that a trap in an [[App]] handler fails its own request and leaves the server running.
+namespace http
+
+/// `/item/{at}` reads a list of three, `/task` does the same in a task it starts.
+priv layer TrapApp: App needs { std.tasks.Tasks } {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(.Get, "/item/{at}", 0)?
+        b.add(.Get, "/task", 1)?
+    }
+
+    fn handle(mut req: Request) -> Response {
+        let items = ["first\n", "second\n", "third\n"]
+        match req.route_id {
+            0 => Response.text(200, items[std.num.parse_u64(req.param(0) ?? "") ?? 0].clone())
+            _ => Response.text(200, scope { let late = fork { items[std.u64.black_box(9)].clone() }; late.join_ok() })
+        }
+    }
+}
+
+/// Sends `request` on `conn` and reads until the answer ends in `last` or the server closes.
+priv fn trap_ask(conn: std.os.Fd, request: str, last: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(conn, request)?
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Net.recv_upto(conn, mut rx, 1024)? == 0 { break }
+        if (std.bytes.to_str(rx.view_of()) ?? "").ends_with(last) { break }
+    }
+    std.bytes.to_str(rx.view_of()) ?? ""
+}
+
+/// [[trap_ask]] on a connection of its own.
+priv fn trap_ask_once(port: u16, request: str, last: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = trap_connect(port)?
+    defer { std.sys.Net.close(move conn) ?? () }
+    trap_ask(conn, request, last)?
+}
+
+priv fn trap_connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port), .None)?
+}
+
+priv const TRAP_KEPT: str = "GET /item/1 HTTP/1.1\r\nHost: x\r\n\r\n"
+
+/// What the server answered: on a connection opened before the traps, to each of two requests that
+/// trap, on the first connection again, and on a new one.
+priv fn trap_visit(port: u16) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let kept = trap_connect(port)?
+    defer { std.sys.Net.close(move kept) ?? () }
+    let answers: Vec<str> = [trap_ask(kept, TRAP_KEPT, "second\n")?]
+    for path in ["/item/99", "/task"] {
+        // A second request behind the one that traps isn't answered: the connection closes.
+        answers.push(trap_ask_once(port, "GET $path HTTP/1.1\r\nHost: x\r\n\r\n$TRAP_KEPT", "second\n")?)
+    }
+    answers.push(trap_ask(kept, TRAP_KEPT, "second\n")?)
+    answers.push(trap_ask_once(port, "GET /item/2 HTTP/1.1\r\nHost: x\r\n\r\n", "third\n")?)
+    answers
+}
+
+test "a handler that traps answers 500, and every other connection stays open" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let listener = listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port = std.sys.Net.local_port(listener)?
+        let done = std.sync.Atomic.new(false)
+        let answers = scope {
+            let client = fork {
+                defer done.store(true, .Release)
+                trap_visit(port)?
+            }
+            let served = provide { TrapApp } {
+                try {
+                    serve_on(listener, ServeOptions { tick_ms: .Some(2), drain_ms: 200 }, { _ => if done.load(.Acquire) { .Stop } else { .Continue } })?
+                    true
+                } catch { _ => false }
+            }
+            let visited = client.join()
+            assert served
+            visited?
+        }
+        assert answers.len() == 5
+        assert answers[0].starts_with("HTTP/1.1 200 ") && answers[0].ends_with("second\n")
+        for i in 1..3 {
+            assert answers[i].starts_with("HTTP/1.1 500 ")
+            assert answers[i].contains("Connection: close\r\n")
+            assert !answers[i].contains("second\n")
+        }
+        assert answers[3].starts_with("HTTP/1.1 200 ") && answers[3].ends_with("second\n")
+        assert answers[4].starts_with("HTTP/1.1 200 ") && answers[4].ends_with("third\n")
+    }
+}

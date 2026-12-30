@@ -54,6 +54,12 @@ pub fn cdylib_firewall(mode: RtMode, target: LlvmTarget) -> bool {
     mode is RtMode.Library && !target_is_wasm(target)
 }
 
+/// Whether a function C calls back clears the armed trap boundary while it runs, so a trap in it
+/// exits the process instead of `_longjmp`ing across the C frames in between.
+pub fn callback_hides_guard(mode: RtMode, target: LlvmTarget) -> bool {
+    cdylib_firewall(mode, target) || mode is .Guarded
+}
+
 /// Whether a target has a native thread-exit destructor hook that allocating code registers via
 /// `@__blood_arena_thread_attach`. `RtMode.Shared` calls the hook exported by its
 /// `RtMode.HostExport` host; Wasm has no host thread-exit destructor.
@@ -67,7 +73,7 @@ priv fn thread_exit_attach(target: LlvmTarget) -> bool {
 /// thread-exit destructor.
 pub fn thread_exit_hook(mode: RtMode, target: LlvmTarget) -> bool {
     thread_exit_attach(target) && match mode {
-        .Program | .Library | .HostExport | .Resident => true
+        .Program | .Library | .HostExport | .Resident | .Guarded => true
         .Shared => false
     }
 }
@@ -544,6 +550,67 @@ priv fn embed_trap_restore_ir(pfx: str) -> str {
 /// was active) and returns so `pool_run` / `blocking_run_node` retire the run, propagate the trap
 /// onto `live` and keep the detached worker alive.
 pub fn write_cdylib_run_job(mut out: str, link: str, target: LlvmTarget, pal: u64, apple_objc: bool) {
+    write_catching_run_job(mut out, "${link}void @blood_rt_run_job", target, pal, apple_objc, "export")
+}
+
+/// `@blood_rt_run_job` in a guarded program: a job asked for through
+/// [[std.rt.TLS_CATCH_NEXT_JOB]], or started inside one, catches its trap as a library's does. Any other
+/// job runs as in a plain program.
+pub fn write_guarded_run_job(mut out: str, link: str, target: LlvmTarget, pal: u64, apple_objc: bool) {
+    write_trap_report(mut out, target)
+    let ask_word = std.rt.TLS_CATCH_NEXT_JOB / 8
+    write_catching_run_job(mut out, "internal void @__blood_run_caught_job", target, pal, apple_objc, "guard")
+    let depth_word = std.sync.TLS_EXPORT_DEPTH / 8
+    write_plain_run_job(mut out, link, pal, std.text.join([
+        "  %tls = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "  %ask_p = getelementptr inbounds [64 x i64], ptr %tls, i64 0, i64 $ask_word",
+        "  %ask = load i64, ptr %ask_p, align 8",
+        "  %depth_p = getelementptr inbounds [64 x i64], ptr %tls, i64 0, i64 $depth_word",
+        "  %depth = load i64, ptr %depth_p, align 8",
+        "  %either = or i64 %ask, %depth",
+        "  %catches = icmp ne i64 %either, 0",
+        "  br i1 %catches, label %caught, label %plain",
+        "caught:",
+        "  store i64 0, ptr %ask_p, align 8",
+        "  call void @__blood_run_caught_job(i64 %code, i64 %env)",
+        "  ret void",
+        "plain:",
+        "",
+    ], "\n"))
+}
+
+/// `@__blood_trap_report()`: prints the line an uncaught trap prints, unless it's a task's trap raised
+/// again. `@__blood_export_unwind` calls it first: once a task's scope is marked, the thread that waits for
+/// the task may end the process, and the line would be lost.
+priv fn write_trap_report(mut out: str, target: LlvmTarget) {
+    push_cstr_global(mut out, "@.trap_caught_fmt", "blood %s\n")
+    let body = std.text.join([
+        "  %tls = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)",
+        "  %ask_p = getelementptr inbounds [64 x i64], ptr %tls, i64 0, i64 ${std.rt.TLS_CATCH_NEXT_JOB / 8}",
+        "  %ask = load i64, ptr %ask_p, align 8",
+        "  store i64 0, ptr %ask_p, align 8",
+        "  %again = icmp eq i64 %ask, ${std.rt.TRAP_ALREADY_PRINTED}",
+        "  br i1 %again, label %done, label %say",
+        "say:",
+        "  %msg = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_err)",
+        "",
+    ], "\n")
+    push_err_fmt_ir(mut body, target, "caught", "  %w", "ptr nonnull @.trap_caught_fmt, ptr %msg")
+    let buffer = if target_is_windows(target) { "  %ebuf = alloca [512 x i8], align 16\n" } else { "" }
+    out.push("define internal void @__blood_trap_report() cold noinline #0 {\nentry:\n$buffer$body  br label %done\ndone:\n  ret void\n}\n\n")
+}
+
+/// `@blood_rt_run_job` where a trap ends the process: runs the job after `prologue` and puts the
+/// thread's arena watermark back.
+pub fn write_plain_run_job(mut out: str, link: str, pal: u64, prologue: str) {
+    out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0 {\nentry:\n${prologue}  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %wm = load i64, ptr %wmp, align 8\n  %r = call fastcc i8 %fp(ptr %ep)\n  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  ret void\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  ret void\n}\n\n")
+}
+
+/// Defines `symbol` as the job runner [[write_cdylib_run_job]] describes, which keeps its frame with
+/// the `frame` pair of [[write_export_frame_runtime]]. An Objective-C exception that leaves the job
+/// puts back what the runner changed: a library's personality takes its frame off the thread's list, and
+/// a guarded program, which has none of its own, does so here.
+priv fn write_catching_run_job(mut out: str, symbol: str, target: LlvmTarget, pal: u64, apple_objc: bool, frame: str) {
     let sj = target_setjmp_abi(target)
     ensure_rt_decl(mut out, "@${sj.setjmp_sym}", sj.setjmp_decl)
     match (sj.frame_intrinsic_sym, sj.frame_intrinsic_decl) {
@@ -556,18 +623,27 @@ pub fn write_cdylib_run_job(mut out: str, link: str, target: LlvmTarget, pal: u6
     let fallback = std.rt.TRAP_ASSERTION_FAILED.to_u64()
     let owned_sentinel: str = export_frame_sentinel_ir(pal, EXPORT_FRAME_ARENA_OWNED)
     let unwind_eh: bool = target_is_darwin(target) && apple_objc
-    let pers: str = if unwind_eh { " personality ptr @__blood_export_personality" } else { "" }
+    let library = frame == "export"
+    let depth_word = std.rt.TLS_GUARD_DEPTH / 8
+    let (pers, depth_slot, depth_save): (str, str, str) = if unwind_eh {
+        if !library { ensure_rt_decl(mut out, "@__gcc_personality_v0", "declare i32 @__gcc_personality_v0(...)") }
+        (
+            if library { " personality ptr @__blood_export_personality" } else { " personality ptr @__gcc_personality_v0" },
+            "  %gd_save = alloca i64, align 8\n",
+            "  %gd_p = getelementptr inbounds [64 x i64], ptr %tls_g, i64 0, i64 $depth_word\n  %gd_in = load i64, ptr %gd_p, align 8\n  store volatile i64 %gd_in, ptr %gd_save, align 8\n",
+        )
+    } else { ("", "", "") }
     let run_call: str = if unwind_eh {
         "  %r = invoke fastcc i8 %fp(ptr %ep)\n          to label %eh_ok unwind label %eh_cleanup\neh_ok:\n"
     } else {
         "  %r = call fastcc i8 %fp(ptr %ep)\n"
     }
     let eh_pad: str = if unwind_eh {
-        "eh_cleanup:\n  %eh_lp = landingpad { ptr, i32 } cleanup\n  %jp_ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_eb = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_eb, ptr %jp_ep, align $pal\n${embed_trap_restore_ir("e")}${embed_unwind_restore_ir(.Library, target, "e")}  resume { ptr, i32 } %eh_lp\n"
+        "eh_cleanup:\n  %eh_lp = landingpad { ptr, i32 } cleanup\n  %jp_ep = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_eb = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_eb, ptr %jp_ep, align $pal\n${if library { "" } else { "  call void @__blood_guard_leave(ptr %xframe)\n" }}  %tls_e = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %gd_ep = getelementptr inbounds [64 x i64], ptr %tls_e, i64 0, i64 $depth_word\n  %gd_out = load volatile i64, ptr %gd_save, align 8\n  store i64 %gd_out, ptr %gd_ep, align 8\n${embed_trap_restore_ir("e")}${embed_unwind_restore_ir(.Library, target, "e")}  resume { ptr, i32 } %eh_lp\n"
     } else { "" }
-    out.push("define ${link}void @blood_rt_run_job(i64 %code, i64 %env) #0${pers} {\nentry:\n  %xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8\n  %jmp = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}\n  %jp_save = alloca ptr, align $pal\n  %uw_save = alloca i64, align 8\n  %tc_save = alloca i32, align 4\n  %err_save = alloca [$EXPORT_ERR_BYTES x i8], align 16\n  %it_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it_v = load i8, ptr %it_p, align 1\n  %in_unwind = icmp ne i8 %it_v, 0\n  br i1 %in_unwind, label %unwind_drop, label %save_jmp\nunwind_drop:\n  %ufp = inttoptr i64 %code to ptr\n  %uep = inttoptr i64 %env to ptr\n  %ur = call fastcc i8 %ufp(ptr %uep)\n  ret void\nsave_jmp:\n  %jp_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_in = load ptr, ptr %jp_ptr, align $pal\n  store volatile ptr %jp_in, ptr %jp_save, align $pal\n${embed_unwind_save_ir(.Library, target, "guard_arm")}guard_arm:\n  %tls_g = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_g = getelementptr inbounds [64 x i64], ptr %tls_g, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_g, align 8\n${embed_trap_save_ir("tr_sv_done")}tr_sv_done:\n")
+    out.push("define ${symbol}(i64 %code, i64 %env) #0${pers} {\nentry:\n  %xframe = alloca [$EXPORT_FRAME_WORDS x i64], align 8\n  %jmp = alloca [${sj.jmp_buf_bytes} x i8], align ${sj.jmp_buf_align}\n  %jp_save = alloca ptr, align $pal\n  %uw_save = alloca i64, align 8\n  %tc_save = alloca i32, align 4\n  %err_save = alloca [$EXPORT_ERR_BYTES x i8], align 16\n${depth_slot}  %it_p = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it_v = load i8, ptr %it_p, align 1\n  %in_unwind = icmp ne i8 %it_v, 0\n  br i1 %in_unwind, label %unwind_drop, label %save_jmp\nunwind_drop:\n  %ufp = inttoptr i64 %code to ptr\n  %uep = inttoptr i64 %env to ptr\n  %ur = call fastcc i8 %ufp(ptr %uep)\n  ret void\nsave_jmp:\n  %jp_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_in = load ptr, ptr %jp_ptr, align $pal\n  store volatile ptr %jp_in, ptr %jp_save, align $pal\n${embed_unwind_save_ir(.Library, target, "guard_arm")}guard_arm:\n  %tls_g = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_g = getelementptr inbounds [64 x i64], ptr %tls_g, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_g, align 8\n${depth_save}${embed_trap_save_ir("tr_sv_done")}tr_sv_done:\n")
     out.push(export_setjmp_ir(target))
-    out.push("\n  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %trap_exit, label %head\ntrap_exit:\n  %cp_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c_raw = load i32, ptr %cp_t, align 4\n  %c_m32 = and i32 %c_raw, 127\n  %c_zero = icmp eq i32 %c_m32, 0\n  %c_or = select i1 %c_zero, i32 $fallback, i32 %c_m32\n  %c_64 = zext i32 %c_or to i64\n  %tls_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_t = getelementptr inbounds [64 x i64], ptr %tls_t, i64 0, i64 $trap_word\n  store i64 %c_64, ptr %tc_t, align 8\n${embed_trap_restore_ir("t")}  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_back, ptr %jp_tp, align $pal\n${embed_unwind_restore_ir(.Library, target, "t")}  ret void\nhead:\n  %jp_h = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %jmp, ptr %jp_h, align $pal\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %base_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base_in = load ptr, ptr %base_ptr, align $pal\n  %wm = load i64, ptr %wmp, align 8\n  %no_base = icmp eq ptr %base_in, null\n  %at_zero = icmp eq i64 %wm, 0\n  %reset_on_trap = or i1 %no_base, %at_zero\n  %owned_arena = select i1 %reset_on_trap, ptr $owned_sentinel, ptr null\n  call void @__blood_export_enter(ptr %xframe, ptr %owned_arena, i64 %wm)\n${run_call}  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  br label %done\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  br label %done\ndone:\n  %base_out = load ptr, ptr %base_ptr, align $pal\n  %has_base_out = icmp ne ptr %base_out, null\n  %adopted = and i1 %no_base, %has_base_out\n  br i1 %adopted, label %scratch, label %leave\nscratch:\n  call void @__blood_arena_scratch_reset()\n  br label %leave\nleave:\n  %jp_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_c = load ptr, ptr %jp_l, align $pal\n  %mine = icmp eq ptr %jp_c, %jmp\n  br i1 %mine, label %disarm, label %finish\ndisarm:\n  %jp_in2 = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_in2, ptr %jp_l, align $pal\n  br label %finish\nfinish:\n  call void @__blood_export_leave(ptr %xframe)\n${embed_trap_restore_ir("f")}  %tls_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_l = getelementptr inbounds [64 x i64], ptr %tls_l, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_l, align 8\n  ret void\n${eh_pad}}\n\n")
+    out.push("\n  %caught = icmp ne i32 %sj, 0\n  br i1 %caught, label %trap_exit, label %head\ntrap_exit:\n  %cp_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_trap_code)\n  %c_raw = load i32, ptr %cp_t, align 4\n  %c_m32 = and i32 %c_raw, 127\n  %c_zero = icmp eq i32 %c_m32, 0\n  %c_or = select i1 %c_zero, i32 $fallback, i32 %c_m32\n  %c_64 = zext i32 %c_or to i64\n  %tls_t = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_t = getelementptr inbounds [64 x i64], ptr %tls_t, i64 0, i64 $trap_word\n  store i64 %c_64, ptr %tc_t, align 8\n${embed_trap_restore_ir("t")}  %jp_tp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_back = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_back, ptr %jp_tp, align $pal\n${embed_unwind_restore_ir(.Library, target, "t")}  ret void\nhead:\n  %jp_h = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  store ptr %jmp, ptr %jp_h, align $pal\n  %fp = inttoptr i64 %code to ptr\n  %ep = inttoptr i64 %env to ptr\n  %base_ptr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_base)\n  %wmp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_wm)\n  %base_in = load ptr, ptr %base_ptr, align $pal\n  %wm = load i64, ptr %wmp, align 8\n  %no_base = icmp eq ptr %base_in, null\n  %at_zero = icmp eq i64 %wm, 0\n  %reset_on_trap = or i1 %no_base, %at_zero\n  %owned_arena = select i1 %reset_on_trap, ptr $owned_sentinel, ptr null\n  call void @__blood_${frame}_enter(ptr %xframe, ptr %owned_arena, i64 %wm)\n${run_call}  %dp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_drops)\n  %dh = load ptr, ptr %dp, align $pal\n  %has = icmp ne ptr %dh, null\n  br i1 %has, label %restore, label %fast\nrestore:\n  call void @__blood_arena_restore(i64 %wm)\n  br label %done\nfast:\n  store i64 %wm, ptr %wmp, align 8\n  br label %done\ndone:\n  %base_out = load ptr, ptr %base_ptr, align $pal\n  %has_base_out = icmp ne ptr %base_out, null\n  %adopted = and i1 %no_base, %has_base_out\n  br i1 %adopted, label %scratch, label %leave\nscratch:\n  call void @__blood_arena_scratch_reset()\n  br label %leave\nleave:\n  %jp_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_c = load ptr, ptr %jp_l, align $pal\n  %mine = icmp eq ptr %jp_c, %jmp\n  br i1 %mine, label %disarm, label %finish\ndisarm:\n  %jp_in2 = load volatile ptr, ptr %jp_save, align $pal\n  store ptr %jp_in2, ptr %jp_l, align $pal\n  br label %finish\nfinish:\n  call void @__blood_${frame}_leave(ptr %xframe)\n${embed_trap_restore_ir("f")}  %tls_l = call ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)\n  %tc_l = getelementptr inbounds [64 x i64], ptr %tls_l, i64 0, i64 $trap_word\n  store i64 0, ptr %tc_l, align 8\n  ret void\n${eh_pad}}\n\n")
 }
 
 /// Declare `@__blood_trap_guard_reset` on `traps.sites` (deduped by symbol), shared by guarded

@@ -1,0 +1,59 @@
+/// Catching a trap, so that a server or a job runner outlives one bad piece of work.
+namespace std
+
+/// What [[std.catch_trap]] answers when `run` trapped. The trap's own line is on stderr by then.
+@derive(Copy, Eq, Show)
+pub struct Trapped {}
+
+/// Runs `run` on `input` and gives both back, or answers `Trapped` if a trap ended it. Any other
+/// trap still ends the program. Write `run` in the call, or pass a function.
+///
+/// `run` may change `input` and nothing else outside itself: a trap can leave a value half changed, so
+/// `input` is gone after one, and what `run` captures is read-only. `input` can't be linear, since a
+/// trap would leave it unconsumed. What `run` held is not freed, and its `defer`s don't run. It waits for
+/// the tasks that `run` started.
+///
+/// What a trap stopped `run` inside of stays unusable, and the next use traps: a `Mutex` in `with`, a
+/// `Semaphore` in `with_permit`, and a `Latch` or `Barrier` if the trap came from its own call. The
+/// first two have `checked_` calls that fail with `std.sync.Poisoned` instead. The others need none,
+/// since no code of the caller's runs inside their calls. Whoever waits for a `SingleFlight` that `run`
+/// was leading traps too. A receiver of `Channel.with_receiver` is never released, so a sender to a full
+/// channel waits forever.
+///
+/// Running out of memory or stack still ends the program, and so does a trap in a function that C
+/// called. On WebAssembly and in `blood test --engine vm` every trap does.
+pub fn std.catch_trap<A: std.Storable, T: std.Storable>(move input: A, run: (mut A) -> T from {}) -> Result<(A, T), Trapped> {
+    let answer: Option<T> = .None
+    std.rt.run_caught({ => answer = .Some(run(mut input)) })
+    match move answer {
+        .Some(given) => .Ok((input, given))
+        .None => {
+            trap_abandon(move input)
+            .Err(Trapped {})
+        }
+    }
+}
+
+/// [[std.catch_trap]] for an `input` that is large enough for moving it in and out to matter: it stays
+/// in place, and a trap leaves `empty()` there instead. A trap in `empty` isn't caught by this call.
+pub fn std.catch_trap_in_place<A: std.Storable, T: std.Storable>(mut input: A, empty: () -> A from {}, run: (mut A) -> T from {}) -> Result<T, Trapped> {
+    let answer: Option<T> = .None
+    std.rt.run_caught({ => answer = .Some(run(mut input)) })
+    if answer is .None { trap_abandon(std.mem.replace(mut input, empty())) }
+    match move answer {
+        .Some(given) => .Ok(given)
+        .None => .Err(Trapped {})
+    }
+}
+
+/// Lets go of `value` without freeing what it holds, which a trap may have left half changed.
+@cold
+priv fn trap_abandon<T: std.Storable>(move value: T) {
+    let align = std.mem.align_of<T>()
+    let cell = trap_cell(std.rt.cell_alloc_aligned(std.num.max(std.mem.size_of<T>(), 8), align))
+    std.rt.cell_store_at<T>(cell, move value)
+    std.rt.cell_free_aligned(cell, align)
+}
+
+/// Traps when the host had no memory for `cell`.
+priv fn trap_cell(cell: u64) -> u64 requires cell != 0 { cell }

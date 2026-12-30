@@ -1,0 +1,203 @@
+/// Tests of `std.catch_trap`. They run natively, where a trap can be caught (`std.tasks.PoolTasks`).
+namespace std
+
+/// A type that traps on a value over 10.
+priv type Small = u64 where self <= 10
+
+priv fn item(items: Vec<u64>, at: u64) -> u64 { items[at] }
+
+/// What reading item `at` of a list of three answers, with how long the list is afterwards.
+priv fn caught_item(at: u64) -> Option<(u64, u64)> {
+    let three: Vec<u64> = [10, 20, 30]
+    match std.catch_trap(three, { mut items: Vec<u64> =>
+        items.push(40)
+        item(items, if at < 3 { at } else { at + 1 })
+    }) {
+        .Ok((items, got)) => .Some((items.len(), got))
+        .Err(_) => .None
+    }
+}
+
+test "catch_trap gives back its input and the answer, and works again after a trap" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert caught_item(1) == .Some((4, 20))
+        assert caught_item(99) == .None
+        assert caught_item(2) == .Some((4, 30))
+    }
+}
+
+test "catch_trap_in_place changes its input where it is, and a trap leaves an empty one there" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let items: Vec<str> = ["one ${1u64}"]
+        assert std.catch_trap_in_place(mut items, { => [] }, { mut all: Vec<str> => { all.push("two ${2u64}"); all.len() } }) == .Ok(2)
+        assert items == ["one 1", "two 2"]
+        assert std.catch_trap_in_place(mut items, { => ["after"] }, { mut all: Vec<str> => { all.push("three"); all[9].len() } }) is .Err(_)
+        assert items == ["after"]
+    }
+}
+
+test "a trap in catch_trap_in_place's empty goes to the guard around the call" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let after = std.sync.Atomic.new(false)
+        let got = std.catch_trap((), { mut _: () =>
+            let held = 1u64
+            let _ = std.catch_trap_in_place(mut held, { => item([1], 9) }, { mut _: u64 => item([1], 9) })
+            after.store(true, .Release)
+        })
+        assert got is .Err(_)
+        assert !after.load(.Acquire)
+    }
+}
+
+test "catch_trap catches a division by zero, an overflow and a value outside its type" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let zero = std.u64.black_box(0)
+        assert std.catch_trap((), { mut _: () => 1 / zero }) is .Err(_)
+        assert std.catch_trap((), { mut _: () => std.u64.MAX - zero + 1 }) is .Err(_)
+        assert std.catch_trap((), { mut _: () => { let _ = Small(zero + 11) } }) is .Err(_)
+        assert std.catch_trap((), { mut _: () => zero }) is .Ok(((), 0))
+    }
+}
+
+test "an inner catch_trap leaves the outer one running" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let both = std.catch_trap(1u64, { mut n: u64 =>
+            if caught_item(99) is .None { n += 1 }
+            caught_item(0)
+        })
+        assert both is .Ok((2, .Some((4, 10))))
+        // And the outer one still catches after the inner one did.
+        assert std.catch_trap((), { mut _: () => { let _ = caught_item(99); item([1], 5) } }) is .Err(_)
+    }
+}
+
+test "a trap in a task reaches the catch_trap around its scope" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let started = std.sync.Channel.new<bool>(1)
+        defer started.release()
+        for _ in 0..50 {
+            let got = std.catch_trap((), { mut _: () =>
+                scope {
+                    let bad = fork { let _ = started.send(true); item([1, 2], 7) }
+                    // Joining a task that hasn't started may run it right here, inside the guard, so
+                    // wait until another thread has it.
+                    let _ = started.recv() ?? false
+                    bad.join_ok()
+                }
+            })
+            assert got is .Err(_)
+        }
+        let fine = std.catch_trap((), { mut _: () => scope { let good = fork { item([1, 2], 1) }; good.join_ok() } })
+        assert fine is .Ok(((), 2))
+    }
+}
+
+test "a mutex held during a caught trap traps on its next use" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let shared = std.sync.Shared.new_mutex<Vec<u64>>([1])
+        defer shared.release_mutex()
+        let first = std.catch_trap((), { mut _: () => std.sync.Shared.with_mutex(shared, { mut held => held.push(2); item(held, 9) }) })
+        let second = std.catch_trap((), { mut _: () => std.sync.Shared.with_mutex(shared, { held => held.len() }) })
+        assert first is .Err(_)
+        assert second is .Err(_)
+    }
+}
+
+test "code outside the guard can go on with a mutex that a caught trap poisoned" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let shared = std.sync.Shared.new_mutex<Vec<u64>>([1])
+        let alone = std.sync.Mutex.new<Vec<u64>>([1, 2])
+        assert (try std.sync.Shared.checked_with_mutex(shared, { mut held => held.len() })) is .Ok(1)
+        assert (try std.sync.Mutex.checked_with(alone, { mut held => held.len() })) is .Ok(2)
+        let _ = std.catch_trap((), { mut _: () => std.sync.Shared.with_mutex(shared, { mut held => item(held, 9) }) })
+        let _ = std.catch_trap((), { mut _: () => std.sync.Mutex.with(alone, { mut held => item(held, 9) }) })
+        assert (try std.sync.Shared.checked_with_mutex(shared, { mut held => held.len() })) is .Err(_)
+        assert (try std.sync.Mutex.checked_with(alone, { mut held => held.len() })) is .Err(_)
+        assert (try std.sync.Mutex.checked_into_inner(move alone)) is .Err(_)
+        shared.release_mutex()
+        assert std.sync.Mutex.checked_into_inner(std.sync.Mutex.new<u64>(7))? == 7
+    }
+}
+
+test "a semaphore whose permit a caught trap kept refuses the next one, and doesn't trap if asked" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let permits = std.sync.Semaphore.new(2)
+        assert (try permits.checked_with_permit(1, { => permits.available_permits() })) is .Ok(1)
+        assert !permits.is_poisoned()
+        assert std.catch_trap((), { mut _: () => permits.with_permit(1, { => item([1], 9) }) }) is .Err(_)
+        assert permits.is_poisoned()
+        assert (try permits.checked_with_permit(1, { => 0u64 })) is .Err(_)
+        assert std.catch_trap((), { mut _: () => permits.with_permit(1, { => 0u64 }) }) is .Err(_)
+    }
+}
+
+/// Traps in a task of its own, catches that, and then reads item `at` of a list of one unguarded.
+priv fn caught_then(at: u64) -> u64 needs { std.tasks.Tasks } {
+    let got = std.catch_trap((), { mut _: () => scope { let bad = fork { item([1], 9) }; bad.join_ok() } })
+    assert got is .Err(_)
+    assert std.catch_trap((), { mut _: () => item([1], 9) }) is .Err(_)
+    item([7], at)
+}
+
+test "a task that catches its own trap goes on, and one it doesn't catch still ends it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for _ in 0..50 {
+            scope {
+                let fine = fork { caught_then(0) }
+                assert fine.join_ok() == 7
+            }
+            assert std.catch_trap((), { mut _: () => scope { let bad = fork { caught_then(1) }; bad.join_ok() } }) is .Err(_)
+        }
+    }
+}
+
+test "checked_with_permit gives its answer when another holder's trap poisons the semaphore meanwhile" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let permits = std.sync.Semaphore.new(2)
+        let inside = std.sync.Latch.new(1)
+        let poisoned = std.sync.Latch.new(1)
+        scope {
+            let holder = fork {
+                try permits.checked_with_permit(1, { =>
+                    inside.count_down()
+                    poisoned.wait()
+                    7u64
+                })
+            }
+            let other = fork {
+                inside.wait()
+                let got = std.catch_trap((), { mut _: () => permits.with_permit(1, { => item([1], 9) }) })
+                poisoned.count_down()
+                got is .Err(_)
+            }
+            assert other.join_ok()
+            assert holder.join_ok() is .Ok(7)
+        }
+        assert permits.is_poisoned()
+    }
+}
+
+test "catch_trap waits for a task that still runs when its closure traps" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let started = std.sync.Atomic.new(false)
+        let finished = std.sync.Atomic.new(false)
+        let got = std.catch_trap((), { mut _: () =>
+            let words: Vec<str> = ["read by the task after the trap", "and so still needed"]
+            scope {
+                let slow = fork {
+                    started.store(true, .Release)
+                    // The trap cancels the scope, which would end a sleep early.
+                    let until = std.rt.monotonic_ns() + 50_000_000
+                    while std.rt.monotonic_ns() < until { std.rt.spin_loop_hint() }
+                    finished.store(words.len() == 2, .Release)
+                }
+                while !started.load(.Acquire) { std.rt.spin_loop_hint() }
+                let n = item([1], 5)
+                slow.join_ok()
+                n
+            }
+        })
+        assert got is .Err(_)
+        assert finished.load(.Acquire)
+    }
+}
