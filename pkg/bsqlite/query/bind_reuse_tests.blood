@@ -221,3 +221,32 @@ test "a per-row subquery with a LIMIT drawn per run is never reused" {
         }
     }
 }
+
+test "a per-row LIKE refolds an outer pattern on every run, as GLOB and ESCAPE match" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse-like.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE o(k INTEGER PRIMARY KEY, p TEXT, g TEXT, e TEXT); INSERT INTO o VALUES (1, 'a%', 'a*', '\\'), (2, '%c', '*c', '!'), (3, '_bc', '?bc', '#'), (4, 'b%', 'b*', '\\'), (5, 'ABC', 'A*', '\\'), (6, '!%bc', 'x*', '!'), (7, NULL, NULL, '\\'); CREATE TABLE i(s TEXT); INSERT INTO i VALUES ('abc'), ('%bc');")?
+        // sqlite3 3.55.0's answers. bind folds a literal LIKE pattern into a
+        // fast plan; with the pattern from the outer row, row 1's plan would
+        // cut later patterns at its offsets (%c and _bc would miss abc).
+        let cases: [(str, str)] = [
+            ("SELECT k, EXISTS(SELECT 1 FROM i WHERE s LIKE o.p) FROM o ORDER BY k", "1,1;2,1;3,1;4,0;5,1;6,0;7,0;"),
+            ("SELECT k, EXISTS(SELECT 1 FROM i WHERE s GLOB o.g) FROM o ORDER BY k", "1,1;2,1;3,1;4,0;5,0;6,0;7,0;"),
+            ("SELECT k, EXISTS(SELECT 1 FROM i WHERE s LIKE o.p ESCAPE o.e) FROM o WHERE o.e IS NOT NULL ORDER BY k", "1,1;2,1;3,1;4,0;5,1;6,1;7,0;"),
+            ("SELECT k, (SELECT count(*) FROM i WHERE s NOT LIKE o.p) FROM o ORDER BY k", "1,1;2,0;3,0;4,2;5,1;6,2;7,0;"),
+            ("SELECT k, (SELECT group_concat(s LIKE o.p) FROM i) FROM o ORDER BY k", "1,1,0;2,1,1;3,1,1;4,0,0;5,1,0;6,0,0;7,NULL;"),
+            ("SELECT group_concat(k) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE s LIKE o.p)", "1,2,3,5;"),
+            ("SELECT group_concat(k) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE o.p LIKE s)", "3,5,6;"),
+        ]
+        for i in 0..cases.len {
+            let (sql, want) = cases[i]
+            let (off, _, _) = br_run(mut db, sql, false)
+            let (on, reused, _) = br_run(mut db, sql, true)
+            assert "$sql => $off" == "$sql => $want"
+            assert "$sql => $on" == "$sql => $want"
+            // The LIKE child still reuses its bind (TEXT on 6 rows, NULL on 1).
+            if i == 0 { assert reused >= 4 }
+        }
+    }
+}

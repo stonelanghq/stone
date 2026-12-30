@@ -1,12 +1,18 @@
 namespace bsqlite
 
 /// One outer value a bound per-row subquery reads, and where it lands: a
-/// `Lit` node bind made from an outer column, or a `CmpCol` that copied one
-/// (`src` is then the index of that `Lit` patch).
+/// `Lit` node bind made from an outer column, a `CmpCol` that copied one, or a
+/// `Like` whose pattern is one (`src` is then the index of that `Lit` patch).
+/// bind_query reads a literal's value in exactly two places: fold_comparison
+/// copies it, and fold_like turns a pattern into a fast plan. Both are redone
+/// here; everything else bind derives from an outer value (facts, scopes)
+/// depends on its column's affinity and collation, not the value.
 @derive(Copy)
 priv struct OuterPatch {
     priv expr: u32,
     priv src: u32 = std.u32.MAX,
+    /// `expr` is a `Like` whose fold_like plan must be redone.
+    priv like: bool = false,
     priv slot: OuterSlot,
     priv col: u64,
     priv class: u8,
@@ -84,6 +90,14 @@ priv fn outer_patches(pre: Query, post: Query) -> Option<Vec<OuterPatch>> fails 
     }
     let n_lits: u64 = patches.len()
     for i in 0..post.exprs.len() {
+        let .Like(la) = post.exprs[i].kind else { continue }
+        if !post.exprs[la.pattern.raw].from_outer { continue }
+        let at: Option<u64> = for k in 0..n_lits { if patches[k].expr == la.pattern.raw { break .Some(k) } } else { .None }
+        let .Some(k) = at else { return .None }
+        let lp = patches[k]
+        patches.push(OuterPatch { expr: i.to_u32(), src: k.to_u32(), like: true, slot: lp.slot, col: lp.col, class: lp.class })
+    }
+    for i in 0..post.exprs.len() {
         let .CmpCol(_) = post.exprs[i].kind else { continue }
         if i >= pre.exprs.len() { return .None }
         let .Bin(b) = pre.exprs[i].kind else { continue }
@@ -98,16 +112,6 @@ priv fn outer_patches(pre: Query, post: Query) -> Option<Vec<OuterPatch>> fails 
     .Some(patches)
 }
 
-/// Whether this run's outer values have the classes the snapshot was bound for.
-priv fn patches_fit(fresh: Query, patches: [OuterPatch]) -> bool {
-    for pt in patches {
-        if pt.src != std.u32.MAX { continue }
-        let .Some(v) = patch_scope_val(fresh, pt.slot, pt.col) else { return false }
-        if owned_class(v) != pt.class { return false }
-    }
-    true
-}
-
 /// Writes this run's outer values (from `q.outer`) into the bound snapshot `q`.
 priv fn apply_outer_patches(mut q: Query, patches: [OuterPatch]) fails { Error } {
     for pt in patches {
@@ -115,6 +119,14 @@ priv fn apply_outer_patches(mut q: Query, patches: [OuterPatch]) fails { Error }
             let .Some(v) = patch_scope_val(q, pt.slot, pt.col) else { fail Error.Corrupt }
             let lit: Val = subquery_value(v, mut q.lits)?
             q.exprs[pt.expr].kind = ExprKind.Lit(lit)
+        } else if pt.like {
+            // Refold the pattern: row 1's plan would cut this row's pattern
+            // at row 1's offsets.
+            let .Like(la) = q.exprs[pt.expr].kind else { fail Error.Corrupt }
+            la.fast_mode = LIKE_FAST_NONE
+            la.fast_p0 = 0
+            la.fast_len = 0
+            q.exprs[pt.expr].kind = ExprKind.Like(fold_like(q, la) ?? la)
         } else {
             let src_expr: u32 = patches[pt.src].expr
             let .Lit(lit) = q.exprs[src_expr].kind else { fail Error.Corrupt }
@@ -141,17 +153,8 @@ priv fn bind_or_reuse(mut q: Query, t: TableRef, mut env: Scope, depth: u64) fai
         env.bind_reuse = .Some(move st)
         return
     }
-    if !st.off && st.snapshot is .Some(snap) && patches_fit(q, st.patches.view_of()) {
-        let reused: Query = snap.clone()
-        reused.outer = std.mem.replace(mut q.outer, .None)
-        reused.outer_extra = std.mem.replace(mut q.outer_extra, [])
-        reused.sql = q.sql
-        apply_outer_patches(mut reused, st.patches.view_of())?
-        q = move reused
-        env.bind_reused += 1
-        env.bind_reuse = .Some(move st)
-        return
-    }
+    // The runner arms a fitting snapshot itself (reusable_child), so an
+    // unarmed offer always binds.
     let pre: Query = q.clone()
     bind_query(mut q, t)?
     env.bind_fresh += 1
