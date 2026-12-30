@@ -1,0 +1,231 @@
+/// LLVM lowering and Clang run tests for `CryptoCurve` (s2n-bignum's X25519 routines).
+namespace compiler;
+
+/// One function calling `CryptoCurve` of `kind` on byte slices: `(out, k, u)` for `X25519`,
+/// `(out, k)` for `X25519Base`.
+priv fn curve_probe_wire(target: str, kind: CurveOp) -> BirWire {
+    let m = empty_module()
+    // 0: bool, 1: u8, 2: [u8]
+    m.types = [
+        BirTypeNode.Bool,
+        ty_scalar(BirScalar.U8),
+        BirTypeNode.Slice { elem: 1 },
+    ]
+    let two = kind is CurveOp.X25519
+    let params: Vec<BirParam> = [
+        BirParam { name: "out", slot: 0, ty: 2, convention: ParamConvention.Inout },
+        BirParam { name: "k", slot: 1, ty: 2, convention: ParamConvention.Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "out", ty: 2, kind: BirSlotKind.ParamInout },
+        BirSlot { id: 1, name: "k", ty: 2, kind: BirSlotKind.ParamBorrow },
+    ]
+    if two {
+        params.push(BirParam { name: "u", slot: 2, ty: 2, convention: ParamConvention.Read })
+        slots.push(BirSlot { id: 2, name: "u", ty: 2, kind: BirSlotKind.ParamBorrow })
+    }
+    let regs: Vec<u32> = if two { [2, 2, 0] } else { [2, 0] }
+    let ok: u32 = if two { 2 } else { 1 }
+    let insts: Vec<BirInst> = [ir_probe_copy_load(0, BirPlace { root: 1, projections: [] })]
+    if two { insts.push(ir_probe_copy_load(1, BirPlace { root: 2, projections: [] })) }
+    insts.push(ir_probe_inst(BirOp.CryptoCurve { dst_ok: ok, kind, out: BirPlace { root: 0, projections: [] }, a: 0, b: if two { 1 } else { 0 }, bounds: Bounds.Checked }))
+    let proc = ir_probe_fn(0, params, slots, 0, regs, insts, ok)
+    m.refs = [tcallee(if two { 0xC255 } else { 0xC256 })]
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+}
+
+test "CryptoCurve lowers to probed s2n-bignum routines on x86-64 Linux only, and not where attributes turn them off" {
+    for kind in [CurveOp.X25519, CurveOp.X25519Base] {
+        let sym = if kind is CurveOp.X25519 { "__blood_s2n_curve25519_x25519_byte" } else { "__blood_s2n_curve25519_x25519base_byte" }
+        let u = ir_probe_unit(curve_probe_wire("x86_64-unknown-linux-gnu", kind), [])?
+        u.simd_isa = SimdIsa.X86Avx2
+        let ir = emit_fn_unit(u)?
+        // A weak hidden copy per unit, called with the C convention.
+        assert ir.contains("module asm \".weak ${sym}\"") && ir.contains("module asm \".hidden ${sym}\"") && ir.contains("module asm \"${sym}:\"")
+        assert ir.contains("declare void @${sym}(") && ir.contains("call void @${sym}(")
+        assert ir.contains("mulxq") && ir.contains("adcxq") && ir.contains("adoxq")
+        // Upstream's stack frame is zeroed after every call.
+        assert ir.contains("leaq -544(%rsp), %rdi\\0A\\09movl $$$$544, %ecx\\0A\\09xorl %eax, %eax\\0A\\09rep stosb")
+        assert ir.contains("@__blood_probe_bmi2_adx() cold noinline") && ir.contains("@__blood_cpuid_bmi2_adx")
+        // In a comdat group of its own, so the link keeps one copy.
+        assert ir.contains(",comdat\"")
+        // No GNU property or stack notes from upstream: LLVM writes the object's own.
+        assert !ir.contains("note.gnu.property") && !ir.contains("note.GNU-stack")
+        for features in ["-adx", "-bmi2"] {
+            let um = ir_probe_unit(curve_probe_wire("x86_64-unknown-linux-gnu", kind), [])?
+            um.simd_isa = SimdIsa.X86Avx2
+            um.target_attrs = TargetCpuAttrs { cpu: "znver4", features: features.clone() }
+            let ir_m = emit_fn_unit(um)?
+            assert !ir_m.contains("module asm") && !ir_m.contains("@__blood_cpuid_bmi2_adx")
+        }
+        for triple in ["x86_64-apple-darwin", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+            let ir_o = emit_fn_unit(ir_probe_unit(curve_probe_wire(triple, kind), [])?)?
+            assert !ir_o.contains("module asm") && !ir_o.contains("@__blood_try_x25519")
+        }
+    }
+}
+
+test "the stack wipe after each s2n-bignum call covers both routines' frames" {
+    assert S2N_CURVE_FRAME_BYTES >= S2N_X25519_STACK_BYTES && S2N_CURVE_FRAME_BYTES >= S2N_X25519_BASE_STACK_BYTES
+}
+
+test "clang runs s2n-bignum's X25519 routines against RFC 7748 and each other" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        // CI hosts known to have BMI2 and ADX set this, so a skip there fails instead of passing.
+        let require = (provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_REQUIRE_BMI2_ADX") } ?? "") == "1"
+        if !std.os.linux() { assert !require; return }
+        let ucmd = std.sys.command("uname")
+        std.sys.arg(mut ucmd, "-m")
+        let ures = provide { std.sys.SystemProcess } { std.sys.Process.run_status(ucmd)? }
+        if ures.stdout.trim() != "x86_64" { assert !require; return }
+        let dir = std.os.temp_dir("/tmp", "blood-x25519-run")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let x = ir_probe_unit(curve_probe_wire("x86_64-unknown-linux-gnu", CurveOp.X25519), [])?
+        x.simd_isa = SimdIsa.X86Avx2
+        let ir_x = std.text.replace(emit_fn_unit(x)?, " = external hidden constant i8", " = internal constant i8 0")
+        ir_x.push("\ndefine zeroext i8 @test_x25519(ptr %o, ptr %k, ptr %u) {\n  %r = call fastcc i1 @__blood_try_x25519(ptr %o, ptr %k, ptr %u)\n  %z = zext i1 %r to i8\n  ret i8 %z\n}\n")
+        let b = ir_probe_unit(curve_probe_wire("x86_64-unknown-linux-gnu", CurveOp.X25519Base), [])?
+        b.simd_isa = SimdIsa.X86Avx2
+        let ir_b = std.text.replace(emit_fn_unit(b)?, " = external hidden constant i8", " = internal constant i8 0")
+        ir_b.push("\ndefine zeroext i8 @test_x25519_base(ptr %o, ptr %k) {\n  %r = call fastcc i1 @__blood_try_x25519_base(ptr %o, ptr %k)\n  %z = zext i1 %r to i8\n  ret i8 %z\n}\n")
+        // x.ll and b.ll are two units, each with its own weak copy of the shared probe, linked into
+        // one program. both.ll carries both routines in one module, as a unit calling both would.
+        let both = ir_x.clone()
+        both.push(s2n_module_asm(S2N_X25519_BASE_ASM, ""))
+        shard_test_write("$dir/x.ll", ir_x)?
+        shard_test_write("$dir/b.ll", ir_b)?
+        shard_test_write("$dir/both.ll", both)?
+        shard_test_write("$dir/main.c", X25519_C_DRIVER)?
+        let cmd = std.sys.command(cc)
+        for a in ["-O2", "-Wno-override-module", "-c", "$dir/both.ll", "-o", "$dir/both.o"] { std.sys.arg(mut cmd, a) }
+        let both_build = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+        if !(both_build.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("x25519 both-routines module failed:\n${both_build.stderr}\n")?
+            fail std.sys.Nonzero { output: both_build }
+        }
+        let link = std.sys.command(cc)
+        for a in ["-O2", "-Wno-override-module", "$dir/x.ll", "$dir/b.ll", "$dir/main.c", "-o", "$dir/x_test"] { std.sys.arg(mut link, a) }
+        let build = provide { std.sys.SystemProcess } { std.sys.Process.run_status(link)? }
+        if !(build.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("x25519 link failed:\n${build.stderr}\n")?
+            fail std.sys.Nonzero { output: build }
+        }
+        let run = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/x_test"))? }
+        if !(run.status is std.sys.Exit.Code { code: 0 }) {
+            std.os.print("x25519 run failed:\n${run.stderr}\n")?
+            fail std.sys.Nonzero { output: run }
+        }
+        // Shown either way, so a log records whether this host ran the routines.
+        std.os.print("${run.stdout.trim()}\n")?
+        assert run.stdout.contains("x25519: ran") || run.stdout.contains("x25519: skipped")
+        if require { assert run.stdout.contains("x25519: ran") }
+        // Constant time under memcheck, where valgrind is installed: the scalar is marked undefined, so
+        // a branch or address that depends on it is an error. Valgrind's CPUID hides ADX, so the std
+        // ctgrind run takes the portable path; this calls the routines directly.
+        let has_vg = std.sys.command("sh")
+        for a in ["-c", "command -v valgrind && test -f /usr/include/valgrind/memcheck.h"] { std.sys.arg(mut has_vg, a) }
+        let probe = provide { std.sys.SystemProcess } { std.sys.Process.run_status(has_vg)? }
+        if probe.status is std.sys.Exit.Code { code: 0 } {
+            shard_test_write("$dir/ct.c", X25519_CT_C_DRIVER)?
+            let ctl = std.sys.command(cc)
+            for a in ["-O2", "-Wno-override-module", "$dir/x.ll", "$dir/b.ll", "$dir/ct.c", "-o", "$dir/x_ct"] { std.sys.arg(mut ctl, a) }
+            let ctb = provide { std.sys.SystemProcess } { std.sys.Process.run_status(ctl)? }
+            if !(ctb.status is std.sys.Exit.Code { code: 0 }) {
+                std.os.print("x25519 memcheck link failed:\n${ctb.stderr}\n")?
+                fail std.sys.Nonzero { output: ctb }
+            }
+            let vg = std.sys.command("valgrind")
+            for a in ["--tool=memcheck", "--error-exitcode=9", "-q", "$dir/x_ct"] { std.sys.arg(mut vg, a) }
+            let ctr = provide { std.sys.SystemProcess } { std.sys.Process.run_status(vg)? }
+            if !(ctr.status is std.sys.Exit.Code { code: 0 }) {
+                std.os.print("x25519 memcheck run failed:\n${ctr.stderr}\n")?
+                fail std.sys.Nonzero { output: ctr }
+            }
+            assert ctr.stdout.contains("memcheck: clean")
+            std.os.print("x25519: memcheck clean\n")?
+        }
+    }
+}
+
+/// C driver: RFC 7748 §5.2 (both vectors and 1000 iterations) and §6.1, the base-point routine
+/// against the general one on 2000 random scalars, untouched output on decline, and an end sentinel.
+priv const X25519_C_DRIVER: str = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+uint64_t __blood_buf_empty = 0;
+void __blood_trap_bounds_check(void) { __builtin_trap(); }
+extern uint8_t test_x25519(uint8_t *o, const uint8_t *k, const uint8_t *u);
+extern uint8_t test_x25519_base(uint8_t *o, const uint8_t *k);
+static void hx(const char *s, uint8_t *o) { for (int i = 0; i < 32; i++) sscanf(s + 2 * i, "%2hhx", &o[i]); }
+static int eqhex(const uint8_t *g, const char *w) { uint8_t b[32]; hx(w, b); return memcmp(g, b, 32) == 0; }
+int main(void) {
+  uint8_t o[33], k[32], u[32];
+  memset(o, 0x5a, sizeof o); memset(k, 1, 32); memset(u, 9, 32);
+  if (!test_x25519(o, k, u)) {
+    for (int i = 0; i < 33; i++) if (o[i] != 0x5a) return 10;
+    puts("x25519: skipped, no BMI2 and ADX");
+    return 0;
+  }
+  if (o[32] != 0x5a) return 11;
+  const char *v[2][3] = {
+    {"a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4", "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c", "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"},
+    {"4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d", "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493", "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957"}};
+  for (int i = 0; i < 2; i++) { hx(v[i][0], k); hx(v[i][1], u); test_x25519(o, k, u); if (!eqhex(o, v[i][2])) return 1 + i; }
+  uint8_t ik[32] = {9}, iu[32] = {9}, r[32];
+  for (int i = 0; i < 1000; i++) { test_x25519(r, ik, iu); memcpy(iu, ik, 32); memcpy(ik, r, 32); }
+  if (!eqhex(ik, "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")) return 3;
+  uint8_t a[32], ap[32], bp[32], s1[32], s2[32];
+  hx("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", a);
+  test_x25519_base(ap, a);
+  if (!eqhex(ap, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")) return 4;
+  uint8_t b[32]; hx("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", b);
+  test_x25519_base(bp, b);
+  if (!eqhex(bp, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")) return 5;
+  test_x25519(s1, a, bp); test_x25519(s2, b, ap);
+  if (!eqhex(s1, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742") || memcmp(s1, s2, 32)) return 6;
+  uint8_t nine[32] = {9}, g1[33], g2[32];
+  uint64_t x = 0x9e3779b97f4a7c15ull;
+  for (int i = 0; i < 2000; i++) {
+    for (int j = 0; j < 32; j++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; k[j] = (uint8_t)x; }
+    g1[32] = 0x5a;
+    test_x25519_base(g1, k); test_x25519(g2, k, nine);
+    if (memcmp(g1, g2, 32) || g1[32] != 0x5a) return 7;
+  }
+  puts("x25519: ran");
+  return 0;
+}
+"""
+
+/// C driver for the memcheck run: four scalars marked undefined through both routines, with u
+/// carrying a set top bit and all ones on two of them; the output is marked defined after each call.
+priv const X25519_CT_C_DRIVER: str = """
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <valgrind/memcheck.h>
+uint64_t __blood_buf_empty = 0;
+void __blood_trap_bounds_check(void) { __builtin_trap(); }
+void __blood_s2n_curve25519_x25519_byte(uint8_t *o, const uint8_t *k, const uint8_t *u);
+void __blood_s2n_curve25519_x25519base_byte(uint8_t *o, const uint8_t *k);
+int main(void) {
+  uint8_t k[32], u[32], o[32], acc = 0;
+  for (int t = 0; t < 4; t++) {
+    for (int i = 0; i < 32; i++) { k[i] = (uint8_t)(i * 37 + t * 101 + 5); u[i] = (uint8_t)(i * 11 + t + 9); }
+    if (t == 1) u[31] |= 0x80;
+    if (t == 2) memset(u, 0xff, 32);
+    VALGRIND_MAKE_MEM_UNDEFINED(k, 32);
+    __blood_s2n_curve25519_x25519_byte(o, k, u);
+    VALGRIND_MAKE_MEM_DEFINED(o, 32); acc ^= o[0];
+    VALGRIND_MAKE_MEM_UNDEFINED(k, 32);
+    __blood_s2n_curve25519_x25519base_byte(o, k);
+    VALGRIND_MAKE_MEM_DEFINED(o, 32); acc ^= o[0];
+  }
+  printf("memcheck: clean %02x", acc);
+  putchar(10);
+  return 0;
+}
+"""
