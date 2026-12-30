@@ -93,7 +93,7 @@ Then one pass over the whole program decides which functions are **settled**, me
 3. Drop one if some call to it isn't good, or is good only by relying on the before of a caller that isn't in the set.
 4. Repeat 3 until nothing changes.
 
-Step 2 is written the safe way round. A kind of reference nobody thought of, in BIR or in a constant, leaves a function unsettled. It can't see calls that only code generation makes, so those are safe only because of the list in step 1. That list is Blood's own: `emit_bundle_base_roots` in `compiler/emit/shard/plan/scan.blood`, plus `RT_IR_CALLED_HOOKS`.
+Step 2 is written the safe way round. A kind of reference nobody thought of, in BIR or in a constant, leaves a function unsettled. It can't see calls that only code generation makes, so those are safe only because of the list in step 1. That list is Blood's own: `emit_bundle_base_roots` in `compiler/emit/shard/plan/scan.blood`, plus `RT_IR_CALLED_HOOKS`. `check --proof` closes one function at a time, so it can't read all of it there. It takes the runtime helpers and native roots from each program, and finds `@export` and `@c_fn` functions by their source. It leaves out two: an entry has to be `pub` and takes no parameters, so there's nothing to rely on, and the hooks are in `std/rt`, where nothing is proven.
 
 This is sound. Take the first moment a settled function starts with a false before. The call was good, and either it didn't rely on the caller's before, or the caller was settled and that before held. Both ways the proof at the call applies, so the callee's before was true.
 
@@ -203,7 +203,7 @@ The checker walks each function once. A block with one way in continues with eve
 | `walk` | Blocks, branches, calls and returns |
 | `program` | Which functions are settled, from its own scan of every call |
 
-A test fails if these pass 3,000 lines together. A little code outside them is trusted too, because it says what the core is looking at: `callers.blood` (which functions unseen code can call), `link`, `add_outside` and `constant_size` in `check_proof.blood` (what each number in a body stands for), and `proof_report` in `report.blood` (which functions are never walked, and which promises the proofs are for). That's about 200 lines more.
+A test fails if these pass 3,000 lines together. A little code outside them is trusted too, because it says what the core is looking at: `callers.blood` (which functions unseen code can call), `find_cells` in `sizes.blood` (which types change behind a view), `link`, `add_outside` and `constant_size` in `check_proof.blood` (what each number in a body stands for), and `proof_report` in `report.blood` (which functions are never walked, and which promises the proofs are for). That's about 250 lines more.
 
 The core imports BIR's definitions and nothing from `compiler/prove`. For scale, `compiler/prove` is 31,783 lines without tests, 12,668 of them the range prover. The core is compiled with all its own checks kept.
 
@@ -218,7 +218,9 @@ The core imports BIR's definitions and nothing from `compiler/prove`. For scale,
 - **A function that never returns could promise anything.** So it promises nothing. The linker puts such bodies in place of code that a target doesn't have, and the one that ships may be another.
 - **Calls that are wired to something else** can write slots that no operation names. BIR has fields for that, which nothing fills today. The core refuses a function that has any.
 - **Wrapping operations** promise nothing about overflow, but `MIN / -1` traps even under `@overflow(wrap)`.
-- **Atomics and shared cells** are unknown at every read, even twice in a row.
+- **Atomics and shared cells** are unknown at every read, even twice in a row. A struct that std marks `@interior_mut` changes behind a view with no sign of it, so the core refuses a function that holds one, or anything with one inside.
+- **A copy keeps the number only if the type can hold it.** An `i64` of -1 read as a `u64` is past every length. Blood's verifier refuses a copy, load or cast like that. In the core, the value starts over.
+- **C can call a private function** that's marked `@export` or `@c_fn`. The calls in this program say nothing about those.
 - **A wrong proof is worse than a missing check.** Proven arithmetic becomes LLVM's `nuw` or `nsw`, so a wrong one is undefined behavior in the whole function around it.
 
 ### What you still trust
