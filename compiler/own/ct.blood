@@ -18,26 +18,36 @@ namespace blood.own;
 /// original too.
 priv struct CtTaint { temps: Vec<bool>, locals: Vec<bool>, alias: Vec<Vec<u32>> }
 
+/// What `Callee.SelfRef` means in the body being checked: the function's own `@ct` row, and
+/// whether its parameters are this body's locals. In a closure body `SelfRef` is still the function
+/// the closure is written in, whose parameters aren't the closure's.
+priv struct CtSelf { ct: Option<blood.SigCt>, own_locals: bool }
+
+priv fn ct_me(g: blood.cfg.Cfg) -> CtSelf { CtSelf { ct: g.header.ct.clone(), own_locals: true } }
+
 /// The first constant-time refusal in `g`, or `None`.
-pub fn check_ct(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
+pub fn check_ct(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> { ct_check_in(g, env, ct_me(g)) }
+
+priv fn ct_check_in(g: blood.cfg.Cfg, env: blood.Sigs, me: CtSelf) -> Option<blood.Diag> {
     // A closure body is never `@ct`: it gets the outside rules, which also catch a function that
-    // hands back a secret wrapped as a closure value.
+    // hands back a secret wrapped as a closure value, its own enclosing function included.
     for c in 0..g.closures.rows.len() {
-        if check_ct(g.closures.rows[c].body, env) is .Some(d) { return .Some(d) }
+        if ct_check_in(g.closures.rows[c].body, env, CtSelf { ct: me.ct.clone(), own_locals: false }) is .Some(d) { return .Some(d) }
     }
-    let .Some(ct) = g.header.ct.clone() else { return ct_plain(g, env) }
+    let own: Option<blood.SigCt> = if me.own_locals { g.header.ct.clone() } else { .None }
+    let .Some(ct) = own else { return ct_plain(g, env, me) }
     let t = ct_taint(g, env, ct)
     ct_sinks(g, env, ct, t)
 }
 
 /// Outside `@ct`: the first call that hands back a secret, through its result or a `mut`
 /// argument, or the first such function taken as a value.
-priv fn ct_plain(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
+priv fn ct_plain(g: blood.cfg.Cfg, env: blood.Sigs, me: CtSelf) -> Option<blood.Diag> {
     for b in 0..g.blocks.rows.len() {
         for id in g.blocks.rows[b].ops {
             match g.op(id) {
                 blood.cfg.Op.Call { callee, args, conventions, .. } => {
-                    let .Some(row) = ct_callee(g, env, callee) else { continue }
+                    let .Some(row) = ct_callee(g, env, callee, me) else { continue }
                     if row.secret_return {
                         return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this call returns a secret, which only an `@ct` function may hold"))
                     }
@@ -47,7 +57,7 @@ priv fn ct_plain(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
                         }
                     }
                 }
-                blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target }, .. } => if ct_value_refused(g, env, target) {
+                blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target }, .. } => if ct_value_refused(g, env, target, me) {
                     return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this takes a function that hands back a secret as a value, and calls through it aren't checked"))
                 }
                 _ => {}
@@ -64,18 +74,19 @@ priv fn ct_mut_listed(row: blood.SigCt, conventions: [blood.Binder], i: u64) -> 
 
 /// Whether `target` is an `@ct` function that hands back a secret (its result, or a listed `mut`
 /// parameter): a call through it as a value would carry no `@ct` row.
-priv fn ct_value_refused(g: blood.cfg.Cfg, env: blood.Sigs, target: blood.Callee) -> bool {
-    let .Some(row) = ct_callee(g, env, target) else { return false }
+priv fn ct_value_refused(g: blood.cfg.Cfg, env: blood.Sigs, target: blood.Callee, me: CtSelf) -> bool {
+    let .Some(row) = ct_callee(g, env, target, me) else { return false }
     if row.secret_return { return true }
-    for i in row.secret { if ct_param_mut(g, env, target, i.to_u64()) { return true } }
+    for i in row.secret { if ct_param_mut(g, env, target, i.to_u64(), me) { return true } }
     false
 }
 
 /// Whether the callee's parameter `i` is `mut`: from its signature, or from this body's own locals
-/// when the function names itself. An unknown callee counts as `mut`.
-priv fn ct_param_mut(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, i: u64) -> bool {
+/// when the function names itself. An unknown callee, or the enclosing function seen from a closure
+/// body, counts as `mut`.
+priv fn ct_param_mut(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, i: u64, me: CtSelf) -> bool {
     match callee {
-        blood.Callee.SelfRef => i < g.header.param_count.to_u64() && i < g.locals.rows.len() && g.locals.rows[i].binder is blood.Binder.Mut
+        blood.Callee.SelfRef => !me.own_locals || (i < g.header.param_count.to_u64() && i < g.locals.rows.len() && g.locals.rows[i].binder is blood.Binder.Mut)
         _ => match ct_callee_params(env, callee) {
             .Some(params) => i < params.len() && params[i].binder is blood.Binder.Mut
             .None => true
@@ -95,7 +106,7 @@ priv fn ct_callee_params(env: blood.Sigs, callee: blood.Callee) -> Option<Vec<bl
 }
 
 /// The `@ct` row of a call's callee, or `None` when it has none.
-priv fn ct_callee(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee) -> Option<blood.SigCt> {
+priv fn ct_callee(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, me: CtSelf) -> Option<blood.SigCt> {
     match callee {
         blood.Callee.Slot { slot } => {
             let row = blood.row_at(env, blood.SlotPath { slots: [slot] }) ?? return .None
@@ -105,7 +116,7 @@ priv fn ct_callee(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee) -> Op
                 _ => .None
             }
         }
-        blood.Callee.SelfRef => g.header.ct.clone()
+        blood.Callee.SelfRef => me.ct.clone()
         _ => .None
     }
 }
@@ -367,7 +378,7 @@ priv fn ct_flow(g: blood.cfg.Cfg, env: blood.Sigs, op: blood.cfg.Op, mut t: CtTa
             // argument may come back pointing there too.
             let from = ct_call_points(g, env, t, callee, args)
             let aliased = ct_call_aliases(g, env, mut t, dst, args, .Some(conventions), from)
-            let .Some(row) = ct_callee(g, env, callee) else { return aliased }
+            let .Some(row) = ct_callee(g, env, callee, ct_me(g)) else { return aliased }
             let changed = aliased
             if row.secret_return && ct_mark(mut t.temps, blood.Ordinal.index(dst)) { changed = true }
             // A listed `mut` parameter may come back holding a secret whatever went in. An unlisted
@@ -459,7 +470,7 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
     }
     match o {
         blood.cfg.Op.Pure { dst, scalar, args, traps } => {
-            if scalar is blood.cfg.Scalar.Const { target } && ct_value_refused(g, env, target) {
+            if scalar is blood.cfg.Scalar.Const { target } && ct_value_refused(g, env, target, ct_me(g)) {
                 return .Some(ct_diag(blood.Code.SecretEscape, loc, "this takes a function that hands back a secret as a value, and calls through it aren't checked"))
             }
             if !ct_any_secret(g, t, args) { return .None }
@@ -495,7 +506,7 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
             .None
         }
         blood.cfg.Op.Call { callee, args, conventions, .. } => {
-            let row = ct_callee(g, env, callee)
+            let row = ct_callee(g, env, callee, ct_me(g))
             if row is .Some(r) {
                 for i in 0..args.len() {
                     if ct_mut_listed(r, conventions, i) && args[i] is blood.cfg.Arg.Site { site } && ct_untracked(g, g.use_site(site).place) {
