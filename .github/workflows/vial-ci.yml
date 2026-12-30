@@ -5,10 +5,11 @@ name: vial-ci
 #
 #   tool         checks tools/vial/ci and reports how many of Anomaly's lines a pull request changes
 #   compiler     builds this commit's compiler from the pinned seed, as Anomaly's stage1-build does
-#   self-build   that compiler builds itself and runs a fresh app
+#   self-build   that compiler builds itself, runs a fresh app, and builds one with a package of ours
 #   tests        the jobs `vial-ci plan` lists, except for the gaps in tools/vial/ci/known-gaps.tsv
-#   lint         repo hygiene, plus no lint findings the pull request didn't inherit
+#   lint         repo hygiene, plus no lint findings the change didn't inherit from main or from Anomaly
 #   commits      each commit's packages and tools, and the compiler it leaves, type-check alone
+#   speed        in the merge queue, refuses Anomaly's commits without a level benchmark (docs/vial/sync.md)
 #   apt-cache    keeps the LLVM packages the other jobs restore
 #   vial-ci ok   fails unless every other job passed; the only check branch protection requires
 #
@@ -75,8 +76,11 @@ jobs:
           persist-credentials: false
       - name: Download the seed compiler
         run: .github/release/seed.sh linux-x86_64
+      # This binary judges the change, so it's built with the seed's std and not the one being changed.
       - name: Check, lint, test and build vial-ci
         working-directory: tools/vial/ci
+        env:
+          BLOOD_STD_STORE: ${{ runner.temp }}/seed/std-store
         run: |
           blood check
           blood lint
@@ -97,12 +101,22 @@ jobs:
           retention-days: 7
       - name: Decide what the change needs
         id: scope
+        env:
+          # Empty in the merge queue, which runs every test on what lands. A sync touches nearly all of
+          # them, and running them twice would double how long Anomaly's commits take to arrive. A fork can
+          # name its branch anything, so it also takes our repository, and our app or somebody who may label.
+          IS_SYNC: >-
+            ${{ startsWith(github.head_ref, 'sync/')
+            && github.event.pull_request.head.repo.id == github.repository_id
+            && (github.event.pull_request.user.login == 'vialhq[bot]' || contains(github.event.pull_request.labels.*.name, 'sync'))
+            && 'true' || '' }}
         run: |
           scope=everything
           near=()
           if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = merge_group ]; then scope=$("$RUNNER_TEMP/vial-ci" scope "$FROM" "$TO"); fi
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then near=(--base "$FROM" --head "$TO"); fi
           tests=$("$RUNNER_TEMP/vial-ci" plan --times tools/vial/ci/test-times.tsv "${near[@]}")
+          if [ -n "$IS_SYNC" ]; then tests='[]'; fi
           echo "$tests" | jq -r '"\(length) test jobs: " + (map("\(.folders) \(.index)/\(.total)") | join(", "))'
           printf 'scope=%s\ntests=%s\n' "$scope" "$tests" >> "$GITHUB_OUTPUT"
       - name: Name the compiler build by its sources
@@ -127,8 +141,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
+      # The history says which commit the compiler's packages are at.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -172,6 +188,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -182,6 +199,16 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/stage1/blood"
           sh tools/k2-stage2.sh "$RUNNER_TEMP/stage1/blood" "$RUNNER_TEMP/k2"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vial-ci
+          path: ${{ runner.temp }}/bin
+      - name: A package from vial pkg add builds
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/vial-ci"
+          # A project outside this checkout has no std/ of its own, so it takes the one beside the compiler.
+          "$RUNNER_TEMP/stage1/blood" build --std-store "$RUNNER_TEMP/stage1/std-store"
+          "$RUNNER_TEMP/bin/vial-ci" packages --blood "$RUNNER_TEMP/stage1/blood" --dir "$RUNNER_TEMP/packages"
 
   tests:
     name: tests (${{ matrix.name }} ${{ matrix.index }}/${{ matrix.total }})
@@ -263,9 +290,14 @@ jobs:
         env:
           BLOOD_DEV: ${{ steps.blood-dev.outputs.binary }}
           SEED: ${{ steps.blood-dev.outputs.seed-blood }}
+        # A sync inherits what Anomaly's new commits bring, so it's compared with the last of those. Main
+        # has no findings beyond theirs, or an earlier run of this would have failed.
         run: |
+          git fetch --quiet --no-tags https://github.com/anomalyco/blood.git dev
+          base=$(git merge-base "$TO" FETCH_HEAD)
+          if git merge-base --is-ancestor "$base" "$FROM"; then base=$FROM; fi
           "$BLOOD_DEV" ci ratchet-diff --base "$FROM" --head HEAD --ratchet std-silent-clone
-          "$BLOOD_DEV" ci ratchet-diff --base "$FROM" --head HEAD --ratchet lint --blood "$SEED" --scope std --scope compiler --scope pkg/core --include-advice
+          "$BLOOD_DEV" ci ratchet-diff --base "$base" --head HEAD --ratchet lint --blood "$SEED" --scope std --scope compiler --scope pkg/core --include-advice
 
   commits:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -297,6 +329,33 @@ jobs:
         run: |
           "$RUNNER_TEMP/bin/vial-ci" commits "$FROM" "$TO" --blood "$RUNNER_TEMP/bin/blood" --seed "$RUNNER_TEMP/seed/blood"
 
+  speed:
+    if: github.event_name == 'merge_group'
+    needs: tool
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vial-ci
+          path: ${{ runner.temp }}/bin
+      - name: Look for the benchmark of a sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/vial-ci"
+          git fetch --quiet --no-tags https://github.com/anomalyco/blood.git +dev:refs/remotes/anomaly/dev
+          git fetch --quiet --no-tags origin refs/mirror/dev:refs/mirror/dev
+          "$RUNNER_TEMP/bin/vial-ci" landing "$GITHUB_REF" refs/remotes/anomaly/dev refs/mirror/dev
+
   apt-cache:
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -327,7 +386,7 @@ jobs:
   ok:
     name: vial-ci ok
     if: always()
-    needs: [tool, compiler, self-build, tests, lint, commits, apt-cache]
+    needs: [tool, compiler, self-build, tests, lint, commits, speed, apt-cache]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -343,11 +402,11 @@ jobs:
         env:
           RESULTS: ${{ toJSON(needs) }}
           MAY_SKIP: >-
-            ${{ github.event_name == 'pull_request' && 'apt-cache self-build' || '' }}
+            ${{ github.event_name == 'pull_request' && 'apt-cache self-build speed' || '' }}
             ${{ github.event_name == 'merge_group' && 'apt-cache' || '' }}
-            ${{ github.event_name == 'push' && 'lint commits tests' || '' }}
-            ${{ github.event_name == 'schedule' && 'lint commits apt-cache' || '' }}
-            ${{ github.event_name == 'workflow_dispatch' && 'lint commits apt-cache' || '' }}
+            ${{ github.event_name == 'push' && 'lint commits speed tests' || '' }}
+            ${{ github.event_name == 'schedule' && 'lint commits speed apt-cache' || '' }}
+            ${{ github.event_name == 'workflow_dispatch' && 'lint commits speed apt-cache' || '' }}
             ${{ needs.tool.outputs.tests == '[]' && 'tests' || '' }}
             ${{ contains(fromJSON('["docs", "tools"]'), needs.tool.outputs.scope) && 'compiler self-build tests commits' || '' }}
         run: |

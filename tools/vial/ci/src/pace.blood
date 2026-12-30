@@ -1,0 +1,117 @@
+/// How fast Vial takes in Anomaly's work, and how much each side lands, as one row a week.
+namespace vial_ci;
+
+/// A merged pull request, as [[PULL_SHAPE]] prints it.
+@derive(std.Json)
+priv struct MergedPull {
+    /// In seconds since 1970, as every time here is.
+    priv merged_at: i64,
+    priv commit: str,
+    priv is_sync: bool,
+}
+
+priv const PULL_SHAPE: str = "map({merged_at: (.mergedAt | fromdate), commit: .mergeCommit.oid, is_sync: any(.labels[]; .name == \"sync\")})"
+
+/// One run of the hourly sync.
+@derive(Copy, std.Json)
+priv struct SyncRun {
+    priv started_at: i64,
+    priv ok: bool,
+}
+
+priv const RUN_SHAPE: str = "map({started_at: (.createdAt | fromdate), ok: (.conclusion == \"success\")})"
+
+/// What a week's row says.
+priv struct Pace {
+    priv day: str,
+    priv anomaly_commits: u64,
+    priv vial_commits: u64,
+    priv pulls: u64,
+    /// Seconds from each of Anomaly's commits landing on their branch to it landing on our main.
+    priv lags: Vec<i64>,
+    /// Seconds since the oldest commit of theirs that we lack, or 0.
+    priv behind: i64,
+    priv runs: Vec<SyncRun>,
+    priv released: str,
+    priv seed: str,
+}
+
+priv const PACE_HEADER: str = """
+    | Week to | Anomaly commits | Vial commits | Vial PRs merged | Median lag | Longest lag | Behind now | Clean hours | Blood release: theirs / ours |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+    """
+
+/// `seconds` as hours, to a tenth.
+priv fn hours(seconds: i64) -> str { "${std.text.fmt_f64_fixed(seconds.to_f64() / 3600.0, 1)} h" }
+
+/// The share of hours with a sync run in which none failed.
+priv fn clean_hours(runs: Vec<SyncRun>) -> str {
+    let hours_seen: Map<i64, bool> = Map.new()
+    for run in runs {
+        let hour = run.started_at / 3600
+        hours_seen.insert(hour, run.ok && (hours_seen.lookup(hour) ?? true))
+    }
+    if hours_seen.is_empty() { return "-" }
+    let clean: u64 = 0
+    for ok in hours_seen.values_view() { if ok { clean += 1 } }
+    "${clean * 100 / hours_seen.len()}% of ${hours_seen.len()}"
+}
+
+priv fn render_pace(p: Pace, header: bool) -> str {
+    let sorted = p.lags.clone()
+    sorted.sort()
+    let (median, longest) = if sorted.is_empty() { ("-", "-") } else { (hours(sorted[sorted.len() / 2]), hours(sorted[sorted.len() - 1])) }
+    let start = if header { "$PACE_HEADER\n" } else { "" }
+    "$start| ${p.day} | ${p.anomaly_commits} | ${p.vial_commits} | ${p.pulls} | $median | $longest | ${hours(p.behind)} | ${clean_hours(p.runs)} | ${p.released} / ${p.seed} |\n"
+}
+
+priv fn parse_i64(text: str) -> i64 fails { Error } {
+    std.num.parse_i64(text.trim()) ?? fail Error { message: "expected a number: $text" }
+}
+
+priv fn count_commits(repo: str, args: [str]) -> u64 needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let command: Vec<str> = ["rev-list", "--count"]
+    for a in args { command.push(a.clone()) }
+    parse_i64(git(repo, command)?)?.to_u64()
+}
+
+/// When each commit in `from..to` landed, going by its committer. Anomaly squashes pull requests, so
+/// that's the moment of the merge.
+priv fn landing_times(repo: str, from: str, to: str) -> Vec<i64> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    [parse_i64(line)? for line in git(repo, ["log", "--first-parent", "--format=%ct", "$from..$to"])?.lines()]
+}
+
+/// How long the commits of theirs that `pull` brought in took to reach main.
+priv fn pull_lags(repo: str, upstream: str, pull: MergedPull) -> Vec<i64> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let before = git(repo, ["merge-base", "${pull.commit}^1", upstream.clone()])?.trim()
+    let after = git(repo, ["merge-base", pull.commit.clone(), upstream.clone()])?.trim()
+    [pull.merged_at - landed for landed in landing_times(repo, before, after)?]
+}
+
+/// Measures the week that ends at `now`.
+priv fn measure_pace(repo: str, refs: SyncRefs, day: str, now: i64) -> Pace
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Error }
+{
+    let since = now - 7 * 24 * 3600
+    let pulls_text = gh(repo, ["pr", "list", "--state", "merged", "--base", "main", "--limit", "1000", "--json", "mergedAt,mergeCommit,labels", "--jq", PULL_SHAPE])?
+    let pulls = (std.json.decode<Vec<MergedPull>>(pulls_text) ?? fail Error { message: "GitHub listed the pull requests in an unexpected shape" })
+        .filter { pull => pull.merged_at >= since }
+    let runs_text = gh(repo, ["run", "list", "--workflow", "vial-sync.yml", "--status", "completed", "--limit", "1000", "--json", "createdAt,conclusion", "--jq", RUN_SHAPE])?
+    let runs = (std.json.decode<Vec<SyncRun>>(runs_text) ?? fail Error { message: "GitHub listed the runs in an unexpected shape" })
+        .filter { run => run.started_at >= since }
+    let lags: Vec<i64> = []
+    for pull in pulls { if pull.is_sync { lags.append_copy(pull_lags(repo, refs.upstream, pull)?) } }
+    let missing = landing_times(repo, refs.main, refs.upstream)?
+    Pace {
+        day: day.clone(),
+        anomaly_commits: count_commits(repo, ["--since-as-filter=$since", refs.upstream.clone()])?,
+        vial_commits: count_commits(repo, ["--since-as-filter=$since", "--no-merges", refs.main.clone(), "^${refs.upstream}"])?,
+        pulls: pulls.len(),
+        lags,
+        behind: if missing.is_empty() { 0 } else { now - missing[missing.len() - 1] },
+        runs,
+        released: newest_release(repo)?.tag.clone(),
+        seed: seed_tag(repo)?,
+    }
+}

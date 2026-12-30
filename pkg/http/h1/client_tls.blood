@@ -1,9 +1,5 @@
-/// Sans-I/O client TLS service for `http.Client.ReactorWithTls`, its default `pkg/tls` layer
-/// (`http.ClientTls.Native`), and the non-blocking wire/stream adapters used by the outbound
-/// HTTP/1.1 reactor.
-///
-/// The public `ClientTls` interface stays decoupled from `pkg/tls` so platform TLS backends
-/// (such as Android's `SSLEngine`) and tests can implement it by depending only on `http`.
+/// Non-blocking wire and TLS stream adapters used by the outbound HTTP/1.1 reactor, driven
+/// directly through the caller-provided `tls.Tls` service.
 namespace http
 
 priv const REACTOR_TLS_HEADER_LEN: u64 = 5u64
@@ -18,326 +14,6 @@ priv const REACTOR_TLS_COMPACT_AT: u64 = 16_384u64
 priv const REACTOR_TLS_MAX_HANDLED: u64 = 256u64
 priv const REACTOR_TLS_MAX_HS_STEPS: u64 = 64u64
 
-/// Peer identity passed to [[ClientTls.open]] (mirrors `tls.ServerName` without exposing `pkg/tls`).
-@derive(std.Eq, std.Show)
-pub enum ClientTlsHost {
-    /// Lowercase ASCII DNS name (A-labels), no trailing dot.
-    Dns { name: str },
-    /// Big-endian IPv4 literal (never sent as SNI).
-    Ip4 { addr: u32 },
-    /// Big-endian IPv6 literal halves (never sent as SNI).
-    Ip6 { hi: u64, lo: u64 },
-}
-
-/// Opaque trust-store wrapper passed to [[ClientTls.open]]. Empty when
-/// [[ClientTls.uses_platform_roots]] returns `true`.
-pub struct ClientTlsRoots {
-    priv store: Option<std.sync.Shared<tls.TrustStore>>,
-}
-
-/// Outcome of one [[ClientTls.step]] call during the TLS handshake.
-@derive(std.Eq, std.Show)
-pub enum ClientTlsStep {
-    NeedMore,
-    Established { alpn: Option<str> },
-}
-
-/// Outcome of one [[ClientTls.open_record]] call on an established TLS session.
-@derive(std.Eq, std.Show, Copy)
-pub enum ClientTlsOpen {
-    Data,
-    Handled,
-    NeedMore,
-    PeerClosed,
-}
-
-/// Transport-independent error raised by [[ClientTls]] operations.
-@derive(std.Eq, std.Show)
-pub struct ClientTlsError {
-    priv err: tls.Error,
-}
-
-/// Builds a [[ClientTlsError]] from a [[TlsErrorKind]].
-pub fn ClientTlsError.of(kind: TlsErrorKind) -> ClientTlsError {
-    let err: tls.Error = match kind {
-        TlsErrorKind.Expired => tls.Error.Cert { fault: tls.CertError.Expired, depth: 0u8 },
-        TlsErrorKind.HostnameMismatch => tls.Error.Cert { fault: tls.CertError.NameMismatch, depth: 0u8 },
-        TlsErrorKind.UnknownCa => tls.Error.Cert { fault: tls.CertError.UnknownIssuer, depth: 0u8 },
-        TlsErrorKind.BadCert => tls.Error.Cert { fault: tls.CertError.BadSignature, depth: 0u8 },
-        TlsErrorKind.Handshake => tls.Error.Alert { code: 40u8, at: tls.Phase.ServerHello },
-        TlsErrorKind.Closed => tls.Error.Truncated { at: tls.Phase.Connected },
-        TlsErrorKind.Protocol | TlsErrorKind.Disabled =>
-            tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.Connected },
-    }
-    ClientTlsError { err }
-}
-
-priv fn client_tls_host_of(name: tls.ServerName) -> ClientTlsHost {
-    match name {
-        tls.ServerName.Dns { name: dns } => ClientTlsHost.Dns { name: dns.clone() },
-        tls.ServerName.Ip4 { addr } => ClientTlsHost.Ip4 { addr },
-        tls.ServerName.Ip6 { hi, lo } => ClientTlsHost.Ip6 { hi, lo },
-    }
-}
-
-priv fn client_tls_server_name(host: ClientTlsHost) -> tls.ServerName {
-    match host {
-        ClientTlsHost.Dns { name } => tls.ServerName.Dns { name: name.clone() },
-        ClientTlsHost.Ip4 { addr } => tls.ServerName.Ip4 { addr },
-        ClientTlsHost.Ip6 { hi, lo } => tls.ServerName.Ip6 { hi, lo },
-    }
-}
-
-/// Sans-I/O client TLS engine used by [[Client.ReactorWithTls]].
-///
-/// Implementations must never perform socket I/O or block on the network. Handles are opaque
-/// non-zero `u64` values owned by the reactor and released once via [[close_notify]] or [[close]].
-pub shareable service ClientTls {
-    /// When `true`, the reactor skips loading `std.sys.TlsRoots` / `tls.TrustStore.system()` and
-    /// passes an empty [[ClientTlsRoots]] to [[open]].
-    fn uses_platform_roots() -> bool
-
-    /// Starts a client TLS handshake and returns a non-zero session handle.
-    fn open(
-        host: ClientTlsHost,
-        port: u16,
-        alpn: [str],
-        roots: ClientTlsRoots,
-        seed: [u8; 32],
-        now: std.time.Timestamp,
-    ) -> u64 fails { ClientTlsError }
-
-    /// Advances the handshake, consuming ciphertext from `rx` and appending outbound ciphertext
-    /// (including any fatal alert on failure) to `tx`.
-    fn step(handle: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ClientTlsStep fails { ClientTlsError }
-
-    /// Opens up to one TLS record from `rx`, appending plaintext to `plain` and any queued
-    /// post-handshake reply (such as a TLS 1.3 `KeyUpdate`) or fatal alert to `tx`.
-    fn open_record(
-        handle: u64,
-        mut rx: std.bytes.Bytes,
-        mut plain: std.bytes.Bytes,
-        mut tx: std.bytes.Bytes,
-    ) -> ClientTlsOpen fails { ClientTlsError }
-
-    /// Seals `head` followed by `body` into `tx`.
-    fn seal_pair(handle: u64, head: [u8], body: [u8], mut tx: std.bytes.Bytes) fails { ClientTlsError }
-
-    /// Queues a `close_notify` alert into `tx` if the session is still alive, then releases
-    /// `handle`. Returns `true` when the session was alive and `close_notify` was queued.
-    fn close_notify(handle: u64, mut tx: std.bytes.Bytes) -> bool
-
-    /// Immediately aborts and releases `handle` without sending `close_notify`. Idempotent.
-    fn close(handle: u64)
-}
-
-// ---------------------------------------------------------------------------
-// Default `pkg/tls` backend (`http.ClientTls.Native`)
-// ---------------------------------------------------------------------------
-
-priv enum NativeClientTlsEntry {
-    Handshaking { hs: tls.TlsHandshake },
-    Open { session: tls.Session },
-}
-
-priv const NATIVE_CLIENT_TLS_KEY: std.hot.BoxKey<NativeClientTlsEntry> =
-    std.hot.box_key<NativeClientTlsEntry>()
-
-priv fn native_client_tls_abort(move entry: NativeClientTlsEntry) {
-    match move entry {
-        NativeClientTlsEntry.Handshaking { hs } => {
-            let _ = hs.abort()
-        },
-        NativeClientTlsEntry.Open { session } => {
-            session.mark_failed()
-            session.abort()
-        },
-    }
-}
-
-priv fn native_client_tls_internal_err() -> ClientTlsError {
-    ClientTlsError { err: tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.Connected } }
-}
-
-/// Default [[ClientTls]] layer backed by `pkg/tls` (TLS 1.3).
-///
-/// Session state lives in keyed, generation-checked `std.hot` shared boxes and is wiped on retire,
-/// so the layer itself is stateless and safe across `provide` boundaries and worker threads.
-pub layer http.ClientTls.Native: ClientTls {
-    fn uses_platform_roots() -> bool { false }
-
-    fn open(
-        host: ClientTlsHost,
-        _port: u16,
-        alpn: [str],
-        roots: ClientTlsRoots,
-        seed: [u8; 32],
-        now: std.time.Timestamp,
-    ) -> u64 fails { ClientTlsError } {
-        let .Some(store) = roots.store else {
-            fail ClientTlsError.of(TlsErrorKind.Disabled)
-        }
-        let alpn_vec: Vec<str> = []
-        for p in alpn { alpn_vec.push(p.clone()) }
-        let client: tls.Client = tls.Client.from_shared(
-            client_tls_server_name(host),
-            std.sync.Shared.share<tls.TrustStore>(store),
-            alpn_vec,
-            [],
-        )
-        let hs: tls.TlsHandshake = client.handshake(seed, now)
-        client.close()
-        match std.hot.try_box_new_shared_with_key<NativeClientTlsEntry>(
-            NativeClientTlsEntry.Handshaking { hs },
-            NATIVE_CLIENT_TLS_KEY,
-        ) {
-            .Ok(raw) => raw,
-            .Err(back) => {
-                native_client_tls_abort(move back)
-                fail native_client_tls_internal_err()
-            },
-        }
-    }
-
-    fn step(handle: u64, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> ClientTlsStep fails { ClientTlsError } {
-        let (lease, entry) = match std.hot.try_box_ticket<NativeClientTlsEntry>(handle, NATIVE_CLIENT_TLS_KEY) {
-            .Claimed(ticket) => std.hot.box_open<NativeClientTlsEntry>(move ticket),
-            .Busy | .Invalid => fail ClientTlsError.of(TlsErrorKind.Closed),
-        }
-        match move entry {
-            NativeClientTlsEntry.Handshaking { hs } => {
-                let res: Result<tls.Progress, tls.Error> = try {
-                    Result.Ok(hs.step(mut rx, mut tx)?)
-                } catch {
-                    err => Result.Err(err),
-                }
-                match move res {
-                    .Ok(tls.Progress.NeedMore { hs: next }) => {
-                        std.hot.box_restore<NativeClientTlsEntry>(move lease, NativeClientTlsEntry.Handshaking { hs: next })
-                        ClientTlsStep.NeedMore
-                    },
-                    .Ok(tls.Progress.Established { session, peer }) => {
-                        let alpn: Option<str> = peer.alpn
-                        std.hot.box_restore<NativeClientTlsEntry>(move lease, NativeClientTlsEntry.Open { session })
-                        ClientTlsStep.Established { alpn }
-                    },
-                    .Err(err) => {
-                        std.hot.box_retire_wipe<NativeClientTlsEntry>(move lease)
-                        fail ClientTlsError { err }
-                    },
-                }
-            },
-            NativeClientTlsEntry.Open { session } => {
-                std.hot.box_restore<NativeClientTlsEntry>(move lease, NativeClientTlsEntry.Open { session })
-                fail native_client_tls_internal_err()
-            },
-        }
-    }
-
-    fn open_record(
-        handle: u64,
-        mut rx: std.bytes.Bytes,
-        mut plain: std.bytes.Bytes,
-        mut tx: std.bytes.Bytes,
-    ) -> ClientTlsOpen fails { ClientTlsError } {
-        let (lease, entry) = match std.hot.try_box_ticket<NativeClientTlsEntry>(handle, NATIVE_CLIENT_TLS_KEY) {
-            .Claimed(ticket) => std.hot.box_open<NativeClientTlsEntry>(move ticket),
-            .Busy | .Invalid => fail ClientTlsError.of(TlsErrorKind.Closed),
-        }
-        match move entry {
-            NativeClientTlsEntry.Open { session } => {
-                let res: Result<tls.Opened, tls.Error> = try {
-                    Result.Ok(session.open(mut rx, mut plain, mut tx)?)
-                } catch {
-                    err => Result.Err(err),
-                }
-                match res {
-                    .Ok(opened) => {
-                        std.hot.box_restore<NativeClientTlsEntry>(move lease, NativeClientTlsEntry.Open { session })
-                        match opened {
-                            tls.Opened.Data => ClientTlsOpen.Data,
-                            tls.Opened.Handled => ClientTlsOpen.Handled,
-                            tls.Opened.NeedMore => ClientTlsOpen.NeedMore,
-                            tls.Opened.PeerClosed => ClientTlsOpen.PeerClosed,
-                        }
-                    },
-                    .Err(err) => {
-                        session.mark_failed()
-                        session.abort()
-                        std.hot.box_retire_wipe<NativeClientTlsEntry>(move lease)
-                        fail ClientTlsError { err }
-                    },
-                }
-            },
-            NativeClientTlsEntry.Handshaking { hs } => {
-                std.hot.box_restore<NativeClientTlsEntry>(move lease, NativeClientTlsEntry.Handshaking { hs })
-                fail native_client_tls_internal_err()
-            },
-        }
-    }
-
-    fn seal_pair(handle: u64, head: [u8], body: [u8], mut tx: std.bytes.Bytes) fails { ClientTlsError } {
-        let (lease, entry) = match std.hot.try_box_ticket<NativeClientTlsEntry>(handle, NATIVE_CLIENT_TLS_KEY) {
-            .Claimed(ticket) => std.hot.box_open<NativeClientTlsEntry>(move ticket),
-            .Busy | .Invalid => fail ClientTlsError.of(TlsErrorKind.Closed),
-        }
-        match move entry {
-            NativeClientTlsEntry.Open { session } => {
-                tx.reserve(tls.sealed_len(head.len + body.len))
-                let sealed: Result<(), tls.Error> = session.seal_pair(head, body, mut tx)
-                match sealed {
-                    .Ok(()) => {
-                        std.hot.box_restore<NativeClientTlsEntry>(move lease, NativeClientTlsEntry.Open { session })
-                    },
-                    .Err(err) => {
-                        session.mark_failed()
-                        session.abort()
-                        std.hot.box_retire_wipe<NativeClientTlsEntry>(move lease)
-                        fail ClientTlsError { err }
-                    },
-                }
-            },
-            NativeClientTlsEntry.Handshaking { hs } => {
-                std.hot.box_restore<NativeClientTlsEntry>(move lease, NativeClientTlsEntry.Handshaking { hs })
-                fail native_client_tls_internal_err()
-            },
-        }
-    }
-
-    fn close_notify(handle: u64, mut tx: std.bytes.Bytes) -> bool {
-        if handle == 0u64 { return false }
-        let .Claimed(ticket) = std.hot.try_box_ticket<NativeClientTlsEntry>(handle, NATIVE_CLIENT_TLS_KEY) else {
-            return false
-        }
-        let (lease, entry) = std.hot.box_open<NativeClientTlsEntry>(move ticket)
-        let alive: bool = match move entry {
-            NativeClientTlsEntry.Open { session } => {
-                let ok: bool = session.is_alive()
-                session.close_notify_in_place(mut tx)
-                session.abort()
-                ok
-            },
-            NativeClientTlsEntry.Handshaking { hs } => {
-                let _ = hs.abort()
-                false
-            },
-        }
-        std.hot.box_retire_wipe<NativeClientTlsEntry>(move lease)
-        alive
-    }
-
-    fn close(handle: u64) {
-        if handle == 0u64 { return }
-        match std.hot.try_box_ticket<NativeClientTlsEntry>(handle, NATIVE_CLIENT_TLS_KEY) {
-            .Claimed(ticket) => {
-                let (lease, entry) = std.hot.box_open<NativeClientTlsEntry>(move ticket)
-                native_client_tls_abort(move entry)
-                std.hot.box_retire_wipe<NativeClientTlsEntry>(move lease)
-            },
-            .Busy | .Invalid => (),
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Non-blocking reactor wire and TLS stream adapters (TLS 1.2 + TLS 1.3 sizing)
@@ -570,7 +246,7 @@ priv fn ReactorWire.close(move w: ReactorWire) needs { std.sys.Net } {
 }
 
 pub struct ReactorTlsHandshake {
-    priv handle: u64,
+    priv handle: tls.Conn,
     priv wire: ReactorWire,
 }
 
@@ -580,30 +256,21 @@ priv enum ReactorTlsDrive {
 }
 
 pub fn ReactorTlsHandshake.open(
-    host: ClientTlsHost,
-    port: u16,
+    server_name: tls.ServerName,
     alpn: [str],
-    roots: ClientTlsRoots,
+    roots: std.sync.Shared<tls.TrustStore>,
     move fd: std.os.Fd,
     seed: [u8; 32],
     now: std.time.Timestamp,
-) -> ReactorTlsHandshake needs { std.sys.Net, ClientTls } fails { tls.Error } {
-    let res: Result<u64, ClientTlsError> = try {
-        Result.Ok(ClientTls.open(host, port, alpn, roots, seed, now)?)
-    } catch {
-        err => Result.Err(err),
-    }
-    match res {
-        .Ok(handle) => {
-            if handle == 0u64 {
-                std.sys.Net.close_quiet(move fd)
-                fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ClientHello }
-            }
-            ReactorTlsHandshake { handle, wire: reactor_wire_new(move fd) }
-        },
+) -> ReactorTlsHandshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
+    let res: Result<tls.Conn, tls.Error> = try tls.Tls.open_client(
+        server_name, roots, alpn, [], seed, now,
+    )
+    match move res {
+        .Ok(handle) => ReactorTlsHandshake { handle, wire: reactor_wire_new(move fd) },
         .Err(err) => {
             std.sys.Net.close_quiet(move fd)
-            fail err.err
+            fail err
         },
     }
 }
@@ -613,20 +280,48 @@ pub fn ReactorTlsHandshake.wants_write(hs: ReactorTlsHandshake) -> bool { hs.wir
 pub fn ReactorTlsHandshake.pending_write(hs: ReactorTlsHandshake) -> u64 { hs.wire.pending_write() }
 pub fn ReactorTlsHandshake.buffered_read(hs: ReactorTlsHandshake) -> u64 { hs.wire.rx.len() }
 
-pub fn ReactorTlsHandshake.close(move hs: ReactorTlsHandshake) needs { std.sys.Net, ClientTls } {
+pub fn ReactorTlsHandshake.close(move hs: ReactorTlsHandshake) needs { std.sys.Net, tls.Tls } {
     let ReactorTlsHandshake { handle, wire } = move hs
-    if handle != 0u64 { ClientTls.close(handle) }
+    tls.Tls.close(move handle)
     wire.close()
 }
 
-priv fn reactor_tls_handshake_loop(mut hs: ReactorTlsHandshake, mut scratch: std.bytes.Bytes, mode: ReactorRxMode) -> ClientTlsStep
-    needs { std.sys.Net, ClientTls } fails { tls.Error } {
+priv fn reactor_tls_step_wire(handle: tls.Conn, mut w: ReactorWire) -> Result<tls.Step, tls.Error> needs { tls.Tls } {
+    let rx_b = std.mem.replace<std.bytes.Bytes>(mut w.rx, std.bytes.Bytes.new())
+    let tx_b = std.mem.replace<std.bytes.Bytes>(mut w.tx, std.bytes.Bytes.new())
+    let res: Result<tls.Step, tls.Error> = rx_b.with_vec { mut rx_v =>
+        tx_b.with_vec { mut tx_v =>
+            try tls.Tls.step(handle, mut rx_v, mut tx_v)
+        }
+    }
+    w.rx = move rx_b
+    w.tx = move tx_b
+    res
+}
+
+priv fn reactor_tls_open_wire(handle: tls.Conn, mut w: ReactorWire, mut plain: std.bytes.Bytes) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    let rx_b = std.mem.replace<std.bytes.Bytes>(mut w.rx, std.bytes.Bytes.new())
+    let tx_b = std.mem.replace<std.bytes.Bytes>(mut w.tx, std.bytes.Bytes.new())
+    let res: Result<tls.Opened, tls.Error> = rx_b.with_vec { mut rx_v =>
+        plain.with_vec { mut plain_v =>
+            tx_b.with_vec { mut tx_v =>
+                try tls.Tls.open_record(handle, mut rx_v, mut plain_v, mut tx_v)
+            }
+        }
+    }
+    w.rx = move rx_b
+    w.tx = move tx_b
+    res
+}
+
+priv fn reactor_tls_handshake_loop(mut hs: ReactorTlsHandshake, mut scratch: std.bytes.Bytes, mode: ReactorRxMode) -> Option<Option<str>>
+    needs { std.sys.Net, tls.Tls } fails { tls.Error } {
     let no_io_steps: u64 = 0u64
     loop {
         if hs.wire.wants_write() {
             match hs.wire.drain() {
                 .Ok(true) => { no_io_steps = 0u64 },
-                .Ok(false) => return ClientTlsStep.NeedMore,
+                .Ok(false) => return Option.None,
                 .Err(err) => fail err.clone(),
             }
         }
@@ -640,26 +335,25 @@ priv fn reactor_tls_handshake_loop(mut hs: ReactorTlsHandshake, mut scratch: std
 
         let before_rx: u64 = hs.wire.rx.len()
         let before_tx: u64 = hs.wire.tx.len()
-        let res: Result<ClientTlsStep, ClientTlsError> = try {
-            Result.Ok(ClientTls.step(hs.handle, mut hs.wire.rx, mut hs.wire.tx)?)
-        } catch {
-            err => Result.Err(err),
-        }
-        match res {
+        let res: Result<tls.Step, tls.Error> = reactor_tls_step_wire(hs.handle, mut hs.wire)
+        match move res {
             .Err(err) => {
                 // Best-effort flush of any queued fatal alert before closing.
                 let _ = hs.wire.drain()
-                fail err.err
+                fail err.clone()
             },
-            .Ok(ClientTlsStep.Established { alpn }) => {
+            .Ok(tls.Step.ServerEstablished { .. }) => {
+                fail tls.Error.Protocol { rule: tls.Rule.InternalError, at: tls.Phase.ServerHello }
+            },
+            .Ok(tls.Step.Established { peer }) => {
                 if hs.wire.wants_write() {
                     if hs.wire.drain() is .Err(err) {
                         fail err.clone()
                     }
                 }
-                return ClientTlsStep.Established { alpn }
+                return Option.Some(peer.alpn)
             },
-            .Ok(ClientTlsStep.NeedMore) => {
+            .Ok(tls.Step.NeedMore) => {
                 if hs.wire.tx.len() > before_tx {
                     continue
                 }
@@ -674,7 +368,7 @@ priv fn reactor_tls_handshake_loop(mut hs: ReactorTlsHandshake, mut scratch: std
                         no_io_steps = 0u64
                         continue
                     },
-                    ReactorWireRecv.Blocked => return ClientTlsStep.NeedMore,
+                    ReactorWireRecv.Blocked => return Option.None,
                     ReactorWireRecv.Eof => fail tls.Error.Truncated { at: tls.Phase.ServerHello },
                     ReactorWireRecv.Failed { error } => fail error,
                 }
@@ -684,9 +378,9 @@ priv fn reactor_tls_handshake_loop(mut hs: ReactorTlsHandshake, mut scratch: std
 }
 
 pub fn ReactorTlsHandshake.advance(move hs: ReactorTlsHandshake, mut scratch: std.bytes.Bytes) -> ReactorTlsDrive
-    needs { std.sys.Net, ClientTls } fails { tls.Error } {
+    needs { std.sys.Net, tls.Tls } fails { tls.Error } {
     let mode: ReactorRxMode = reactor_wire_begin_rx(mut hs.wire, mut scratch)
-    let res: Result<ClientTlsStep, tls.Error> = try reactor_tls_handshake_loop(mut hs, mut scratch, mode)
+    let res: Result<Option<Option<str>>, tls.Error> = try reactor_tls_handshake_loop(mut hs, mut scratch, mode)
     if res is .Err(_) {
         hs.wire.rx.zeroize()
         scratch.zeroize()
@@ -697,11 +391,11 @@ pub fn ReactorTlsHandshake.advance(move hs: ReactorTlsHandshake, mut scratch: st
             hs.close()
             fail err
         },
-        .Ok(ClientTlsStep.NeedMore) => {
+        .Ok(Option.None) => {
             reactor_wire_release_idle_tx(mut hs.wire)
             ReactorTlsDrive.Waiting { hs }
         },
-        .Ok(ClientTlsStep.Established { alpn }) => {
+        .Ok(Option.Some(alpn)) => {
             reactor_wire_release_idle_tx(mut hs.wire)
             let ReactorTlsHandshake { handle, wire } = move hs
             ReactorTlsDrive.Open {
@@ -712,7 +406,7 @@ pub fn ReactorTlsHandshake.advance(move hs: ReactorTlsHandshake, mut scratch: st
 }
 
 pub struct ReactorTlsStream {
-    priv handle: u64,
+    priv handle: tls.Conn,
     priv wire: ReactorWire,
     priv alpn: Option<str>,
     priv alive: bool,
@@ -742,7 +436,7 @@ priv fn reactor_tls_read_inner(
     mut plain: std.bytes.Bytes,
     mut scratch: std.bytes.Bytes,
     mode: ReactorRxMode,
-) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, ClientTls } {
+) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
     let allow_socket: bool = !(mode is ReactorRxMode.Buffered)
     if !s.alive {
         return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
@@ -770,16 +464,12 @@ priv fn reactor_tls_read_inner(
             let before_rx: u64 = s.wire.rx.len()
             let before_tx: u64 = s.wire.tx.len()
             let before_plain: u64 = plain.len()
-            let res: Result<ClientTlsOpen, ClientTlsError> = try {
-                Result.Ok(ClientTls.open_record(s.handle, mut s.wire.rx, mut plain, mut s.wire.tx)?)
-            } catch {
-                err => Result.Err(err),
-            }
-            match res {
+            let res: Result<tls.Opened, tls.Error> = reactor_tls_open_wire(s.handle, mut s.wire, mut plain)
+            match move res {
                 .Err(err) => {
                     if allow_socket { let _ = s.wire.drain() }
                     reactor_tls_fail_stream(mut s)
-                    return (s, tls.io.Flow.Failed { error: err.err })
+                    return (s, tls.io.Flow.Failed { error: err.clone() })
                 },
                 .Ok(opened) => {
                     let queued_tx: bool = s.wire.tx.len() > before_tx
@@ -795,7 +485,7 @@ priv fn reactor_tls_read_inner(
                     }
                     let produced: u64 = if plain.len() >= before_plain { plain.len() - before_plain } else { 0u64 }
                     match opened {
-                        ClientTlsOpen.Data => {
+                        tls.Opened.Data => {
                             if produced > 0u64 {
                                 return (s, tls.io.Flow.Moved { n: produced })
                             }
@@ -810,7 +500,7 @@ priv fn reactor_tls_read_inner(
                             }
                             continue
                         },
-                        ClientTlsOpen.PeerClosed => {
+                        tls.Opened.PeerClosed => {
                             s.peer_closed = true
                             s.wire.rx.clear()
                             if produced > 0u64 {
@@ -818,7 +508,7 @@ priv fn reactor_tls_read_inner(
                             }
                             return (s, tls.io.Flow.Ended)
                         },
-                        ClientTlsOpen.Handled => {
+                        tls.Opened.Handled => {
                             if s.wire.rx.len() == before_rx && !queued_tx {
                                 reactor_tls_fail_stream(mut s)
                                 return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.BadRecord, at: tls.Phase.Connected } })
@@ -830,7 +520,7 @@ priv fn reactor_tls_read_inner(
                             }
                             continue
                         },
-                        ClientTlsOpen.NeedMore => {
+                        tls.Opened.NeedMore => {
                             if s.wire.rx.len() < before_rx && !s.wire.needs_recv() {
                                 continue
                             }
@@ -869,7 +559,7 @@ pub fn ReactorTlsStream.read(
     move s: ReactorTlsStream,
     mut plain: std.bytes.Bytes,
     mut scratch: std.bytes.Bytes,
-) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, ClientTls } {
+) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
     let mode: ReactorRxMode = reactor_wire_begin_rx(mut s.wire, mut scratch)
     let (next, flow) = reactor_tls_read_inner(move s, mut plain, mut scratch, mode)
     if flow is tls.io.Flow.Failed { .. } { scratch.zeroize() }
@@ -879,7 +569,7 @@ pub fn ReactorTlsStream.read(
 }
 
 pub fn ReactorTlsStream.read_buffered(move s: ReactorTlsStream, mut plain: std.bytes.Bytes) -> (ReactorTlsStream, tls.io.Flow)
-    needs { std.sys.Net, ClientTls } {
+    needs { std.sys.Net, tls.Tls } {
     let unused: std.bytes.Bytes = std.bytes.Bytes.new()
     let (next, flow) = reactor_tls_read_inner(move s, mut plain, mut unused, ReactorRxMode.Buffered)
     reactor_wire_compact_rx(mut next.wire)
@@ -887,12 +577,12 @@ pub fn ReactorTlsStream.read_buffered(move s: ReactorTlsStream, mut plain: std.b
 }
 
 pub fn ReactorTlsStream.write(move s: ReactorTlsStream, data: [u8]) -> (ReactorTlsStream, tls.io.Flow)
-    needs { std.sys.Net, ClientTls } {
+    needs { std.sys.Net, tls.Tls } {
     s.write_pair(data, "")
 }
 
 pub fn ReactorTlsStream.write_pair(move s: ReactorTlsStream, head: [u8], body: [u8]) -> (ReactorTlsStream, tls.io.Flow)
-    needs { std.sys.Net, ClientTls } {
+    needs { std.sys.Net, tls.Tls } {
     if !s.alive {
         return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
     }
@@ -910,15 +600,12 @@ pub fn ReactorTlsStream.write_pair(move s: ReactorTlsStream, head: [u8], body: [
     if total == 0u64 {
         return (s, tls.io.Flow.Moved { n: 0u64 })
     }
-    let sealed: Result<(), ClientTlsError> = try {
-        ClientTls.seal_pair(s.handle, head, body, mut s.wire.tx)?
-        Result.Ok(())
-    } catch {
-        err => Result.Err(err),
+    let sealed: Result<(), tls.Error> = s.wire.tx.with_vec { mut tx_v =>
+        try tls.Tls.seal_pair(s.handle, head, body, mut tx_v)
     }
     if sealed is .Err(err) {
         reactor_tls_fail_stream(mut s)
-        return (s, tls.io.Flow.Failed { error: err.err })
+        return (s, tls.io.Flow.Failed { error: err.clone() })
     }
     if s.wire.drain() is .Err(error) {
         reactor_tls_fail_stream(mut s)
@@ -978,12 +665,15 @@ pub fn ReactorTlsClosing.finish(move c: ReactorTlsClosing) -> ReactorTlsShutdown
     }
 }
 
-pub fn ReactorTlsStream.shutdown_write(move s: ReactorTlsStream) -> ReactorTlsShutdown needs { std.sys.Net, ClientTls } {
+pub fn ReactorTlsStream.shutdown_write(move s: ReactorTlsStream) -> ReactorTlsShutdown needs { std.sys.Net, tls.Tls } {
     let ReactorTlsStream { handle, wire, alpn: _, alive, peer_closed: _ } = move s
-    let queued: bool = if alive && handle != 0u64 {
-        ClientTls.close_notify(handle, mut wire.tx)
+    let queued: bool = if alive {
+        let tx_vec = std.mem.replace<std.bytes.Bytes>(mut wire.tx, std.bytes.Bytes.new()).into_vec()
+        let ok = tls.Tls.close_notify(move handle, mut tx_vec)
+        wire.tx = std.bytes.Bytes.from_vec(move tx_vec)
+        ok
     } else {
-        if handle != 0u64 { ClientTls.close(handle) }
+        tls.Tls.close(move handle)
         false
     }
     reactor_bytes_release(mut wire.rx)
@@ -994,8 +684,8 @@ pub fn ReactorTlsStream.shutdown_write(move s: ReactorTlsStream) -> ReactorTlsSh
     ReactorTlsClosing { wire }.finish()
 }
 
-pub fn ReactorTlsStream.close(move s: ReactorTlsStream) needs { std.sys.Net, ClientTls } {
+pub fn ReactorTlsStream.close(move s: ReactorTlsStream) needs { std.sys.Net, tls.Tls } {
     let ReactorTlsStream { handle, wire, alpn: _, alive: _, peer_closed: _ } = move s
-    if handle != 0u64 { ClientTls.close(handle) }
+    tls.Tls.close(move handle)
     wire.close()
 }

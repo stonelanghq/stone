@@ -1,0 +1,87 @@
+namespace vial_ci;
+
+priv const HOUR: i64 = 3600
+
+test "a week's row has the middle and the longest lag, and calls an hour clean only if no run in it failed" {
+    let pace = Pace {
+        day: "2027-01-04", anomaly_commits: 3500, vial_commits: 210, pulls: 61, lags: [3 * HOUR, HOUR / 2, HOUR], behind: 5400,
+        runs: [
+            SyncRun { started_at: 10 * HOUR, ok: true },
+            SyncRun { started_at: 11 * HOUR, ok: false },
+            SyncRun { started_at: 11 * HOUR + 1800, ok: true },
+            SyncRun { started_at: 13 * HOUR - 1, ok: true },
+        ],
+        released: "v0.0.27", seed: "v0.0.26",
+    }
+    assert render_pace(pace, false) == "| 2027-01-04 | 3500 | 210 | 61 | 1.0 h | 3.0 h | 1.5 h | 66% of 3 | v0.0.27 / v0.0.26 |\n"
+}
+
+test "a week without a sync shows no lag instead of a perfect one" {
+    let pace = Pace {
+        day: "2027-01-04", anomaly_commits: 0, vial_commits: 0, pulls: 0, lags: [], behind: 0, runs: [], released: "v0.0.26", seed: "v0.0.26",
+    }
+    assert render_pace(pace, false) == "| 2027-01-04 | 0 | 0 | 0 | - | - | 0.0 h | - | v0.0.26 / v0.0.26 |\n"
+}
+
+test "a row has as many cells as the header" {
+    let pace = Pace {
+        day: "2027-01-04", anomaly_commits: 0, vial_commits: 0, pulls: 0, lags: [], behind: 0, runs: [], released: "v0.0.26", seed: "v0.0.26",
+    }
+    let cells = [line.split("|").len() for line in render_pace(pace, true).lines()]
+    assert cells == [11, 11, 11]
+}
+
+/// Commits `file` at `seconds` since 1970.
+priv fn commit_at(repo: str, file: str, seconds: i64) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    let _ = commit(repo, [(file.clone(), "")])?
+    amend_at(repo, seconds)?
+}
+
+/// Moves the last commit to `seconds` since 1970.
+priv fn amend_at(repo: str, seconds: i64) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let _ = git(repo, ["-c", "alias.at=!GIT_COMMITTER_DATE='$seconds +0000' git commit --quiet --amend --no-edit", "at"])?
+    git(repo, ["rev-parse", "HEAD"])?.trim()
+}
+
+test "the week counts each side's own commits, and lag runs from their merge to ours" {
+    let day = 24 * HOUR
+    let now = 1_800_000_000
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let _ = commit(repo, [(".github/release/seed.json", "{\"tag\": \"v0.0.26\"}")])?
+            let _ = amend_at(repo, now - 30 * day)?
+            let _ = git(repo, ["checkout", "--quiet", "-b", "dev"])?
+            let _ = commit_at(repo, "old", now - 8 * day)?
+            let _ = commit_at(repo, "synced1", now - 9 * HOUR)?
+            let synced = commit_at(repo, "synced2", now - 6 * HOUR)?
+            let _ = commit_at(repo, "missing1", now - 2 * HOUR)?
+            let _ = commit_at(repo, "missing2", now - HOUR)?
+            let _ = git(repo, ["checkout", "--quiet", "main"])?
+            let _ = commit_at(repo, "ours", now - 3 * day)?
+            let _ = git(repo, ["merge", "--quiet", "--no-ff", "--message=sync", synced])?
+            let merge = amend_at(repo, now - 5 * HOUR)?
+            let pulls: Vec<MergedPull> = [
+                MergedPull { merged_at: now - 4 * HOUR, commit: merge, is_sync: true },
+                MergedPull { merged_at: now - 3 * day, commit: "unused", is_sync: false },
+                MergedPull { merged_at: now - 8 * day, commit: "unused", is_sync: true },
+            ]
+            let runs: Vec<SyncRun> = [SyncRun { started_at: now - HOUR, ok: true }, SyncRun { started_at: now - 8 * day, ok: false }]
+            let answers: Vec<(str, str)> = [
+                ("pr list", std.json.encode<Vec<MergedPull>>(pulls)), ("run list", std.json.encode<Vec<SyncRun>>(runs)),
+                ("release view", "{\"tag\":\"v0.0.27\",\"published_at\":0}"),
+            ]
+            provide { FakeGitHub(answers) } {
+                let pace = measure_pace(repo, test_refs(), "today", now)?
+                assert pace.anomaly_commits == 4
+                assert pace.vial_commits == 1
+                assert pace.pulls == 2
+                let lags = pace.lags.clone()
+                lags.sort()
+                assert lags == [2 * HOUR, 5 * HOUR, 8 * day - 4 * HOUR]
+                assert pace.behind == 2 * HOUR
+                assert pace.runs.len() == 1
+                assert (pace.released, pace.seed) == ("v0.0.27", "v0.0.26")
+            }
+        }?
+    }
+}
