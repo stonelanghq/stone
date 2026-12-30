@@ -33,6 +33,11 @@ priv fn click_id(base: Id, path: [str]) -> u64 {
     wire_mix(wire_mix(id.raw(), 0u64), EV_CLICK.to_u64())
 }
 
+/// The id of a scope with key path id `abs` inside a keyed element, `each` item or memo `frame`.
+priv fn in_frame(abs: Id, frame: Id, n: u64) -> Id {
+    Id.from_bits(wire_mix(abs.raw(), wire_mix(frame.raw(), n)))
+}
+
 priv fn route_click<M>(move store: Store, hid: u64, draw: fn(mut View<M>) -> ()) -> (Vec<M>, Store) {
     let v = View.from_core<M>(ViewCore.new_route(move store, .Dom { handler_id: hid, ev_code: EV_CLICK }, []))
     draw(mut v)
@@ -127,8 +132,8 @@ test "View.scope routes through View.memo on a cache hit, in either nesting" {
     rec.commit_with_memos(move t2, move s2, mut ops)
 
     // Memo around a scope.
-    // A scope's id comes from its key path alone, so the memo frame around it isn't part of it.
-    let left_b = click_id(scope_path_id(["left"]), ["b"])
+    // Inside a memo, a scope's id mixes its key path with the memo frame.
+    let left_b = click_id(in_frame(scope_path_id(["left"]), Id.from_bits(wire_mix(Id.root().raw(), 7u64)), 0u64), ["b"])
     assert rec.memos.owner_of(left_b) == 7u64
     let ma = std.mem.replace(mut rec.memos, MemoStore.new())
     let va = View.from_core<PageMsg>(ViewCore.new_route_with(Store.new(), move ma, .Dom { handler_id: left_b, ev_code: EV_CLICK }, []))
@@ -163,7 +168,7 @@ priv fn rows_321(mut v: View<PageMsg>) { rows([3u64, 2u64, 1u64], mut v) }
 test "View.scope in a keyed list lifts the row id and keeps handler ids across a reorder" {
     let a = render_handlers<PageMsg>(rows_123)
     let b = render_handlers<PageMsg>(rows_321)
-    let row2_b = click_id(scope_path_id(["row-2"]), ["b"])
+    let row2_b = click_id(in_frame(scope_path_id(["row-2"]), Id.root().child("2"), 0u64), ["b"])
     assert a[3u64] == row2_b
     assert b[3u64] == row2_b
     assert a[0u64] == b[4u64]
@@ -280,22 +285,30 @@ test "View.scope and Cmds.scope give fetch, SSE, timer and load keys the same pr
     assert route_target(.Timer { key: "tick" }, []).is_empty()
 }
 
-test "Cmds.child_id inside Cmds.scope is the id of the element in View.scope, also in a list" {
+priv fn has_key(v: View<TwoMsg>, id: u64) -> bool {
+    for i in 0..v.core.tree.nodes.len() {
+        if v.core.tree.nodes[i].key_id == id { return true }
+    }
+    false
+}
+
+test "Cmds.child_id inside Cmds.scope is the id of the element in a direct View.scope" {
     let box_b = scope_path_id(["b"]).child("box")
     let v = View.from_core<TwoMsg>(ViewCore.new_render(Store.new(), false))
-    v.ul { v =>
-        v.li(key: "7") { v =>
-            v.scope("b", { move m => .B(move m) }) { v => feed_draw(mut v) }
-        }
-    }
-    let found = for i in 0..v.core.tree.nodes.len() {
-        if v.core.tree.nodes[i].key_id == box_b.raw() { break true }
-    } else { false }
-    assert found
+    two_feeds(mut v)
+    assert has_key(v, box_b.raw())
     // The host command carries the same id.
     let c2 = Cmds.new<TwoMsg>()
     c2.scope("b", { move m => .B(move m) }) { cc => feed_on(.Tick, mut cc) }
     assert c2.host[2u64].id == box_b.raw()
+    // Inside a keyed list item the scope's id mixes in the item, so the reducer can't reach it.
+    let w = View.from_core<TwoMsg>(ViewCore.new_render(Store.new(), false))
+    w.ul { v =>
+        v.li(key: "7") { v =>
+            v.scope("b", { move m => .B(move m) }) { v => feed_draw(mut v) }
+        }
+    }
+    assert !has_key(w, box_b.raw())
 }
 
 priv fn dup_rows(mut v: View<PageMsg>) {
@@ -305,11 +318,10 @@ priv fn dup_rows(mut v: View<PageMsg>) {
     }
 }
 
-test "two scopes with one key path record a fault and still route clicks to the right one" {
+test "scopes with one key in different keyed rows stay apart without a fault" {
     let v = View.from_core<PageMsg>(ViewCore.new_render(Store.new(), false))
     dup_rows(mut v)
-    assert v.core.faults.len() == 1u64
-    assert v.core.faults[0u64].path == "row"
+    assert v.core.faults.is_empty()
     let ids: Vec<u64> = []
     for i in 0..v.core.tree.handlers.len() { ids.push(v.core.tree.handlers[i].id) }
     assert ids[2u64] != ids[0u64]
@@ -375,4 +387,54 @@ test "a scoped refresh reaches only that instance's load" {
     assert !store.loads[0u64].force_refresh
     assert store.loads[1u64].key == "b/count"
     assert store.loads[1u64].force_refresh
+}
+
+priv fn memo_rows(rev2: u64, mut v: View<PageMsg>) {
+    v.ul { v =>
+        v.memo(21u64, 1u64) { v => v.scope("row", { move m => .Row(1u64, move m) }) { v => picker(mut v) } }
+        v.memo(22u64, rev2) { v => v.scope("row", { move m => .Row(2u64, move m) }) { v => picker(mut v) } }
+    }
+}
+
+priv fn memo_rows_1(mut v: View<PageMsg>) { memo_rows(1u64, mut v) }
+priv fn memo_rows_2(mut v: View<PageMsg>) { memo_rows(2u64, mut v) }
+
+priv fn memo_row2_b() -> u64 {
+    click_id(in_frame(scope_path_id(["row"]), Id.from_bits(wire_mix(Id.root().raw(), 22u64)), 0u64), ["b"])
+}
+
+test "memoized rows with one scope key route a click to row 2 on a memo miss" {
+    let v = View.from_core<PageMsg>(ViewCore.new_render(Store.new(), false))
+    memo_rows_1(mut v)
+    assert v.core.faults.is_empty()
+    let (r, _s) = route_click<PageMsg>(Store.new(), memo_row2_b(), memo_rows_1)
+    assert r == [PageMsg.Row(2u64, .Pick(2u8))]
+}
+
+test "memoized rows with one scope key route a click to row 2 while row 1 is cached" {
+    let rec = Reconciler.new()
+    let ops = OpBuf.new()
+    let v1 = View.from_core<PageMsg>(ViewCore.new_render_with(Store.new(), Tree.new(), MemoStore.new(), false))
+    memo_rows_1(mut v1)
+    let View { core: c1, routed: _ } = v1
+    let ViewCore { tree: t1, memo_subs: s1, .. } = c1
+    rec.commit_with_memos(move t1, move s1, mut ops)
+
+    // Row 1's memo hits, row 2's misses.
+    let m2 = std.mem.replace(mut rec.memos, MemoStore.new())
+    let v2 = View.from_core<PageMsg>(ViewCore.new_render_with(Store.new(), rec.take_spare(), move m2, true))
+    memo_rows_2(mut v2)
+    let View { core: c2, routed: _ } = v2
+    let ViewCore { tree: t2, memos: rm2, memo_subs: s2, faults: f2, .. } = c2
+    assert f2.is_empty()
+    assert s2.len() == 1u64
+    rec.memos = move rm2
+    rec.commit_with_memos(move t2, move s2, mut ops)
+
+    let hid = memo_row2_b()
+    assert rec.memos.owner_of(hid) == 22u64
+    let mr = std.mem.replace(mut rec.memos, MemoStore.new())
+    let vr = View.from_core<PageMsg>(ViewCore.new_route_with(Store.new(), move mr, .Dom { handler_id: hid, ev_code: EV_CLICK }, []))
+    memo_rows_2(mut vr)
+    assert vr.routed == [PageMsg.Row(2u64, .Pick(2u8))]
 }
