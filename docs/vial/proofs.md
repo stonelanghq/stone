@@ -99,6 +99,11 @@ This is sound. Take the first moment a settled function starts with a false befo
 
 **A check is removed only if its proof relied on no before, or its function is settled.**
 
+Under `check --proof`, code you didn't name is settled by the calls in this program alone. That's fine for a report about this program, and not for removing anything: Blood shares compiled code between programs by its content, so the next program would get the function without its check. So removal has two more rules:
+
+- Only a function that's named and settled loses a check whose proof relied on its before.
+- The check for a `requires` sits in the callee. It only goes if every caller, in every program that can use this copy, is proven to keep it.
+
 None of these can be settled:
 
 | Function | Why |
@@ -198,7 +203,9 @@ The checker walks each function once. A block with one way in continues with eve
 | `walk` | Blocks, branches, calls and returns |
 | `program` | Which functions are settled, from its own scan of every call |
 
-A test fails if these pass 3,000 lines together. The core imports BIR's definitions and nothing from `compiler/prove`. For scale, `compiler/prove` is 31,783 lines without tests, 12,668 of them the range prover. The core is compiled with all its own checks kept.
+A test fails if these pass 3,000 lines together. A little code outside them is trusted too, because it says what the core is looking at: `callers.blood` (which functions unseen code can call), `link`, `add_outside` and `constant_size` in `check_proof.blood` (what each number in a body stands for), and `proof_report` in `report.blood` (which functions are never walked, and which promises the proofs are for). That's about 200 lines more.
+
+The core imports BIR's definitions and nothing from `compiler/prove`. For scale, `compiler/prove` is 31,783 lines without tests, 12,668 of them the range prover. The core is compiled with all its own checks kept.
 
 `effects` names every operation and every ownership row, with no `_` arm, so a new one from upstream doesn't compile until someone says what it writes. An operation that writes memory the checker can't place makes it forget every slot. Saying too little loses a fact. Only a missing write could make a false one, so that is what reviewers should look for.
 
@@ -207,7 +214,9 @@ A test fails if these pass 3,000 lines together. The core imports BIR's definiti
 - **A trap never returns.** After a checked `a + b`, the sum fits. That holds whether the check stays or was proven away.
 - **It's only true after the check.** On a branch that never ran it, `a + b` may not fit. So the range of a type is known for a plain value, never for a sum.
 - **A register holds something new each time round a loop.** What a claim said about the last one doesn't carry over.
-- **Where ways meet, a register holds what it did before.** That's only true if one instruction sets it. Blood never compiles anything else, but the core checks it instead of counting on that.
+- **Where ways meet, a register holds what it did before.** That's only true if one instruction sets it, and every way to a read has gone through that one. Blood's verifier refuses anything else, but the core checks both instead of counting on that.
+- **A function that never returns could promise anything.** So it promises nothing. The linker puts such bodies in place of code that a target doesn't have, and the one that ships may be another.
+- **Calls that are wired to something else** can write slots that no operation names. BIR has fields for that, which nothing fills today. The core refuses a function that has any.
 - **Wrapping operations** promise nothing about overflow, but `MIN / -1` traps even under `@overflow(wrap)`.
 - **Atomics and shared cells** are unknown at every read, even twice in a row.
 - **A wrong proof is worse than a missing check.** Proven arithmetic becomes LLVM's `nuw` or `nsw`, so a wrong one is undefined behavior in the whole function around it.
@@ -223,16 +232,18 @@ A test fails if these pass 3,000 lines together. The core imports BIR's definiti
 ### How the core is tested
 
 - Each rule in `terms` runs on every pair of small numbers. Whenever its inputs are true, its result must be.
+- Each rule in `arith`, and the range of each type, is checked against what the operation does: on every pair of 8-bit numbers, and at 16, 32 and 64 bits on the numbers around each end, where results wrap around. Blood's interpreter says what's real.
 - Each kind of check has two versions of one function, a safe one and one that is off by a single number or comparison. The first must be proven and the second must not.
 - Certificates of the safe version are corrupted at random, thousands of times, and given to the unsafe one. None may be accepted.
 - Certificates made up by hand try to carry what one branch learned into another, or from one time round a loop to the next. The random ones never hit on these.
 - Each write and each ownership row that can change a slot runs between a check and the index it guards. The index must stay open.
 - `program` gets the `f(100, false)` case above, a function nothing calls, one that's also passed as a value, and one that something outside can start. Blood lists every function in its own reference table, so "someone refers to it" must never pass for a call.
-- Random programs run in Blood's own interpreter, with loops, switches, calls both ways, a buffer, pairs, enums, text and vectors. A check that fires there can fail, so nothing may prove it: not the finder, not a corrupted certificate, and not one that lies. Liars make claims at random, hide a write, swap certificates between functions, or invent the answers the finder can't give. The red team wrote them.
-- A plain run tries 8 seeds. `blood test --seeds 2000 "blood.vial.no lie gets a check that fires proven"` looks further. The last long run was 500 seeds.
+- Random programs run in Blood's own interpreter, with loops, switches, calls both ways, a buffer, pairs, enums, text and vectors. A check that fires there can fail, so nothing may prove it: not the finder, not a corrupted certificate, and not one that lies. A proven check that no run gets to would say nothing, so a test asks that at least a third of them are reached. Today it's 71 of 115. Liars make claims at random, hide a write, swap certificates between functions, or invent the answers the finder can't give. The red team wrote them.
+- A plain run tries 8 seeds. `blood test --seeds 2000 "blood.vial.no lie gets a check that fires proven"` looks further. The last long run was 2,000 seeds, one program each.
 - What a function may believe about one it calls is also tried on five fixed programs, because random ones rarely get there.
 - Not covered yet: a function that returns a pair or an enum, and a certificate read from bytes.
-- What each operation does to slots is compared with the compiler's own table of what it writes.
+- What each operation does to slots is compared with the compiler's own table of what it writes. Ownership rows aren't in that table. They have tests of their own.
+- `tools/vial-plants` holds the bugs that were planted in this code, one at a time, to see that a test notices each.
 
 Before any check is removed, one more: **audit builds** keep every proven check and report any that fires. They run on the image package's fuzz tests.
 
