@@ -550,7 +550,28 @@ priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: s
     }
 }
 
+/// run_plan_once, then, for a GROUP BY whose groups passed the memory cap,
+/// once more with the groups spilled (group_spill). The second scan only
+/// happens where it can't be seen: a read of one table with no outer row, no
+/// nondeterministic expression, in the same read transaction.
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let can_rerun: bool = q.has_agg && q.group_by.len() > 0 && ids.len() == 0 && t.root != 0 && !has_win(q) &&
+        !q.defer_key_err && env.spill_ok && env.outer is .None && env.outer_extra.len() == 0 &&
+        !(p.work.policy is .Memory) && group_rerun_safe(q)
+    if !can_rerun { return run_plan_once(mut p, mut q, t, s, mut env, ids, index, mode, mut rel, mut out, false)? }
+    let saved: Query = q.clone()
+    let first = try { run_plan_once(mut p, mut q, t, s, mut env, ids, index, mode, mut rel, mut out, false)? }
+    match first {
+        .Ok(o) => o,
+        .Err(e) => {
+            if !(e is .ResourceLimit) { fail e }
+            q = move saved
+            run_plan_once(mut p, mut q, t, s, mut env, ids, index, mode, mut rel, mut out, true)?
+        }
+    }
+}
+
+priv fn run_plan_once(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output, group_spill: bool) -> Outcome needs { std.sys.Fs } fails { Error } {
     // ORDER BY runs spilled before a failure give their file space back, but
     // not relation chunks the statement still holds (env.rel_pin).
     let spill_floor = p.work.spool_top
@@ -558,7 +579,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
     // Seek the rightmost rowid directly for an unfiltered, ungrouped `max(rowid)`
     // (or rowid alias). Ungated on `p.fast_paths` and ahead of `try_fast_agg` so
     // both modes share one plan without scanning the table.
-    if q.has_agg && index is .None && ids.len() == 0 && t.root != 0 && !t.without_rowid &&
+    if !group_spill && q.has_agg && index is .None && ids.len() == 0 && t.root != 0 && !t.without_rowid &&
         single_max_target(q, t) is .Some(.Rowid) && !(q.sources[0].hint is .Force) {
         let acc = accumulator_with_key(q, mode.header, env.hash_key)
         let spec = if t.root == 1 {
@@ -585,7 +606,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
     }
     // A plain numeric ORDER BY with a bounded LIMIT compares unboxed keys and
     // materializes only the winners; any shape it cannot prove falls through.
-    if p.fast_paths && !q.defer_key_err && index is .None && t.root != 0 && !t.without_rowid {
+    if !group_spill && p.fast_paths && !q.defer_key_err && index is .None && t.root != 0 && !t.without_rowid {
         if fast_topk(mut p, q, t, mode, mut rel, mut out)? is .Some(done) { return done }
         // Aggregation may accelerate a table walk (or a table-walk fallback after
         // an unforced index probe exhausts `probe_budget`), never override an index.
@@ -610,6 +631,22 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         let held: u64 = env.retained.saturating_add(env.spill_held)
         acc.spill.at = if typed { order_spill_rel_at(p, held) } else { order_spill_at(p) }
         if p.files.main is .Some { acc.spill.dir = reader_sort_dir(p.files.path) }
+    }
+    if group_spill {
+        // Rows go to runs instead of the group map; group results past the
+        // spill point go to chunks in group order, or ORDER BY / DISTINCT runs.
+        acc.gspill.on = true
+        acc.gspill.at = if typed { order_spill_rel_at(p, env.retained) } else { order_spill_at(p) }
+        acc.gspill.hash_key = env.hash_key
+        if p.files.main is .Some { acc.gspill.dir = reader_sort_dir(p.files.path) }
+        for e in q.group_by { acc.gspill.coll.push(.Some(expr_coll(q, e))) }
+        // Typed results that aren't a FROM source stay in memory, as before.
+        if q.limit is .None && !acc.spill.on && (!typed || (mode.spill_rel && q.offset == 0)) {
+            acc.spill.on = true
+            acc.spill.append = q.order.len() == 0 && !q.distinct
+            acc.spill.at = acc.gspill.at
+            if p.files.main is .Some { acc.spill.dir = reader_sort_dir(p.files.path) }
+        }
     }
     let wr_disj: Option<DisjunctiveIndex> = if t.without_rowid && q.filter is .Some(fe) &&
         has_disjunctive_conjunct(q, fe, 0) {
@@ -705,6 +742,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
         Plan.NoTable
     }
+    if acc.gspill.on { group_spill_finish(mut p, q, t, mut acc)? }
     if acc.spill.runs.len() > 0 && mode.destination is .Typed {
         let rs = order_spill_relation(mut p.work, q, mode, mut acc.results, mut acc.spill, mut out)?
         let n = rs.rows

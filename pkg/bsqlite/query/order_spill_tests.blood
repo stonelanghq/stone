@@ -573,3 +573,39 @@ test "with the default hash key an IN set too big for the cap stays exact and st
         assert r.rows[0].vals[0] is .Int(34)
     }
 }
+
+test "GROUP BY past the memory cap scans again with its rows sorted on disk" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/group-spill.db", "/")?
+        defer Database.close(move db)
+        // count(DISTINCT x) keeps every 40 KiB blob: past MAX_RETAINED across 10 groups.
+        os_fill_blobs(mut db, 3400)?
+        let floor = db.session.pager.work.spool_top
+        let r = db.query("SELECT id % 10, count(*), count(DISTINCT x), max(id) FROM big GROUP BY id % 10")?
+        assert r.rows.len() == 10
+        for k in 0..10u64 {
+            let row = r.rows[k]
+            assert row.vals[0] is .Int(kk) && kk == k.to_i64()
+            assert row.vals[1] is .Int(340) && row.vals[2] is .Int(340)
+            let top: i64 = if k == 0 { 3400 } else { 3390 + k.to_i64() }
+            assert row.vals[3] is .Int(m) && m == top
+        }
+        let o = db.query("SELECT id % 10, count(DISTINCT x) FROM big GROUP BY id % 10 ORDER BY 1 DESC LIMIT 2")?
+        assert o.rows.len() == 2 && o.rows[0].vals[0] is .Int(9) && o.rows[1].vals[0] is .Int(8)
+        let d = db.query("SELECT count(*), sum(c) FROM (SELECT id % 10 AS k, count(DISTINCT x) AS c FROM big GROUP BY k)")?
+        assert d.rows[0].vals[0] is .Int(10) && d.rows[0].vals[1] is .Int(3400)
+        // Runs of 1 MiB split every group; group_concat still sees its rows in table order.
+        let _ = db.exec("PRAGMA cache_size = -1024;")?
+        let g = db.query("SELECT id % 10, count(DISTINCT x), group_concat(id) FROM big WHERE id % 10 = 3 GROUP BY id % 10")?
+        let want = std.bytes.Bytes.new()
+        for i in 0..340u64 {
+            if i > 0 { want.push_byte(',') }
+            want.push_str("${3 + 10 * i}")
+        }
+        let .Text(got) = g.rows[0].vals[2] else { fail Error.Mismatch }
+        assert got.view_of() == want.view_of()
+        // A second scan would call random() again, so this one still stops at the limit.
+        assert (try db.query("SELECT id % 10, count(DISTINCT x), random() FROM big GROUP BY id % 10")) is .Err(.ResourceLimit)
+        assert db.session.pager.work.spool_top == floor
+    }
+}
