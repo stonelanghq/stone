@@ -16,7 +16,7 @@ Keep these when pulling, and add a line here for each new one.
 
 - The manifests name workspace packages plainly instead of `source: .Blood`.
 - `web.dev` depends on `tls` and provides `tls.Disabled`: Vial's `http.ClientFetch` needs a `tls.Tls` layer.
-- Event codes 38 to 51, `View.on_dom` and `OP_DEF_EVENTS` (39) are Vial's, in `events.blood`, `events_tests.blood`, `blood-core.js` and group 8 of `test-v4.mjs`. If upstream takes those numbers, move ours.
+- Event codes 38 to 51, `View.on_dom` and `OP_DEF_EVENTS` (39) are Vial's: `events.blood` and `events_tests.blood`, the `OP_DEF_EVENTS` writer in `op.blood`, two `dom_events` fields in `store.blood`, step 5 of `emit_effects` in `motion_ops.blood`, one line in `abi.blood`'s `lite_commit`, the Events row in `README.md`, `js/blood-core.js` with both rebuilt `.min.js` bundles, and group 8 of `js/test-v4.mjs`. If upstream takes those numbers, move ours.
 - `pkg/web/diff.blood`, `diff_lis.blood` and `diff_tpl.blood` are `pkg/web/diff/reconcile.blood`, `lis.blood` and `tpl.blood`, for Vial's folder-shape ratchet. The commands below map them.
 
 ## Pulling upstream

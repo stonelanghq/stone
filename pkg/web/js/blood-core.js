@@ -413,9 +413,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     return true;
   }
 
-  // Each listener sits on the root twice: bubbling events run in the bubble phase, and the
-  // ones that don't bubble (scroll, many custom element events) in the capture phase, for a
-  // handler on their target only. Passive until a handler asks for preventDefault.
+  // Bubbling events run in the bubble phase. Ones that don't bubble (scroll, many custom
+  // element events) can only be seen in the capture phase, and reach a handler on their target
+  // only. Built-in codes bubble except scroll; View.on_dom names listen in both phases.
+  // Passive until a handler asks for preventDefault.
   function attach(evCode, name, passive) {
     const run = (e) => {
       if (evCode === 12 && isRepeatedCommit(e)) return;
@@ -423,17 +424,17 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       const t = e.target, h = t?.__bh;
       if (h !== undefined && nodes[h] === t) fireOn(t, evCode, name, e);
     };
-    const cap = (e) => { if (e.bubbles === false) run(e); };
-    const bub = (e) => { if (e.bubbles !== false) run(e); };
-    root.addEventListener(name, cap, { capture: true, passive });
-    root.addEventListener(name, bub, { passive });
+    const cap = evCode === 40 || evCode >= 128 ? (e) => { if (e.bubbles === false) run(e); } : null;
+    const bub = evCode !== 40 ? (e) => { if (e.bubbles !== false) run(e); } : null;
+    if (cap) root.addEventListener(name, cap, { capture: true, passive });
+    if (bub) root.addEventListener(name, bub, { passive });
     attached.set(evCode, [name, cap, bub, passive]);
   }
 
   function detachOne(evCode) {
     const [name, cap, bub] = attached.get(evCode);
-    root.removeEventListener(name, cap, { capture: true });
-    root.removeEventListener(name, bub);
+    if (cap) root.removeEventListener(name, cap, { capture: true });
+    if (bub) root.removeEventListener(name, bub);
     attached.delete(evCode);
   }
 

@@ -683,10 +683,12 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     const outer = root.childNodes[0], inner = outer.childNodes[0];
     const ls = (n) => root.ls.get(n) || [];
 
-    // Every code gets a capture and a bubble listener, passive while no handler prevents.
-    for (const n of ["wheel", "scroll", "touchmove", "chart:select"]) {
-      assert.deepEqual(ls(n).map((x) => [x.capture, x.passive]), [[true, true], [false, true]], n);
-    }
+    // Listeners stay passive while no handler prevents. Bubbling codes listen in the bubble
+    // phase, scroll in the capture phase, and View.on_dom names in both.
+    assert.deepEqual(ls("wheel").map((x) => [x.capture, x.passive]), [[false, true]]);
+    assert.deepEqual(ls("touchmove").map((x) => [x.capture, x.passive]), [[false, true]]);
+    assert.deepEqual(ls("scroll").map((x) => [x.capture, x.passive]), [[true, true]]);
+    assert.deepEqual(ls("chart:select").map((x) => [x.capture, x.passive]), [[true, true], [false, true]]);
 
     // scroll doesn't bubble: only the scrolled element's handler runs, with its offsets and sizes.
     inner.scrollTop = 120; inner.scrollLeft = 0; inner.scrollWidth = 300; inner.scrollHeight = 900;
@@ -728,7 +730,7 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
     // Code 129 has a handler before its name: nothing listens until the name arrives.
     handlers(2, [[40, 0, 42], [129, 0, 45]]);
     deliver(root, inner, take(2, 2));
-    assert.deepEqual(ls("wheel").map((x) => x.passive), [false, false]);
+    assert.deepEqual(ls("wheel").map((x) => x.passive), [false]);
     let prevented = 0;
     root.emit("wheel", { bubbles: true, target: outer, preventDefault() { prevented++; } });
     assert.equal(prevented, 1);
