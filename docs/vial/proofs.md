@@ -2,7 +2,7 @@
 
 How Vial proves that code can't crash, checks those proofs on every build and reports the result as one number.
 
-Status: `blood check --proof` counts every promise and proves many that Blood's prover leaves open. Storing proofs and removing checks are still design. "Today" means Blood as merged on December 28, 2026. Measurements used the released 0.0.25 compiler, one job, on an Apple M6.
+Status: `blood check --proof` counts every promise and proves many that Blood's prover leaves open. Removing checks is still design. "Today" means Blood as merged on December 28, 2026. Measurements used the released 0.0.25 compiler, one job, on an Apple M6.
 
 ## What Blood already has
 
@@ -265,11 +265,11 @@ The finder stops after a fixed number of steps, never after a time, so every mac
 
 Proofs run on a closed program: the functions you name and everything they reach, after generics and service calls are resolved. `blood profile --prove` builds one for each named function, leaving out generics and functions that wait for a service. Vial joins those into one. Each generic instance is then a function of its own, with its own signature, and the query engine needs no new product. Extending it would mean teaching its cycle solver, its reachability walk and its version digests about proofs.
 
-- **Certificates** are files next to the store's object receipts, pruned with them. The key is the function's content, its callees' signatures and the finder's version. Nothing trusts them, so a bad file costs a search.
-- **`check --proof` is the fast path.** After a one-line edit it searches and checks again only for the edited function, and for its callers if its signature changed. For the rest it may report a stored result. It never removes a check.
+- **Certificates** are kept in one sealed file per set of targets, next to the store's object receipts, and pruned with them. The file is named after the compiler and the targets, and each certificate has a digest of its function's code. Nothing trusts them, so a bad file only costs a search.
+- **`check --proof` starts from them.** It checks every kept certificate again, then searches only around what was edited or no longer holds. When an edit leaves no more open than before, only the edited functions look for new claims, and the ones around them for their own `requires`. A search from scratch may find more, so the report says when it started this way, and `--fresh` starts over. It never removes a check.
 - **`build --proof` is the only thing that removes checks.** It checks every certificate and signature in the program again, in that same build. Today an unchanged `blood build` skips all work and returns the saved executable, before any of this could run. So `--proof` and audit builds neither read nor write saved executables. The cost is that an unchanged one plans, checks and links again. Cached objects still spare it LLVM.
 
-So a wrong stored result can make a report wrong until the next release build. It can't make a program unsafe.
+So a wrong certificate on disk can make a report slower, or a little low until the next `--fresh`. It can't make one count something unproven, and it can't make a program unsafe.
 
 | | Today | Target |
 |---|---|---|
@@ -278,10 +278,19 @@ So a wrong stored result can make a report wrong until the next release build. I
 | Checking the whole compiler's again, at QOI's rate per line | About 2 s on one core (estimate) | Under 1 s on all cores |
 | Building the closed program, nothing changed | 0.44 to 0.57 s, against 0.01 to 0.02 s for a plain check | Reuse or avoid it |
 | Nothing changed | 10 to 20 ms with no proofs | At most 5 ms more |
-| One-line edit | Not measured yet | At most 10 ms more than without proofs |
+| One-line edit | See the next table | At most 10 ms more than without proofs |
 | Finding all of QOI's proofs | About 8 s of processor time | Under 10 s, once |
 
-The two rows about QOI's proofs were measured with optimized code on a busy machine. Its certificates take 17 KB. The compiler's row multiplies QOI's 2.4 ms for 965 lines by the compiler's 764,000, and functions can be checked side by side. The targets are goals, not measurements. The targets for "nothing changed" and "one-line edit" can't be met while every check builds the closed program again, so that step comes first. (Its time is from a busy machine: trust the ratio.) For comparison, the Linux work in [Prior work](#prior-work) averages 49 microseconds per proof.
+Starting from kept proofs, measured on a server with 8 cores and an optimized compiler:
+
+| `check --proof` | First run | Nothing changed | One line changed | Without any proofs |
+|---|---|---|---|---|
+| QOI | 10.9 s | 3.7 s | 3.6 s | 4.0 s |
+| All of `image` | 2 min 32 s | 38 s | 40 s | 40 s |
+
+So what's left is the time Blood takes to close the program. Of QOI's first 10.9 s, the search takes 7.0 s. When nothing changed it only has to check what was kept, which takes 21 ms. After an edit to one function it takes under 60 ms for 26 of the 30, and 1.3 s for the slowest.
+
+The two rows about QOI's proofs were measured with optimized code on a busy machine. Its certificates take 15 KB on disk. The compiler's row multiplies QOI's 2.4 ms for 965 lines by the compiler's 764,000, and functions can be checked side by side. The targets are goals, not measurements. The targets for "nothing changed" and "one-line edit" can't be met while every check builds the closed program again, so that step comes first. (Its time is from a busy machine: trust the ratio.) For comparison, the Linux work in [Prior work](#prior-work) averages 49 microseconds per proof.
 
 ## Dropping a check
 
@@ -334,15 +343,15 @@ proof: 250 of 256 promises proven (97.6%), 6 left in 4 functions
 
 ## Hooks in Anomaly's files
 
-In the week to December 28, `compiler/prove` had 68 commits and `compiler/bir` 61. Vial's code stays in `compiler/vial/` (namespace `blood.vial`), and these are the only edits elsewhere. The first three are made.
+In the week to December 28, `compiler/prove` had 68 commits and `compiler/bir` 61. Vial's code stays in `compiler/vial/` (namespace `blood.vial`), and these are the only edits elsewhere. The first five are made.
 
 | File | Edit | Why it has to be there |
 |---|---|---|
-| `compiler/drive/cli_parse.blood` | `--proof[=N]` on `check`, `--proof` on `build` | Every flag is declared in its one table |
+| `compiler/drive/cli_parse.blood` | `--proof[=N]` and `--fresh` on `check`, later `--proof` on `build` | Every flag is declared in its one table |
 | `compiler/drive/profile/types_prove.blood` | One field on the request, to say Vial's report is wanted | The request is how a flag reaches the code below |
 | `compiler/drive/profile/query_prove.blood` | Hand each closed program to Vial instead of the old report | It already turns names and files into a closed program |
-| `compiler/drive/cache/roots.blood` | Name the certificate folder | A cache folder that isn't listed is never pruned |
-| `compiler/drive/cache/prune.blood` | Prune that folder | Same |
+| `compiler/drive/cache/roots.blood` | One file ending, `.k2p` | A cache file that isn't listed is never pruned |
+| `compiler/emit/object_receipt.blood` | One constant that marks these files' digests | Digest domains are only declared where the store is |
 | `compiler/drive/build/product/model.blood` | `build_product_base` answers "none" for `--proof` and audit builds | Looking up and saving a finished executable both start there |
 | `compiler/emit/build.blood` | Run `program` | Only here are the `$own` copies made and the precompiled `std` not yet swapped in |
 | `compiler/emit/direct.blood` | Add the decisions to `spec_digest` | It folds the other whole-program facts for each shard |
