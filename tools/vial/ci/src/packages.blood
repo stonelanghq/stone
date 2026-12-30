@@ -1,0 +1,136 @@
+/// Checks that `vial pkg add` brings a package the compiler can build. One made for another compiler fails in
+/// code the user didn't write: the `http` of Blood 0.0.25 doesn't compile here once a program calls
+/// `serve_sharded_until`. The packages' own tests can't tell, because they run on the files beside the compiler.
+namespace vial_ci;
+
+/// What `vial-ci packages` starts, and where it puts the project.
+priv struct PackageCheck {
+    /// The compiler, built from a copy that `tools/stage-bootstrap-ws.sh` made.
+    priv blood: str,
+    /// Made for the project, its packages and a copy of the repository.
+    priv dir: str,
+}
+
+/// Everything `http` and the packages under it may do, approved as `vial pkg add` asks for it.
+priv const APP_MANIFEST: str = """
+    Package {
+        name: "app"
+        entry: "app.main"
+        caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        grants: [
+            Grant { via: ["http", "schedule"], caps: [.Clock] }
+            Grant { via: ["http", "tls"], caps: [.Fs] }
+            Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        ]
+    }
+
+    """
+
+/// A server on two shards that asks itself for one page. It exits 0 if the answer is right.
+priv const APP_SOURCE: str = """
+    namespace app
+
+    linear struct Counter { hits: u64 }
+
+    impl http.Handler for Counter {
+        fn check_head(mut _app: Self, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+        fn handle(mut app: Self, _req: http.WireRequest, _rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+            app.hits += 1
+            http.write_bytes_response(mut tx, 200, "text/plain", b"ok\\n", date, close)
+        }
+    }
+
+    fn ask(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+        let conn = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer { std.sys.Net.close(move conn) ?? () }
+        std.sys.Net.send(conn, b"GET / HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n")?
+        let answer = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(conn, mut answer, 512)? > 0 {}
+        std.bytes.to_str(answer.view_of()) ?? ""
+    }
+
+    fn serve_once() -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+        let listeners = http.listen_shards(http.LOOPBACK, 0, 2)?
+        defer listeners.close()
+        let port = listeners.port()
+        let borrowed: Vec<std.os.BorrowedFd> = listeners.borrowed()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        scope {
+            let client: std.tasks.Task<str, std.sys.IoError> = fork {
+                defer std.sync.Atomic.store(stop, true, std.sync.Ordering.Release)
+                ask(port)?
+            }
+            let served = try http.serve_sharded_until<Counter>(
+                borrowed, stop, 5,
+                |_shard: u64| -> Counter { Counter { hits: 0 } },
+                |move app: Counter| -> () { let Counter { hits: _ } = move app },
+            )
+            let answer = std.tasks.Task.join<str, std.sys.IoError>(move client)
+            served?
+            answer?
+        }
+    }
+
+    pub fn main() -> u8 {
+        provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let answer = serve_once() ?? ""
+            if answer.starts_with("HTTP/1.1 200 OK\\r\\n") && answer.ends_with("\\r\\n\\r\\nok\\n") { 0 } else { 1 }
+        }
+    }
+
+    """
+
+/// What's wrong with the packages in `lock`, the text of a `package.lock`: each has to be ours, at `commit`.
+priv fn lock_problems(lock: str, commit: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    let packages: u64 = 0
+    for line in lock.lines() {
+        let Some(field) = (try std.text.split_once(line.trim(), ": ")).ok() else { continue }
+        if field.before == "url" {
+            packages += 1
+            if field.after != "\"https://github.com/vial-lang/vial.git\"" { problems.push("a package came from ${field.after}") }
+        }
+        if field.before == "commit" && field.after != "\"$commit\"" { problems.push("a package is at ${field.after}, not $commit") }
+    }
+    if packages == 0 { problems.push("the lock names no package") }
+    problems
+}
+
+/// Runs `argv` in the project at `app` with the environment `settings`, and returns the problem if it fails.
+priv fn app_step(app: str, settings: Vec<str>, argv: Vec<str>) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("env")
+    std.sys.in_dir(mut cmd, app)
+    for a in settings { std.sys.arg(mut cmd, a) }
+    for a in argv { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status == .Code(0) { return .None }
+    .Some("`${std.text.join(argv, " ")}` failed: ${out.stdout.trim()} ${out.stderr.trim()}")
+}
+
+/// Adds `http` to a new project as a user of the compiler would, builds the server and has it answer. The
+/// packages come from a copy of `repo` whose `main` is `HEAD`, because GitHub's isn't there yet.
+priv fn check_packages(repo: str, check: PackageCheck) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    std.sys.Fs.make_dir_all(std.path.join(check.dir, "app"))?
+    let blood = std.sys.Fs.resolve(check.blood)?
+    let dir = std.sys.Fs.resolve(check.dir)?
+    let app = std.path.join(dir, "app")
+    let copy = std.path.join(dir, "vial.git")
+    let _ = git(repo, ["init", "--quiet", "--bare", "--initial-branch=main", copy.clone()])?
+    let _ = git(copy, ["fetch", "--quiet", std.sys.Fs.resolve(repo)?, "HEAD:refs/heads/main"])?
+    let commit = git(repo, ["log", "--max-count=1", "--format=%H", "--", "pkg", "workspace.blood"])?.trim()
+    std.sys.write_text(std.path.join(app, "package.blood"), APP_MANIFEST)?
+    std.sys.write_text(std.path.join(app, "main.blood"), APP_SOURCE)?
+
+    let settings: Vec<str> = ["BLOOD_PKG_OFFICIAL_REPO=file://$copy", "BLOOD_PKG_CACHE=${std.path.join(dir, "packages")}"]
+    let add: Vec<str> = [blood.clone(), "vial", "pkg", "add", "http", "--caps", "Clock,Fs,Net,Process,Random,Scheduler"]
+    if app_step(app, settings, add)? is .Some(problem) { return [problem] }
+    let lock = std.sys.Fs.read_text(std.path.join(app, "package.lock")) ?? fail Error { message: "package.lock isn't text" }
+    let problems = lock_problems(lock, commit)
+    if !problems.is_empty() { return problems }
+    let server = std.path.join(dir, "server")
+    let steps: Vec<Vec<str>> = [[blood.clone(), "vial", "build", "-o", server.clone()], [server.clone()]]
+    for argv in steps {
+        if app_step(app, settings, argv)? is .Some(problem) { return [problem] }
+    }
+    []
+}
