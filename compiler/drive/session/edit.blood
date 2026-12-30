@@ -193,12 +193,15 @@ priv fn qv2_born_fresh(
             // `in_edited` only exempts `d` as a lookup site, not as a target of unedited files
             // (e.g. `a.b.c` shadowing `b.c` in `a`, or `foo.baz` shadowing `other.foo`).
             // Skip target checks only when all born items share one namespace equal to `d`'s own
-            // binding/lexical namespace and no dot-separated segment of `d.name.label` collides
-            // with `heads` or `inner` (`held` cannot prefix `d.name.ns` when `d.name.ns != ""`).
+            // binding/lexical namespace, no dot-separated segment of `d.name.label` collides with
+            // `heads` or `inner` (`held` cannot prefix `d.name.ns` when `d.name.ns != ""`), and
+            // `held` does not sit at or under a born name (so a born struct cannot become the
+            // companion owner of an existing dotted item such as `Foo.bar` without re-bucketing).
             let same_single_space = spaces.len() == 1
                 && spaces.contains_str(d.name.ns)
                 && d.lexical == d.name.ns
                 && !qv2_label_hits_segments(d.name.label, heads, inner)
+                && !qv2_matches_dot_set(held, fulls, max_full_len)
             if same_single_space { continue }
         }
         if qv2_held_hits_segments(held, heads, inner) { return false }
@@ -1365,8 +1368,9 @@ priv fn checkout_edit_build_draft(
         }
         edits.push(.UpdateDef { id, body })
     }
-    // A born function or test answers the buckets a complete import computes: none for a
-    // namespace that owns no nominal, trait or builtin receiver, plus its own C export.
+    // A born function, test, struct, or const answers the buckets a complete import computes:
+    // its name-index bucket (and C export for a function), with no receiver-owned method buckets
+    // because `qv2_born_fresh` rejects any declaration at or under a born name.
     let methods = blood.query.MethodIndex {}
     let born_decls: Vec<V2Decl> = Vec.with_capacity<V2Decl>(born.len())
     for k in 0..born.len() {
@@ -1377,7 +1381,7 @@ priv fn checkout_edit_build_draft(
         let scoped = qv2_scoped(move form, d) ?? return .None
         let first = scoped.slot_form.canon.get_cloned(0) ?? return .None
         let tag = blood.codec.def_tag_of(first)
-        if !(tag is .Some(.Fn) || tag is .Some(.Test)) { return .None }
+        if !(tag is .Some(.Fn | .Test | .Const | .Struct)) { return .None }
         for target in scoped.targets {
             let .Follow { lineage } = target else { continue }
             if targets.contains(lineage) { continue }
@@ -1564,8 +1568,13 @@ priv fn checkout_edit_finish(
         sites.held_checkout = held_checkout
         return .Patch([])
     }
+    let lazy_test = cmd is .Test && demand is .LazySource &&
+        std_backing.dir() is .Some(_) && !(std_backing.verify() is .Audit)
+    let lazy_check = (qv2_bare_accept(cmd) || file is .Some(_) || scoped_sub is .Some(_)) &&
+        demand is .Check
     let lazy_ok = delta_files.ops.len() != 0 && added.len() == 0 && kept is .None &&
-        (qv2_bare_accept(cmd) || file is .Some(_) || scoped_sub is .Some(_)) && demand is .Check
+        (lazy_check || lazy_test)
+    let defer_test_base = false
     let catalog_t0 = qv2_sub_begin(prof)
     let raw: Vec<u8> = []
     let has_raw = false
@@ -1577,7 +1586,9 @@ priv fn checkout_edit_finish(
     let lazy_cat = CatalogLazy {}
     defer { if has_lazy_cat { catalog_lazy_close(lazy_cat) } }
     let try_eager = true
-    if lazy_ok && !keep_bytes && (file is .None || scoped_sub is .Some(_)) {
+    // `lazy_test` reads and authenticates the local frame below so corrupt local chunks fall back
+    // here and `sites.reuse_bytes` avoids re-reading or racing a concurrent staged promotion.
+    if lazy_ok && !keep_bytes && !lazy_test && (file is .None || scoped_sub is .Some(_)) {
         try_eager = false
         let lazy_opt = catalog_open_lazy(request.cache_dir, slot, digest, mut try_eager)
         if move lazy_opt is .Some(opened) {
@@ -1612,8 +1623,15 @@ priv fn checkout_edit_finish(
                 }
             }
             if !has_lazy_cat {
-                if frame_base is .Some(_) { lazy_ok = false }
-                if lazy_ok {
+                if frame_base is .Some(_) {
+                    lazy_ok = false
+                    if lazy_test && delta_files.ops.len() == 0 && kept is .None {
+                        defer_test_base = true
+                    }
+                } else if lazy_test {
+                    lazy_ok = false
+                }
+                if lazy_ok || defer_test_base {
                     header_opt = checkout_header_unpack(catalog_frame_body(loaded.view_of()))
                 } else if checkout_catalog_from_frame(loaded.view_of(), std_backing)
                     is .Some((cat, lc))
@@ -1695,6 +1713,9 @@ priv fn checkout_edit_finish(
                 has_full_decls = true
             }
         }
+    } else if defer_test_base {
+        let .Some(hdr) = move header_opt else { return .Fallback }
+        runtime = move hdr.runtime
     } else {
         let .Some(catalog) = move full_opt else { return .Fallback }
         runtime = move catalog.runtime
@@ -1709,7 +1730,7 @@ priv fn checkout_edit_finish(
         sites.reuse = .Some((digest, move runtime))
         sites.reuse_slot = slot
         sites.reuse_backing = move std_backing
-        if keep_bytes { sites.reuse_bytes = .Some(move raw) }
+        if keep_bytes || defer_test_base { sites.reuse_bytes = .Some(move raw) }
         sites.seal = matched_seal
         sites.held_checkout = held_checkout
         registry = move decls
@@ -1883,7 +1904,9 @@ priv fn checkout_edit_finish(
         sites.reuse = .Some((digest, move runtime))
         sites.reuse_slot = slot
         sites.reuse_backing = move std_backing
-        if keep_bytes || saw_corrupt_index { sites.reuse_bytes = .Some(move raw) }
+        if keep_bytes || saw_corrupt_index || (lazy_test && !has_full_decls) {
+            sites.reuse_bytes = .Some(move raw)
+        }
         sites.held_checkout = held_checkout
         if move scoped_sub is .Some(sub) && decls.len() == 0 && !used_file_candidates && !saw_corrupt_index {
             sites.registry_is_subset = true
