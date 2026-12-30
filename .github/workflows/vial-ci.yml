@@ -7,6 +7,7 @@ name: vial-ci
 #   compiler     builds this commit's compiler from the pinned seed, as Anomaly's stage1-build does
 #   self-build   that compiler builds itself, runs a fresh app, and builds one with a package of ours
 #   tests        the jobs `vial-ci plan` lists, except for the gaps in tools/vial/ci/known-gaps.tsv
+#   web          builds pkg/web's islands and landing site with that compiler, then runs its bun tests
 #   lint         repo hygiene, plus no lint findings the change didn't inherit from main or from Anomaly
 #   commits      each commit's packages and tools, and the compiler it leaves, type-check alone
 #   speed        in the merge queue, refuses Anomaly's commits without a level benchmark (docs/vial/sync.md)
@@ -270,6 +271,60 @@ jobs:
       - name: Judge the results
         run: vial-ci verdict tools/vial/ci/known-gaps.tsv "$RUNNER_TEMP"/reports/*.json | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # blood-web's own checks from its upstream CI: wasm32 islands and the landing site built with this
+  # commit's compiler, then the JS runtime's tests, which load those modules and the built site. Bun is the
+  # version upstream pins, from its release, checked against the SHA-256 in its SHASUMS256.txt.
+  web:
+    needs: compiler
+    if: ${{ github.event_name != 'push' && !cancelled() && needs.compiler.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BLOOD_STD_STORE: '0'
+      BLOOD_DB: ${{ runner.temp }}/web-db
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blood
+          path: ${{ runner.temp }}/bin
+      - name: Put blood on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/blood"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/vial-clang
+        with:
+          packages: 'clang-23 lld-23'
+      - name: Install Bun 1.5.0
+        env:
+          BUN_ZIP_SHA256: a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/bun.zip" https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip
+          echo "$BUN_ZIP_SHA256  $RUNNER_TEMP/bun.zip" | sha256sum -c -
+          unzip -q -d "$RUNNER_TEMP" "$RUNNER_TEMP/bun.zip"
+          echo "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Build the islands and the landing site
+        working-directory: pkg/web
+        run: |
+          mkdir -p target
+          for island in counter:counter todo_mini:todo-mini crud:crud todo.wasm:todo.release; do
+            blood build "${island%%:*}.bw_call" -o "target/${island#*:}.wasm" --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+          done
+          blood build landing.main -o target/landing-build
+          ./target/landing-build
+      - name: Run the JS tests
+        working-directory: pkg/web
+        run: |
+          bun --version
+          bun js/test-v4.mjs
+          bun js/test-worker.mjs
+          # test.mjs skips the modules and the site when they aren't there, so check it saw them.
+          bun js/test.mjs | tee "$RUNNER_TEMP/test.log"
+          grep -q '(4 compiled modules verified' "$RUNNER_TEMP/test.log"
+          grep -q '^PASS landing-dist invariants' "$RUNNER_TEMP/test.log"
+
   lint:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04
@@ -386,7 +441,7 @@ jobs:
   ok:
     name: vial-ci ok
     if: always()
-    needs: [tool, compiler, self-build, tests, lint, commits, speed, apt-cache]
+    needs: [tool, compiler, self-build, tests, web, lint, commits, speed, apt-cache]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -404,11 +459,11 @@ jobs:
           MAY_SKIP: >-
             ${{ github.event_name == 'pull_request' && 'apt-cache self-build speed' || '' }}
             ${{ github.event_name == 'merge_group' && 'apt-cache' || '' }}
-            ${{ github.event_name == 'push' && 'lint commits speed tests' || '' }}
+            ${{ github.event_name == 'push' && 'lint commits speed tests web' || '' }}
             ${{ github.event_name == 'schedule' && 'lint commits speed apt-cache' || '' }}
             ${{ github.event_name == 'workflow_dispatch' && 'lint commits speed apt-cache' || '' }}
             ${{ needs.tool.outputs.tests == '[]' && 'tests' || '' }}
-            ${{ contains(fromJSON('["docs", "tools"]'), needs.tool.outputs.scope) && 'compiler self-build tests commits' || '' }}
+            ${{ contains(fromJSON('["docs", "tools"]'), needs.tool.outputs.scope) && 'compiler self-build tests web commits' || '' }}
         run: |
           chmod +x "$RUNNER_TEMP/bin/vial-ci"
           read -ra may_skip <<< "$MAY_SKIP"
