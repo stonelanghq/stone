@@ -79,21 +79,17 @@ pub fn quote_named(mut s: State, path: blood.SlotPath, args: Vec<blood.TyId>, at
 pub fn quote_local(s: State, r: Request, name: str) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let count = s.param_count.to_u64()
     let b = if s.source_param_count is Option.Some { value: src_count } {
-        let n_scope = r.scope.len()
-        let found: Option<u64> = for k in 0..n_scope {
-            if r.scope[n_scope - 1 - k].name == name { break Option.Some { value: n_scope - 1 - k } }
-        } else { Option<u64>.None }
-        match found {
-            Option.Some { value: idx } => Binding { name: name.clone(), local: r.scope[idx].local, binder: r.scope[idx].binder }
+        match scope_find(s, r.scope, name) {
+            Option.Some { value: row } => s.names[row].binding.clone()
             Option.None => {
                 let src_n = src_count.to_u64()
                 let i = blood.codec.expr_level(name, 0, src_n)
-                if i < src_n { binding(r.scope, "$$prop_p${i}", site(r.expr))? } else { binding(r.scope, name, site(r.expr))? }
+                if i < src_n { binding(s, r.scope, "$$prop_p${i}", site(r.expr))? } else { binding(s, r.scope, name, site(r.expr))? }
             }
         }
     } else {
         let i = blood.codec.expr_level(name, 0, count)
-        if i < count && i < s.b.g.locals.rows.len() { Binding { name: name.clone(), local: i.to_u32(), binder: s.b.g.locals.rows[i].binder } } else { binding(r.scope, name, site(r.expr))? }
+        if i < count && i < s.b.g.locals.rows.len() { Binding { name: name.clone(), local: i.to_u32(), binder: s.b.g.locals.rows[i].binder } } else { binding(s, r.scope, name, site(r.expr))? }
     }
     if b.local.to_u64() >= s.b.g.locals.rows.len() { fail missing(site(r.expr), blood.Construct.Quote) }
     if b.binder is blood.Binder.View { fail reject(site(r.expr), blood.Code.CannotMutateImmutableBorrow, [blood.DiagArg.Word { text: "`$name` is a view, so a quote cannot write through it: bind an owned copy (`let owned = $name.clone()`) or a `mut` local first" }]) }
@@ -408,12 +404,7 @@ pub fn quote_def(env: Env, mut s: State, mut q: QuoteRun, e: std.meta.Expr, glob
 /// The result is a fresh Core local; quote-local bindings address saved builder slots,
 /// never generator bindings. A nested let may shadow the previous quote-local name.
 /// The inner scope retains the enclosing bindings while extending them for only the let body.
-priv fn quote_eval_tree(env: Env, mut s: State, mut q: QuoteRun, r: Request, tree: std.meta.QuoteTree, scope: Vec<Binding>, depth: u64) -> u32 fails { blood.Unsupported, blood.Rejected } {
-    let qscope = scope.clone()
-    quote_eval_tree_in(env, mut s, mut q, r, tree, mut qscope, depth)?
-}
-
-priv fn quote_eval_tree_in(env: Env, mut s: State, mut q: QuoteRun, r: Request, tree: std.meta.QuoteTree, mut scope: Vec<Binding>, depth: u64) -> u32 fails { blood.Unsupported, blood.Rejected } {
+priv fn quote_eval_tree(env: Env, mut s: State, mut q: QuoteRun, r: Request, tree: std.meta.QuoteTree, scope: Scope, depth: u64) -> u32 fails { blood.Unsupported, blood.Rejected } {
     let e = r.expr
     if depth > 128 { fail missing(site(e), blood.Construct.Quote) }
     let t = q.t
@@ -424,10 +415,10 @@ priv fn quote_eval_tree_in(env: Env, mut s: State, mut q: QuoteRun, r: Request, 
             match hole.lift { Option.Some(op) => quote_step(env, mut s, mut q, e, op, [value])?, Option.None => value }
         }
         std.meta.QuoteTree.Lit { literal } => quote_lit_call(env, mut s, mut q, e, literal)?
-        std.meta.QuoteTree.Local { name } => quote_step(env, mut s, mut q, e, QuoteOp.Read, [local(scope, name, site(e))?])?
+        std.meta.QuoteTree.Local { name } => quote_step(env, mut s, mut q, e, QuoteOp.Read, [local(s, scope, name, site(e))?])?
         std.meta.QuoteTree.Binary { lhs, rhs, op } => {
-            let left = quote_eval_tree_in(env, mut s, mut q, r, lhs, mut scope, depth + 1)?
-            let right = quote_eval_tree_in(env, mut s, mut q, r, rhs, mut scope, depth + 1)?
+            let left = quote_eval_tree(env, mut s, mut q, r, lhs, scope, depth + 1)?
+            let right = quote_eval_tree(env, mut s, mut q, r, rhs, scope, depth + 1)?
             let operator = quote_bin_arg(env, mut s, mut q, e, op)?
             quote_step(env, mut s, mut q, e, QuoteOp.Bin, [operator, left, right])?
         }
@@ -437,7 +428,7 @@ priv fn quote_eval_tree_in(env: Env, mut s: State, mut q: QuoteRun, r: Request, 
                 let name = quote_name_arg(env, mut s, mut q, r, field)?
                 return quote_step(env, mut s, mut q, e, QuoteOp.EnumUnit, [handle, name])?
             }
-            let value = quote_eval_tree_in(env, mut s, mut q, r, base, mut scope, depth + 1)?
+            let value = quote_eval_tree(env, mut s, mut q, r, base, scope, depth + 1)?
             let name = quote_name_arg(env, mut s, mut q, r, field)?
             quote_step(env, mut s, mut q, e, QuoteOp.Field, [value, name])?
         }
@@ -463,17 +454,16 @@ priv fn quote_eval_tree_in(env: Env, mut s: State, mut q: QuoteRun, r: Request, 
         }
         std.meta.QuoteTree.Block { stmts } => { let xs = quote_hole(env, mut s, mut q, r, stmts, t.stmts)?; quote_step(env, mut s, mut q, e, QuoteOp.Block, [xs])? }
         std.meta.QuoteTree.Match { scrutinee, arms } => {
-            let value = quote_eval_tree_in(env, mut s, mut q, r, scrutinee, mut scope, depth + 1)?
+            let value = quote_eval_tree(env, mut s, mut q, r, scrutinee, scope, depth + 1)?
             let xs = quote_hole(env, mut s, mut q, r, arms, t.arms)?; quote_step(env, mut s, mut q, e, QuoteOp.Match, [value, xs])?
         }
         std.meta.QuoteTree.Let { name, ty: decl, value, body } => {
             let typ = quote_hole(env, mut s, mut q, r, decl, t.ty)?
-            let v = quote_eval_tree_in(env, mut s, mut q, r, value, mut scope, depth + 1)?
+            let v = quote_eval_tree(env, mut s, mut q, r, value, scope, depth + 1)?
             let slot = quote_step(env, mut s, mut q, e, QuoteOp.Unit, [])?
-            let saved = scope.len()
-            scope.push(Binding { name: name.clone(), local: slot })
-            let b = quote_eval_tree_in(env, mut s, mut q, r, body, mut scope, depth + 1)?
-            scope.truncate(saved)
+            let inner = scope
+            scope_bind(mut s, mut inner, Binding { name: name.clone(), local: slot })
+            let b = quote_eval_tree(env, mut s, mut q, r, body, inner, depth + 1)?
             quote_step(env, mut s, mut q, e, QuoteOp.Let, [slot, typ, v, b])?
         }
     }
@@ -485,7 +475,7 @@ priv fn quote_eval_tree_in(env: Env, mut s: State, mut q: QuoteRun, r: Request, 
 /// The walk state owns the sealed builder refs for the duration of the expansion.
 pub fn quote_emit(env: Env, mut s: State, r: Request, q: std.meta.Quote, t: QuoteTypes, builder: u32, marker: str) -> u32 fails { blood.Unsupported, blood.Rejected } {
     let run = QuoteRun { t, refs: q.builders.clone(), builder }
-    let tree = quote_eval_tree(env, mut s, mut run, r, q.tree, [], 0)?
+    let tree = quote_eval_tree(env, mut s, mut run, r, q.tree, Scope {}, 0)?
     let local = if q.tree is std.meta.QuoteTree.Splice { tree } else {
         let text = quote_text(env, mut s, mut run, r.expr, marker)?
         quote_step(env, mut s, mut run, r.expr, QuoteOp.Site, [tree, text])?
