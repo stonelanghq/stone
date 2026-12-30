@@ -894,7 +894,10 @@ pub fn serve_on(listener: std.os.Fd, options: ServeOptions, on_tick: |u64| -> Ti
 /// ```
 ///
 /// No core serves until every core has opened its reactor. If one can't (its routes conflict, or
-/// the kernel refuses a reactor), none serves and this fails with that core's error. Once serving,
+/// the kernel refuses a reactor), none serves and this fails with that core's error. Each core
+/// waits for the others on its own carrier thread; the core count stays below the pool's carrier
+/// limit, but tasks elsewhere that hold carriers for long can delay a core's start, and the cores
+/// already open wait for it. Once serving,
 /// a core that stops or fails leaves the others serving, and this returns when every core has
 /// stopped. It fails only when no core stopped cleanly, with the first failed core's error.
 ///
@@ -933,21 +936,28 @@ pub fn serve_cores(port: u16, options: ServeOptions, serve_one: |move Core| -> S
     }
     std.sync.Shared.release<CoreGate>(move gate)
     let clean: bool = false
-    let first: Option<Served> = .None
-    for end in move ends {
-        if end.end is .Clean {
+    let first: Option<CoreEnd> = .None
+    let i: u64 = 0
+    for served in move ends {
+        let Served { end, slot, listener } = move served
+        // A Served made for another core (or another run's) says nothing about this one.
+        let mine: CoreEnd = if slot == i && listener == raws[i] {
+            move end
+        } else {
+            CoreEnd.Io(std.sys.io(.Invalid, "serve_cores: serve_one returned another core's Served"))
+        }
+        i += 1
+        if mine is .Clean {
             clean = true
-        } else if !(end.end is .Idle) && first is .None {
-            first = .Some(move end)
+        } else if !(mine is .Idle) && first is .None {
+            first = .Some(move mine)
         }
     }
     if clean { return }
-    if first is .Some(Served { end }) {
-        match move end {
-            .Io(err) => fail err,
-            .Route(err) => fail err,
-            .Clean | .Idle => (),
-        }
+    match move first {
+        .Some(.Io(err)) => fail err,
+        .Some(.Route(err)) => fail err,
+        _ => (),
     }
 }
 
@@ -960,9 +970,14 @@ pub linear struct Core {
 }
 
 /// What [[serve_core]] returns to [[serve_cores]]: how that core ended. Only `serve_core` makes
-/// one, so every core's `serve_one` serves its core exactly once.
+/// one, so every core's `serve_one` serves its core exactly once. It names its core, and
+/// [[serve_cores]] counts one that names another core (or another run's) as that core failing.
 pub struct Served {
     priv end: CoreEnd,
+    priv slot: u64,
+    /// The core's listener descriptor; this run's are all open while it runs, so no other run
+    /// alive at the same time has the same one.
+    priv listener: i32,
 }
 
 /// Whether the core stopped because it failed, with the error [[serve_cores]] reports when no core
@@ -1008,7 +1023,7 @@ pub fn serve_core(move core: Core, options: ServeOptions, on_tick: |u64| -> Tick
     }
     // A core that fails before its reactor opens must not leave the others waiting.
     if !(end is .Clean) { let _ = core_gate_arrive(gate, slot, false) }
-    Served { end }
+    Served { end, slot, listener: lraw }
 }
 
 /// How one core of [[serve_cores]] ended.
