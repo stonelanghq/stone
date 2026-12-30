@@ -256,7 +256,7 @@ The finder can be wrong or slow without harm, because the core checks what it re
 
 1. **Blood's prover.** Its claims already cover 79% of QOI.
 2. **Search.** For each open goal, look for known facts that add up to it, short sums first.
-3. **Ask backward.** Where nothing adds up, work out what would have been enough, and claim it at the loop, the callee's return or the callers.
+3. **Ask backward.** Where nothing adds up, work out what would have been enough, and claim it at the loop, the callee's return or the callers. A few things nobody asks for are claimed from the start: the steps a loop takes, lengths that stay the same, and that a start and a length stay inside a list together, as in a binary search.
 4. **Guess and drop.** Walk again. Drop every claim that some way in can't show, until the rest hold together, and then every claim that no proof uses. Repeat while new ones turn up. A claim that fell twice isn't tried again: until it falls, others take it as true and don't ask for what they need.
 5. **The agent.** Whatever is left.
 
