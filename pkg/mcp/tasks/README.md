@@ -25,7 +25,8 @@ the public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
   `decode_update`, `decode_cancel`, and `decode_notification`.
 - **Server helpers (over `mcp.Session`):** `parse_request` (returns `.None` for non-`tasks/*`
   methods so extension parsers chain; enforces per-request `io.modelcontextprotocol/tasks`
-  capability with `-32021`), `reply_task`, `reply_ack`, `encode_task_created`, `notify_status`,
+  capability with `-32021`), `reply_task`, `reply_ack`, `encode_task_created`,
+  `encode_detailed_task`, `notify_status`,
   `missing_capability_error`, `task_not_found_error`, `task_expired_error`, and the bounded
   in-memory `Store`.
 

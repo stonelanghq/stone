@@ -1161,3 +1161,175 @@ test "modern 2026-07-28 maps missing _meta and error replies to spec status and 
     let leg_http = srv.finish_http_response(move leg_out.response)
     assert leg_http.status == 200
 }
+
+test "Server.request_id and Server.with_session bridge stateless, legacy, and listen streams" {
+    let scfg = mcp.Session.Config.new("test-srv", "0.1.0")
+    scfg.logging = .Enabled { initial: .Info }
+    scfg.modern_subscriptions = true
+    scfg.tool_changes = .Notify
+    scfg.unhandled_requests = .Forward
+    let srv = Server.new(Server.Config { session: move scfg }, make_catalog()?)?
+
+    // Unknown stream returns .None without invoking the callback.
+    assert srv.request_id(999) is .None
+    let called = false
+    let miss: Option<bool> = srv.with_session(999) { _sess, _call =>
+        called = true
+        true
+    }
+    assert miss is .None
+    assert !called
+
+    // Stateless subscriptions/listen: ack, notify_subscription_list_changed, close_subscription.
+    let sub_buf = std.bytes.Bytes.new()
+    sub_buf.push_str(r#"{"jsonrpc":"2.0","id":"sub-1","method":"subscriptions/listen","params":{"#)
+    sub_buf.push_str(r#""filter":{"toolsListChanged":true},"#)
+    sub_buf.push_str(modern_meta())
+    sub_buf.push_str("}}")
+    let sub_out = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("subscriptions/listen"),
+        body: std.bytes.Bytes.into_vec(move sub_buf),
+    })?
+    let .Some(sub_sid) = sub_out.stream_id else { assert false; return }
+    assert srv.request_id(sub_sid) == .Some(jsonrpc.Id.str("sub-1"))
+
+    let filter = mcp.SubscriptionFilter { tools_list_changed: true }
+    let acked = srv.with_session(sub_sid) { sess, call =>
+        let a = sess.ack_subscription(call, filter)?
+        let n = sess.notify_subscription_list_changed(call, .Tools)
+        a && n
+    }?
+    assert acked == .Some(true)
+    let mid = srv.take_stream_frames(sub_sid)
+    assert !mid.finished
+    let mid_text = std.text.from_utf8_lossy(mid.bytes)
+    assert mid_text.contains(mcp.NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED)
+    assert mid_text.contains("notifications/tools/list_changed")
+    assert mid_text.contains(r#""io.modelcontextprotocol/subscriptionId":"sub-1""#)
+
+    let closed = srv.with_session(sub_sid) { sess, call =>
+        sess.close_subscription(call)
+    }
+    assert closed == .Some(.Queued)
+    // Finished stream (even before draining) returns .None for request_id and with_session.
+    assert srv.request_id(sub_sid) is .None
+    let after_done: Option<bool> = srv.with_session(sub_sid) { _sess, _call =>
+        called = true
+        true
+    }
+    assert after_done is .None
+    assert !called
+    let tail = srv.take_stream_frames(sub_sid)
+    assert tail.finished
+    assert std.text.from_utf8_lossy(tail.bytes).contains(r#""id":"sub-1""#)
+
+    // Stateless Session.log_call honors _meta["io.modelcontextprotocol/logLevel"].
+    let log_buf = std.bytes.Bytes.new()
+    log_buf.push_str(r#"{"jsonrpc":"2.0","id":401,"method":"tools/call","params":{"#)
+    log_buf.push_str(r#""name":"echo","arguments":{"msg":"hi"},"_meta":{"#)
+    log_buf.push_str(r#""io.modelcontextprotocol/protocolVersion":"2026-07-28","#)
+    log_buf.push_str(r#""io.modelcontextprotocol/clientCapabilities":{},"#)
+    log_buf.push_str(r#""io.modelcontextprotocol/logLevel":"warning"}}}"#)
+    let log_out = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("tools/call", .Some("echo")),
+        body: std.bytes.Bytes.into_vec(move log_buf),
+    })?
+    let .Some(log_sid) = log_out.stream_id else { assert false; return }
+    let logged = srv.with_session(log_sid) { sess, call =>
+        let info_ok = sess.log_call(call, .Info, .Some("app"), "skip-me")
+        let warn_ok = sess.log_call(call, .Warning, .Some("app"), "keep-me")
+        (info_ok, warn_ok)
+    }
+    assert logged == .Some((false, true))
+    assert srv.reply_tool(log_sid, mcp.Tool.Result.text("ok")) is .Queued
+    let log_frames = srv.take_stream_frames(log_sid)
+    assert log_frames.finished
+    let log_text = std.text.from_utf8_lossy(log_frames.bytes)
+    assert !log_text.contains("skip-me")
+    assert log_text.contains("keep-me")
+
+    // Stateless reply_raw via with_session finishes the stream for finish_http_response.
+    let raw_buf = std.bytes.Bytes.new()
+    raw_buf.push_str(r#"{"jsonrpc":"2.0","id":402,"method":"ext/ping","params":{"#)
+    raw_buf.push_str(modern_meta())
+    raw_buf.push_str("}}")
+    let raw_out = srv.handle(Request {
+        method: .Post,
+        headers: modern_headers("ext/ping"),
+        body: std.bytes.Bytes.into_vec(move raw_buf),
+    })?
+    let .Some(raw_sid) = raw_out.stream_id else { assert false; return }
+    assert srv.request_id(raw_sid) == .Some(jsonrpc.Id.int(402))
+    let raw_status = srv.with_session(raw_sid) { sess, call =>
+        let obj = mcp.JsonObject.parse(r#"{"pong":true}"#)?
+        sess.reply_raw(call, move obj, "complete")
+    }?
+    assert raw_status == .Some(.Queued)
+    assert srv.request_id(raw_sid) is .None
+    let raw_http = srv.finish_http_response(move raw_out.response)
+    assert raw_http.status == 200
+    assert raw_http.content_type == "application/json"
+
+    // Legacy call stream + legacy GET listen stream (listen returns .None).
+    assert srv.handle(
+        Request { method: .Post, headers: base_post_headers(), body: legacy_init_body() },
+        10,
+        .Some("sess-ws"),
+    )?.response.status == 200
+    let leg_hs = base_post_headers()
+    leg_hs.push(Header { name: "Mcp-Session-Id", value: "sess-ws" })
+    leg_hs.push(Header { name: "MCP-Protocol-Version", value: "2025-11-25" })
+    assert srv.handle(
+        Request {
+            method: .Post,
+            headers: leg_hs.clone(),
+            body: std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),
+        },
+        20,
+    )?.response.status == 202
+    let get_out = srv.handle(
+        Request {
+            method: .Get,
+            headers: [
+                Header { name: "Accept", value: "text/event-stream" },
+                Header { name: "Mcp-Session-Id", value: "sess-ws" },
+                Header { name: "MCP-Protocol-Version", value: "2025-11-25" },
+            ],
+            body: [],
+        },
+        25,
+    )?
+    let .Some(listen_sid) = get_out.stream_id else { assert false; return }
+    assert srv.request_id(listen_sid) is .None
+    let listen_res: Option<bool> = srv.with_session(listen_sid) { _sess, _call =>
+        called = true
+        true
+    }
+    assert listen_res is .None
+    assert !called
+
+    let leg_call = srv.handle(
+        Request {
+            method: .Post,
+            headers: leg_hs,
+            body: std.bytes.of_str(
+                r#"{"jsonrpc":"2.0","id":403,"method":"ext/ping","params":{}}"#,
+            ),
+        },
+        30,
+    )?
+    let .Some(leg_sid) = leg_call.stream_id else { assert false; return }
+    assert srv.request_id(leg_sid) == .Some(jsonrpc.Id.int(403))
+    let leg_status = srv.with_session(leg_sid) { sess, call =>
+        let obj = mcp.JsonObject.parse(r#"{"ok":1}"#)?
+        sess.reply_raw(call, move obj, "complete")
+    }?
+    assert leg_status == .Some(.Queued)
+    assert srv.request_id(leg_sid) is .None
+    assert srv.session_count() == 1
+    let .Some(leg_json) = srv.take_json_reply(leg_sid) else { assert false; return }
+    assert std.text.from_utf8_lossy(leg_json).contains(r#""ok":1"#)
+    assert srv.finish_stream(listen_sid)
+}
