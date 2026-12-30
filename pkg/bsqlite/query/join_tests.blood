@@ -829,22 +829,27 @@ test "join: direct 2-table ProbeInt scan matches slow path across shapes and agg
     }
 }
 
+/// `n` rows of t(id, pad) with 900-character pads: about 4 rows a 4 KiB page.
+priv fn jt_fill_pad(mut db: Database, n: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT); BEGIN;")?
+    let st = db.prepare("INSERT INTO t VALUES (?1, printf('%.*c', 900, 'p'));")?
+    let filled = try {
+        for i in 1i64..(n + 1) {
+            st.reset(mut db)?
+            st.bind(1, .Int(i))?
+            let _ = st.step(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if filled is .Err(e) { fail e }
+    let _ = db.exec("COMMIT;")?
+}
+
 test "a rowid join probing the table it scans reads each page about once" {
     provide { std.sys.MemFs } {
         let db = Database.open_writer("/self-join-reads.db", "/")?
         defer Database.close(move db)
-        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT); BEGIN;")?
-        let st = db.prepare("INSERT INTO t VALUES (?1, printf('%.*c', 900, 'p'));")?
-        let filled = try {
-            for i in 1i64..20_001 {
-                st.reset(mut db)?
-                st.bind(1, .Int(i))?
-                let _ = st.step(mut db)?
-            }
-        }
-        checked_finish(move st, mut db)?
-        if filled is .Err(e) { fail e }
-        let _ = db.exec("COMMIT;")?
+        jt_fill_pad(mut db, 20_000)?
         // About 20 MB of pages, far past the page cache.
         let ps = db.query("PRAGMA page_size")?
         let pc = db.query("PRAGMA page_count")?
@@ -858,5 +863,28 @@ test "a rowid join probing the table it scans reads each page about once" {
         // Each probe finds its leaf in the scan's read-ahead window rather
         // than reading it again, and the window survives the probes.
         assert join < table + table / 4
+    }
+}
+
+test "a probe served from the scan window sees updates committed since" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/window-fresh.db", "/")?
+        defer Database.close(move db)
+        jt_fill_pad(mut db, 20_000)?
+        let q = "SELECT count(*), sum(length(t2.pad)) FROM t t1 JOIN t t2 ON t2.id = t1.id"
+        let a = db.query(q)?
+        assert a.rows[0].vals[0] is .Int(20_000) && a.rows[0].vals[1] is .Int(18_000_000)
+        // The last rows sit in the window the previous scan left.
+        let _ = db.exec("UPDATE t SET pad = 'x' WHERE id > 19990;")?
+        let b = db.query(q)?
+        assert b.rows[0].vals[1] is .Int(17_991_010)
+        // Another connection commits through the WAL between two runs.
+        let _ = db.exec("PRAGMA journal_mode = WAL;")?
+        let _ = db.query(q)?
+        let other = Database.open_writer("/window-fresh.db", "/")?
+        defer Database.close(move other)
+        let _ = other.exec("UPDATE t SET pad = 'yy' WHERE id > 19980;")?
+        let c = db.query(q)?
+        assert c.rows[0].vals[0] is .Int(20_000) && c.rows[0].vals[1] is .Int(17_982_040)
     }
 }
