@@ -3,7 +3,7 @@
 /// whether a line takes the checks out.
 ///
 /// It only looks at loops where every turn reaches the index and nothing leaves early. There the line fails when the
-/// loop would have, unless the loop has nothing to do.
+/// loop would have, unless the loop has no turns.
 namespace blood.drive
 
 /// A function's source. An expression is known by its place in `exprs`.
@@ -13,6 +13,7 @@ pub struct FnSource {
     /// Where `text` starts in the file.
     start: u64
     text: str
+    body: u64
     exprs: Vec<std.meta.ExprNode>
     pats: Vec<std.meta.PatNode>
     spans: Vec<blood.ingest.ExprSpan>
@@ -35,10 +36,11 @@ pub struct LoopFix {
 
 pub fn FnSource.of(def: blood.Def, name: blood_core.DefName, at: blood.diag.StoreSpanContext) -> Option<FnSource> {
     let start = at.anchor?.file_byte_lo.to_u64()
+    let .Fn { func } = def.kind else { return .None }
     if at.smap.expr_spans.len() != def.exprs.len() { return .None }
     .Some(FnSource {
         name: name.clone(), path: at.path.clone(), start
-        text: at.item_text[at.smap.prefix_bytes.to_u64()..at.item_text.len()].clone()
+        text: at.item_text[at.smap.prefix_bytes.to_u64()..at.item_text.len()].clone(), body: func.body.id
         exprs: def.exprs.clone(), pats: def.pats.clone(), spans: at.smap.expr_spans.clone()
     })
 }
@@ -249,11 +251,24 @@ priv fn add_need(mut needs: Vec<(str, Amount)>, list: str, room: Amount) {
     needs.push((list.clone(), room.clone()))
 }
 
-/// Whether `at` starts a statement, so that others can go before it.
-priv fn FnSource.starts_statement(s: FnSource, at: u64) -> bool {
-    let before = s.text[0..s.span(at).0]
-    let code = std.text.trim_end_view(before)
-    code.ends_with("{") || before[code.len()..before.len()].contains("\n")
+/// The expressions that are statements, so that others can go before them. A block of one is only known by that one.
+priv fn FnSource.statements(s: FnSource) -> Set<u64> {
+    let ids: Vec<u64> = [s.body]
+    for node in s.exprs {
+        match node {
+            .Block { stmts, has_tail, tail } => {
+                for stmt in stmts { ids.push(stmt.id) }
+                if has_tail { ids.push(tail.id) }
+            }
+            .Let { body, .. } | .Destructure { body, .. } | .Defer { body, .. } | .Errdefer { body, .. } => ids.push(body.id)
+            .If { then_branch, else_branch, .. } => { ids.push(then_branch.id); ids.push(else_branch.id) }
+            .For { each } => ids.push(each.body.id)
+            _ => ()
+        }
+    }
+    let out: Set<u64> = Set.new()
+    for id in ids { let _ = out.insert(id) }
+    out
 }
 
 /// The name for `list`, an item of another list, once it's read before the loop. It's one that `s` doesn't use.
@@ -275,7 +290,6 @@ priv fn FnSource.fix(s: FnSource, at: u64, nth: u64, open: Set<u64>) -> Option<L
     let .For { each } = s.exprs[at] else { return .None }
     let .Range { end, .. } = each.source else { return .None }
     let .Bind { name: counter } = s.pats[each.binder.id] else { return .None }
-    if !s.starts_statement(at) { return .None }
     let turn = s.turn(counter, each.body.id)?
     let end = s.amount(end.id, Turn {})?
     let fix = LoopFix { loop_at: at.to_u32(), nth }
@@ -297,6 +311,8 @@ priv fn FnSource.fix(s: FnSource, at: u64, nth: u64, open: Set<u64>) -> Option<L
     if needs.is_empty() { return .None }
     fix.lines = ["let $name = $list.view_of()" for (name, list) in fix.rows]
     for (list, room) in needs { fix.lines.push(room.fits_in(list)) }
+    // What's split over lines inside brackets may not hold together outside them.
+    if fix.lines.any({ line => line.contains("\n") }) { return .None }
     let (lo, _) = s.span(at)
     fix.edits = [blood.rewrite.SpanEdit { lo, hi: lo, after: "${std.text.join(fix.lines, "\n")}\n" }]
     fix.edits.append_move(move edits)
@@ -316,6 +332,7 @@ priv fn FnSource.open_indexes(s: FnSource, f: compiler.BirFunction) -> Set<u64> 
 /// Every loop in `s` that could do with a line, given the code it was compiled to.
 pub fn FnSource.loop_fixes(s: FnSource, f: compiler.BirFunction) -> Vec<LoopFix> {
     let open = s.open_indexes(f)
+    let statements = s.statements()
     let loops = [at for at in 0..s.exprs.len() if s.exprs[at] is .For]
-    [fix for nth in 0..loops.len() if s.fix(loops[nth], nth, open) is .Some(fix)]
+    [fix for nth in 0..loops.len() if statements.contains(loops[nth]) && s.fix(loops[nth], nth, open) is .Some(fix)]
 }

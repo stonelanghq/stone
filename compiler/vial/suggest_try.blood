@@ -42,50 +42,70 @@ priv fn fixed_file(root: str, path: str, slow: Vec<SlowLoops>) -> Option<str> ne
     .Some(text)
 }
 
-/// Compiles a copy of the code with these fixes in it, and keeps the ones whose loops don't need a line any more.
+/// Compiles a copy of the code with these fixes in it, and reads the same functions again. `None` for one that didn't
+/// compile.
 priv fn try_fixes(
     slow: Vec<SlowLoops>, inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile,
-) -> Vec<SlowLoops> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+) -> Vec<Option<SlowLoops>> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let paths: Set<str> = Set.new()
     for s in slow { let _ = paths.insert(s.source.path.clone()) }
     let edits = [Qv2Override { path: path.clone(), text } for path in paths.items_view() if fixed_file(root, path, slow) is .Some(text)]
-    let names = [s.source.name.clone() for s in slow]
-    let .Ok(read) = qv2_b2b_prepare_at(inv, root, mut lib, identity, .Check { names: [] }, .Checked(names), .None, edits, mut prof)? else { return [] }
+    let wanted: Qv2Roots = .Checked([s.source.name.clone() for s in slow])
+    let nothing = [Option<SlowLoops>.None for _ in slow]
+    let prepared = qv2_b2b_prepare_at(inv, root, mut lib, identity, .Check { names: [] }, wanted, .None, edits, mut prof) ?? return nothing
+    let .Ok(read) = prepared else { return nothing }
     defer read.cs.close()
     let ids: Map<blood_core.DefName, blood_core.DefId> = Map.new()
     for e in read.entries { ids.insert(e.name.clone(), e.id) }
-    let out: Vec<SlowLoops> = []
-    for s in slow {
-        let .Some(id) = ids.lookup(s.source.name) else { continue }
-        let .Some(now) = SlowLoops.of(mut read.cs, id, s.source.name, read.sites) else { continue }
-        let fixes = [fix.clone() for fix in s.fixes if !now.fixes.any({ left => left.nth == fix.nth })]
-        if !fixes.is_empty() { out.push(SlowLoops { fixes, ..s.clone() }) }
+    [match ids.lookup(s.source.name) { .Some(id) => SlowLoops.of(mut read.cs, id, s.source.name, read.sites), .None => Option<SlowLoops>.None } for s in slow]
+}
+
+/// The fixes of one function that are known to work together, and the ones to add in each of the next tries.
+priv struct Attempt { source: FnSource, works: Vec<LoopFix> = [], todo: Vec<Vec<LoopFix>> }
+
+/// The function with the next fixes to try, if there are any.
+priv fn Attempt.next(a: Attempt) -> Option<SlowLoops> {
+    if a.todo.is_empty() { return .None }
+    let fixes = a.works.clone()
+    fixes.append_cloned(a.todo[a.todo.len() - 1])
+    .Some(SlowLoops { source: a.source.clone(), fixes })
+}
+
+/// Takes in how a try went: `tried` was compiled, and `left` still needs a line.
+priv fn Attempt.learn(mut a: Attempt, tried: Vec<LoopFix>, left: Option<SlowLoops>) {
+    let added = a.todo.pop() ?? return
+    let .Some(now) = left else {
+        // One of them doesn't compile, so each gets a try of its own.
+        if added.len() > 1 { for fix in added { a.todo.push([fix.clone()]) } }
+        return
     }
-    out
+    let works = [fix.clone() for fix in tried if !now.fixes.any({ loop_left => loop_left.nth == fix.nth })]
+    if works.len() == tried.len() { a.works = works; return }
+    // A line may only have worked thanks to one that didn't, so what's left is tried again.
+    a.works = []
+    if !works.is_empty() { a.todo.push(works) }
 }
 
 /// The fixes in `slow` that work. `sites` is where things are in the code as it stands.
 priv fn working_fixes(
     slow: Vec<SlowLoops>, inv: CliInvocation, root: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, sites: ImportSites,
     mut prof: blood.drive_core.RunProfile,
-) -> Vec<blood.vial.Suggestion> needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
-    let tries = slow.clone()
-    // A line may only have worked thanks to one that didn't, so what's left is tried until all of it works.
+) -> Vec<blood.vial.Suggestion> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let attempts = [Attempt { source: s.source.clone(), todo: [s.fixes.clone()] } for s in slow]
     loop {
-        let count = fixes_in(tries)
-        if count == 0 { break }
-        tries = try_fixes(tries, inv, root, mut lib, identity, mut prof)?
-        if fixes_in(tries) == count { break }
+        let asked = [i for i in 0..attempts.len() if !attempts[i].todo.is_empty()]
+        if asked.is_empty() { break }
+        let tries = [next for i in asked if attempts[i].next() is .Some(next)]
+        let left = try_fixes(tries, inv, root, mut lib, identity, mut prof)
+        for k in 0..asked.len() { attempts[asked[k]].learn(tries[k].fixes, left[k]) }
     }
     let out: Vec<blood.vial.Suggestion> = []
-    for s in tries { s.suggest(sites, mut out) }
+    for a in attempts {
+        let fixes = a.works.clone()
+        fixes.sort_by_key({ fix => fix.nth })
+        SlowLoops { source: a.source.clone(), fixes }.suggest(sites, mut out)
+    }
     out
-}
-
-priv fn fixes_in(slow: Vec<SlowLoops>) -> u64 {
-    let sum: u64 = 0
-    for s in slow { sum += s.fixes.len() }
-    sum
 }
 
 priv fn SlowLoops.suggest(s: SlowLoops, sites: ImportSites, mut out: Vec<blood.vial.Suggestion>) {

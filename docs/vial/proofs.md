@@ -162,9 +162,16 @@ None of this is trusted. The lines are ordinary Blood, they run, and Blood's own
 
 1. `suggest.blood` reads the source of the functions you named. For a loop over `a..b`, it works out what the last index needs, and says that. An item of a list of lists has a length of its own, so that one is read before the loop first.
 2. It only looks at a loop with no other loop in it, where every turn reaches the index and nothing leaves early. The line then fails when the loop would have, only sooner.
-3. `suggest_try.blood` compiles a private copy with the lines in it, and keeps the ones whose checks are gone. If some don't help, it tries the rest again without them.
+3. `suggest_try.blood` compiles a private copy with the lines in it, and keeps the ones whose checks are gone. If some don't help, it tries the rest again without them. In a function that no longer compiles, it tries them one by one.
 
-One case is yours to judge: a loop with nothing to do reads nothing, but the line still runs. `for i in 0..n { a[k + i] }` is fine with `n = 0` and any `k`, and `assert k + n <= a.len()` isn't. If the loop is the first thing in the function, a `requires` does the same and tells callers too.
+**Before you add a line, look at a loop that may have no turns.** Such a loop reads nothing, but everything written before it still runs, the rows too. `for i in k..n { a[i] }` is fine with `k = n` and an empty `a`, and `assert n <= a.len()` isn't. Where that can happen, put the lines and the loop in an `if k < n`. The prover can't use `assert k >= n || n <= a.len()`.
+
+Two rarer cases it doesn't see:
+
+- The sum in a line goes one past the last index, so it can overflow where the loop didn't. With `u8` numbers, `for i in 0..n { a[k + i] }` can read `a[255]`, and `k + n` is then 256.
+- A call in the loop may end the program before the index is reached.
+
+If the loop is the first thing in the function, a `requires` does the same as the `assert` and tells callers too.
 
 ### Where proofs live
 
