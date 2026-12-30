@@ -2,6 +2,8 @@
 
 `@ct` asks the compiler to check that a function's running time and memory accesses don't depend on its secrets.
 
+**The check reads your source, not the machine code.** A function that passes it can still end up with a branch or a secret-dependent address after LLVM optimizes it. Until the compiler inserts its own barriers (planned), treat `@ct` as a check on what you wrote, not a guarantee about what runs. `std.crypto` is checked separately on the compiled code by ctgrind and BINSEC/Rel.
+
 ```blood
 @ct(secret: [key, return])
 @overflow(wrap)
@@ -24,4 +26,4 @@ Inside an `@ct` function, a secret, or anything computed from one, may not:
 
 Wrapping arithmetic, casts, rotates, multiply-high, carry chains, little-endian loads and stores at public offsets, `black_box` and `volatile_zero` take secrets. Calling a function whose result is secret is only allowed inside `@ct`.
 
-What it doesn't cover: the machine code LLVM produces (ctgrind and BINSEC/Rel check that), speculative execution, and power or frequency side channels. Constant time is claimed for release builds only: `--dev` builds lower `black_box` as a plain copy.
+What it doesn't cover: the machine code LLVM produces (see above), speculative execution, and power or frequency side channels. Constant time is claimed for release builds only: `--dev` builds lower `black_box` as a plain copy.
