@@ -395,13 +395,13 @@ priv fn live_replay_flips(mut sc: LiveLoanScratch, i: u64) {
         }
     }
 }
-priv struct LiveOwnerTables { priv before_owner: Vec<u64>, priv term_owner: Vec<u64>, priv mut_param_mask: Vec<u64>, priv obuf: Vec<u64> }
+priv struct LiveOwnerTables { priv loan_owners: LiveRows, priv term_owner: Vec<u64>, priv mut_param_mask: Vec<u64>, priv obuf: Vec<u64> }
 priv struct LiveDropCtx {
     priv groups: view Vec<Option<OwnPathId>>
     priv lending: view Vec<bool>
     priv apart: view Vec<bool>
     priv no_replace_keep: view Vec<bool>
-    priv before_owner: view Vec<u64>
+    priv loan_owners: view LiveRows
     priv term_owner: view Vec<u64>
     priv mut_param_mask: view Vec<u64>
     priv owned_leaf: view Vec<bool>
@@ -517,6 +517,8 @@ priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, 
     let nloans = ctx.flow.loans.metas.len()
     let vw = ctx.mode.live_val.word_stride.to_u64()
     let entry_active = Vec.filled(bcount * ctx.lw, 0u64)
+    // The terminator rows dense, for diffing against each successor's entry row below.
+    let term_dense = Vec.filled(bcount * ctx.lw, 0u64)
     let before = Vec.filled(ctx.lw, 0u64)
     let after = Vec.filled(ctx.lw, 0u64)
     let sc = LiveLoanScratch { holders: LiveBits { bits: move hbuf }, pending: LiveBits { bits: move rbuf }, values: Vec.filled(vw, 0u64) }
@@ -550,12 +552,12 @@ priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, 
         for i in 0..n {
             let id = ctx.g.blocks.rows[b].ops[i]
             let oi = blood.Ordinal.index(id)
-            live_save(mut result.before_op_active, oi * ctx.lw, before)
-            for k in 0..ctx.lw { result.before_op_reserved[oi * ctx.lw + k] = sc.pending.bits[k] }
+            live_rows_set(mut result.before_op_active, oi, before)
+            live_rows_set(mut result.before_op_reserved, oi, sc.pending.bits)
             flow_step(ctx.g, ctx.domains, ctx.mode, ctx.oracle, ctx.flow.loans, mut cur, id)
             live_replay_flips(mut sc, i)
             live_active_bucketed_into(ctx.flow, read_words, cur, sc.holders.bits, 0, sc.values, 0, sc.pending.bits, 0, mut after)
-            live_save(mut result.after_op_active, oi * ctx.lw, after)
+            live_rows_set(mut result.after_op_active, oi, after)
             let pt = blood.cfg.Point.AfterOp { op: id }
             live_end_diff(before, 0, after, 0, ctx.lw, nloans, pt, mut result)
             for lid in ctx.flow.loans.op_loans[oi] {
@@ -564,36 +566,40 @@ priv fn live_record_loan_ends(ctx: LiveSolveCtx, read_words: Vec<LiveReadWord>, 
             }
             if ctx.lw == 1 { before[0] = after[0] } else { std.mem.swap(mut before, mut after) }
         }
-        live_save(mut result.term_active, b * ctx.lw, before)
+        live_save(mut term_dense, b * ctx.lw, before)
+        live_rows_set(mut result.term_active, b, before)
     }
     for bid in ctx.mode.rpo.order {
         let b = blood.Ordinal.index(bid)
         for succ in ctx.mode.rpo.succs[b] {
             let s = blood.Ordinal.index(succ)
-            live_end_diff(result.term_active, b * ctx.lw, entry_active, s * ctx.lw, ctx.lw, nloans, blood.cfg.Point.BlockEntry { block: succ }, mut result)
+            live_end_diff(term_dense, b * ctx.lw, entry_active, s * ctx.lw, ctx.lw, nloans, blood.cfg.Point.BlockEntry { block: succ }, mut result)
         }
     }
 }
 /// Builds loan-pinned owner tables and solves backward owner liveness into `result`.
 priv fn live_solve_owner_liveness(ctx: LiveSolveCtx, groups: Vec<Option<OwnPathId>>, no_replace_keep: Vec<bool>, mut result: LiveResult) -> LiveOwnerTables {
     let bcount = ctx.g.blocks.rows.len()
-    let ocount = ctx.g.ops.rows.len()
     let nloans = ctx.flow.loans.metas.len()
-    let loan_owners = Vec.filled(nloans * ctx.ow, 0u64)
-    let loan_ow = LiveBits { bits: Vec.filled(ctx.ow, 0u64) }
+    // Each loan's owner leaves as a row of ids. The scratch bits record what each loan sets, so
+    // clearing them for the next loan costs that loan's leaves, not a row of words.
+    let loan_owners = live_rows(nloans, ctx.ow)
+    let loan_ow = LiveFlipBits { bits: Vec.filled(ctx.ow, 0u64), kind: 0u64, flips: [] }
+    let ids: Vec<u64> = []
     for li in 0..nloans {
-        for word in mut loan_ow.bits { word = 0u64 }
+        loan_ow.flips.truncate(0)
         let meta = ctx.flow.loans.metas[li]
         for k in 0..meta.lender_len.to_u64() { live_owner_path(ctx.domains, groups, ctx.flow.loans.lender_pool[meta.lender_off.to_u64() + k], mut loan_ow, true) }
-        live_save(mut loan_owners, li * ctx.ow, loan_ow.bits)
+        ids.truncate(0)
+        for e in loan_ow.flips {
+            if own_bit(loan_ow.bits, 0u64, e) { ids.push(e); own_clear(mut loan_ow.bits, 0u64, e) }
+        }
+        ids.sort()
+        live_rows_set_ids(mut loan_owners, li, ids)
     }
-    let LiveBits { bits: obuf0 } = move loan_ow
-    let before_owner = Vec.filled(ocount * ctx.ow, 0u64)
+    let LiveFlipBits { bits: obuf0, .. } = move loan_ow
     let term_owner = Vec.filled(bcount * ctx.ow, 0u64)
-    if ctx.lw != 0 {
-        for oi in 0..ocount { live_owner_active(loan_owners, nloans, ctx.lw, result.before_op_active, oi * ctx.lw, mut before_owner, oi * ctx.ow, ctx.ow) }
-        for bi in 0..bcount { live_owner_active(loan_owners, nloans, ctx.lw, result.term_active, bi * ctx.lw, mut term_owner, bi * ctx.ow, ctx.ow) }
-    }
+    for bi in 0..bcount { live_owner_active_set(loan_owners, nloans, result.term_active, bi, mut term_owner, bi * ctx.ow) }
     let mut_param_mask = Vec.filled(ctx.ow, 0u64)
     for i in 0..ctx.domains.leaves.len() {
         if ctx.domains.leaves[i].root_local is .Some(value) {
@@ -614,7 +620,7 @@ priv fn live_solve_owner_liveness(ctx: LiveSolveCtx, groups: Vec<Option<OwnPathI
             i -= 1
             let id = ctx.g.blocks.rows[b].ops[i]
             live_owner_reverse(ctx.g, ctx.domains, groups, no_replace_keep, ctx.flow, id, mut ogk)
-            live_or(mut ogk.gen, 0, before_owner, blood.Ordinal.index(id) * ctx.ow, ctx.ow)
+            live_owner_active_gen(loan_owners, nloans, result.before_op_active, blood.Ordinal.index(id), mut ogk)
         }
         for k in 0..ctx.ow { okill[b * ctx.ow + k] = ogk.kill[k]; ogen[b * ctx.ow + k] = ogk.gen[k] }
     }
@@ -622,7 +628,7 @@ priv fn live_solve_owner_liveness(ctx: LiveSolveCtx, groups: Vec<Option<OwnPathI
     let (owner_entry, owner_exit) = mode_solve_backward(ctx.mode.rpo, bcount, ctx.ow, okill, ogen)
     result.owner_entry = move owner_entry
     result.owner_exit = move owner_exit
-    LiveOwnerTables { before_owner, term_owner, mut_param_mask, obuf }
+    LiveOwnerTables { loan_owners, term_owner, mut_param_mask, obuf }
 }
 /// Clears `dropped` flags for leaves covered by an `Op.Fill` or `Op.Bind` destination at `oi`.
 priv fn live_clear_def_drops(g: blood.cfg.Cfg, domains: BodyDomains, oi: u64, mut dropped: Vec<bool>, mut cleared: Vec<u64>) {
@@ -671,9 +677,12 @@ priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<b
     let leaf_off = flow_words_2bit(ctx.g.locals.rows.len())
     let fw = ctx.flow.slabs.leaf_words_stride.to_u64()
     let nleaves = ctx.domains.leaves.len()
-    let after: Vec<u64> = []
+    let nloans = ctx.flow.loans.metas.len()
     let dropped = Vec.filled(nleaves, false)
-    let owners = LiveBits { bits: move obuf }
+    // Walked backward, the owner bits record each op's changes as flips; walked forward again,
+    // replaying op i's flips turns the bits before op i into the bits after it.
+    let owners = LiveFlipBits { bits: move obuf, kind: 0u64, flips: [] }
+    let ends: Vec<u64> = []
     let dying: Vec<u64> = []
     // Leaves that may start dying after an op: only these can, every other owned leaf was
     // dropped at an earlier point or is still owned (see the per-op loop below).
@@ -687,8 +696,9 @@ priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<b
         let skip_linear = unreach.len() > 0 && unreach[b]
         let can_exit = can_exit_blocks.len() == 0 || can_exit_blocks[b]
         let n = ctx.g.blocks.rows[b].ops.len()
-        let aneed = n * ctx.ow
-        if after.len() < aneed { for _ in after.len()..aneed { after.push(0u64) } }
+        owners.flips.truncate(0)
+        ends.truncate(0)
+        for _ in 0..n { ends.push(0u64) }
         for k in 0..ctx.ow { owners.bits[k] = result.owner_exit[b * ctx.ow + k] | dctx.term_owner[b * ctx.ow + k] }
         if mode_is_exit_term(ctx.g.blocks.rows[b].term) {
             for k in 0..ctx.ow { owners.bits[k] = owners.bits[k] | dctx.mut_param_mask[k] }
@@ -697,9 +707,9 @@ priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<b
         while i > 0 {
             i = i - 1
             let id = ctx.g.blocks.rows[b].ops[i]
-            live_save(mut after, i * ctx.ow, owners.bits)
             live_owner_reverse(ctx.g, ctx.domains, dctx.groups, dctx.no_replace_keep, ctx.flow, id, mut owners)
-            live_or(mut owners.bits, 0, dctx.before_owner, blood.Ordinal.index(id) * ctx.ow, ctx.ow)
+            live_owner_active_gen(dctx.loan_owners, nloans, result.before_op_active, blood.Ordinal.index(id), mut owners)
+            ends[i] = owners.flips.len()
         }
         for k in 0..fw { cur.leaves[k] = ctx.flow.slabs.block_leaves[b * fw + k] }
         for is_dropped in mut dropped { is_dropped = false }
@@ -727,10 +737,20 @@ priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<b
             for k in 0..fw { prev_leaves[k] = cur.leaves[k] }
             flow_step_standing_op(ctx.g, ctx.domains, ctx.mode, id, mut cur)
             live_leaf_state_changes(prev_leaves, cur.leaves, leaf_off, nleaves, mut cands)
+            let lo = if i + 1 < n { ends[i + 1] } else { 0u64 }
+            for k in lo..ends[i] {
+                let e = owners.flips[k]
+                owners.bits[e >> 6] = owners.bits[e >> 6] ^ (1u64 << (e & 63u64))
+            }
             if i == 0 {
-                live_owner_cleared(result.owner_entry, b * ctx.ow, after, 0, ctx.ow, nleaves, mut cands)
+                live_owner_cleared(result.owner_entry, b * ctx.ow, owners.bits, 0, ctx.ow, nleaves, mut cands)
             } else {
-                live_owner_cleared(after, (i - 1) * ctx.ow, after, i * ctx.ow, ctx.ow, nleaves, mut cands)
+                // A leaf whose owner bit cleared across op i flipped at op i; more candidates than
+                // that only cost a check.
+                for k in lo..ends[i] {
+                    let li = owners.flips[k]
+                    if li < nleaves && !own_bit(owners.bits, 0u64, li) { cands.push(li) }
+                }
             }
             cands.sort()
             dying.truncate(0)
@@ -738,7 +758,7 @@ priv fn live_emit_all_drops(ctx: LiveSolveCtx, dctx: LiveDropCtx, unreach: Vec<b
             for li in cands {
                 if li == last { continue }
                 last = li
-                if !dctx.owned_leaf[li] || dropped[li] || own_bit(after, i * ctx.ow, li) { continue }
+                if !dctx.owned_leaf[li] || dropped[li] || own_bit(owners.bits, 0u64, li) { continue }
                 if flow_get2(cur.leaves, leaf_off, li) >= 2 {
                     dying.push(li)
                     dropped[li] = true
@@ -759,8 +779,8 @@ priv fn solve_live(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flo
         holder_stride: hw.to_u32(), owner_stride: ow.to_u32(), loan_stride: lw.to_u32(),
         holder_entry: Vec.filled(bcount * hw, 0u64), holder_exit: Vec.filled(bcount * hw, 0u64),
         owner_entry: [], owner_exit: [],
-        before_op_active: Vec.filled(ocount * lw, 0u64), before_op_reserved: Vec.filled(ocount * lw, 0u64),
-        after_op_active: Vec.filled(ocount * lw, 0u64), term_active: Vec.filled(bcount * lw, 0u64),
+        before_op_active: live_rows(ocount, lw), before_op_reserved: live_rows(ocount, lw),
+        after_op_active: live_rows(ocount, lw), term_active: live_rows(bcount, lw),
         loan_ends: Vec.filled(flow.loans.metas.len(), Vec.new<blood.cfg.Point>()), owner_drops: []
     }
     let ctx = LiveSolveCtx { g, domains, mode, flow, oracle, hw, ow, lw }
@@ -803,7 +823,7 @@ priv fn solve_live(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flo
     let apart = live_apart_locals(g, domains, mode, groups)
     let no_replace_keep = live_no_replace_keep_locals(g, domains, mode, groups, apart)
     let ot = live_solve_owner_liveness(ctx, groups, no_replace_keep, mut result)
-    let LiveOwnerTables { before_owner, term_owner, mut_param_mask, obuf } = move ot
+    let LiveOwnerTables { loan_owners, term_owner, mut_param_mask, obuf } = move ot
     let nleaves = domains.leaves.len()
     let in_place_borrow = mode_in_place_borrow_locals(g, domains, mode)
     let owned_leaf: Vec<bool> = Vec.with_capacity(nleaves)
@@ -819,7 +839,7 @@ priv fn solve_live(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flo
     }
     let unreach = live_unreachable_blocks(g, mode)
     let buf_taken = live_buf_take_paths(g, domains, mode)
-    let dctx = LiveDropCtx { groups, lending, apart, no_replace_keep, before_owner, term_owner, mut_param_mask, owned_leaf, buf_taken }
+    let dctx = LiveDropCtx { groups, lending, apart, no_replace_keep, loan_owners, term_owner, mut_param_mask, owned_leaf, buf_taken }
     live_emit_all_drops(ctx, dctx, unreach, move obuf, mut cur, mut result)
     result.buf_taken = move buf_taken
     live_shell_ends_with(g, mode, domains.opened_roots, unreach, mut result.shell_ends)
