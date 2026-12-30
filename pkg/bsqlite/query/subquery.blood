@@ -117,6 +117,10 @@ struct Membership {
     priv between_mode: BetweenMode = .Value,
     null_rows: Vec<u32> = [],
     hash_key: std.crypto.SipKey = default_hash_key(),
+    /// Past the memory cap, a plain IN set keeps only key digests (in_digest),
+    /// built from `digest_src` once the query is bound.
+    priv digest: InDigest = InDigest {},
+    priv digest_src: Option<Relation> = .None,
 }
 
 @inline
@@ -487,10 +491,12 @@ priv fn eval_set(q: Query, row: RowView, lookup: SetTest, mut tmp: std.bytes.Byt
     let v: Val = eval_expr(q, row, lookup.probe, mut tmp)?
     let pos: Option<u64> = if set.int_set.active {
         int_set_pos(set, v, row.buf(q, tmp))
+    } else if set.digest.on {
+        in_digest_pos(set, v, row.payload, q.lits.view_of(), mut tmp)
     } else {
         lookup_set_index(set, v, row.payload, q.lits.view_of(), mut tmp)
     }
-    if (lookup.kind is .Scalar | .SelfIn) && pos is .Some(i) && !set.int_set.active {
+    if (lookup.kind is .Scalar | .SelfIn) && pos is .Some(i) && !set.int_set.active && !set.digest.on {
         let at: u64 = set_index_entry(set, i)?
         if lookup.kind is .Scalar && at < set.payload_json.len() && set.payload_json[at] && at < set.payload.len() {
             if set.payload[at] is .LitText { off, len } {
@@ -504,7 +510,7 @@ priv fn eval_set(q: Query, row: RowView, lookup: SetTest, mut tmp: std.bytes.Byt
 /// The value of a membership test whose probe `v` the set holds at `pos`.
 @inline
 priv fn set_truth(set: Membership, kind: TestKind, v: Val, pos: Option<u64>) -> Val {
-    let count: u64 = if set.int_set.active { set.int_set.len } else { set.index.len() }
+    let count: u64 = if set.int_set.active { set.int_set.len } else if set.digest.on { set.digest.hashes.len() } else { set.index.len() }
     match kind {
         .Exists(negated) | .SelfIn(negated) => truth_int((pos is .Some) != negated),
         .Scalar(fallback, _) => {
@@ -2661,7 +2667,10 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 if !(kind is .Membership) { clamp_single_row(mut child) }
                 let srel = relation()
                 let ssink = Output.memory()
-                let _ = run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth: mode.depth + 1, exists_only: kind is .Exists, trusted_indexes: mode.trusted_indexes }, mut srel, mut ssink)?
+                // An uncorrelated IN subquery in a read may spill its rows past the
+                // cap; its set then keeps key digests (in_digest).
+                let in_spill: bool = kind is .Membership(_, _) && env.spill_ok && child.outer is .None && child.outer_extra.len() == 0
+                let _ = run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth: mode.depth + 1, exists_only: kind is .Exists, trusted_indexes: mode.trusted_indexes, spill_rel: in_spill }, mut srel, mut ssink)?
                 child.outer = .None
                 child.outer_extra = []
                 env.retained -= c_charge
@@ -2669,6 +2678,20 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 if env.used_outer && env.min_outer_depth < min_seen { min_seen = env.min_outer_depth }
                 if env.min_non_trig_depth < min_nt_seen { min_nt_seen = env.min_non_trig_depth }
                 if kind is .Membership(e, negated) {
+                    // A spooled one-column result becomes digests; any other shape
+                    // reads its rows back into memory, as before the spill.
+                    let spooled: Option<Relation> = .None
+                    let room: u64 = if env.retained < MAX_RETAINED { MAX_RETAINED - env.retained } else { 0 }
+                    if srel.cols.len() == 1 && in_digest_shape(q, target) && in_digest_key_ok(env.hash_key) && (srel.spooled is .Some || srel.retained.saturating_mul(2) > room) {
+                        let src = relation()
+                        src.cols = srel.cols.clone()
+                        src.rows = std.mem.replace(mut srel.rows, [])
+                        src.spooled = std.mem.replace(mut srel.spooled, .None)
+                        srel.retained = 0
+                        spooled = .Some(move src)
+                    } else if srel.spooled is .Some {
+                        rel_load(mut p.work, mut srel)?
+                    }
                     bind_set(mut q, target, e, TestKind.In(negated), false, srel)?
                     let sid = q.sets.len() - 1
                     q.sets[sid].hash_key = env.hash_key
@@ -2677,6 +2700,14 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                     let idx_res = try { index_set(q.facts[lookup.probe.raw], lookup, q.lits.view_of(), mut q.sets[lookup.id], mut env.retained)? }
                     set_charge += env.retained - before_idx
                     if idx_res is .Err(ie) { fail ie }
+                    if spooled is .Some(rs) {
+                        // A per-connection counter: the nonce never repeats.
+                        let nonce: u64 = tick(mut p.clock)?.raw
+                        let before_dig: u64 = env.retained
+                        let dig_res = try { in_digest_build(mut p.work, q.facts[lookup.probe.raw], mut q.sets[lookup.id], rs, env.hash_key, nonce, mut env.retained)? }
+                        set_charge += env.retained - before_dig
+                        if dig_res is .Err(de) { fail de }
+                    }
                 } else {
                     bind_result(mut q, target, kind, srel)?
                 }

@@ -900,7 +900,11 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         env.min_outer_depth = std.u32.MAX
         let rel: Relation = relation()
         let sink = Output.memory()
-        let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj }, mut rel, mut sink)? }
+        // A plain uncorrelated IN subquery in a read may spill its rows past the
+        // cap; its set then keeps key digests (in_digest).
+        let in_spill: bool = kind is .Membership(_, _) && key_proj is .None && !has_outer_ref && env.spill_ok &&
+            env.outer is .None && env.outer_extra.len() == 0 && child.outer is .None && child.outer_extra.len() == 0
+        let run_res = try { run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth, exists_only, key_proj, spill_rel: in_spill }, mut rel, mut sink)? }
         let run_used_outer = child.uses_outer || env.used_outer
         let run_min_nt = std.num.min(child.min_non_trig_depth, env.min_non_trig_depth)
         let run_min_d = std.num.min(child.min_outer_depth, env.min_outer_depth)
@@ -1074,6 +1078,23 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 fail err
             }
         }
+        // A one-column IN result whose exact set would not fit (spooled, or
+        // twice its rows past what the statement has left) becomes key digests
+        // once the query is bound (run_bound). Every other use reads spooled
+        // rows back into memory.
+        let digest_src: Option<Relation> = .None
+        let plain_in: bool = lifted is .None && !outer && kind is .Membership(_, _) && rel.cols.len() == 1 && in_digest_shape(q, target)
+        let room: u64 = if env.retained < MAX_RETAINED { MAX_RETAINED - env.retained } else { 0 }
+        if plain_in && in_digest_key_ok(env.hash_key) && (rel.spooled is .Some || rel.retained.saturating_mul(2) > room) {
+            let src = relation()
+            src.cols = rel.cols.clone()
+            src.rows = std.mem.replace(mut rel.rows, [])
+            src.spooled = std.mem.replace(mut rel.spooled, .None)
+            rel.retained = 0
+            digest_src = .Some(move src)
+        } else if rel.spooled is .Some {
+            rel_load(mut p.work, mut rel)?
+        }
         if lifted is .Some(c) { bind_set(mut q, target, probe, c.kind, c.inner_first, rel)? }
         else if outer {
             q.exprs[target.raw].kind = outer_result(kind, probe, rel.rows.len() > 0)
@@ -1084,7 +1105,13 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 q.exprs[target.raw].hint |= EXPR_HINT_LIFTED_IN
             }
         }
-        else if kind is .Membership(e, negated) { bind_set(mut q, target, e, TestKind.In(negated), false, rel)? }
+        else if kind is .Membership(e, negated) {
+            bind_set(mut q, target, e, TestKind.In(negated), false, rel)?
+            if digest_src is .Some {
+                let sid: u64 = q.sets.len() - 1
+                q.sets[sid].digest_src = std.mem.replace(mut digest_src, .None)
+            }
+        }
         else { bind_result(mut q, target, kind, rel)? }
     }
 }
