@@ -91,17 +91,22 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @end
 
 // A table's rows and column headers can sit below it (its body is often a scroll area), so the
-// table finds them with a walk of its descendants that stops at nested tables and at the depth
-// limit parents use.
-static void ax_collect_role(UiA11yElement *el, uint8_t role, NSMutableArray *out, NSUInteger depth) {
-    if (depth >= A11Y_MAX_PARENT_DEPTH) return;
+// table finds them with a walk of its descendants. The walk doesn't enter a match, a nested table
+// or a `skip` subtree (headers are never inside rows, so a header search skips the rows and
+// their cells), stops once `limit` matches are found, and stops at the depth limit parents use.
+// Returns whether it reached `limit`.
+static BOOL ax_collect_role(UiA11yElement *el, uint8_t role, uint8_t skip, NSMutableArray *out,
+                            NSUInteger limit, NSUInteger depth) {
+    if (depth >= A11Y_MAX_PARENT_DEPTH) return NO;
     for (UiA11yElement *child in el.childList) {
         if (child.roleRaw == role) {
             [out addObject:child];
-        } else if (child.roleRaw != UI_A11Y_ROLE_TABLE) {
-            ax_collect_role(child, role, out, depth + 1u);
+            if (out.count >= limit) return YES;
+        } else if (child.roleRaw != UI_A11Y_ROLE_TABLE && child.roleRaw != skip) {
+            if (ax_collect_role(child, role, skip, out, limit, depth + 1u)) return YES;
         }
     }
+    return NO;
 }
 
 @interface UiA11yStore : NSObject
@@ -154,6 +159,8 @@ static void ax_collect_role(UiA11yElement *el, uint8_t role, NSMutableArray *out
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return @"dialog";
     if (self.roleRaw == UI_A11Y_ROLE_COLUMN_HEADER) return @"column header";
     if (self.roleRaw == UI_A11Y_ROLE_CELL) return NSAccessibilityRoleDescription(NSAccessibilityCellRole, nil);
+    // A table row's position is already read from accessibilityIndex; "2 of 3" would say it twice.
+    if (self.roleRaw == UI_A11Y_ROLE_ROW) return NSAccessibilityRoleDescription(NSAccessibilityRowRole, nil);
     if (self.setSize > 0u && self.posInSet > 0u) {
         return [NSString stringWithFormat:@"%u of %u", self.posInSet, self.setSize];
     }
@@ -271,14 +278,14 @@ static void ax_collect_role(UiA11yElement *el, uint8_t role, NSMutableArray *out
 - (NSArray *)accessibilityRows {
     if (self.roleRaw != UI_A11Y_ROLE_TABLE) return nil;
     NSMutableArray *rows = [NSMutableArray array];
-    ax_collect_role(self, UI_A11Y_ROLE_ROW, rows, 0u);
+    ax_collect_role(self, UI_A11Y_ROLE_ROW, UI_A11Y_ROLE_ROW, rows, NSUIntegerMax, 0u);
     return rows;
 }
 
 - (NSArray *)accessibilityColumnHeaderUIElements {
     if (self.roleRaw != UI_A11Y_ROLE_TABLE) return nil;
     NSMutableArray *heads = [NSMutableArray array];
-    ax_collect_role(self, UI_A11Y_ROLE_COLUMN_HEADER, heads, 0u);
+    ax_collect_role(self, UI_A11Y_ROLE_COLUMN_HEADER, UI_A11Y_ROLE_ROW, heads, NSUIntegerMax, 0u);
     return heads;
 }
 
@@ -286,8 +293,8 @@ static void ax_collect_role(UiA11yElement *el, uint8_t role, NSMutableArray *out
 - (NSInteger)accessibilityColumnCount {
     if (self.roleRaw != UI_A11Y_ROLE_TABLE) return 0;
     NSMutableArray *found = [NSMutableArray array];
-    ax_collect_role(self, UI_A11Y_ROLE_COLUMN_HEADER, found, 0u);
-    if (found.count == 0) ax_collect_role(self, UI_A11Y_ROLE_CELL, found, 0u);
+    ax_collect_role(self, UI_A11Y_ROLE_COLUMN_HEADER, UI_A11Y_ROLE_ROW, found, 1u, 0u);
+    if (found.count == 0) ax_collect_role(self, UI_A11Y_ROLE_CELL, UI_A11Y_ROLE_TABLE, found, 1u, 0u);
     UiA11yElement *first = found.firstObject;
     return first ? (NSInteger)first.setSize : 0;
 }

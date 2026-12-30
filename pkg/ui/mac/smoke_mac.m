@@ -4259,6 +4259,8 @@ static bool verify_a11y_headless(void) {
         NSAccessibilityElement *row = [table accessibilityRows].firstObject;
         NSAccessibilityElement *cell = [row accessibilityChildren].firstObject;
         ok = ok && [[row accessibilityRole] isEqualToString:NSAccessibilityRowRole]
+            && [[row accessibilityRoleDescription] isEqualToString:NSAccessibilityRoleDescription(NSAccessibilityRowRole, nil)]
+            && [row accessibilityIndex] == 1
             && [[cell accessibilityRole] isEqualToString:NSAccessibilityCellRole]
             && [cell accessibilityRowIndexRange].location == 1u
             && [cell accessibilityColumnIndexRange].location == 1u
