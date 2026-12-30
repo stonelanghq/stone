@@ -1,33 +1,77 @@
 name: vial-nightly-alert
 
-# Opens an issue when the nightly run of vial-ci fails, or adds to the one still open. It's a workflow of
-# its own so that nothing which builds or tests code can write to the repository.
+# Opens an issue when a nightly run doesn't succeed, or adds to the one still open. A run that got no
+# runner has its own title, so it can't pass for a failed test or hide one. That one is a standing issue:
+# if it was closed, it's opened again, since a new one each time would only repeat it.
+#
+# It's a workflow of its own so that no job which builds or tests code can write to the repository.
 
 on:
   workflow_run:
-    workflows: [vial-ci]
+    workflows: [vial-ci, vial-macos]
     types: [completed]
 
-permissions:
-  issues: write
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  alert:
+  judge:
     if: github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion != 'success'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      title: ${{ steps.title.outputs.title }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the released compiler
+        env:
+          BLOOD_RELEASE_REPO: anomalyco/blood
+          CURL_HOME: ${{ github.workspace }}/tools/vial/ci
+        run: .github/release/seed.sh linux-x86_64
+      - name: Build vial-ci
+        working-directory: tools/vial/ci
+        run: blood build -o "$RUNNER_TEMP/vial-ci"
+      - name: Tell a missing runner from a failure
+        id: title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS_URL: ${{ github.event.workflow_run.jobs_url }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+        run: |
+          gh api "$JOBS_URL?per_page=100" > "$RUNNER_TEMP/jobs.json"
+          title=$("$RUNNER_TEMP/vial-ci" nightly-title "$WORKFLOW" "$RUNNER_TEMP/jobs.json")
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+
+  alert:
+    needs: judge
+    # Also when judge itself broke: a night that failed must not go unseen.
+    if: always() && needs.judge.result != 'skipped'
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      issues: write
     steps:
       - name: Open an issue, or comment on the open one
-        shell: bash
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-          TITLE: The nightly test run on main is failing
+          TITLE: ${{ needs.judge.outputs.title || format('The nightly {0} run on main is failing', github.event.workflow_run.name) }}
           BODY: "${{ github.event.workflow_run.html_url }} ended in ${{ github.event.workflow_run.conclusion }} on commit ${{ github.event.workflow_run.head_sha }}."
         run: |
-          open=$(gh issue list --state open --limit 1000 --json number,title --jq "map(select(.title == env.TITLE))[0].number // empty")
-          if [ -n "$open" ]; then
-            gh issue comment "$open" --body "$BODY"
+          case "$TITLE" in *'got no runner') look=all ;; *) look=open ;; esac
+          read -r issue was < <(gh issue list --state "$look" --limit 1000 --json number,state,title \
+            --jq "map(select(.title == env.TITLE))[0] | \"\(.number) \(.state)\"")
+          if [ "$issue" != null ]; then
+            if [ "$was" = CLOSED ]; then gh issue reopen "$issue"; fi
+            gh issue comment "$issue" --body "$BODY"
           else
             gh issue create --title "$TITLE" --body "$BODY"
           fi

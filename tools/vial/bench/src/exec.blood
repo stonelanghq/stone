@@ -7,6 +7,13 @@ priv struct BenchOutput {
     priv stdout: str,
 }
 
+/// Runs `command` to its end; one that can't start stops us.
+priv fn spawn(command: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { Error } {
+    try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't run ${command.program}: ${kind}" },
+    }
+}
+
 /// Runs `argv`, with its progress on our stderr.
 priv fn run_bench(argv: [str], env: Option<Vec<str>>, stdout: std.sys.Stream) -> BenchOutput needs { std.sys.Process } fails { Error } {
     let command = std.sys.command(argv[0])
@@ -14,9 +21,7 @@ priv fn run_bench(argv: [str], env: Option<Vec<str>>, stdout: std.sys.Stream) ->
     command.env = env.clone()
     command.stdout = stdout.clone()
     command.stderr = .Inherit
-    let output = try { std.sys.Process.run_status(command)? } catch {
-        std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't run ${argv[0]}: ${kind}" },
-    }
+    let output = spawn(command)?
     match output.status {
         .Code { code } => BenchOutput { code, stdout: output.stdout },
         .Signal { number } => fail Error { code: 2, message: "${argv[0]} was stopped by signal ${number}" },
@@ -24,22 +29,26 @@ priv fn run_bench(argv: [str], env: Option<Vec<str>>, stdout: std.sys.Stream) ->
     }
 }
 
-/// This process's environment with `profile` as the `blood-test` suite's.
-priv fn bench_env(profile: BloodTestProfile) -> Vec<str> needs { std.sys.Env } {
+/// This process's environment with `name` set to `value`.
+priv fn env_with(name: str, value: str) -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
-    for (name, value) in std.sys.Env.vars() {
-        if name != "BENCH_BLOOD_TEST_PROFILE" { env.push("${name}=${value}") }
+    for (inherited, current) in std.sys.Env.vars() {
+        if inherited != name { env.push("${inherited}=${current}") }
     }
-    env.push("BENCH_BLOOD_TEST_PROFILE=${profile.name()}")
+    env.push("${name}=${value}")
     env
 }
 
-priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Error } {
-    try {
-        std.json.decode<T>(std.sys.Fs.read_text(path)?)?
-    } catch {
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail Error { code: 2, message: "can't read ${path}: ${kind}" },
         std.Malformed { .. } => fail Error { code: 2, message: "${path} isn't UTF-8" },
+    }
+}
+
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Error } {
+    let text = read_text(path)?
+    try { std.json.decode<T>(text)? } catch {
         std.json.Bad { at, expected, .. } => fail Error { code: 2, message: "${path}: expected ${expected} at byte ${at}" },
     }
 }
@@ -82,9 +91,9 @@ priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
 /// would pass the next time, and Markdown is removed before the reports are read.
 priv fn check_separate_files(options: Options, mode: Mode) needs { std.sys.Fs } fails { Error } {
     let files: Vec<(str, str)> = match mode {
-        .DryRun => return,
+        .DryRun | .Contest { .. } | .BuildToolchains { .. } => return,
         .Run { base } => match base {
-            .Some(path) => [("--compare", path.clone()), ("--out", options.out.clone())],
+            .Some(path) => [("--compare", path.clone()), ("--out", report_path(options))],
             .None => return,
         },
         .Compare { base, candidate } => [("--compare", base.clone()), ("--candidate", candidate.clone())],
@@ -140,18 +149,18 @@ priv fn finish_comparison(
 
 priv fn run_suites(options: Options, suites: Vec<str>, base: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let argv = run_argv(options, suites, base)
-    let env = bench_env(options.blood_test_profile)
+    let env = env_with("BENCH_BLOOD_TEST_PROFILE", (options.blood_test_profile ?? .Quick).name())
     let .Some(path) = base else { return run_bench(argv, .Some(env), .Inherit)?.code }
     check_baseline(path, suites)?
-    finish_comparison(options, suites, run_bench(argv, .Some(env), .Capture)?, options.out)?
+    finish_comparison(options, suites, run_bench(argv, .Some(env), .Capture)?, report_path(options))?
 }
 
-priv fn execute(options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
+priv fn execute(options: Options) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let mode = mode_of(options)?
     let suites = selected_suites(options)
     check_separate_files(options, mode)?
     if options.markdown_out is .Some(path) { remove_stale(path)? }
-    if options.runs is .Some(runs) {
+    if options.runs is .Some(runs) && !(mode is .Contest { .. }) {
         check_paired_runs(read_json<Manifest>(std.path.join(options.repo, "bench/manifest.json"))?, suites, runs)?
     }
     match mode {
@@ -160,6 +169,14 @@ priv fn execute(options: Options) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         .Compare { base, candidate } => {
             let bench = run_bench(compare_argv(options, base, candidate), .None, .Capture)?
             finish_comparison(options, suites, bench, candidate)?
+        },
+        .BuildToolchains { folder, commit } => {
+            build_toolchains(options.repo, folder, commit)?
+            0
+        },
+        .Contest { contest } => {
+            run_contest(options, contest)?
+            0
         },
     }
 }
