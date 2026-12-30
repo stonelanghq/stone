@@ -24,8 +24,8 @@ priv layer std.sys.Process.BenchRun(move script: BenchScript): std.sys.Process n
             let base = read_fixture(path)?
             table = comparison_table(base, candidate)
             if table.contains("REGRESSION") || table.contains("PARITY_FAIL") { code = 1 }
-            // As the real one does, a comparison with no rows in common fails.
-            if table.is_empty() {
+            // As the real one does, a comparison with no data rows in common fails.
+            if !table.lines().any({ line => GATE_SUITES.to_vec().contains(std.text.split_whitespace(line)[0]) }) {
                 code = 1
                 table = "compare: 0 item(s), 0 regression(s), 0 parity failure(s), 0 missing; no overlapping comparable items found\n"
             }
@@ -81,7 +81,7 @@ priv fn comparison_table(base: str, candidate: str) -> str {
     let worse = base.contains("\"sha\":\"bbbb\"") != candidate.contains("\"sha\":\"bbbb\"")
     for line in (if worse { WORSE_TABLE } else { SAME_TABLE }).lines() {
         let suite = std.text.split_whitespace(line)[0]
-        let entry = "{\"id\":\"${suite}\"}"
+        let entry = "{\"id\":\"${suite}\""
         if !GATE_SUITES.to_vec().contains(suite) || (base.contains(entry) && candidate.contains(entry)) { table.push("${line}\n") }
     }
     table
@@ -90,7 +90,7 @@ priv fn comparison_table(base: str, candidate: str) -> str {
 /// A report of `suites` from `commit`, shaped as `bench-run` writes it.
 priv fn report_text(suites: [str], commit: str) -> str {
     let entries: Vec<str> = []
-    for suite in suites { entries.push("{\"id\":\"${suite}\"}") }
+    for suite in suites { entries.push("{\"id\":\"${suite}\",\"status\":\"ok\"}") }
     "{\"schema\":1,\"git\":{\"sha\":\"${commit}\",\"dirty\":false},\"machine\":{\"os\":\"Darwin\",\"arch\":\"arm64\",\"cpu\":\"Apple M6\",\"load_1m\":0.42,\"load_1m_end\":1.5},\"runner\":{\"check_quiet\":true,\"max_load\":0.5},\"suites\":[${std.text.join(entries, ",")}]}"
 }
 
@@ -130,7 +130,18 @@ test "a slower run leaves the baseline as it was, so running again fails again" 
     }
 }
 
-test "a gated suite the baseline lacks is new: named loudly, not compared, and not a failure" {
+test "a baseline without a gated suite is refused before anything runs" {
+    provide { GateHost } {
+        let fresh = report_text(GATE_SUITES, "aaaa")
+        save_fixture("/base.json", report_text(["blood-test", "compress", "hash", "bsqlite", "cli-bgrep", "cli-bjq"], "aaaa"))?
+        assert run_gate(["--compare", "/base.json", "--markdown"], measures(fresh))? == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: baseline /base.json has no result for gated suite ui\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert !std.sys.Fs.exists("/spawned")?
+    }
+}
+
+test "a suite in NEW_SUITES the baseline lacks is new: named loudly, not compared, and not a failure" {
     provide { GateHost } {
         let fresh = report_text(GATE_SUITES, "aaaa")
         save_fixture("/base.json", report_text(["blood-test", "ui", "compress", "bsqlite", "cli-bgrep", "cli-bjq"], "aaaa"))?
@@ -143,12 +154,25 @@ test "a gated suite the baseline lacks is new: named loudly, not compared, and n
     }
 }
 
-test "a run of only new suites passes, though bench-run finds nothing to compare" {
+test "a run of only new suites passes, though bench-run fails for finding nothing to compare" {
     provide { GateHost } {
         save_fixture("/base.json", report_text(["blood-test", "ui", "compress", "bsqlite", "cli-bgrep", "cli-bjq"], "aaaa"))?
-        assert run_gate(["--suites", "hash", "--compare", "/base.json", "--markdown"], measures(report_text(["hash"], "aaaa")))? == 0
+        let args = ["--suites", "hash", "--compare", "/base.json", "--candidate", "/candidate.json", "--markdown"]
+        save_fixture("/candidate.json", report_text(["hash"], "aaaa"))?
+        assert run_gate(args, measures(""))? == 0
         let markdown = std.sys.Stdio.Capture.stdout_text()?
         assert markdown.starts_with("### Vial benchmark gate: PASS\n") && markdown.contains("**New, not compared:** `hash`.")
+        assert markdown.contains("no overlapping comparable items found")
+    }
+}
+
+test "a new suite that didn't run cleanly fails" {
+    provide { GateHost } {
+        save_fixture("/base.json", report_text(["blood-test", "ui", "compress", "bsqlite", "cli-bgrep", "cli-bjq"], "aaaa"))?
+        let broken = std.text.replace(report_text(GATE_SUITES, "aaaa"), "{\"id\":\"hash\",\"status\":\"ok\"}", "{\"id\":\"hash\",\"status\":\"error\"}")
+        save_fixture("/candidate.json", broken)?
+        assert run_gate(["--compare", "/base.json", "--candidate", "/candidate.json"], measures(""))? == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("new gated suite hash didn't run cleanly: status error")
     }
 }
 

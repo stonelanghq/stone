@@ -55,7 +55,7 @@ Every report also records the commit and whether it had uncommitted changes (`gi
 | Coded output size | `compress` | +1% |
 | Output digests, cache hits, warm allocations, layout sizes | All | No change for the worse |
 
-A row the baseline has and the new report lacks also fails. `bench-run` skips a whole suite that either report lacks, so the wrapper fails unless every gated suite the baseline has was compared. A gated suite the baseline doesn't have is new: the wrapper names it on stderr and in the Markdown, doesn't compare it, and gates it from the first baseline that has it, so adding a gated suite doesn't fail every older baseline.
+A row the baseline has and the new report lacks also fails. `bench-run` skips a whole suite that either report lacks, so the wrapper fails unless every gated suite the baseline has was compared. A gated suite listed in `NEW_SUITES` (`tools/vial/bench/src/plan.blood`) that the baseline doesn't have is new: the wrapper names it on stderr and in the Markdown, doesn't compare it, fails unless it ran cleanly in the new report, and gates it from the first baseline that has it, so adding a gated suite doesn't fail every older baseline. Any other gated suite the baseline lacks is refused before anything runs.
 
 ### Quiet machines and sample counts
 
