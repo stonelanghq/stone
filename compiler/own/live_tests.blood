@@ -799,6 +799,32 @@ priv fn live_test_slice_eq(a: Vec<u64>, ao: u64, b: Vec<u64>, bo: u64, w: u64) -
 
 /// Reference active-loan pass matching the original `2n + 2` `live_active_into` calls per block
 /// and full `0..nloans` `Point.BlockEntry` scan per reachable block.
+/// The active set at one point as `solve_live` built it before it read live holders off their
+/// bits: every touched slot whose holder bit is set, the reserved and read loans, the vacancies'
+/// guards, closed over parents. The reference `assert_live_active_parity` holds rows to.
+priv fn lt_active_ref(flow: FlowResult, read_loans: Vec<(u64, u64)>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
+    let w = out.len()
+    for k in 0u64..w { out[k] = pending[po + k] }
+    for ti in 0u64..cur.origins.touched.len() {
+        let si = blood.Ordinal.index(cur.origins.touched[ti])
+        if (holders[ho + (si >> 6)] & (1u64 << (si & 63))) != 0u64 {
+            let off = cur.origins.slot_off[si]
+            if off != std.u32.MAX {
+                for k in 0u64..w { out[k] = out[k] | cur.origins.words[off.to_u64() + k] }
+            }
+        }
+    }
+    for vi in 0u64..cur.vacancies.len() {
+        let b = blood.Ordinal.index(cur.vacancies[vi].guard_loan)
+        out[b >> 6] = out[b >> 6] | (1u64 << (b & 63))
+    }
+    for ri in 0u64..read_loans.len() {
+        let (vbit, lbit) = read_loans[ri]
+        if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0u64 { out[lbit >> 6] = out[lbit >> 6] | (1u64 << (lbit & 63)) }
+    }
+    live_expand(flow.loans, mut out)
+}
+
 priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: ModeResult, flow: FlowResult, oracle: CalleeOracle) -> (LiveResult, u64) {
     let got = solve_live(g, domains, mode, flow, oracle)
     let bcount = g.blocks.rows.len()
@@ -857,10 +883,14 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
     let ref_res = LiveResult {
         holder_stride: hw.to_u32(), owner_stride: 0u32, loan_stride: lw.to_u32(),
         holder_entry: [], holder_exit: [], owner_entry: [], owner_exit: [],
-        before_op_active: Vec.filled(ocount * lw, 0u64), before_op_reserved: [],
-        after_op_active: Vec.filled(ocount * lw, 0u64), term_active: Vec.filled(bcount * lw, 0u64),
+        before_op_active: LiveRows {}, before_op_reserved: LiveRows {}, after_op_active: LiveRows {}, term_active: LiveRows {},
         loan_ends: Vec.filled(nloans, Vec.new<blood.cfg.Point>()), owner_drops: [],
     }
+    // The rows as the dense tables `solve_live` kept before its rows went sparse.
+    let ref_before = Vec.filled(ocount * lw, 0u64)
+    let ref_reserved = Vec.filled(ocount * lw, 0u64)
+    let ref_after = Vec.filled(ocount * lw, 0u64)
+    let ref_term = Vec.filled(bcount * lw, 0u64)
     let entry_active = Vec.filled(bcount * lw, 0u64)
     let cur = flow_cursor(g, domains, flow.slabs, g.entry)
     let before = Vec.filled(lw, 0u64)
@@ -897,7 +927,7 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
             live_save(mut rp, i * lw, pending.bits)
         }
         flow_load_cursor(mut cur, flow.slabs, bid)
-        live_active_into(flow, read_loans, cur, hp, 0u64, vp, 0u64, rp, 0u64, mut before)
+        lt_active_ref(flow, read_loans, cur, hp, 0u64, vp, 0u64, rp, 0u64, mut before)
         live_save(mut entry_active, b * lw, before)
         for li in 0u64..nloans {
             if flow.loans.metas[li].starts is blood.cfg.Point.BlockEntry { block: start } && start == bid && !own_bit(before, 0u64, li) {
@@ -907,11 +937,12 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
         for i in 0u64..n {
             let id = g.blocks.rows[b].ops[i]
             let oi = blood.Ordinal.index(id)
-            live_active_into(flow, read_loans, cur, hp, i * hw, vp, i * vw, rp, i * lw, mut before)
-            live_save(mut ref_res.before_op_active, oi * lw, before)
+            lt_active_ref(flow, read_loans, cur, hp, i * hw, vp, i * vw, rp, i * lw, mut before)
+            live_save(mut ref_before, oi * lw, before)
+            for k in 0u64..lw { ref_reserved[oi * lw + k] = rp[i * lw + k] }
             flow_step(g, domains, mode, oracle, flow.loans, mut cur, id)
-            live_active_into(flow, read_loans, cur, hp, (i + 1u64) * hw, vp, (i + 1u64) * vw, rp, (i + 1u64) * lw, mut after)
-            live_save(mut ref_res.after_op_active, oi * lw, after)
+            lt_active_ref(flow, read_loans, cur, hp, (i + 1u64) * hw, vp, (i + 1u64) * vw, rp, (i + 1u64) * lw, mut after)
+            live_save(mut ref_after, oi * lw, after)
             if !live_test_slice_eq(before, 0u64, after, 0u64, lw) { changes += 1u64 }
             let pt = blood.cfg.Point.AfterOp { op: id }
             live_end_diff(before, 0u64, after, 0u64, lw, nloans, pt, mut ref_res)
@@ -920,19 +951,23 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
                 if !own_bit(after, 0u64, li) { live_note_end(mut ref_res, li, pt) }
             }
         }
-        live_active_into(flow, read_loans, cur, hp, n * hw, vp, n * vw, rp, n * lw, mut before)
-        live_save(mut ref_res.term_active, b * lw, before)
+        lt_active_ref(flow, read_loans, cur, hp, n * hw, vp, n * vw, rp, n * lw, mut before)
+        live_save(mut ref_term, b * lw, before)
     }
     for bid in mode.rpo.order {
         let b = blood.Ordinal.index(bid)
         for succ in mode.rpo.succs[b] {
             let s = blood.Ordinal.index(succ)
-            live_end_diff(ref_res.term_active, b * lw, entry_active, s * lw, lw, nloans, blood.cfg.Point.BlockEntry { block: succ }, mut ref_res)
+            live_end_diff(ref_term, b * lw, entry_active, s * lw, lw, nloans, blood.cfg.Point.BlockEntry { block: succ }, mut ref_res)
         }
     }
-    assert got.before_op_active == ref_res.before_op_active
-    assert got.after_op_active == ref_res.after_op_active
-    assert got.term_active == ref_res.term_active
+    let got_before = live_rows_words(got.before_op_active)
+    let got_after = live_rows_words(got.after_op_active)
+    let got_term = live_rows_words(got.term_active)
+    assert got_before == ref_before
+    assert live_rows_words(got.before_op_reserved) == ref_reserved
+    assert got_after == ref_after
+    assert got_term == ref_term
     assert got.loan_ends.len() == ref_res.loan_ends.len()
     for li in 0u64..nloans {
         assert got.loan_ends[li] == ref_res.loan_ends[li]
@@ -941,17 +976,17 @@ priv fn assert_live_active_parity(g: blood.cfg.Cfg, domains: BodyDomains, mode: 
         let b = blood.Ordinal.index(bid)
         let n = g.blocks.rows[b].ops.len()
         if n == 0u64 {
-            assert live_test_slice_eq(got.term_active, b * lw, entry_active, b * lw, lw)
+            assert live_test_slice_eq(got_term, b * lw, entry_active, b * lw, lw)
         } else {
             let first_oi = blood.Ordinal.index(g.blocks.rows[b].ops[0])
-            assert live_test_slice_eq(got.before_op_active, first_oi * lw, entry_active, b * lw, lw)
+            assert live_test_slice_eq(got_before, first_oi * lw, entry_active, b * lw, lw)
             for i in 0u64..(n - 1u64) {
                 let cur_oi = blood.Ordinal.index(g.blocks.rows[b].ops[i])
                 let next_oi = blood.Ordinal.index(g.blocks.rows[b].ops[i + 1u64])
-                assert live_test_slice_eq(got.before_op_active, next_oi * lw, got.after_op_active, cur_oi * lw, lw)
+                assert live_test_slice_eq(got_before, next_oi * lw, got_after, cur_oi * lw, lw)
             }
             let last_oi = blood.Ordinal.index(g.blocks.rows[b].ops[n - 1u64])
-            assert live_test_slice_eq(got.term_active, b * lw, got.after_op_active, last_oi * lw, lw)
+            assert live_test_slice_eq(got_term, b * lw, got_after, last_oi * lw, lw)
         }
     }
     (got, changes)
@@ -1116,8 +1151,8 @@ test "own live active reuse and BlockEntry indexing: lw=1 and lw=2, empty and mu
             let (got, changes) = assert_live_active_parity(g, domains, mode, flow, oracle)
             assert changes >= 4u64
             // l_t3 and its parent stay live across empty block b2.
-            assert own_bit(got.term_active, 2u64 * lw, l_t3)
-            assert own_bit(got.term_active, 2u64 * lw, l_t3_parent)
+            assert live_row_has(got.term_active, 2u64, l_t3)
+            assert live_row_has(got.term_active, 2u64, l_t3_parent)
             if kind == 1u64 {
                 assert got.loan_ends[l_dead_b0_b] == [blood.cfg.Point.BlockEntry { block: b0 }]
             } else if kind == 2u64 {
@@ -1147,6 +1182,53 @@ test "own live active reuse parity: compiled bodies with view params and branche
     let (got, _) = assert_live_active_parity(g, d, m, f, o)
     assert got.loan_stride >= 1u32
 }
+test "own live active parity: a loop that re-lends across its back edge and a try whose catch edge keeps a view" {
+    let box = "namespace p;\nstruct Box { a: u64, name: str }\nfn weight(name: view str) -> u64 { name.len }\n"
+    // `v` is lent from `used` on entry, then from `other` or `used` on each trip: the loan dies
+    // before the back edge and is lent again after it. The early return leaves mid-loop.
+    let looped = "${box}fn f(used: view Box, other: view Box, n: u64) -> u64 {\n    let t = 0u64\n    let i = 0u64\n    let v: view str = used.name\n    while i < n {\n        t = t + weight(v)\n        if t > 1000u64 { return t }\n        v = if i % 2u64 == 0u64 { other.name } else { used.name }\n        i = i + 1u64\n    }\n    t + weight(v)\n}\n"
+    // `v` stays live into the catch arm, so the loan crosses the error edge as well as the ok one.
+    let caught = "${box}struct ErrE {}\nfn check(name: view str) -> u64 fails { ErrE } {\n    if name.len == 0u64 { fail ErrE {} }\n    name.len\n}\nfn f(used: view Box, other: view Box) -> u64 {\n    let v: view str = used.name\n    let t = try { check(v)? + check(other.name)? } catch { ErrE => weight(v) }\n    t + weight(used.name)\n}\n"
+    for (src, is_loop) in [(looped, true), (caught, false)] {
+        let pb = compile_probe_closed_home(src, ".f")?
+        assert pb.verdict == "accepted"
+        let g = pb.cfg
+        let d = build_body_domains_with(g, pb.env, pb.callees)?
+        let o = build_callee_oracle(g, pb.env, mut d, pb.callees, Option<blood.FactsSig>.None, [])?
+        let m = build_mode_with(g, pb.env, d, o)?
+        let f = solve_flow(g, pb.env, d, m, o)?
+        if is_loop {
+            assert m.cyclic.any(|c| c)
+            assert g.blocks.rows.filter(|b| b.term is blood.cfg.Term.Return).len() >= 2u64
+        } else {
+            assert g.blocks.rows.any(|b| b.term is blood.cfg.Term.Fallible)
+        }
+        let (got, changes) = assert_live_active_parity(g, d, m, f, o)
+        assert got.loan_stride >= 1u32 && changes > 0u64
+    }
+}
+test "own live active parity: a long block of lends, read off live holder bits, matches the touched-slot scan" {
+    // 6 lends fit one loan word; 200 need several. Both blocks touch more slots than their holder
+    // rows have words, so `solve_live` reads holders off their bits.
+    let strides: Vec<u32> = []
+    for n in [6u64, 200u64] {
+        let calls = "let t: u64 = 0u64"
+        for k in 0u64..n { calls.push(if k % 3u64 == 0u64 { "; t = t + weight(used.name)" } else if k % 3u64 == 1u64 { "; t = t + weight(other.name)" } else { "; let v: view str = used.name; t = t + weight(v)" }) }
+        let src = "namespace p;\nstruct Box { a: u64, name: str }\nfn weight(name: view str) -> u64 { name.len }\nfn f(used: view Box, other: view Box, flag: bool) -> u64 {\n    $calls\n    if flag { t + weight(used.name) } else { t }\n}\n"
+        let pb = compile_probe_closed_home(src, ".f")?
+        assert pb.verdict == "accepted"
+        let g = pb.cfg
+        let d = build_body_domains_with(g, pb.env, pb.callees)?
+        let o = build_callee_oracle(g, pb.env, mut d, pb.callees, Option<blood.FactsSig>.None, [])?
+        let m = build_mode_with(g, pb.env, d, o)?
+        let f = solve_flow(g, pb.env, d, m, o)?
+        let (got, changes) = assert_live_active_parity(g, d, m, f, o)
+        assert changes > n
+        strides.push(got.loan_stride)
+    }
+    assert strides.contains(1u32) && strides.any(|w| w > 1u32)
+}
+
 priv fn lv_find_text_leaf(d: BodyDomains, root: OwnPathId) -> u64 {
     for li in 0..d.leaves.len() {
         let lp = d.leaves[li].path
@@ -2064,4 +2146,60 @@ fn bad(mut b: Big, mut rows: [std.Vec<u64>]) -> u64 {
 }
 """
     assert compile_probe_closed(src, ".bad")?.verdict == "live_view"
+}
+
+/// Rows of `stride` words each read off a dense table; a trailing partial row is dropped, as the
+/// dense table's readers treated it as missing.
+priv fn live_rows_dense(words: Vec<u64>, stride: u64) -> LiveRows {
+    if stride == 0u64 { return LiveRows {} }
+    let points = words.len() / stride
+    let r = live_rows(points, stride)
+    let row = Vec.filled(stride, 0u64)
+    for p in 0u64..points {
+        for k in 0u64..stride { row[k] = words[p * stride + k] }
+        live_rows_set(mut r, p, row)
+    }
+    r
+}
+
+/// The rows as one dense table, `width` words a point.
+priv fn live_rows_words(r: LiveRows) -> Vec<u64> {
+    let words = Vec.filled(r.start.len() * r.width, 0u64)
+    for p in 0u64..r.start.len() {
+        for k in live_row_lo(r, p)..live_row_hi(r, p) { own_set(mut words, p * r.width, live_row_id(r, k)) }
+    }
+    words
+}
+
+/// A body that lends `used.name` to a call `n` times.
+priv fn lt_lending_calls(n: u64) -> str {
+    let calls = "let t: u64 = 0"
+    for _ in 0..n { calls.push("; t = t + weight(used.name)") }
+    calls.push("; t")
+    "${STRICT_STD}struct Box { a: u64, name: str }\nfn weight(name: view str) -> u64 { name.len }\nfn f(used: view Box) -> u64 { $calls }\n"
+}
+
+// Live rows are loan ids and each op's changes are recorded as it makes them, so doubling the
+// calls costs 3.61x in `solve_live`; with one dense row word per 64 loans at every op it cost
+// 3.93x. What is left above 2x is `flow`'s dense slot words, which `solve_live` replays. Skipped
+// (not passed) where the machine has no instruction counter.
+test "own live scaling: solve_live on 2,000 lending calls costs at most 3.75x what 1,000 cost" {
+    let p1 = compile_probe_closed(lt_lending_calls(1000u64), ".f")?
+    let c1 = check_body_full(p1.cfg.clone(), p1.env, p1.callees, Option<u32>.None)?
+    let p2 = compile_probe_closed(lt_lending_calls(2000u64), ".f")?
+    let c2 = check_body_full(p2.cfg.clone(), p2.env, p2.callees, Option<u32>.None)?
+    let hw = std.perf.HwCounters.open()
+    let t0 = std.perf.HwCounters.read(hw)
+    let _ = solve_live(c1.cfg, c1.domains, c1.mode, c1.flow, c1.oracle)
+    let t1 = std.perf.HwCounters.read(hw)
+    let _ = solve_live(c2.cfg, c2.domains, c2.mode, c2.flow, c2.oracle)
+    let t2 = std.perf.HwCounters.read(hw)
+    std.perf.HwCounters.close(move hw)
+    let small = std.perf.HwSample.diff(t1, t0).instructions
+    let large = std.perf.HwSample.diff(t2, t1).instructions
+    if small is .Some(a) && large is .Some(b) {
+        assert a > 0u64 && b * 100u64 <= a * 375u64
+    } else {
+        std.test.skip("no hardware instruction counter on this machine")
+    }
 }
