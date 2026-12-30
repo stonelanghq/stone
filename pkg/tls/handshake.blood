@@ -37,6 +37,10 @@ priv struct HelloSent {
     priv ccs_sent: bool
     /// Records dropped in a row with no effect; see `HS_MAX_IDLE`.
     priv idle: u8
+    /// The ML-KEM-768 decapsulation key behind the hybrid share of the hello that is out, all
+    /// zero when that hello has none. Kept so ServerHello needs no second key generation, and
+    /// wiped with the seed.
+    priv mlkem_dk: [u8; 2400] = [0; 2400]
 }
 
 /// The protected part of a handshake: suite and keys fixed, the server's flight arriving. It
@@ -458,8 +462,9 @@ priv fn hs_mlkem_client_keys(seed: [u8; 32], mut ek: [u8; 1184], mut dk: [u8; 24
 }
 
 /// The client's key_exchange for `group` (§4.2.8.2) into `out`, returning its length. The
-/// hybrid's is the ML-KEM-768 encapsulation key, then the X25519 public key.
-priv fn hs_client_share_into(seed: [u8; 32], group: Group, mut out: [u8; 1216]) -> u64 {
+/// hybrid's is the ML-KEM-768 encapsulation key, then the X25519 public key; its decapsulation
+/// key goes into `dk`, which other groups leave alone.
+priv fn hs_client_share_into(seed: [u8; 32], group: Group, mut out: [u8; 1216], mut dk: [u8; 2400]) -> u64 {
     let k: [u8; 48] = [0; 48]
     hs_private_into(seed, group, .Client, mut k)
     let public_buf: [u8; 97] = [0; 97]
@@ -470,17 +475,16 @@ priv fn hs_client_share_into(seed: [u8; 32], group: Group, mut out: [u8; 1216]) 
         return n
     }
     let ek: [u8; 1184] = [0; 1184]
-    let dk: [u8; 2400] = [0; 2400]
     hs_mlkem_client_keys(seed, mut ek, mut dk)
-    zeroize_bytes(mut dk)
     copy_array_exact(mut out[0..1184], ek)
     copy_array_exact(mut out[1184..1216], public_buf[0..32])
     1216
 }
 
 /// The client's shared secret for `group` from the server's share, returning its length (32, 48,
-/// or 64 for the hybrid: the ML-KEM-768 shared secret, then the X25519 one).
-priv fn hs_client_shared_into(seed: [u8; 32], group: Group, peer: [u8], mut out: Secret64) -> u64 fails { RuleBroken } {
+/// or 64 for the hybrid: the ML-KEM-768 shared secret, then the X25519 one). `dk` is the
+/// decapsulation key `hs_client_share_into` kept for the hybrid share.
+priv fn hs_client_shared_into(seed: [u8; 32], group: Group, peer: [u8], dk: [u8; 2400], mut out: Secret64) -> u64 fails { RuleBroken } {
     let k: [u8; 48] = [0; 48]
     hs_private_into(seed, group, .Client, mut k)
     if group != .X25519MLKEM768 { return hs_shared_into(mut k, group, peer, mut out)? }
@@ -491,10 +495,6 @@ priv fn hs_client_shared_into(seed: [u8; 32], group: Group, peer: [u8], mut out:
     }
     let _ = hs_shared_into(mut k, group, peer[1088..1120], mut out)?
     for i in 0..32 { out.bytes[32 + i] = out.bytes[i] }
-    let ek: [u8; 1184] = [0; 1184]
-    let dk: [u8; 2400] = [0; 2400]
-    hs_mlkem_client_keys(seed, mut ek, mut dk)
-    defer zeroize_bytes(mut dk)
     std.crypto.mlkem768_decaps(dk, peer[0..1088], mut out.bytes[0..32]) catch {
         _ => {
             out.zeroize()
@@ -576,14 +576,14 @@ priv fn client_hello(mut st: HelloSent, cookie: [u8]) {
     st.transcript.push_byte(1)
     st.transcript.push_byte(0)
     let exts: u64 = hs_open_len(mut st.transcript, 2)
-    hs_push_extensions(st.plan, st.group, st.second, cookie, mut st.transcript)
+    hs_push_extensions(st.plan, st.group, st.second, cookie, mut st.mlkem_dk, mut st.transcript)
     hs_close_len(mut st.transcript, exts, 2)
     hs_close_len(mut st.transcript, body, 3)
 }
 
 /// Appends the extensions of a ClientHello in the order `client_hello` gives, each as its type, a
 /// 16-bit length and its body (§4.2).
-priv fn hs_push_extensions(plan: HelloPlan, group: Group, second: Option<Group>, cookie: [u8], mut out: std.bytes.Bytes) {
+priv fn hs_push_extensions(plan: HelloPlan, group: Group, second: Option<Group>, cookie: [u8], mut dk: [u8; 2400], mut out: std.bytes.Bytes) {
     match plan.cfg.server_name {
         ServerName.Dns { name } => {
             let ext: u64 = hs_open_ext(mut out, HsExt.ServerName)
@@ -621,8 +621,10 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, second: Option<Group>,
     hs_close_len(mut out, sigs, 2)
     let key_share: u64 = hs_open_ext(mut out, HsExt.KeyShare)
     let shares: u64 = hs_open_len(mut out, 2)
-    hs_push_share(plan.seed, group, mut out)
-    if second is .Some(g) { hs_push_share(plan.seed, g, mut out) }
+    // A second hello may drop the hybrid share: no decapsulation key outlives the share it is for.
+    zeroize_bytes(mut dk)
+    hs_push_share(plan.seed, group, mut dk, mut out)
+    if second is .Some(g) { hs_push_share(plan.seed, g, mut dk, mut out) }
     hs_close_len(mut out, shares, 2)
     hs_close_len(mut out, key_share, 2)
     if plan.cfg.alpn.len() > 0 {
@@ -646,11 +648,11 @@ priv fn hs_push_extensions(plan: HelloPlan, group: Group, second: Option<Group>,
 }
 
 /// Appends one KeyShareEntry (§4.2.8): the group, then its key_exchange led by a 16-bit length.
-priv fn hs_push_share(seed: [u8; 32], group: Group, mut out: std.bytes.Bytes) {
+priv fn hs_push_share(seed: [u8; 32], group: Group, mut dk: [u8; 2400], mut out: std.bytes.Bytes) {
     push_be16(mut out, group.code())
     let share: u64 = hs_open_len(mut out, 2)
     let public_buf: [u8; 1216] = [0; 1216]
-    let n = hs_client_share_into(seed, group, mut public_buf)
+    let n = hs_client_share_into(seed, group, mut public_buf, mut dk)
     out.push_bytes(public_buf[0..n])
     hs_close_len(mut out, share, 2)
 }
