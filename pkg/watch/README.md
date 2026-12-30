@@ -97,10 +97,16 @@ uint32_t blood_watch_abi_version(void);
 uint64_t blood_watch_open(const uint8_t *root_ptr, size_t root_len, uint32_t coalesce_ms,
                           const uint8_t *ignore_ptr, size_t ignore_len);  /* 0 on failure */
 int64_t  blood_watch_next(uint64_t handle, uint32_t timeout_ms,
-                          uint8_t *out_ptr, size_t out_len);  /* bytes written, -1 bad handle */
+                          uint8_t *out_ptr, size_t out_len);
+    /* bytes written; 0 when the time ran out; -1 for a bad handle;
+       -n (n >= 8) when the next record needs n bytes and out_len is less */
 int32_t  blood_watch_count(uint64_t handle);  /* -1 for a handle that is not live */
 void     blood_watch_close(uint64_t handle);  /* safe on 0 and on an already-closed handle */
 ```
+
+This is ABI version 2. Check `blood_watch_abi_version` before reading a negative return of
+`blood_watch_next`: in version 1 only `-1` was possible, and an event too large for the buffer
+returned `0`, like a quiet wait.
 
 Build as a shared library with:
 `blood build pkg/watch/cabi --cdylib -o libbloodwatch.so --emit-header blood_watch.h`
