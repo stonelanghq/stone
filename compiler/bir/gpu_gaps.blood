@@ -1,0 +1,216 @@
+/// The subset of BIR a GPU kernel may hold, stated once for the kernel check at link and the GPU
+/// emitters. Ops are allowed by name: an op added to BIR later is refused in kernels until it's
+/// classified here. Whether a function allocates is not decided here: it's the shared heap
+/// classifier's answer (`compiler/codegen/heap_alloc.blood`), read through [[gpu_heap_gap]].
+///
+/// Structs and enums aren't allowed in kernels yet: a unit's staging can't see a named type's
+/// fields, so it can't tell whether one owns heap memory or holds an `f64`.
+///
+/// On a CPU some allowed ops call runtime helpers: `CheckBounds` and `RtTrap` reach the trap
+/// path, and `StrEq`, `BufCopyBytes` and `MathUnary` call their runtime routines. The kernel walk
+/// doesn't follow those runtime edges; a GPU emitter lowers these ops itself.
+///
+/// This check runs when a program or test links (`blood build`, `blood run`, `blood test`), not
+/// in `blood check`, which doesn't lower.
+namespace compiler;
+
+/// Why a function can't run on a GPU.
+@derive(Copy, Eq, Show)
+pub enum GpuGap {
+    /// May allocate or free heap memory, or holds a value that owns it: a `str`, buffer, closure or
+    /// cell, which copying or dropping can allocate or free.
+    HeapAlloc
+    /// Uses an arena.
+    Arena
+    /// Calls through a function value or makes a closure, so close can't see what it runs.
+    IndirectCall
+    /// Calls C.
+    Ffi
+    /// Reaches the host: I/O, clocks, parking, threads or forking.
+    Host
+    /// Runs an operation only a CPU has: feature queries, crypto or CRC instructions, raw runtime
+    /// memory, cells, volatile access or host atomics.
+    CpuOnly
+    /// Unwinds, which a GPU thread can't.
+    Unwind
+    /// Declares `needs`, so it reaches a service on the host.
+    Needs
+    /// Declares `fails`. A GPU thread can't unwind, so a kernel's failures are traps.
+    Fails
+    /// Holds an `f64`, which Metal GPUs don't have.
+    F64
+    /// Calls itself, directly or through other functions.
+    Recursion
+    /// Holds a struct or enum. A unit's staging can't see a named type's fields, so it can't tell
+    /// whether one owns heap memory or holds an `f64`; until it can, kernels refuse them.
+    Named
+}
+
+/// What the gap means, in words a refusal can end with.
+pub fn GpuGap.reason(g: GpuGap) -> str {
+    match g {
+        .HeapAlloc => "may allocate or free heap memory, or holds a value that owns it"
+        .Arena => "uses an arena"
+        .IndirectCall => "calls through a function value or makes a closure"
+        .Ffi => "calls C"
+        .Host => "reaches the host (I/O, clocks, threads or forking)"
+        .CpuOnly => "uses an operation only a CPU has"
+        .Unwind => "unwinds"
+        .Needs => "declares `needs`"
+        .Fails => "declares `fails`"
+        .F64 => "holds an `f64`"
+        .Recursion => "calls itself"
+        .Named => "holds a struct or enum, and structs and enums aren't allowed in kernels yet"
+    }
+}
+
+/// The gap's code in a unit summary (`blood.query.UnitGpu.gap`): 1 to 12, so 0 can mean "none".
+pub fn GpuGap.code(g: GpuGap) -> u8 {
+    match g {
+        .HeapAlloc => 1u8, .Arena => 2u8, .IndirectCall => 3u8, .Ffi => 4u8, .Host => 5u8, .CpuOnly => 6u8
+        .Unwind => 7u8, .Needs => 8u8, .Fails => 9u8, .F64 => 10u8, .Recursion => 11u8, .Named => 12u8
+    }
+}
+
+/// The gap with `code`, or `.None` for 0 and codes no gap has.
+pub fn GpuGap.from_code(code: u8) -> Option<GpuGap> {
+    match code {
+        1u8 => .Some(.HeapAlloc), 2u8 => .Some(.Arena), 3u8 => .Some(.IndirectCall), 4u8 => .Some(.Ffi)
+        5u8 => .Some(.Host), 6u8 => .Some(.CpuOnly), 7u8 => .Some(.Unwind), 8u8 => .Some(.Needs)
+        9u8 => .Some(.Fails), 10u8 => .Some(.F64), 11u8 => .Some(.Recursion), 12u8 => .Some(.Named)
+        _ => .None
+    }
+}
+
+/// The gap `op` shows on its own, or `.None` when a kernel may run it. Heap memory isn't judged
+/// here: buffer and `str` ops pass this list, and [[gpu_heap_gap]] refuses the ones that allocate.
+pub fn gpu_op_gap(op: BirOp) -> Option<GpuGap> {
+    match op {
+        .Const { .. } | .LoadConstDef { .. } | .Copy { .. } | .Unary { .. } | .Binary { .. } | .Cast { .. }
+        | .MathUnary { .. } | .BlackBox { .. } | .LaneBinary { .. } | .LaneSplat { .. } | .LaneGet { .. } | .LaneOp { .. }
+        | .CarryArith { .. } | .ContractBegin { .. } | .ContractEnd { .. } | .SiteHere { .. } | .TargetLinux { .. }
+        | .TargetOs { .. } | .TypeSize { .. } | .MakeStruct { .. } | .MakeTuple { .. } | .MakeArrayRepeat { .. }
+        | .ExtractField { .. } | .MakeEnum { .. } | .ExtractEnumTag { .. } | .ExtractEnumField { .. } | .LoadPlace { .. }
+        | .StorePlace { .. } | .DropSlot { .. } | .TakeSlot { .. } | .CheckBounds { .. } | .SwapPlaces { .. }
+        | .LendPlace { .. } | .LoadLe { .. } | .StoreLe { .. } | .SliceSub { .. } | .SliceLen { .. } | .BufLen { .. }
+        | .BufGet { .. } | .BufSet { .. } | .BufSlice { .. } | .BufCopyBytes { .. } | .StrConst { .. } | .StrLen { .. }
+        | .StrSlice { .. } | .StrEq { .. } | .StrByte { .. } | .BufStrView { .. } | .Call { .. } | .RtTrap { .. }
+        | .BufNew { .. } | .BufFilled { .. } | .BufPush { .. } | .BufPop { .. } | .BufTruncate { .. } | .BufDropFrom { .. }
+        | .BufGrowU8 { .. } | .BufIntoStr { .. } | .BufPushWithinCap { .. } | .StrConcat { .. } | .StrPush { .. }
+        | .StrFromChar { .. } | .StrFromUtf8Unchecked { .. } | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. } => .None
+        .ArenaSave { .. } | .ArenaRestore { .. } | .ArenaAllocSlice { .. } | .ArenaEmptySlice { .. } => .Some(.Arena)
+        .MakeFn { .. } | .MakeStackFn { .. } | .CallFn { .. } => .Some(.IndirectCall)
+        .CCall { .. } => .Some(.Ffi)
+        .HostIo { .. } | .MonotonicNs { .. } | .WallNs { .. } | .PerfCounter { .. } | .Park { .. } | .Fork { .. }
+        | .CurrentTid { .. } | .InterruptTake { .. } | .TestCheck { .. } | .QuoteDef { .. } => .Some(.Host)
+        .UnwindBegin { .. } | .UnwindEnd { .. } => .Some(.Unwind)
+        .TraceFail { .. } => .Some(.Fails)
+        // Raw runtime memory (`RtAlloc`, `RtFree`, `RtBufFromParts`, ...) lands here too.
+        _ => .Some(.CpuOnly)
+    }
+}
+
+/// Whether type `t` of `types` is or holds an `f64` directly: through arrays, slices, tuples,
+/// vectors and views. Named structs and enums are refused on their own ([[gpu_type_has_named]]).
+pub fn gpu_type_has_f64(types: [BirTypeNode], t: u32) -> bool {
+    if t.to_u64() >= types.len() { return false }
+    match types[t.to_u64()] {
+        .Scalar { scalar } => scalar is .F64
+        .Simd { lane, .. } => lane is .F64
+        .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } => gpu_type_has_f64(types, elem)
+        .Tuple { items } => for i in items { if gpu_type_has_f64(types, i) { break true } } else { false }
+        _ => false
+    }
+}
+
+/// Whether type `t` of `types` is or holds a struct or enum: through arrays, slices, tuples,
+/// buffers, views and cells. A type index past the table counts, so a bad table fails closed.
+pub fn gpu_type_has_named(types: [BirTypeNode], t: u32) -> bool {
+    if t.to_u64() >= types.len() { return true }
+    match types[t.to_u64()] {
+        .Struct { .. } | .Enum { .. } => true
+        .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem }
+        | .RuntimeCell { elem, .. } => gpu_type_has_named(types, elem)
+        .Tuple { items } => for i in items { if gpu_type_has_named(types, i) { break true } } else { false }
+        _ => false
+    }
+}
+
+/// Whether type `t` of `types` is or holds a closure: through arrays, tuples and buffers. A closure
+/// value carries its captures, which the shared ownership table doesn't count as owned storage.
+pub fn gpu_type_has_closure(types: [BirTypeNode], t: u32) -> bool {
+    if t.to_u64() >= types.len() { return true }
+    match types[t.to_u64()] {
+        .Closure { .. } => true
+        .Array { elem, .. } | .Buf { elem } => gpu_type_has_closure(types, elem)
+        .Tuple { items } => for i in items { if gpu_type_has_closure(types, i) { break true } } else { false }
+        _ => false
+    }
+}
+
+/// Whether any register in `reg_flags` or slot in `slot_flags` is set; if so, the origin of the
+/// first instruction that defines a flagged register (`.Some(.None)` when only a parameter or slot
+/// is flagged, so there's no instruction to point at).
+priv fn gpu_flagged(f: BirFunction, reg_flags: [bool], slot_flags: [bool]) -> Option<Option<u32>> {
+    let any = for b in reg_flags { if b { break true } } else { false }
+        || for b in slot_flags { if b { break true } } else { false }
+    if !any { return .None }
+    for b in f.blocks {
+        for inst in b.insts {
+            let (d0, d1) = op_defs(inst.op)
+            if (d0 is .Some(r) && r.to_u64() < reg_flags.len() && reg_flags[r.to_u64()])
+                || (d1 is .Some(r) && r.to_u64() < reg_flags.len() && reg_flags[r.to_u64()]) {
+                return .Some(inst.origin)
+            }
+        }
+    }
+    .Some(.None)
+}
+
+/// Whether `f` may allocate or free heap memory, by the shared heap classifier, or holds a register
+/// or slot whose type owns heap memory or is a closure (copying or dropping one can allocate or
+/// free); if so, the
+/// origin of the instruction that shows it. `types` has no nominal rows here, so the classifier
+/// treats every named type as possibly owning.
+pub fn gpu_heap_gap(f: BirFunction, types: [BirTypeNode]) -> Option<Option<u32>> {
+    let m = empty_module()
+    m.types = Vec.with_capacity(types.len())
+    for t in types { m.types.push(t.clone()) }
+    let memo = abi_memo(m)
+    let (reg_owns, reg_inc) = bir_reg_owns_buf(m, mut memo, f)
+    let ty_owns = bir_ty_owns_table(m, mut memo)
+    let reg_held: Vec<bool> = [reg_owns[i] || gpu_type_has_closure(types, f.reg_types[i]) for i in 0..f.reg_types.len()]
+    let slot_held: Vec<bool> = [s.ty.to_u64() >= ty_owns.len() || ty_owns[s.ty.to_u64()] || gpu_type_has_closure(types, s.ty) for s in f.slots]
+    if gpu_flagged(f, reg_held.view_of(), slot_held.view_of()) is .Some(origin) { return .Some(origin) }
+    let ty_im = bir_ty_im_table(m, mut memo)
+    let none: Vec<u32> = []
+    let .Some(cause) = body_first_alloc_cause(
+        m.types.view_of(), f, reg_owns.view_of(), reg_inc.view_of(), ty_owns.view_of(), ty_im.view_of(),
+        none.view_of(), none.view_of(), true,
+    ) else { return .None }
+    let (bi, ii) = (cause.block.to_u64(), cause.inst.to_u64())
+    .Some(if bi < f.blocks.len() && ii < f.blocks[bi].insts.len() { f.blocks[bi].insts[ii].origin } else { .None })
+}
+
+/// The first gap in `f`'s own body and signature, not its callees', with the origin of the
+/// instruction that shows it (`.None` when there's none to point at). `types` is `f`'s unit type
+/// table. Checked in this order: `needs`, `fails` and arenas; ops outside the subset, in body
+/// order; named types; `f64`, at the first instruction that makes one; heap memory.
+pub fn gpu_gap_of(f: BirFunction, types: [BirTypeNode]) -> Option<(GpuGap, Option<u32>)> {
+    if f.needs.len() > 0 { return .Some((.Needs, .None)) }
+    if f.fails is .Some(_) { return .Some((.Fails, .None)) }
+    if f.uses_arena { return .Some((.Arena, .None)) }
+    for b in f.blocks {
+        for inst in b.insts {
+            if gpu_op_gap(inst.op) is .Some(g) { return .Some((g, inst.origin)) }
+        }
+    }
+    let named_regs: Vec<bool> = [gpu_type_has_named(types, t) for t in f.reg_types]
+    let named_slots: Vec<bool> = [gpu_type_has_named(types, s.ty) for s in f.slots]
+    if gpu_flagged(f, named_regs.view_of(), named_slots.view_of()) is .Some(origin) { return .Some((.Named, origin)) }
+    let f64_regs: Vec<bool> = [gpu_type_has_f64(types, t) for t in f.reg_types]
+    let f64_slots: Vec<bool> = [gpu_type_has_f64(types, s.ty) for s in f.slots]
+    if gpu_flagged(f, f64_regs.view_of(), f64_slots.view_of()) is .Some(origin) { return .Some((.F64, origin)) }
+    if gpu_heap_gap(f, types) is .Some(origin) { return .Some((.HeapAlloc, origin)) }
+    .None
+}
