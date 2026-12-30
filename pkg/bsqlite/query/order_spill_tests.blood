@@ -568,8 +568,61 @@ test "set_narrow_runs merges a side's runs in order and keeps the first copy of 
         // Value k first appears at position k.
         for k in 0..10u64 {
             if k % 2 == 0 { assert got[k].vals[0] is .Int(x) && x == k.to_i64() }
-            else { assert got[k].vals[0] is .Real(_) }
+            else { assert got[k].vals[0] is .Real(x) && x == k.to_i64().to_f64() }
         }
+    }
+}
+
+/// `n` rows of (value, 20 KiB blob) over `n / 2` values: INTEGER at even
+/// positions, REAL at odd ones. Four of them pass the spool's 64 KiB buffer,
+/// so a run of four fills its buffer and then spills.
+priv fn os_wide_rows(n: u64) -> Vec<OutRow> {
+    let rows: Vec<OutRow> = []
+    for i in 0..n {
+        let k: u64 = i % (n / 2)
+        let v: OwnedVal = if i % 2 == 0 { .Int(k.to_i64()) } else { .Real(k.to_i64().to_f64()) }
+        rows.push(OutRow { vals: [v, .Blob(Vec.filled(20_480, (k % 251).to_u8()))], keys: [], ord: 0, bytes: 20_000 })
+    }
+    rows
+}
+
+test "spilled set runs hold no buffer while they wait, and narrowing keeps first copies" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/set-narrow-wide.db", "/")?
+        defer Database.close(move db)
+        let q: Query = empty_query()
+        let coll: Vec<Option<Collation>> = [.None, .None]
+        // Four rows a run, each run spilled.
+        let runs = set_side_runs(mut db.session.pager.work, os_wide_rows(48), .None, [], coll.view_of(), 80_000)?
+        assert runs.len() == 12
+        for r in runs { assert r.memory.cap() == 0 }
+        set_narrow_runs(mut db.session.pager.work, q, mut runs, coll.view_of(), 0, 4)?
+        assert runs.len() <= 4
+        for r in runs { assert r.memory.cap() == 0 }
+        let m = set_merge_start(mut db.session.pager.work, q, mut runs, coll.view_of())?
+        let got: Vec<OutRow> = []
+        while set_pop(mut db.session.pager.work, q, mut m, mut runs)? is .Some(row) { got.push(row) }
+        assert got.len() == 24
+        // Value k first appears at position k.
+        for k in 0..24u64 {
+            if k % 2 == 0 { assert got[k].vals[0] is .Int(x) && x == k.to_i64() }
+            else { assert got[k].vals[0] is .Real(x) && x == k.to_i64().to_f64() }
+        }
+    }
+}
+
+test "set_narrow_runs fails with ResourceLimit before writing when the windows don't fit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/set-narrow-limit.db", "/")?
+        defer Database.close(move db)
+        let q: Query = empty_query()
+        let coll: Vec<Option<Collation>> = [.None, .None]
+        let runs = set_side_runs(mut db.session.pager.work, os_wide_rows(48), .None, [], coll.view_of(), 80_000)?
+        let top = db.session.pager.work.spool_top
+        // Four windows of 64 KiB and a write buffer don't fit in 100,000 bytes.
+        let held: u64 = MAX_RETAINED - 100_000
+        assert (try set_narrow_runs(mut db.session.pager.work, q, mut runs, coll.view_of(), held, 4)) is .Err(.ResourceLimit)
+        assert db.session.pager.work.spool_top == top
     }
 }
 
