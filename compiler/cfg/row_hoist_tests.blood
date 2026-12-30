@@ -1,0 +1,71 @@
+namespace blood.cfg;
+
+/// `src`'s function `want` through the checker, ownership and planning (which runs `Mode.Infer`),
+/// with [[hoist_loop_rows]] applied first when `hoist` is set. Also whether the pass changed it.
+priv fn rh_plan(src: str, want: str, hoist: bool) -> (compiler.BirFunction, bool) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = blood.own.compile_probe_closed(src, want)?
+    assert p.verdict == "accepted"
+    let rewritten = if hoist { hoist_loop_rows(p.cfg) } else { Option<Cfg>.None }
+    let changed = rewritten is .Some
+    let g = rewritten ?? p.cfg.clone()
+    let checked = blood.own.check_body_full(g, p.env.clone(), p.callees.clone(), Option<u32>.None)?
+    let res = blood.link.plan_unit(checked, [], p.env.clone())?
+    (res.function, changed)
+}
+
+/// `(proved, checked)`: how many element reads `f` has of each kind.
+priv fn rh_reads(f: compiler.BirFunction) -> (u64, u64) {
+    let proved: u64 = 0
+    let checked: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is compiler.BirOp.BufGet { bounds, .. } {
+                if bounds is compiler.Bounds.Proved { proved += 1 } else { checked += 1 }
+            }
+        }
+    }
+    (proved, checked)
+}
+
+/// How many checked `+` ops `f` has.
+priv fn rh_checked_adds(f: compiler.BirFunction) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is compiler.BirOp.Binary { op: compiler.BirBinOp.IntAddChecked, .. } { n += 1 }
+        }
+    }
+    n
+}
+
+priv const RH_GRID: str = "fn grid(g: std.Vec<std.Vec<u64>>, i: u64, n: u64) -> u64 { let t: u64 = 0u64; for j in 1u64..n { t = t + g[i - 1u64][j] + g[i + 1u64][j] + g[i][j - 1u64] + g[i][j + 1u64] }; t }"
+
+test "a stencil's four row reads are proved in the hoisted copy and keep their checks in the original" {
+    let (before, _) = rh_plan(RH_GRID, ".grid", false)?
+    assert rh_reads(before) == (0u64, 4u64)
+    let (after, changed) = rh_plan(RH_GRID, ".grid", true)?
+    assert changed
+    // The copy reads all four rows through views the guard covers; the original loop, which a
+    // failed guard runs, keeps its four checked reads.
+    assert rh_reads(after) == (4u64, 4u64)
+    // The adds into the total stay checked in both loops: nothing here bounds the values.
+    assert rh_checked_adds(after) >= 2 * rh_checked_adds(before)
+}
+
+priv fn rh_unchanged(src: str, want: str) -> bool fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let (_, changed) = rh_plan(src, want, true)?
+    !changed
+}
+
+test "row hoisting refuses a loop that writes the list" {
+    assert rh_unchanged("fn w(mut g: std.Vec<std.Vec<u64>>, i: u64, n: u64) -> u64 { let t: u64 = 0u64; for j in 0u64..n { t = t + g[i][j]; g[i][j] = t }; t }", ".w")?
+}
+
+test "row hoisting refuses a loop that calls out" {
+    assert rh_unchanged("fn id(x: u64) -> u64 { x }\nfn c(g: std.Vec<std.Vec<u64>>, i: u64, n: u64) -> u64 { let t: u64 = 0u64; for j in 0u64..n { t = t + g[i][j] + id(j) }; t }", ".c")?
+}
+
+test "row hoisting refuses a row index that changes every pass" {
+    assert rh_unchanged("fn d(g: std.Vec<std.Vec<u64>>, n: u64) -> u64 { let t: u64 = 0u64; for j in 0u64..n { t = t + g[j][j] }; t }", ".d")?
+    assert rh_unchanged("fn r(g: std.Vec<std.Vec<u64>>, n: u64) -> u64 { let t: u64 = 0u64; let i: u64 = 0u64; for j in 0u64..n { t = t + g[i][j]; i = j }; t }", ".r")?
+}
