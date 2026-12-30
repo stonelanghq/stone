@@ -253,8 +253,9 @@
 #define UI_CAP_HIDE_TO_APP       (1uLL << 12)
 #define UI_CAP_A11Y              (1uLL << 13)
 #define UI_CAP_IME               (1uLL << 14)
-// Bits 15..=17 and 19 are reserved in pkg/ui/window/caps.blood (do not advertise until promoted).
+// Bits 15..=17 are reserved in pkg/ui/window/caps.blood (do not advertise until promoted).
 #define UI_CAP_QUAD_FROST        (1uLL << 18)
+#define UI_CAP_A11Y_TABLE        (1uLL << 19)
 #endif
 
 // Prototype contracts for ui_host_abi_gen.h (60 WindowHost functions + Blood-side callback

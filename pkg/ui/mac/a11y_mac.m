@@ -39,6 +39,10 @@ static NSAccessibilityRole ns_role_for(uint8_t role) {
         case UI_A11Y_ROLE_SWITCH:      return NSAccessibilityCheckBoxRole;
         case UI_A11Y_ROLE_DIALOG:      return NSAccessibilityGroupRole;
         case UI_A11Y_ROLE_EMBED:       return NSAccessibilityGroupRole;
+        case UI_A11Y_ROLE_TABLE:         return NSAccessibilityTableRole;
+        case UI_A11Y_ROLE_ROW:           return NSAccessibilityRowRole;
+        case UI_A11Y_ROLE_CELL:          return NSAccessibilityCellRole;
+        case UI_A11Y_ROLE_COLUMN_HEADER: return NSAccessibilityCellRole;
         default:                       return NSAccessibilityGroupRole;
     }
 }
@@ -85,6 +89,20 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 @property (nonatomic, strong) NSMutableArray<UiA11yElement *> *childList;
 - (void)invalidateElement;
 @end
+
+// A table's rows and column headers can sit below it (its body is often a scroll area), so the
+// table finds them with a walk of its descendants that stops at nested tables and at the depth
+// limit parents use.
+static void ax_collect_role(UiA11yElement *el, uint8_t role, NSMutableArray *out, NSUInteger depth) {
+    if (depth >= A11Y_MAX_PARENT_DEPTH) return;
+    for (UiA11yElement *child in el.childList) {
+        if (child.roleRaw == role) {
+            [out addObject:child];
+        } else if (child.roleRaw != UI_A11Y_ROLE_TABLE) {
+            ax_collect_role(child, role, out, depth + 1u);
+        }
+    }
+}
 
 @interface UiA11yStore : NSObject
 @property (nonatomic, weak)   NSView *hostView;
@@ -134,6 +152,8 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 - (NSString *)accessibilityRoleDescription {
     if (self.roleRaw == UI_A11Y_ROLE_HEADING) return @"heading";
     if (self.roleRaw == UI_A11Y_ROLE_DIALOG) return @"dialog";
+    if (self.roleRaw == UI_A11Y_ROLE_COLUMN_HEADER) return @"column header";
+    if (self.roleRaw == UI_A11Y_ROLE_CELL) return NSAccessibilityRoleDescription(NSAccessibilityCellRole, nil);
     if (self.setSize > 0u && self.posInSet > 0u) {
         return [NSString stringWithFormat:@"%u of %u", self.posInSet, self.setSize];
     }
@@ -238,6 +258,7 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
 }
 
 - (NSInteger)accessibilityRowCount {
+    if (self.roleRaw == UI_A11Y_ROLE_TABLE) return (NSInteger)self.setSize;
     if (self.roleRaw == UI_A11Y_ROLE_LIST && self.childList.count > 0) {
         for (UiA11yElement *child in self.childList) {
             if (child.setSize > 0u) return (NSInteger)child.setSize;
@@ -245,6 +266,45 @@ static NSString *utf8_slice(const uint8_t *bytes, uint64_t total, uint32_t at, u
         return (NSInteger)self.childList.count;
     }
     return 0;
+}
+
+- (NSArray *)accessibilityRows {
+    if (self.roleRaw != UI_A11Y_ROLE_TABLE) return nil;
+    NSMutableArray *rows = [NSMutableArray array];
+    ax_collect_role(self, UI_A11Y_ROLE_ROW, rows, 0u);
+    return rows;
+}
+
+- (NSArray *)accessibilityColumnHeaderUIElements {
+    if (self.roleRaw != UI_A11Y_ROLE_TABLE) return nil;
+    NSMutableArray *heads = [NSMutableArray array];
+    ax_collect_role(self, UI_A11Y_ROLE_COLUMN_HEADER, heads, 0u);
+    return heads;
+}
+
+// The column count comes from the headers' set size, or the cells' when the table has no header.
+- (NSInteger)accessibilityColumnCount {
+    if (self.roleRaw != UI_A11Y_ROLE_TABLE) return 0;
+    NSMutableArray *found = [NSMutableArray array];
+    ax_collect_role(self, UI_A11Y_ROLE_COLUMN_HEADER, found, 0u);
+    if (found.count == 0) ax_collect_role(self, UI_A11Y_ROLE_CELL, found, 0u);
+    UiA11yElement *first = found.firstObject;
+    return first ? (NSInteger)first.setSize : 0;
+}
+
+- (NSRange)accessibilityRowIndexRange {
+    if (self.roleRaw == UI_A11Y_ROLE_CELL) {
+        UiA11yElement *row = self.store.byId[@(self.parentId)];
+        if (row && row.roleRaw == UI_A11Y_ROLE_ROW && row.posInSet > 0u) return NSMakeRange(row.posInSet - 1u, 1u);
+    }
+    return NSMakeRange(NSNotFound, 0u);
+}
+
+- (NSRange)accessibilityColumnIndexRange {
+    if ((self.roleRaw == UI_A11Y_ROLE_CELL || self.roleRaw == UI_A11Y_ROLE_COLUMN_HEADER) && self.posInSet > 0u) {
+        return NSMakeRange(self.posInSet - 1u, 1u);
+    }
+    return NSMakeRange(NSNotFound, 0u);
 }
 
 - (id)accessibilityParent {

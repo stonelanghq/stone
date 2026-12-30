@@ -4236,6 +4236,35 @@ static bool verify_a11y_headless(void) {
         roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
         ok = ok && roots.count > 0 && [roots.lastObject accessibilityRowCount] == 19;
 
+        // 6b. A table finds its rows and column headers below it; cells know their row and column.
+        UiA11yNode table_nodes[6] = {
+            make_ax_node(0xB000uLL, 0uLL, UI_A11Y_ROLE_TABLE, 0u, 0u, 0u, 0u, 0u, 0u, 2u),
+            make_ax_node(0xB001uLL, 0xB000uLL, UI_A11Y_ROLE_COLUMN_HEADER, 0u, 0u, 4u, 0u, 0u, 1u, 2u),
+            make_ax_node(0xB002uLL, 0xB000uLL, UI_A11Y_ROLE_COLUMN_HEADER, 0u, 4u, 5u, 0u, 0u, 2u, 2u),
+            make_ax_node(0xB003uLL, 0xB000uLL, UI_A11Y_ROLE_ROW, 0u, 0u, 0u, 0u, 0u, 2u, 2u),
+            make_ax_node(0xB004uLL, 0xB003uLL, UI_A11Y_ROLE_CELL, 0u, 0u, 0u, 0u, 0u, 2u, 2u),
+            make_ax_node(0xB005uLL, 0xB000uLL, UI_A11Y_ROLE_ROW, 0u, 0u, 0u, 0u, 0u, 1u, 2u),
+        };
+        ok = ok && ui_mac_a11y_update(ax, table_nodes, 6u, NULL, 0u, tb, tl, 0uLL, false);
+        roots = (__bridge NSArray *)ui_mac_a11y_root_children(ax);
+        NSAccessibilityElement *table = nil;
+        for (NSAccessibilityElement *r in roots) {
+            if ([[r accessibilityRole] isEqualToString:NSAccessibilityTableRole]) table = r;
+        }
+        ok = ok && table != nil
+            && [table accessibilityRowCount] == 2
+            && [table accessibilityColumnCount] == 2
+            && [table accessibilityRows].count == 2u
+            && [table accessibilityColumnHeaderUIElements].count == 2u;
+        NSAccessibilityElement *row = [table accessibilityRows].firstObject;
+        NSAccessibilityElement *cell = [row accessibilityChildren].firstObject;
+        ok = ok && [[row accessibilityRole] isEqualToString:NSAccessibilityRowRole]
+            && [[cell accessibilityRole] isEqualToString:NSAccessibilityCellRole]
+            && [cell accessibilityRowIndexRange].location == 1u
+            && [cell accessibilityColumnIndexRange].location == 1u
+            && [[table accessibilityColumnHeaderUIElements].firstObject accessibilityColumnIndexRange].location == 0u
+            && [[[table accessibilityColumnHeaderUIElements].firstObject accessibilityRoleDescription] isEqualToString:@"column header"];
+
         ui_mac_a11y_destroy(ax);
 
         // 7. Parent cycles (2-node, 3-node + lasso, self-loop) clear parentId so accessibilityParent terminates.
