@@ -1,0 +1,152 @@
+namespace bsqlite
+
+/// Unbounded ORDER BY rows held in memory past this many bytes are sorted and
+/// written to the statement's spill file as one run, the way SQLite's sorter
+/// moves runs to a temp file, so memory stays bounded while the query finishes.
+priv const ORDER_SPILL_AT: u64 = 64 << 20
+
+/// Sorted runs of ORDER BY result rows, each in its own spool.
+priv struct OrderSpill { priv runs: Vec<Spool> = [], priv floor: u64 = 0 }
+
+/// SQLite's sorter spills once it holds the page cache's worth of rows, so an
+/// explicit `PRAGMA cache_size` lowers the spill point here too (64 KiB at
+/// least). Without one it stays at ORDER_SPILL_AT.
+priv fn order_spill_at(p: Pager) -> u64 {
+    let .Some(n) = p.cache_size else { return ORDER_SPILL_AT }
+    if n == std.i64.MIN { return ORDER_SPILL_AT }
+    let bytes: u64 = if n >= 0 { n.to_u64().saturating_mul(p.pool.geometry.size) } else { (0 - n).to_u64().saturating_mul(1024) }
+    std.num.min(std.num.max(bytes, 65536), ORDER_SPILL_AT)
+}
+
+/// Whether the rows collected so far should go to a run: an ORDER BY with no
+/// LIMIT, no DISTINCT and rendered output (typed results stay in memory).
+priv fn order_spill_due(q: Query, r: Results, out: Output, at: u64) -> bool {
+    r.retained >= at && q.order.len() > 0 && r.cap == 0 && !q.distinct &&
+        !q.defer_key_err && !(out.destination is .Typed)
+}
+
+/// Sort the collected rows and move them to a new run.
+priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
+    if s.runs.len() == 0 { s.floor = w.spool_top }
+    sort_results(q, mut r.rows)?
+    let run = spool_new()
+    let buf = std.bytes.Bytes.new()
+    for row in r.rows {
+        encode_out_row(row, mut buf)
+        spool_row(mut w, mut run, buf.view_of())?
+    }
+    bk_spool_flush(mut w, mut run)?
+    r.rows.clear()
+    r.retained = 0
+    s.runs.push(move run)
+}
+
+/// Merge every run with the rows still in memory and render them in order,
+/// skipping OFFSET rows. Spilling only happens without a LIMIT.
+priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+    sort_results(q, mut r.rows)?
+    let heads: Vec<Option<OutRow>> = []
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.runs.len() {
+        heads.push(if spool_next(mut w, mut s.runs[i], mut buf)? { .Some(decode_out_row(buf.view_of())?) } else { .None })
+    }
+    let mem: u64 = 0
+    let skip: u64 = q.offset
+    let shown: u64 = 0
+    loop {
+        // The smallest head; the in-memory rows are one more sorted run.
+        let best: Option<u64> = .None
+        for i in 0..heads.len() {
+            let .Some(h) = heads[i] else { continue }
+            best = match best {
+                .None => .Some(i),
+                .Some(b) => {
+                    let .Some(cur) = heads[b] else { fail Error.Corrupt }
+                    if order_cmp(q, h, cur) is .Less { .Some(i) } else { .Some(b) }
+                }
+            }
+        }
+        let take_mem: bool = mem < r.rows.len() && match best {
+            .None => true,
+            .Some(b) => {
+                let .Some(cur) = heads[b] else { fail Error.Corrupt }
+                order_cmp(q, r.rows[mem], cur) is .Less
+            }
+        }
+        if !take_mem && best is .None { break }
+        let row: OutRow = if take_mem {
+            mem += 1
+            std.mem.replace(mut r.rows[mem - 1], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
+        } else {
+            let .Some(b) = best else { fail Error.Corrupt }
+            let next: Option<OutRow> = if spool_next(mut w, mut s.runs[b], mut buf)? { .Some(decode_out_row(buf.view_of())?) } else { .None }
+            let .Some(h) = std.mem.replace(mut heads[b], next) else { fail Error.Corrupt }
+            h
+        }
+        if skip > 0 { skip -= 1; continue }
+        if shown == 0 && mode.header { put_header(q, mut out)? }
+        render_row_vals(row, mut out)?
+        shown += 1
+    }
+    r.rows.clear()
+    r.retained = 0
+    s.runs.clear()
+    rewind_spool(mut w, s.floor)
+    shown
+}
+
+priv fn encode_out_val(v: OwnedVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0),
+        .Int(i) => { out.push_byte(1); out.push_u64_le(i.to_u64()) }
+        .Real(f) => { out.push_byte(2); out.push_u64_le(f.to_bits()) }
+        .Text(b) => { out.push_byte(3); out.push_u64_le(b.len()); out.push_bytes(b.view_of()) }
+        .Blob(b) => { out.push_byte(4); out.push_u64_le(b.len()); out.push_bytes(b.view_of()) }
+    }
+}
+
+/// ord, bytes, value and key counts, the JSON flag, then each value as a tag
+/// byte and its payload.
+priv fn encode_out_row(row: OutRow, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u64_le(row.ord)
+    out.push_u64_le(row.bytes)
+    out.push_u64_le(row.vals.len())
+    out.push_u64_le(row.keys.len())
+    out.push_byte(if row.col0_json { 1 } else { 0 })
+    for v in row.vals { encode_out_val(v, mut out) }
+    for v in row.keys { encode_out_val(v, mut out) }
+}
+
+priv fn decode_out_val(b: [u8], mut at: u64) -> OwnedVal fails { Error } {
+    if at >= b.len() { fail Error.Corrupt }
+    let tag = b[at]
+    at += 1
+    if tag == 0 { return .Null }
+    if b.len() - at < 8 { fail Error.Corrupt }
+    let word = std.bytes.load_u64_le(b, at)
+    at += 8
+    if tag == 1 { return .Int(word.to_i64()) }
+    if tag == 2 { return .Real(std.f64.from_bits(word)) }
+    if tag > 4 || word > b.len() - at { fail Error.Corrupt }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b[at..at + word])
+    at += word
+    if tag == 3 { .Text(bytes) } else { .Blob(bytes) }
+}
+
+priv fn decode_out_row(b: [u8]) -> OutRow fails { Error } {
+    if b.len() < 33 { fail Error.Corrupt }
+    let ord = std.bytes.load_u64_le(b, 0)
+    let bytes = std.bytes.load_u64_le(b, 8)
+    let nv = std.bytes.load_u64_le(b, 16)
+    let nk = std.bytes.load_u64_le(b, 24)
+    if nv > b.len() || nk > b.len() { fail Error.Corrupt }
+    let at: u64 = 33
+    let vals: Vec<OwnedVal> = Vec.with_capacity(nv)
+    for _ in 0..nv { vals.push(decode_out_val(b, mut at)?) }
+    let keys: Vec<OwnedVal> = Vec.with_capacity(nk)
+    for _ in 0..nk { keys.push(decode_out_val(b, mut at)?) }
+    if at != b.len() { fail Error.Corrupt }
+    OutRow { vals, keys, ord, bytes, col0_json: b[32] != 0 }
+}
