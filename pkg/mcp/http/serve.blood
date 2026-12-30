@@ -122,10 +122,11 @@ pub fn run(move bound: http.BoundServer, move server: Server, options: Options =
     defer handle.release()
     let live = std.sync.Shared.new_mutex<Live>(Live {
         server: move server,
-        gone: [],
+        running: std.BTreeSet.new(),
+        gone: std.BTreeSet.new(),
         initial: std.BTreeMap.new(),
         flights: std.BTreeMap.new(),
-        calls: [],
+        legacy_calls: [],
     })
     defer std.sync.Shared.release_mutex(move live)
     let jobs: std.sync.Channel<Job> = std.sync.Channel.new<Job>(std.num.max<u64>(options.queue, 1))
@@ -166,14 +167,17 @@ pub fn serve(port: u16, move server: Server, options: Options = Options {})
 
 priv struct Live {
     priv server: Server
-    /// Streams whose client closed them or cancelled their call.
-    priv gone: Vec<u64>
+    /// Streams whose handler hasn't returned yet.
+    priv running: std.BTreeSet<u64>
+    /// Running streams whose client closed them or cancelled their call.
+    priv gone: std.BTreeSet<u64>
     /// SSE bytes `Server.handle` returned with each stream, sent before its first frames.
     priv initial: std.BTreeMap<u64, Vec<u8>>
     /// The stream each live response is pulling, by `http.RequestMeta.request_id`.
     priv flights: std.BTreeMap<u64, u64>
-    /// In-flight calls and their streams, for `notifications/cancelled`.
-    priv calls: Vec<(mcp.CallId, u64)>
+    /// Running legacy calls by session and call, for `notifications/cancelled`. A `CallId` is only
+    /// unique within its `mcp.Session`, and every `2026-07-28` request has a fresh one.
+    priv legacy_calls: Vec<(str, mcp.CallId, u64)>
 }
 
 priv struct Job {
@@ -186,19 +190,19 @@ priv const ROUTE_GET: u32 = 2
 priv const ROUTE_DELETE: u32 = 3
 
 priv fn is_gone(l: Live, stream: u64) -> bool {
-    for i in 0..l.gone.len() {
-        if l.gone[i] == stream { return true }
-    }
-    false
+    l.gone.contains(stream)
 }
 
+/// Marks `stream` gone if a handler is still running for it. Streams without one (legacy `GET`
+/// listen streams, finished calls) are never recorded, so `gone` stays bounded by `running`.
 priv fn mark_gone(mut l: Live, stream: u64) {
-    if !is_gone(l, stream) { l.gone.push(stream) }
+    if l.running.contains(stream) { let _ = l.gone.insert(stream) }
 }
 
-priv fn call_stream(l: Live, call: mcp.CallId) -> Option<u64> {
-    for i in 0..l.calls.len() {
-        if l.calls[i].0 == call { return .Some(l.calls[i].1) }
+priv fn legacy_call_stream(l: Live, session: str, call: mcp.CallId) -> Option<u64> {
+    for i in 0..l.legacy_calls.len() {
+        let (sid, cid, stream) = l.legacy_calls[i]
+        if cid == call && sid == session { return .Some(stream) }
     }
     .None
 }
@@ -220,16 +224,13 @@ priv fn event_call(event: mcp.Event) -> Option<mcp.CallId> {
 /// handler didn't.
 priv fn finish_call(mut l: Live, stream: u64) {
     let _ = l.server.reply_error(stream, jsonrpc.RpcError.internal_error("the handler returned without a reply"))
-    let kept: Vec<u64> = []
-    for i in 0..l.gone.len() {
-        if l.gone[i] != stream { kept.push(l.gone[i]) }
+    let _ = l.running.remove(stream)
+    let _ = l.gone.remove(stream)
+    let calls: Vec<(str, mcp.CallId, u64)> = []
+    for i in 0..l.legacy_calls.len() {
+        if l.legacy_calls[i].2 != stream { calls.push(l.legacy_calls[i].clone()) }
     }
-    l.gone = move kept
-    let calls: Vec<(mcp.CallId, u64)> = []
-    for i in 0..l.calls.len() {
-        if l.calls[i].1 != stream { calls.push(l.calls[i]) }
-    }
-    l.calls = move calls
+    l.legacy_calls = move calls
 }
 
 priv fn work(live: std.sync.Shared<std.sync.Mutex<Live>>, jobs: std.sync.Channel<Job>, wake: http.ServerHandle) needs { Handler } {
@@ -257,21 +258,31 @@ priv enum Step {
 
 /// Decides how to answer what `Server.handle` returned, queueing a worker's job in `queued`.
 priv fn answer_outcome(mut l: Live, meta: http.RequestMeta, move outcome: Outcome, mut queued: Option<Job>) -> Step needs { Handler } {
-    let Outcome { response, event, stream_id, closed_streams, .. } = move outcome
+    let Outcome { response, event, stream_id, session_id, closed_streams } = move outcome
     for i in 0..closed_streams.len() { mark_gone(mut l, closed_streams[i]) }
     if event is .Some(ev) {
         match stream_id {
             .Some(sid) => {
-                if event_call(ev) is .Some(cid) { l.calls.push((cid, sid)) }
+                let _ = l.running.insert(sid)
+                if session_id is .Some(session) {
+                    if event_call(ev) is .Some(cid) { l.legacy_calls.push((session.clone(), cid, sid)) }
+                }
                 if Handler.quick(ev) { return .Quick { response, stream: sid, event: move ev } }
                 queued = .Some(Job { stream: sid, event: move ev })
             },
             .None => if ev is .Cancelled { call: .Some(cid), .. } {
-                if call_stream(l, cid) is .Some(sid) { mark_gone(mut l, sid) }
+                if session_id is .Some(session) {
+                    if legacy_call_stream(l, session, cid) is .Some(sid) { mark_gone(mut l, sid) }
+                }
             },
         }
     }
-    .Answer { outcome: stream_response(mut l, meta, move response) }
+    let out = stream_response(mut l, meta, move response)
+    // Without a stream to pull (its head failed and got a 500), the handler's reply has nowhere to go.
+    if !(out is .Pull { .. }) {
+        if std.mem.replace(mut queued, .None) is .Some(job) { finish_call(mut l, job.stream) }
+    }
+    .Answer { outcome: out }
 }
 
 /// The HTTP answer for `response`: SSE pulled from its stream, or a plain reply.

@@ -97,8 +97,12 @@ provide { Tools } { mcp.http.serve(8080, move server)? }
   reaches the client at once; the client above gets the first progress about 400 ms before the
   reply.
 - A `POST` that needs the handler is answered as SSE right away and its stream ends after the
-  reply. Closing that stream, or legacy `notifications/cancelled`, cancels the call:
-  `Call.cancelled()` turns true, and `Server.disconnect` frees the session's slot.
+  reply. Closing that stream cancels the call: `Call.cancelled()` turns true, and
+  `Server.disconnect` frees the call's slot. That holds for legacy sessions too, although
+  `2025-11-25` says a disconnect SHOULD NOT cancel: without `Last-Event-ID` resumption (left
+  out, see below) a reply on a closed stream can't reach the client anyway. A legacy
+  `notifications/cancelled` also sets `Call.cancelled()`, matched by session and call, and its
+  `mcp.Session` frees the slot itself.
 - One endpoint serves `2026-07-28` and `2025-11-25` side by side, chosen by
   `MCP-Protocol-Version`, including the legacy `GET` listen stream, which `DELETE` ends.
 - A handler that returns without replying answers with an internal error; when every worker is
