@@ -1124,15 +1124,23 @@ priv fn compress_8chunks_x8_blocks(
 @overflow(wrap)
 priv fn hash_8chunks_v4(bytes: [u8]) -> [u8; 32]
     requires bytes.len == 8 * CHUNK_LEN {
-    let cv: [simd<u32, 8>; 8] = compress_8chunks_x8_body(IV, bytes, 0, 0, 0, CHUNK_BLOCKS)
-    // The parent fold of [[collapse8_output_into]] and [[collapse4_output_into]], written out so
-    // all three levels are built for AVX-512 too. Unkeyed, so nothing to wipe.
+    words_to_bytes32(fold8_unkeyed(compress_8chunks_x8_body(IV, bytes, 0, 0, 0, CHUNK_BLOCKS), IV, ROOT))
+}
+
+/// The unkeyed parent fold of [[collapse8_output_into]] and [[collapse4_output_into]] over eight
+/// transposed chaining values `cv` under `key`, down to the top parent's chaining value, with `top` OR-ed into
+/// its flags: `ROOT` for a whole input, `0` for a subtree with more input after it. Written out so
+/// AVX-512 callers get all three levels built for it too; call it directly, since one more level
+/// of wrapper puts the round helpers past the compiler's copy depth (see [[mix_cv_x4]]).
+@inline(always)
+@overflow(wrap)
+priv fn fold8_unkeyed(cv: [simd<u32, 8>; 8], key: [u32; 8], top: u32) -> [u32; 8] {
     let z: simd<u32, 4> = std.simd.u32x4.splat(0u32)
     let kv: [simd<u32, 4>; 8] = [z; 8]
     let m: [simd<u32, 4>; 16] = [z; 16]
     for wi in 0..8 {
         let a: [u32; 8] = std.simd.u32x8.to_array(cv[wi])
-        kv[wi] = std.simd.u32x4.splat(IV[wi])
+        kv[wi] = std.simd.u32x4.splat(key[wi])
         m[wi] = std.simd.u32x4.from_array([a[0], a[2], a[4], a[6]])
         m[wi + 8] = std.simd.u32x4.from_array([a[1], a[3], a[5], a[7]])
     }
@@ -1141,10 +1149,10 @@ priv fn hash_8chunks_v4(bytes: [u8]) -> [u8; 32]
     for wi in 0..8 { q[wi] = std.simd.u32x4.to_array(p[wi]) }
     let pl: [u32; 16] = [q[0][0], q[1][0], q[2][0], q[3][0], q[4][0], q[5][0], q[6][0], q[7][0], q[0][1], q[1][1], q[2][1], q[3][1], q[4][1], q[5][1], q[6][1], q[7][1]]
     let pr: [u32; 16] = [q[0][2], q[1][2], q[2][2], q[3][2], q[4][2], q[5][2], q[6][2], q[7][2], q[0][3], q[1][3], q[2][3], q[3][3], q[4][3], q[5][3], q[6][3], q[7][3]]
-    let p0: [u32; 8] = compress_cv_body(IV, pl, 0, BLOCK_LEN.to_u32(), PARENT)
-    let p1: [u32; 8] = compress_cv_body(IV, pr, 0, BLOCK_LEN.to_u32(), PARENT)
-    let top: [u32; 16] = [p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7], p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7]]
-    words_to_bytes32(compress_cv_body(IV, top, 0, BLOCK_LEN.to_u32(), PARENT | ROOT))
+    let p0: [u32; 8] = compress_cv_body(key, pl, 0, BLOCK_LEN.to_u32(), PARENT)
+    let p1: [u32; 8] = compress_cv_body(key, pr, 0, BLOCK_LEN.to_u32(), PARENT)
+    let pt: [u32; 16] = [p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7], p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7]]
+    compress_cv_body(key, pt, 0, BLOCK_LEN.to_u32(), PARENT | top)
 }
 
 /// The body of [[compress_8chunks_x8_blocks]], copied into each caller so [[hash_8chunks_v4]] gets
@@ -2206,7 +2214,12 @@ priv fn compress_4chunks_x4_v4_into(mut out: [simd<u32, 4>; 8], kv: [simd<u32, 4
 /// as in [[push_cv]]; a partial last chunk goes through the streaming hasher, and otherwise the
 /// last whole chunk's value folds the stack into the root. Only one-shot `std.hash.blake3`, which has
 /// no key, reaches it (through [[hash_multi_chunk]]), so nothing here is wiped. `flags == 0` is part
-/// of its contract: a keyed caller stops with `requires_violation`.
+/// of its contract: a keyed caller stops with `requires_violation`. Built for AVX-512, since only
+/// callers that checked `std.cpu.has_avx512_v4()` reach it, so its inlined helpers are too. 8 whole
+/// chunks and a partial one take the 8-wide kernel and [[fold8_unkeyed]] instead of the streaming
+/// hasher's one-at-a-time parents. The compiler doesn't copy `mix_rows_x4` into this function's
+/// shard yet, so the fold, the partial chunk and the root still run the baseline round code.
+@target_feature(x86: "avx512_v4")
 @overflow(wrap)
 priv fn hash_few_chunks_wide(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32]
     requires flags == 0u32 && 2 * CHUNK_LEN <= bytes.len && bytes.len < 16 * CHUNK_LEN {
@@ -2227,6 +2240,13 @@ priv fn hash_few_chunks_wide(key: [u32; 8], flags: u32, bytes: [u8]) -> [u8; 32]
             let a: [u32; 4] = std.simd.u32x4.to_array(v[wi])
             for j in 0..4 { g[wi][j] = a[j] }
         }
+    } else if full == 8 {
+        // 8 whole chunks and a partial one (exactly 8 never reaches here): the 8 fold to one
+        // subtree in three levels, the partial chunk is chunk 8, and the root joins the two.
+        let left: [u32; 8] = fold8_unkeyed(compress_8chunks_x8_body(key, bytes, 0, 0, 0, CHUNK_BLOCKS), key, 0)
+        let right: [u32; 8] = compress_partial_chunk_body(key, 0, bytes[whole..len], 8, 0)
+        let m: [u32; 16] = [left[0], left[1], left[2], left[3], left[4], left[5], left[6], left[7], right[0], right[1], right[2], right[3], right[4], right[5], right[6], right[7]]
+        return words_to_bytes32(compress_cv_body(key, m, 0, BLOCK_LEN.to_u32(), PARENT | ROOT))
     } else {
         let buf: [u8; 16384] = [0u8; 16384]
         let _ = std.slice.copy_from(mut buf[0..whole], bytes[0..whole])
