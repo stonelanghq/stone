@@ -185,7 +185,7 @@ pub fn main() fails { std.sys.IoError } {
 }
 ```
 
-The kernel spreads new connections across the cores. Each core has its own copy of the layer, so keep state the cores share in a `std.sync.Shared`.
+On Linux the kernel spreads new connections across the cores; on macOS, BSD and Windows `serve_cores` serves one core. Each core has its own copy of the layer, so keep state the cores share in a `std.sync.Shared`.
 
 ### Traps and recoverable failures
 

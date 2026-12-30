@@ -882,9 +882,8 @@ pub fn serve_on(listener: std.os.Fd, options: ServeOptions, on_tick: |u64| -> Ti
 }
 
 /// Serves on every core the task pool may use. Opens one listener per core on `options.addr:port`
-/// (`SO_REUSEPORT`, so the kernel spreads new connections across them) and calls `serve_one` once
-/// per listener, each on its own thread. `serve_one` provides that core's [[App]] and serves it,
-/// usually with [[serve_on]], and handles its own failure:
+/// and calls `serve_one` once per listener, each on its own thread. `serve_one` provides that
+/// core's [[App]] and serves it, usually with [[serve_on]], and handles its own failure:
 ///
 /// ```blood
 /// http.serve_cores(8080, options, { listener =>
@@ -897,26 +896,52 @@ pub fn serve_on(listener: std.os.Fd, options: ServeOptions, on_tick: |u64| -> Ti
 /// })?
 /// ```
 ///
-/// Each core runs its own copy of the App layer, so state the cores share belongs in a
-/// `std.sync.Shared`. A core that stops leaves the others serving; this returns once all have
+/// On Linux the listeners share the port through `SO_REUSEPORT`, and the kernel spreads new
+/// connections across them. Elsewhere `SO_REUSEPORT` doesn't balance (macOS, BSD) or isn't there
+/// (Windows), so this serves one core. Each core runs its own copy of the App layer, so state the
+/// cores share belongs in a `std.sync.Shared`. When `serve_one` returns, its core's listener closes
+/// at once and new connections go to the cores still serving; this returns once every core has
 /// stopped. [[std.mem.prepare_heap_for_threads]] runs before the cores start. `@inline` lets the
 /// checker see the layer each core uses, so a layer whose state can't cross threads is refused.
 @inline
 pub fn serve_cores(port: u16, options: ServeOptions, serve_one: |std.os.Fd| -> ())
     needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
-    let cores: u64 = std.num.max<u64>(std.tasks.Tasks.width(), 1u64)
-    let shards: ListenerShards = listen_shards(options.addr, port, cores)?
+    let shards: ListenerShards = listen_shards(options.addr, port, serve_core_count())?
     std.mem.prepare_heap_for_threads()
-    let listeners: [std.os.Fd] = shards.fds.view_linear()
+    let ListenerShards { fds, port: _ } = move shards
+    let raws: Vec<i32> = Vec.new()
+    for fd in move fds { raws.push(std.os.into_raw(move fd)) }
+    let closed: Vec<std.sync.Atomic<bool>> = Vec.new()
+    for _ in 0..raws.len() { closed.push(std.sync.Atomic.new<bool>(false)) }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for i in 0..listeners.len {
-            let t: std.tasks.Task<(), std.tasks.NoError> = fork { serve_one(listeners[i]) }
+        for i in 0..raws.len() {
+            let raw: i32 = raws[i]
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let listener: std.os.Fd = std.os.from_raw(raw)
+                serve_one(listener)
+                // Out of the port's group now, so the kernel stops queueing connections here.
+                std.sys.Net.close(move listener) ?? ()
+                std.sync.Atomic.store(closed[i], true, std.sync.Ordering.Release)
+            }
             tasks.push_linear(move t)
         }
         for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
     }
-    shards.close()
+    // A core whose task never ran, because the scope was cancelled first, still holds its listener.
+    for i in 0..raws.len() {
+        if !std.sync.Atomic.load(closed[i], std.sync.Ordering.Acquire) { std.sys.Net.close(std.os.from_raw(raws[i])) ?? () }
+    }
+}
+
+/// How many cores [[serve_cores]] serves: the pool's width, kept below its carrier limit so the
+/// thread waiting for the cores never takes the last carrier, and one where `SO_REUSEPORT`
+/// doesn't spread connections across listeners.
+priv fn serve_core_count() -> u64 needs { std.tasks.Tasks } {
+    if !std.os.linux() { return 1u64 }
+    let limit: u64 = std.tasks.Tasks.carrier_limit()
+    let cap: u64 = if limit > 1u64 { limit - 1u64 } else { 1u64 }
+    std.num.max<u64>(std.num.min<u64>(std.tasks.Tasks.width(), cap), 1u64)
 }
 
 /// Serves like [[serve_on]], draining as soon as `signals` delivers a signal or `on_tick` returns
