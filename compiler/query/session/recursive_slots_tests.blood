@@ -1,0 +1,72 @@
+/// Which parts of a value a closure may have left a borrow in, for types that contain themselves,
+/// alone or through each other. Each program hands a generic `Holder` to a closure and then writes to
+/// its list of nodes. The write is refused exactly when a node can hold a borrow.
+namespace blood.query;
+
+priv const RSS_STD: str = """
+namespace std;
+pub trait Copy {}
+pub trait Discard {}
+pub enum Option<T> { None, Some { value: T } }
+pub struct Vec<T> { pub items: buf<T> }
+pub struct Box<T> { pub slot: buf<T> }
+pub struct Map<K, V> { pub keys: buf<K>, pub vals: buf<V> }
+@interior_mut
+pub struct Cell<T> { pub v: T }
+fn len<T>(b: buf<T>) -> u64 = @intrinsic("buf_len")
+fn slice_mut<T>(mut b: buf<T>, lo: u64, hi: u64) -> [T] = @intrinsic("buf_slice_mut")
+pub fn items_mut<T>(mut v: Vec<T>) -> [T] from { v } { slice_mut<T>(mut v.items, 0, len<T>(v.items)) }
+namespace std.tasks;
+pub struct CancelToken { priv addr: u64 }
+"""
+
+/// What checking the write reports for a list of `node`, declared by `types`, or `accepted`.
+priv fn rss_verdict(types: str, node: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, blood.store_v2.DiskFault, QueryFault, blood.drive.ImportFault, blood_core.SourceFault, NotFound, std.Malformed } {
+    let app = """
+namespace t;
+$types
+pub struct Holder<M> { pub core: std.Vec<$node>, pub out: std.Vec<M> }
+fn after<M>(mut h: Holder<M>, body: (mut Holder<M>) -> ()) {
+    body(mut h)
+    let b = std.items_mut<$node>(mut h.core)
+    b[0].n = 1
+}
+"""
+    let pkgs: Vec<(str, blood.PkgMeta)> = [("std", cbp_pkg("std", false, .Std, "")), ("t", cbp_pkg("t", true, .User, ""))]
+    let units: Vec<(str, str, str)> = [("std/lib.blood", "std", RSS_STD.clone()), ("t/main.blood", "t", app)]
+    let faults = cbp_faults(pkgs, units, "t:t.after", .Some(.Access), "/cbp-cache-check", .Cold)?
+    if cbp_first(faults) is .Some(f) { cbp_why_code(f.why) } else { "accepted" }
+}
+
+test "a type that contains itself keeps a closure's captures only when it can hold a borrow" {
+    let owned: Vec<(str, str)> = [
+        ("struct Node { n: u64, kids: std.Vec<Node> }", "Node"),
+        ("struct Node { n: u64, kids: std.Vec<std.Box<Node>> }", "Node"),
+        ("struct Node { n: u64, kids: std.Map<str, Node> }", "Node"),
+        ("struct Node { n: u64, twigs: std.Vec<Twig> }\nstruct Twig { nodes: std.Vec<Node>, name: str }", "Node"),
+        ("enum Json { Null, List { xs: std.Vec<Json> } }\nstruct Node { n: u64, json: Json }", "Node"),
+        ("struct Node { n: u64, kids: std.Vec<Node>, run: fn(u64) -> u64 }", "Node"),
+        ("struct Node<T> { n: u64, kids: std.Vec<Node<T>>, at: std.Option<T> }", "Node<u64>"),
+    ]
+    let borrowing: Vec<(str, str)> = [
+        ("struct Node { n: u64, kids: std.Vec<Node>, seen: [u64] }", "Node"),
+        ("struct Node { n: u64, seen: view str, kids: std.Vec<Node> }", "Node"),
+        // The borrow is in the other half of a pair, or three types away.
+        ("struct Node { n: u64, twigs: std.Vec<Twig> }\nstruct Twig { nodes: std.Vec<Node>, seen: [u64] }", "Node"),
+        ("struct Node { n: u64, twigs: std.Vec<Twig> }\nstruct Twig { leaves: std.Vec<Leaf>, nodes: std.Vec<Node> }\nstruct Leaf { twigs: std.Vec<Twig>, seen: std.Option<[u8]> }", "Node"),
+        // It arrives as a type argument: a known one, the function's own, or one more wrapper a level.
+        ("struct Node<T> { n: u64, kids: std.Vec<Node<T>>, at: std.Option<T> }", "Node<[u64]>"),
+        ("struct Node<T> { n: u64, kids: std.Vec<Node<T>>, at: std.Option<T> }", "Node<M>"),
+        ("struct Node<T> { n: u64, at: std.Option<T>, kids: std.Vec<Wrap<Node<T>>> }\nstruct Wrap<T> { t: T, seen: [u64] }", "Node<u64>"),
+        ("struct Node { n: u64, kids: std.Vec<Node>, cell: std.Cell<[u64]> }", "Node"),
+        // A handle on a running scope borrows that scope, though its fields are plain numbers.
+        ("struct Node { n: u64, kids: std.Vec<Node>, stop: std.tasks.CancelToken }", "Node"),
+    ]
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            cbp_init()?
+            for (types, node) in owned { assert "$types: ${rss_verdict(types, node)?}" == "$types: accepted" }
+            for (types, node) in borrowing { assert "$types: ${rss_verdict(types, node)?}" == "$types: cannot_mutate_immutable_borrow" }
+        }
+    }
+}
