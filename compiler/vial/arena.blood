@@ -11,11 +11,17 @@ priv struct Kept {
     returned: bool = false
 }
 
+priv fn Kept.add(mut k: Kept, more: Kept) {
+    k.again = k.again || more.again
+    k.returned = k.returned || more.returned
+}
+
 /// What can happen while memory taken by the instruction at (`block`, `inst`) is kept.
 priv fn kept_after(f: compiler.BirFunction, block: u64, inst: u64) -> Kept {
     let out = Kept {}
-    let entered: Set<u32> = Set.new()
-    // Where to go on from, and how many of the arenas opened since are still open there.
+    // The blocks it got to, and how many of the arenas opened since were still open there.
+    let entered: Map<u32, u64> = Map.new()
+    // Where to go on from, with the same number.
     let todo: Vec<(u64, u64, u64)> = [(block, inst + 1, 0)]
     loop {
         let (b, i, inner) = todo.pop() ?? return out
@@ -29,9 +35,17 @@ priv fn kept_after(f: compiler.BirFunction, block: u64, inst: u64) -> Kept {
             continue
         }
         if f.blocks[b].term is .Return { out.returned = true }
-        for next in compiler.successors(f.blocks[b].term) { if entered.insert(next) { todo.push((next.to_u64(), 0, inner)) } }
+        for next in compiler.successors(f.blocks[b].term) {
+            // Blood opens and closes arenas evenly but doesn't check it. Where they aren't, assume the worst.
+            if entered.lookup(next) is .Some(open) { out.again = out.again || open != inner; continue }
+            entered.insert(next, inner)
+            todo.push((next.to_u64(), 0, inner))
+        }
     }
 }
+
+/// Whether the function that `s` knows as `def` leaves memory in its caller's arena.
+priv fn leaves(s: Subject, def: u32, program: Vec<Kept>) -> bool { s.member.callees.lookup(def) is .Some(at) && program[at].returned }
 
 /// What can happen while memory that `s` took from an arena is kept, given the same for every function it calls.
 priv fn kept_in(s: Subject, program: Vec<Kept>) -> Kept {
@@ -39,14 +53,13 @@ priv fn kept_in(s: Subject, program: Vec<Kept>) -> Kept {
     for b in 0..s.member.function.blocks.len() {
         let insts = s.member.function.blocks[b].insts
         for i in 0..insts.len() {
-            let takes = match insts[i].op {
-                .ArenaAllocSlice => true
-                .Call { callee, .. } => s.member.callees.lookup(callee) is .Some(at) && program[at].returned
-                _ => false
+            match insts[i].op {
+                .ArenaAllocSlice => out.add(kept_after(s.member.function, b, i))
+                .Call { callee, .. } => if leaves(s, callee, program) { out.add(kept_after(s.member.function, b, i)) }
+                // Whoever gets a function as a value can run it any number of times.
+                .MakeFn { code, .. } | .MakeStackFn { code, .. } => if leaves(s, code, program) { out.again = true }
+                _ => ()
             }
-            if !takes { continue }
-            let kept = kept_after(s.member.function, b, i)
-            out = Kept { again: out.again || kept.again, returned: out.returned || kept.returned }
         }
     }
     out
