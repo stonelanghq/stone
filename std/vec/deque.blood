@@ -391,6 +391,154 @@ pub fn std.VecDeque.contains<T: std.Eq>(d: std.VecDeque<T>, x: T) -> bool {
     vd_has(d.ends[0].slice(0, d.ends[0].len()), x) || vd_has(d.ends[1].slice(0, d.ends[1].len()), x)
 }
 
+/// Which stack holds logical index `i`, and where in it. Past the end the place is past the back stack's.
+@inline(always)
+@overflow(wrap)
+priv fn vd_place<T>(d: std.VecDeque<T>, i: u64) -> (u64, u64) {
+    let fl: u64 = d.ends[0].len()
+    if i < fl { (0, fl - 1 - i) } else { (1, i - fl) }
+}
+
+/// Puts `x` at `b[at]` and returns what was there. It goes over the top of the stack, which takes no
+/// storage and asks nothing of `T`. Caller ensures `at < b.len()`.
+@inline(always)
+@overflow(wrap)
+priv fn vd_exchange<T>(mut b: buf<T>, at: u64, move x: T) -> T {
+    let last: u64 = b.len() - 1
+    if at < last { b.swap(at, last) }
+    let old: T = b.pop()
+    b.push(move x)
+    if at < last { b.swap(at, last) }
+    old
+}
+
+/// Replaces the item at logical index `i`, or `NotFound` past the end.
+@inline
+pub fn std.VecDeque.set<T>(mut d: std.VecDeque<T>, i: u64, move x: T) fails { std.NotFound } {
+    if i >= d.len() { fail std.NotFound {} }
+    let (end, at): (u64, u64) = vd_place<T>(d, i)
+    d.ends[end].set(at, move x)
+}
+
+/// Replaces the item at logical index `i` and returns the one that was there, or `NotFound` past the end.
+@inline
+pub fn std.VecDeque.replace<T>(mut d: std.VecDeque<T>, i: u64, move x: T) -> T fails { std.NotFound } {
+    if i >= d.len() { fail std.NotFound {} }
+    let (end, at): (u64, u64) = vd_place<T>(d, i)
+    vd_exchange<T>(mut d.ends[end], at, move x)
+}
+
+/// Swaps the items at logical indexes `i` and `j`. Traps `bounds_check` past the end.
+@inline
+@overflow(wrap)
+pub fn std.VecDeque.swap<T>(mut d: std.VecDeque<T>, i: u64, j: u64) {
+    let (end_i, at_i): (u64, u64) = vd_place<T>(d, i)
+    let (end_j, at_j): (u64, u64) = vd_place<T>(d, j)
+    if end_i == end_j {
+        d.ends[end_i].swap(at_i, at_j)
+        return
+    }
+    // One is on each stack, so the one on the back stack comes off its top first.
+    let (front, back): (u64, u64) = if end_i == 0 { (at_i, at_j) } else { (at_j, at_i) }
+    let last: u64 = d.ends[1].len() - 1
+    d.ends[1].swap(back, last)
+    let x: T = d.ends[1].pop()
+    let y: T = vd_exchange<T>(mut d.ends[0], front, move x)
+    d.ends[1].push(move y)
+    d.ends[1].swap(back, last)
+}
+
+/// Inserts `x` before the item at logical index `i` (at the back when `i` is the length), or `NotFound` past
+/// the end. An item on the back stack moves those behind it, and one on the front stack those before it. So
+/// in a deque filled with `push_back` alone, inserting near the front moves nearly everything.
+@overflow(wrap)
+pub fn std.VecDeque.insert<T>(mut d: std.VecDeque<T>, i: u64, move x: T) fails { std.NotFound } {
+    let fl: u64 = d.ends[0].len()
+    if i > fl + d.ends[1].len() { fail std.NotFound {} }
+    if i < fl || i == 0 {
+        d.push_front(move x)
+        vd_sink<T>(mut d.ends[0], fl - i)
+    } else {
+        d.push_back(move x)
+        vd_sink<T>(mut d.ends[1], i - fl)
+    }
+}
+
+/// Moves the top item of `b` down to `at`, and those from there up one place.
+@overflow(wrap)
+priv fn vd_sink<T>(mut b: buf<T>, at: u64) {
+    let n: u64 = b.len()
+    if at + 1 >= n { return }
+    let s: [T] = b.slice_mut(at, n)
+    let last: u64 = s.len - 1
+    if last >= s.len { return }
+    for k in 0..last { s.swap(k, last) }
+}
+
+/// Removes the item at logical index `i` and returns it, or `NotFound` past the end. Moves the same items as
+/// [[std.VecDeque.insert]].
+@overflow(wrap)
+pub fn std.VecDeque.remove<T>(mut d: std.VecDeque<T>, i: u64) -> T fails { std.NotFound } {
+    if i >= d.len() { fail std.NotFound {} }
+    let (end, at): (u64, u64) = vd_place<T>(d, i)
+    let n: u64 = d.ends[end].len()
+    remove_in_bounds<T>(mut d.ends[end], at, n)
+}
+
+/// Keeps the first `len` items and drops the rest, without allocating. A `len` at or past the length
+/// changes nothing.
+@overflow(wrap)
+pub fn std.VecDeque.truncate<T>(mut d: std.VecDeque<T>, len: u64) {
+    let fl: u64 = d.ends[0].len()
+    if len >= fl {
+        d.ends[1].truncate(len - fl)
+        return
+    }
+    d.ends[1].truncate(0)
+    vd_drop_range<T>(mut d.ends[0], 0, fl - len)
+}
+
+/// Drops `b[from..to]` and moves the rest down. Swaps keep every slot filled, so only the dropped items
+/// reach the end that's cut off.
+@overflow(wrap)
+priv fn vd_drop_range<T>(mut b: buf<T>, from: u64, to: u64) {
+    if from >= to { return }
+    let n: u64 = b.len()
+    let count: u64 = to - from
+    if to < n {
+        let s: [T] = b.slice_mut(0, n)
+        for i in to..n { s.swap(i - count, i) }
+    }
+    b.truncate(n - count)
+}
+
+/// Keeps the items `keep` accepts, in order, and drops the rest, asking about each once, front to back. If
+/// `keep` fails, earlier rejections still take effect. The failing item and those behind it stay, in order.
+@overflow(wrap)
+pub fn std.VecDeque.retain<T>(mut d: std.VecDeque<T>, keep: |T| -> bool fails E) fails E {
+    let fl: u64 = d.ends[0].len()
+    let kept: u64 = 0
+    for i in 0..fl {
+        // The front stack's first item is on top, so what's kept gathers there and the gap is below it.
+        errdefer vd_drop_range<T>(mut d.ends[0], fl - i, fl - kept)
+        if keep(d.ends[0].get(fl - 1 - i))? {
+            if kept < i { d.ends[0].swap(fl - 1 - kept, fl - 1 - i) }
+            kept += 1
+        }
+    }
+    vd_drop_range<T>(mut d.ends[0], 0, fl - kept)
+    let bl: u64 = d.ends[1].len()
+    kept = 0
+    for i in 0..bl {
+        errdefer vd_drop_range<T>(mut d.ends[1], kept, i)
+        if keep(d.ends[1].get(i))? {
+            if kept < i { d.ends[1].swap(kept, i) }
+            kept += 1
+        }
+    }
+    d.ends[1].truncate(kept)
+}
+
 /// An empty deque, so `@derive(std.Default)` accepts a `VecDeque<T>` field without extra bounds.
 impl<T> std.Default for std.VecDeque<T> {
     fn default() -> Self {
