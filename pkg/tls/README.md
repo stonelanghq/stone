@@ -69,7 +69,9 @@ X25519MLKEM768, X25519 and P-256, with key shares for X25519MLKEM768 and X25519.
 only knows X25519 picks the second share, so there's no extra round trip. `ClientConfig.groups`
 sets a custom order and opts in to P-384. When the first group is X25519MLKEM768 and X25519 is
 listed too, the client sends both shares; otherwise it sends one share, for the first group.
-Servers with empty `ServerConfig.groups` accept all four groups and prefer X25519MLKEM768. Set
+Servers with empty `ServerConfig.groups` accept all four groups and prefer X25519MLKEM768 among
+the groups the client sent shares for. When none of the client's shares is usable, the
+HelloRetryRequest asks for the first group in that order the client supports. Set
 `groups: [.X25519, .Secp256r1]` on the server to opt out of the hybrid and P-384.
 
 X25519MLKEM768 (group 0x11EC) follows draft-ietf-tls-ecdhe-mlkem: the client share is the
