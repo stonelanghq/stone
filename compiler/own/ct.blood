@@ -256,20 +256,14 @@ priv fn ct_arg_points(g: blood.cfg.Cfg, t: CtTaint, a: blood.cfg.Arg) -> Vec<u32
     }
 }
 
-/// What a call may hand back into its result or `mut` arguments: whatever any argument points
-/// into, and for a call through a callable local (a closure), that local and what it captured. A
-/// place argument always counts its own root local, whatever its type, since a slice of a
-/// fixed-size array (`mut a` passed as `mut [T]`) points into the array itself; only what the
-/// root points into needs a pointer-holding type.
+/// What a call may hand back into its result or `mut` arguments: whatever a pointer-holding
+/// argument points into, and for a call through a callable local (a closure), that local and what
+/// it captured.
 priv fn ct_call_points(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, callee: blood.Callee, args: [blood.cfg.Arg]) -> Vec<u32> {
     let out: Vec<u32> = []
     for a in args {
-        if ct_holds_ptr(t, ct_arg_ty(g, a)) {
-            for l in ct_arg_points(g, t, a) { if !out.contains(l) { out.push(l) } }
-        } else if a is blood.cfg.Arg.Site { site } && g.place_view(g.use_site(site).place).root is blood.cfg.Root.Local { local } {
-            let l = blood.Ordinal.index(local).to_u32()
-            if !out.contains(l) { out.push(l) }
-        }
+        if !ct_holds_ptr(t, ct_arg_ty(g, a)) { continue }
+        for l in ct_arg_points(g, t, a) { if !out.contains(l) { out.push(l) } }
     }
     if callee is blood.Callee.Local { local } && local.to_u64() < g.locals.rows.len() {
         if !out.contains(local) { out.push(local) }
@@ -278,11 +272,31 @@ priv fn ct_call_points(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, callee: bl
     out
 }
 
-/// Gives the result and every place argument what the call may hand back (a callee may store one
-/// argument's pointer into a `mut` one); whether any alias set grew.
-priv fn ct_call_aliases(g: blood.cfg.Cfg, env: blood.Sigs, mut t: CtTaint, dst: blood.cfg.TempId, args: [blood.cfg.Arg], conventions: Option<[blood.Binder]>, from: [u32]) -> bool {
+/// The root locals of the place arguments whose type can't hold a pointer. Only a call's result
+/// may point into them: a fixed-size array passed as a slice (`mut a` for `mut [T]`) is cut by
+/// `buf_slice_mut` on the array itself, and `keep(mut a)` can hand that slice back. A `mut`
+/// argument can't be handed one: it would need to hold a pointer.
+priv fn ct_call_roots(g: blood.cfg.Cfg, t: CtTaint, args: [blood.cfg.Arg]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in args {
+        if ct_holds_ptr(t, ct_arg_ty(g, a)) { continue }
+        if a is blood.cfg.Arg.Site { site } && g.place_view(g.use_site(site).place).root is blood.cfg.Root.Local { local } {
+            let l = blood.Ordinal.index(local).to_u32()
+            if !out.contains(l) { out.push(l) }
+        }
+    }
+    out
+}
+
+/// Gives the result `from` and `roots`, and every written place argument `from` (a callee may
+/// store one argument's pointer into a `mut` one); whether any alias set grew.
+priv fn ct_call_aliases(g: blood.cfg.Cfg, env: blood.Sigs, mut t: CtTaint, dst: blood.cfg.TempId, args: [blood.cfg.Arg], conventions: Option<[blood.Binder]>, from: [u32], roots: [u32]) -> bool {
     let changed = false
-    if ct_holds_ptr(t, g.temp_ty(dst)) && ct_alias_add(mut t, g.locals.rows.len() + blood.Ordinal.index(dst), from) { changed = true }
+    let r = g.locals.rows.len() + blood.Ordinal.index(dst)
+    if ct_holds_ptr(t, g.temp_ty(dst)) {
+        if ct_alias_add(mut t, r, from) { changed = true }
+        if ct_alias_add(mut t, r, roots) { changed = true }
+    }
     for i in 0..args.len() {
         // An intrinsic's operands carry no conventions, so every place operand counts as written.
         let written: bool = match conventions { .Some(c) => i < c.len() && c[i] is blood.Binder.Mut, .None => true }
@@ -370,7 +384,7 @@ priv fn ct_flow(g: blood.cfg.Cfg, env: blood.Sigs, op: blood.cfg.Op, mut t: CtTa
             // A result may point into what the arguments point into (a `view` return), and a `mut`
             // argument may come back pointing there too.
             let from = ct_call_points(g, env, t, callee, args)
-            let aliased = ct_call_aliases(g, env, mut t, dst, args, .Some(conventions), from)
+            let aliased = ct_call_aliases(g, env, mut t, dst, args, .Some(conventions), from, ct_call_roots(g, t, args))
             let .Some(row) = ct_callee(g, env, callee, ct_me(g)) else { return aliased }
             let changed = aliased
             if row.secret_return && ct_mark(mut t.temps, blood.Ordinal.index(dst)) { changed = true }
@@ -384,7 +398,7 @@ priv fn ct_flow(g: blood.cfg.Cfg, env: blood.Sigs, op: blood.cfg.Op, mut t: CtTa
         blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
             // A sub-slice points into what its source points into.
             let from = ct_call_points(g, env, t, blood.Callee.SelfRef, args)
-            let changed = ct_call_aliases(g, env, mut t, dst, args, .None, from)
+            let changed = ct_call_aliases(g, env, mut t, dst, args, .None, from, ct_call_roots(g, t, args))
             if blood.intrinsics.public_result_id(row) || !ct_any_secret(g, t, args) { return changed }
             if ct_mark(mut t.temps, blood.Ordinal.index(dst)) { changed = true }
             if ct_mark_sites(g, mut t, args) { changed = true }
