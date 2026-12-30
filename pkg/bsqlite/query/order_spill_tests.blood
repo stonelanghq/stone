@@ -609,3 +609,62 @@ test "GROUP BY past the memory cap scans again with its rows sorted on disk" {
         assert db.session.pager.work.spool_top == floor
     }
 }
+
+/// Rows that overflow a 4 KiB page: a 40 KiB blob `a`, then a 40 KiB text `b`
+/// that starts with its row number, so `b` sits past `a` in the overflow chain.
+priv fn os_fill_overflow(mut db: Database, n: u64) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE t(g INT, a BLOB, b TEXT); BEGIN;")?
+    let st = db.prepare("INSERT INTO t VALUES (?1, ?2, ?3)")?
+    let filled = try {
+        for i in 1..(n + 1) {
+            let b: Vec<u8> = Vec.filled(40_960, 'b')
+            let tag = std.bytes.Bytes.new()
+            tag.push_str("${10000 + i}")
+            for j in 0..tag.len() { b[j] = tag.view_of()[j] }
+            st.reset(mut db)?
+            st.bind(1, .Int((i % 10).to_i64()))?
+            st.bind(2, .Blob(Vec.filled(40_960, 0x41u8)))?
+            st.bind(3, .Text(move b))?
+            let _ = st.step(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if filled is .Err(e) { fail e }
+    let _ = db.exec("COMMIT;")?
+}
+
+test "GROUP BY past the memory cap rebuilds overflowing rows from the fields the scan loaded" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/group-spill-overflow.db", "/")?
+        defer Database.close(move db)
+        // count(DISTINCT b || b) keeps 3400 values of 80 KiB: past MAX_RETAINED.
+        // Only a's length is read, and it comes before b in the record.
+        os_fill_overflow(mut db, 3400)?
+        let floor = db.session.pager.work.spool_top
+        let r = db.query("SELECT g, count(DISTINCT b || b), sum(length(a)), max(length(b)), min(substr(b, 1, 5)) FROM t GROUP BY g")?
+        assert r.rows.len() == 10
+        for k in 0..10u64 {
+            let row = r.rows[k]
+            assert row.vals[0] is .Int(kk) && kk == k.to_i64()
+            assert row.vals[1] is .Int(340)
+            assert row.vals[2] is .Int(s) && s == 340 * 40_960
+            assert row.vals[3] is .Int(40_960)
+            let first: u64 = if k == 0 { 10 } else { k }
+            let .Text(lo) = row.vals[4] else { fail Error.Mismatch }
+            let w = std.bytes.Bytes.new()
+            w.push_str("${10000 + first}")
+            assert lo.view_of() == w.view_of()
+        }
+        // Rows reach group_concat in table order.
+        let all = db.query("SELECT g, count(DISTINCT b || b), group_concat(substr(b, 1, 5)) FROM t GROUP BY g")?
+        let g = all.rows[3]
+        let want = std.bytes.Bytes.new()
+        for i in 0..340u64 {
+            if i > 0 { want.push_byte(',') }
+            want.push_str("${10003 + 10 * i}")
+        }
+        let .Text(got) = g.vals[2] else { fail Error.Mismatch }
+        assert got.view_of() == want.view_of()
+        assert db.session.pager.work.spool_top == floor
+    }
+}
