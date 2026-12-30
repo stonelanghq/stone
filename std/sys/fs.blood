@@ -284,6 +284,10 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
         let st = std.sys.Fs.stat_os(path)?
         std.sys.FileAccess { kind: st.kind, mode: st.mode, owner: .None }
     }
+    /// Gives the file open as `fd` the owner, group and permission bits of `old`, the file it's about
+    /// to replace, as far as this process may. Does nothing by default, like the layers that aren't
+    /// the machine's own. A layer that answers an owner from [[std.sys.Fs.access_os]] needs it too.
+    fn give_access(_fd: std.os.Fd, _old: std.sys.FileAccess) fails { std.sys.IoError } { () }
     /// Whether anything stands at lossless `OsPath` `path` (`lstat`, so a dangling symlink counts).
     fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError };
     /// Removes the file, symlink, or empty directory at lossless `OsPath` `path`.
@@ -948,6 +952,13 @@ pub layer std.sys.SystemFs: std.sys.Fs {
             std.os.Errno { code } => fail std.sys.io_of(code, path.display_safe()),
         }
     }
+    fn give_access(fd: std.os.Fd, old: std.sys.FileAccess) fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { keep_access(std.os.Fd.borrow(fd).raw_fd(), old)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        }
+    }
     fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
         try {
             provide { std.os.Libc } { std.os.exists_bytes(path.view_of())? }
@@ -1454,17 +1465,6 @@ priv fn fs_kept_access(path: std.path.OsPath) -> std.Option<std.sys.FileAccess> 
     kept_access(.Some(found))
 }
 
-/// Gives `f`'s staging descriptor the owner, group and permission bits of `old`, the file it
-/// replaces. A layer that isn't the machine's own has none to keep.
-priv fn std.sys.AtomicFile.keep_access(f: std.sys.AtomicFile, old: std.sys.FileAccess) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(native) = std.sys.Fs.native_fd(f.fd) else { return }
-    try {
-        provide { std.os.Libc } { keep_access(native.inner.raw_fd(), old)? }
-    } catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, f.shown),
-    }
-}
-
 priv fn fs_write_staged_os(
     path: std.path.OsPath,
     bytes: [u8],
@@ -1472,8 +1472,8 @@ priv fn fs_write_staged_os(
     create_mode: u32,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     let keep = fs_kept_access(path)?
-    // An overwrite stays 0600 until `keep_access` has settled its group, so it's never open to more
-    // people. A layer that knows no owner may not reach the descriptor either, so it starts as is.
+    // An overwrite stays 0600 until `give_access` has settled its group, so it's never open to more
+    // people. A layer that knows no owner may not change it later either, so it starts as is.
     let staged_mode: u32 = match keep {
         .Some(old) => if old.owner is .Some(_) { 0o600 } else { (old.mode & 0o777).to_u32() },
         .None => create_mode,
@@ -1481,7 +1481,7 @@ priv fn fs_write_staged_os(
     let staged: std.sys.AtomicFile = std.sys.AtomicFile.create_os(path, staged_mode)?;
     let write_err: std.Option<std.sys.IoError> = try {
         std.sys.AtomicFile.write_all(staged, bytes)?;
-        if keep is .Some(old) { std.sys.AtomicFile.keep_access(staged, old)? }
+        if keep is .Some(old) { std.sys.Fs.give_access(staged.fd, old) catch { e => fail e.with_path(staged.shown) } }
         std.Option.None
     } catch {
         e => std.Option.Some { value: e },

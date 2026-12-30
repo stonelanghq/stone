@@ -58,17 +58,19 @@ pub const SLAB_VA_LIMIT: u64 = 0x1_0000_0000_0000u64;
 /// advising) or the chunk's next slab at its cursor, so every released slab lies behind both lists.
 pub const SLAB_MADV_RELEASE: i32 = if std.os.linux() { 4 } else { 7 };
 
-/// Minimum kept-slab admission cap for a non-worker thread, pages and all: 4 MiB. A kept slab
+/// Empty slabs a non-worker thread always keeps for reuse, pages and all: 4 MiB. A kept slab
 /// costs no page fault when it is carved again; at 4 or 64 the refaults ate the whole wall-clock
 /// gain on `map_str_insert`.
 pub const SLAB_KEEP: u64 = 256u64;
-/// Upper kept-slab admission cap for a non-worker thread (64 MiB). [[slab_keep_limit]] clamps
-/// `owned / 4` to `[[SLAB_KEEP]]..=[[SLAB_KEEP_MAX]]` so large single-thread heaps avoid repeated
-/// `madvise`/refault churn across back-to-back bursts. Because [[slab_retire]] releases only the
-/// incoming slab when `n >= keep`, a non-worker thread may retain up to `clamp(peak / 4, SLAB_KEEP, SLAB_KEEP_MAX)`
-/// slabs (at most 64 MiB) after a burst until reused or released by [[slab_abandon_all]]
-/// (`buf_flush` / thread exit); this is an admission cap, not a shrinking post-burst RSS ceiling.
-priv const SLAB_KEEP_MAX: u64 = 4096u64;
+/// Empty slabs the process's non-worker threads may keep between them past their own
+/// [[SLAB_KEEP]], counted in [[ROOT_SLAB_SHARED]]: 64 MiB for the whole process. Without them a
+/// thread that frees and rebuilds a big structure hands most of its slabs back and faults them in
+/// again every round: LangArena's `Binarytrees::Obj` (thirty 64 MiB trees) took 478,663 page faults
+/// keeping a quarter of the thread's slabs and 21,193 with this pool. One cap for the whole
+/// process bounds the empty slabs a burst leaves behind to `threads * 4 MiB + 64 MiB`. Kept slabs
+/// stay until they're carved again, trimmed, or released by [[slab_abandon_all]] (`buf_flush` /
+/// thread exit).
+pub const SLAB_KEEP_SHARED: u64 = 4096u64;
 /// Kept-slab cap for an active persistent pool worker between waves (512 KiB vs main's 4 MiB floor).
 pub const SLAB_KEEP_WORKER: u64 = 32u64;
 /// Kept-slab cap a persistent pool worker trims down to before parking idle (128 KiB; 1 MiB on 8 threads).
@@ -133,14 +135,12 @@ pub const SLAB_FULL: u64 = 2u64;
 pub const SLAB_CELLS_AT: u64 = BUF_CACHE_CLASSES * 8u64;
 /// The rest of the thread's slab words in `%BufCacheExt`: the next slab of its chunk never handed
 /// out and the chunk's end, the slabs it keeps and how many, [[SLAB_SPENT]] once the host
-/// refused it a chunk, and the count of slabs (active + kept) currently owned by this thread.
+/// refused it a chunk.
 pub const SLAB_CURSOR_AT: u64 = SLAB_CELLS_AT + SLAB_ALL_CLASSES * 24u64;
 pub const SLAB_LIMIT_AT: u64 = SLAB_CURSOR_AT + 8u64;
 pub const SLAB_KEPT_AT: u64 = SLAB_CURSOR_AT + 16u64;
 pub const SLAB_KEPT_N_AT: u64 = SLAB_CURSOR_AT + 24u64;
 pub const SLAB_SPENT_AT: u64 = SLAB_CURSOR_AT + 32u64;
-/// Slabs (active + kept) currently owned by this thread (word 29, bytes 232..240 of `%BufCacheExt`).
-priv const SLAB_OWNED_AT: u64 = SLAB_CURSOR_AT + 40u64;
 /// Lazily-allocated host stack of full [[BOX_CACHE_DEPTH]] 16-byte chains (word 30, bytes 240..248).
 pub const BOX_STASH_PTR_AT: u64 = SLAB_CURSOR_AT + 48u64;
 /// Number of full 16-byte chains currently held in [[BOX_STASH_PTR_AT]] (word 31, bytes 248..256).
@@ -467,8 +467,10 @@ priv fn slab_chunk_claim(table: u64) -> bool {
 priv fn slab_page(table: u64) -> u64 {
     let kept: u64 = rt_load_u64(table, SLAB_KEPT_AT)
     if kept != 0u64 {
+        let n: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
         rt_store_u64(table, SLAB_KEPT_AT, rt_load_u64(kept, SLAB_NEXT))
-        rt_store_u64(table, SLAB_KEPT_N_AT, rt_load_u64(table, SLAB_KEPT_N_AT) - 1u64)
+        rt_store_u64(table, SLAB_KEPT_N_AT, n - 1u64)
+        slab_kept_shrunk(n, n - 1u64, root_at(ROOT_SLAB_SHARED))
         rt_prof_retain_slab_kept(-1)
         kept
     } else {
@@ -477,7 +479,6 @@ priv fn slab_page(table: u64) -> u64 {
         if mine || slab_chunk_claim(table) {
             let at: u64 = rt_load_u64(table, SLAB_CURSOR_AT)
             rt_store_u64(table, SLAB_CURSOR_AT, at + SLAB_BYTES)
-            rt_store_u64(table, SLAB_OWNED_AT, rt_load_u64(table, SLAB_OWNED_AT) + 1u64)
             at
         } else { 0u64 }
     }
@@ -530,44 +531,48 @@ priv fn slab_release(s: u64) {
     slab_chunk_drop(c, 1u64)
 }
 
-/// Decrements `SLAB_OWNED_AT` saturating at zero so synthetic scratch tables or direct test calls
-/// to [[slab_abandon]] (not carved via [[slab_page]]) cannot underflow.
+/// How many of the process-wide [[SLAB_KEEP_SHARED]] slots a thread keeping `n` empty slabs holds:
+/// those past its own [[SLAB_KEEP]].
 @inline
 @overflow(trap)
-priv fn slab_owned_dec(table: u64) {
-    let o: u64 = rt_load_u64(table, SLAB_OWNED_AT)
-    if o > 0u64 { rt_store_u64(table, SLAB_OWNED_AT, o - 1u64) }
+priv fn slab_kept_shared(n: u64) -> u64 {
+    if n > SLAB_KEEP { n - SLAB_KEEP } else { 0u64 }
 }
 
-/// Kept-slab cap for `table`'s thread: [[SLAB_KEEP_WORKER]] on a persistent pool worker, else
-/// `SLAB_OWNED_AT / 4` clamped to `[[SLAB_KEEP]]..=[[SLAB_KEEP_MAX]]` (4..=64 MiB).
-@inline
+/// Whether a thread keeping `n` empty slabs may keep one more: a persistent pool worker below
+/// [[SLAB_KEEP_WORKER]], any other thread below [[SLAB_KEEP]], or past it when one of the
+/// [[SLAB_KEEP_SHARED]] slots counted at `shared_at` is free, which this then takes.
 @overflow(trap)
-priv fn slab_keep_limit(table: u64) -> u64 {
-    if (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) != 0u64 {
-        SLAB_KEEP_WORKER
-    } else {
-        let prop: u64 = rt_load_u64(table, SLAB_OWNED_AT) >> 2u64
-        if prop <= SLAB_KEEP { SLAB_KEEP } else if prop >= SLAB_KEEP_MAX { SLAB_KEEP_MAX } else { prop }
-    }
+priv fn slab_keep_admit(n: u64, worker: bool, shared_at: u64) -> bool {
+    if worker { return n < SLAB_KEEP_WORKER }
+    if n < SLAB_KEEP { return true }
+    if n >= SLAB_KEEP + SLAB_KEEP_SHARED { return false }
+    if rt_atomic_add_i64(shared_at, 0u64, 1) < SLAB_KEEP_SHARED.to_i64() { return true }
+    let _ = rt_atomic_add_i64(shared_at, 0u64, -1)
+    false
 }
 
-/// The owner's slab `s` every block of which came back: admitted to `SLAB_KEPT` while fewer than
-/// [[slab_keep_limit]] slabs are kept (4..=64 MiB admission cap on non-workers,
-/// [[SLAB_KEEP_WORKER]] on persistent pool workers), else handed back (already-kept slabs stay
-/// cached for reuse until popped, trimmed, or flushed via [[slab_abandon_all]]).
+/// Gives back the [[SLAB_KEEP_SHARED]] slots counted at `shared_at` that a thread's kept count no
+/// longer holds after it falls from `before` to `after`.
+@overflow(trap)
+priv fn slab_kept_shrunk(before: u64, after: u64, shared_at: u64) {
+    let gone: u64 = slab_kept_shared(before) - slab_kept_shared(after)
+    if gone > 0u64 { let _ = rt_atomic_add_i64(shared_at, 0u64, -(gone.to_i64())) }
+}
+
+/// The owner's slab `s` every block of which came back: kept for reuse when [[slab_keep_admit]]
+/// allows, else handed back.
 @cold
 @overflow(trap)
 priv fn slab_retire(table: u64, s: u64, k: u64, scrub: bool) {
     let n: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
-    if n < slab_keep_limit(table) {
+    if slab_keep_admit(n, (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) != 0u64, root_at(ROOT_SLAB_SHARED)) {
         rt_store_u64(s, SLAB_NEXT, rt_load_u64(table, SLAB_KEPT_AT))
         rt_store_u64(table, SLAB_KEPT_AT, s)
         rt_store_u64(table, SLAB_KEPT_N_AT, n + 1u64)
         rt_prof_retain_slab_kept(1)
     } else {
         slab_check_listed(s, k, scrub)
-        slab_owned_dec(table)
         slab_release(s)
     }
 }
@@ -940,7 +945,6 @@ priv fn slab_abandon_ring(table: u64, k: u64, list: u64) {
         loop (s: u64 = head) {
             let next: u64 = rt_load_u64(s, SLAB_NEXT)
             slab_abandon(s)
-            slab_owned_dec(table)
             if next == head { break } else { continue(next) }
         }
     }
@@ -961,11 +965,11 @@ priv fn slab_trim_pool(table: u64, keep_max: u64) {
         rt_store_u64(table, SLAB_KEPT_AT, rt_load_u64(s, SLAB_NEXT))
         rt_store_u64(table, SLAB_KEPT_N_AT, n - 1u64)
         slab_check_listed(s, slab_class(s), scrub)
-        slab_owned_dec(table)
         slab_release(s)
         continue(n - 1u64)
     }
     let kept_after: u64 = rt_load_u64(table, SLAB_KEPT_N_AT)
+    slab_kept_shrunk(kept_before, kept_after, root_at(ROOT_SLAB_SHARED))
     if kept_before > kept_after { rt_prof_retain_slab_kept(-((kept_before - kept_after).to_i64())) }
 }
 
@@ -978,20 +982,17 @@ priv fn slab_abandon_all(table: u64) {
     for k: u64 in 0..SLAB_ALL_CLASSES {
         let cur: u64 = rt_load_u64(table, slab_cell(k, SLAB_CUR))
         rt_store_u64(table, slab_cell(k, SLAB_CUR), 0)
-        if cur != 0 {
-            slab_owned_dec(table)
-            slab_abandon(cur)
-        }
+        if cur != 0 { slab_abandon(cur) }
         slab_abandon_ring(table, k, SLAB_AVAIL)
         slab_abandon_ring(table, k, SLAB_FULL)
     }
-    // Detach the kept list and clear owned count before walking so a caught scrub trap never
-    // leaves freed or corrupt slabs reachable on a repeat flush.
+    // Detach the kept list and give back its shared slots before walking so a caught scrub trap
+    // never leaves freed or corrupt slabs reachable on a repeat flush.
     let kept = rt_load_u64(table, SLAB_KEPT_AT)
     let kept_n = rt_load_u64(table, SLAB_KEPT_N_AT)
     rt_store_u64(table, SLAB_KEPT_AT, 0)
     rt_store_u64(table, SLAB_KEPT_N_AT, 0)
-    rt_store_u64(table, SLAB_OWNED_AT, 0)
+    slab_kept_shrunk(kept_n, 0u64, root_at(ROOT_SLAB_SHARED))
     if kept_n > 0 { rt_prof_retain_slab_kept(-(kept_n.to_i64())) }
     loop (s = kept) {
         if s == 0 { break } else {

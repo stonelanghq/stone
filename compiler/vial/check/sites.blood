@@ -1,0 +1,262 @@
+/// Lists every promise of a function: each condition that must hold for it not to trap.
+/// `op_check` names all `compiler.BirOp` variants, so a new operation doesn't compile until someone
+/// says how it can trap. `docs/vial/proofs.md` defines the terms.
+namespace blood.vial
+
+/// What a promise is about.
+@derive(Copy, Eq, std.Hash)
+pub enum PromiseKind {
+    /// The exact result fits the type.
+    Overflow
+    /// The index or range is inside the length.
+    Bounds
+    /// The divisor isn't zero, and a signed quotient fits.
+    Division
+    /// The shift is under the width.
+    Shift
+    /// The bytes are UTF-8, or a cut falls between characters.
+    Text
+    /// An `assert`, `ensures` or `where` rule holds.
+    Stated
+    /// The callee's `requires` hold. Or nothing is known about the callee, or it's one of the runtime's that can
+    /// stop the program.
+    Call
+    /// C keeps its side: no unexpected `NULL` or bad text, and callbacks on their own thread.
+    CBoundary
+    /// Execution never gets here.
+    Unreachable
+    /// The function stays inside its run-time `@budget`.
+    Budget
+}
+
+/// Who proved a promise, if anyone.
+@derive(Copy, Eq)
+pub enum Proof { Open, Blood, Vial }
+
+/// One condition at one place in a function's BIR. `inst` equals the block's instruction count for
+/// the way the block ends. `part` numbers the promises made at one place.
+@derive(Copy, Eq)
+pub struct Promise {
+    pub kind: PromiseKind
+    pub proof: Proof
+    pub block: u32
+    pub inst: u32
+    pub part: u32
+    pub origin: Option<u32>
+}
+
+/// The promises of one function, and what it leaves to others.
+pub struct Promises {
+    pub list: Vec<Promise> = []
+    /// Written `requires` clauses, which every call to this function must meet.
+    pub entry_rules: u64 = 0
+    /// Operations on raw memory, taken on trust.
+    pub raw_ops: u64 = 0
+}
+
+/// How an operation can trap, apart from the indexes in the places it names.
+@derive(Copy)
+priv enum OpCheck {
+    Never
+    /// A range check. `bounds` says whether Blood proved it.
+    Range { bounds: compiler.Bounds }
+    /// A range check and a text check. Blood proves only the first.
+    TextRange { bounds: compiler.Bounds }
+    /// A check whose proven form is a different operation.
+    Checked { kind: PromiseKind, proven: bool }
+    /// Raw memory, with nothing checked.
+    Raw
+}
+
+priv fn checked(kind: PromiseKind, proven: bool) -> OpCheck { .Checked { kind, proven } }
+
+/// `wraps` is whether the function is `@overflow(wrap)`: there, a proven `+` never had a check.
+priv fn binary_check(op: compiler.BirBinOp, wraps: bool) -> OpCheck {
+    match op {
+        .IntAddChecked | .IntSubChecked | .IntMulChecked => checked(.Overflow, false)
+        .IntAddNoWrap | .IntSubNoWrap | .IntMulNoWrap => if wraps { .Never } else { checked(.Overflow, true) }
+        .IntDivChecked | .IntRemChecked => checked(.Division, false)
+        .IntDivNonZero | .IntRemNonZero => checked(.Division, true)
+        .ShlChecked | .ShrChecked => checked(.Shift, false)
+        .ShlInRange | .ShrInRange => checked(.Shift, true)
+        .IntAddWrap | .IntSubWrap | .IntMulWrap | .IntMulHigh | .BitAnd | .BitOr | .BitXor
+        | .RotateRight | .RotateLeft | .FloatAdd | .FloatSub | .FloatMul | .FloatDiv | .FloatRem
+        | .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .ShlWrap | .ShrWrap | .Clmul | .CompressBits
+        | .ExpandBits | .Crc32cRawU64 => .Never
+    }
+}
+
+priv fn unary_check(op: compiler.BirUnaryOp, wraps: bool) -> OpCheck {
+    match op {
+        .IntNegChecked => checked(.Overflow, false)
+        .IntNegNoWrap => if wraps { .Never } else { checked(.Overflow, true) }
+        .IntNegWrap | .FloatNeg | .BoolNot | .BitNot | .TrailingZeros | .LeadingZeros | .PopCount
+        | .SwapBytes => .Never
+    }
+}
+
+/// Only lane operations that touch memory, and `Alignr`, check anything.
+priv fn lane_check(kind: compiler.LaneOpKind, bounds: compiler.Bounds) -> OpCheck {
+    match kind {
+        .Load | .LoadSlice | .Store | .StoreSlice | .Alignr => .Range { bounds }
+        .Movemask | .Select | .Swizzle | .Fma | .SatAdd | .SatSub | .ReduceAdd | .PopCount | .UDot
+        | .SDot | .Madd | .WidenU8 | .WidenI8 | .UsDot | .Compress | .FromBitmask | .Bitcast => .Never
+    }
+}
+
+/// An atomic on an address is raw memory. On a place, the ownership checker knows it.
+priv fn atomic_check(target: compiler.AtomTarget) -> OpCheck {
+    match target { .Addr(_) => .Raw, .Place(_) => .Never }
+}
+
+priv fn op_check(op: compiler.BirOp, wraps: bool) -> OpCheck {
+    match op {
+        .Binary { op: bin, .. } | .LaneBinary { op: bin, .. } => binary_check(bin, wraps)
+        .Unary { op: un, .. } => unary_check(un, wraps)
+        .LaneOp { kind, bounds, .. } => lane_check(kind, bounds)
+        .LaneGet { bounds, .. } | .StrByte { bounds, .. } | .LoadLe { bounds, .. } | .StoreLe { bounds, .. }
+        | .SliceSub { bounds, .. } | .BufGet { bounds, .. } | .BufSet { bounds, .. } | .BufPop { bounds, .. }
+        | .BufCopyBytes { bounds, .. } | .BufGrowU8 { bounds, .. } | .BufSlice { bounds, .. }
+        | .CryptoSha256Blocks { bounds, .. } | .CryptoAesCtrXor { bounds, .. }
+        | .CryptoGhashBlocks { bounds, .. } | .CryptoSha512Blocks { bounds, .. }
+        | .CryptoSha1Blocks { bounds, .. } => .Range { bounds }
+        .StrSlice { bounds, .. } | .BufStrView { bounds, .. } | .BufIntoStr { bounds, .. } => .TextRange { bounds }
+        .StrFromUtf8Unchecked => checked(.Text, false)
+        .CheckBounds => checked(.Bounds, false)
+        .RtTrap => checked(.Unreachable, false)
+        .CallFn => checked(.Call, false)
+        .CCall => checked(.CBoundary, false)
+        .AtomicLoad { target, .. } | .AtomicStore { target, .. } | .AtomicRmw { target, .. }
+        | .AtomicCmpXchg { target, .. } => atomic_check(target)
+        .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp | .RtFree
+        | .RtFreeGuarded | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64 | .RtStrFromParts
+        | .RtSliceFromParts | .RtBufFromParts | .RtJobParts | .CellLoad | .CellStore | .VolatileLoad
+        | .VolatileStore => .Raw
+        .Const | .LoadConstDef | .QuoteDef | .Copy | .Cast | .MathUnary | .BlackBox | .LaneSplat
+        | .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd | .TraceFail | .MonotonicNs | .WallNs
+        | .PerfCounter | .TestCheck | .TargetLinux | .SiteHere | .HostIo | .MakeStruct | .MakeTuple
+        | .MakeArrayRepeat | .ExtractField | .MakeEnum | .ExtractEnumTag | .ExtractEnumField
+        | .ConstructRec | .TakeRec | .ReadRecTag | .LoadPlace | .StorePlace | .DropSlot | .TakeSlot
+        | .StrConst | .StrLen | .StrEq | .StrConcat | .StrPush | .StrFromChar | .BufNew | .BufFilled
+        | .BufLen | .BufPush | .BufTruncate | .BufDropFrom | .SliceLen | .ArenaSave | .ArenaRestore
+        | .ArenaAllocSlice | .ArenaEmptySlice | .Call | .MakeFn | .MakeStackFn | .RtAlloc | .RtStateGet
+        | .RtStateSet | .RtStrParts | .AtomicFence | .AtomicAddr | .Park | .SwapPlaces | .LendPlace
+        | .VolatileZero | .TypeSize | .RtCellAddr | .CurrentTid | .TargetOs | .RtSlicePtr | .Crc32Ieee
+        | .RtBindBorrow | .CarryArith | .InterruptTake | .CpuHas | .BufPushWithinCap | .Fork => .Never
+    }
+}
+
+priv fn bounds_proof(bounds: compiler.Bounds) -> Proof {
+    match bounds { .Checked => .Open, .Proved | .IndexMax => .Blood }
+}
+
+/// Collects promises, numbering the ones made at the same place.
+priv struct SiteList {
+    priv out: Promises
+    priv block: u32 = 0
+    priv inst: u32 = 0
+    priv part: u32 = 0
+    priv origin: Option<u32> = .None
+}
+
+priv fn SiteList.enter(mut s: SiteList, block: u64, inst: u64, origin: Option<u32>) {
+    s.block = block.to_u32()
+    s.inst = inst.to_u32()
+    s.part = 0
+    s.origin = origin
+}
+
+priv fn SiteList.add(mut s: SiteList, kind: PromiseKind, proof: Proof) {
+    s.out.list.push(Promise { kind, proof, block: s.block, inst: s.inst, part: s.part, origin: s.origin })
+    s.part += 1
+}
+
+priv fn SiteList.add_check(mut s: SiteList, check: OpCheck) {
+    match check {
+        .Never => ()
+        .Range { bounds } => s.add(.Bounds, bounds_proof(bounds))
+        .TextRange { bounds } => { s.add(.Bounds, bounds_proof(bounds)); s.add(.Text, .Open) }
+        .Checked { kind, proven } => s.add(kind, if proven { .Blood } else { .Open })
+        .Raw => s.out.raw_ops += 1
+    }
+}
+
+priv fn SiteList.add_indexes(mut s: SiteList, projections: Vec<compiler.BirProj>) {
+    for p in projections {
+        if p is .Index { bounds, .. } { s.add(.Bounds, bounds_proof(bounds)) }
+    }
+}
+
+/// The memory an ownership row touches, or `None` for a row about registers or loans.
+priv fn row_memory(row: compiler.OwnershipOp) -> Option<view compiler.BirMem> {
+    match row {
+        .Read { access, .. } | .Take { access, .. } | .Copy { access, .. } | .Lend { access, .. }
+        | .Fill { access, .. } | .Replace { access, .. } | .Drop { access, .. } | .BeginEdit { access, .. }
+        | .CommitEdit { access, .. } => .Some(access)
+        .CopyReg | .LendValue | .End | .DropValue | .ScopeEnd => .None
+    }
+}
+
+/// Indexes on the ownership row that the operation itself doesn't name. Most rows repeat the
+/// operation's own place, and code generation checks that place once.
+priv fn SiteList.add_row(mut s: SiteList, inst: compiler.BirInst) {
+    let .Some(row) = inst.ownership else { return }
+    let .Some(memory) = row_memory(row) else { return }
+    match memory {
+        .Root(at) => if !names_place(inst.op, at) { s.add_indexes(at.projections) }
+        .Through { at, path, .. } => {
+            if !names_place(inst.op, at) { s.add_indexes(at.projections) }
+            s.add_indexes(path)
+        }
+    }
+}
+
+priv fn names_place(op: compiler.BirOp, at: compiler.BirPlace) -> bool {
+    compiler.any_op_place(op, { place, _ => place == at })
+}
+
+priv fn SiteList.add_end(mut s: SiteList, term: compiler.BirTerminator) {
+    let (kind, origin) = match term {
+        .Trap { kind, origin } => (kind, origin)
+        .Jump | .Branch | .Switch | .Return | .Interrupt => return
+    }
+    s.origin = origin
+    match kind {
+        .RequiresViolation => s.out.entry_rules += 1
+        // A written `assert` has a source expression. A gap the compiler fills has none.
+        .AssertionFailed => s.add(if origin is .Some(_) { .Stated } else { .Unreachable }, .Open)
+        .EnsuresViolation => s.add(.Stated, .Open)
+        // The length of an array fill, or the end of an inclusive range.
+        .BoundsCheck => s.add(.Bounds, .Open)
+        .CallbackOffThread => s.add(.CBoundary, .Open)
+        .IntegerOverflow => s.add(.Overflow, .Open)
+        .DivisionByZero => s.add(.Division, .Open)
+        .ShiftOutOfBounds => s.add(.Shift, .Open)
+        .Utf8Boundary => s.add(.Text, .Open)
+        .ArenaOutOfMemory | .StepBudgetExceeded | .HeapBudgetExceeded | .HostMemoryLimit | .HostDepthLimit
+        | .Deadlock => s.add(.Unreachable, .Open)
+    }
+}
+
+/// Every promise of `f`, in block order. `rules` says how many conditions a call to a `def` owes:
+/// the callee's `requires` clauses, which aren't in the caller's BIR.
+pub fn promises_of(f: compiler.BirFunction, rules: u32 -> u64) -> Promises {
+    let s = SiteList { out: Promises {} }
+    if f.export_name is .Some(_) { s.add(.CBoundary, .Open) }
+    if f.budget is .Some(limit) && limit.runtime { s.add(.Budget, .Open) }
+    let wraps = f.overflow is .Some(.Wrap)
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        for i in 0..block.insts.len() {
+            let inst = block.insts[i]
+            s.enter(b, i, inst.origin)
+            compiler.for_each_op_place(inst.op, { place, _ => s.add_indexes(place.projections) })
+            s.add_row(inst)
+            s.add_check(op_check(inst.op, wraps))
+            if inst.op is .Call { callee, .. } { for _ in 0..rules(callee) { s.add(.Call, .Open) } }
+        }
+        s.enter(b, block.insts.len(), .None)
+        s.add_end(block.term)
+    }
+    s.out
+}

@@ -7,12 +7,6 @@ priv const TLS_AUDIT_PROG: str = "blood-dev tls-audit-dump"
 priv const TLS_AUDIT_MARKER_FILE: str = ".tls-audit-dump-marker"
 priv const TLS_AUDIT_MARKER_VALUE: str = "blood-tls-audit-dump-v1"
 
-priv enum TlsAuditError {
-    Usage { message: str },
-    Runtime { message: str },
-    Interrupted { sig: std.sys.Signal },
-}
-
 @derive(Copy, Eq)
 priv enum TlsAuditHarness {
     Binsec,
@@ -139,7 +133,7 @@ priv fn tls_audit_harness_spec(h: TlsAuditHarness) -> TlsAuditHarnessSpec {
     }
 }
 
-priv fn tls_audit_parse_harness(raw: str) -> TlsAuditHarness fails { TlsAuditError } {
+priv fn tls_audit_parse_harness(raw: str) -> TlsAuditHarness fails { ToolError } {
     match raw {
         "binsec" => .Binsec,
         "wycheproof" => .Wycheproof,
@@ -147,7 +141,7 @@ priv fn tls_audit_parse_harness(raw: str) -> TlsAuditHarness fails { TlsAuditErr
     }
 }
 
-priv fn tls_audit_parse_lto(raw: str) -> TlsAuditLto fails { TlsAuditError } {
+priv fn tls_audit_parse_lto(raw: str) -> TlsAuditLto fails { ToolError } {
     match raw {
         "off" => .Off,
         "thin" => .Thin,
@@ -164,7 +158,7 @@ priv fn tls_audit_lto_name(lto: TlsAuditLto) -> str {
     }
 }
 
-priv fn tls_audit_parse_opt(raw: str) -> Option<TlsAuditOptLevel> fails { TlsAuditError } {
+priv fn tls_audit_parse_opt(raw: str) -> Option<TlsAuditOptLevel> fails { ToolError } {
     match raw {
         "" => .None,
         "0" => .Some(.O0),
@@ -207,11 +201,16 @@ priv fn tls_audit_cli_spec() -> cli.Spec {
     after.push("  - Stages package.blood, std/, pkg/verify/, pkg/tls/, and the chosen harness into a\n")
     after.push("    private 0700 temporary workspace with a fresh --db store, skipping .blood stores and\n")
     after.push("    rejecting symlinks, special files, and non-UTF-8 entry names.\n")
-    after.push("  - Rejects symlink OUT_DIR (including dangling symlinks), /, the repository root, and\n")
-    after.push("    HOME. Writes .tls-audit-dump-marker (blood-tls-audit-dump-v1, excluded from\n")
+    after.push("  - Rejects symlink OUT_DIR (including dangling symlinks), /, the repository root, HOME,\n")
+    after.push("    and any path overlapping (equal to, inside, or containing) a staged source tree.\n")
+    after.push("    Writes .tls-audit-dump-marker (blood-tls-audit-dump-v1, excluded from\n")
     after.push("    SHA256SUMS.txt); --force refuses non-empty directories without a valid regular marker.\n")
-    after.push("  - When set, TMPDIR must be valid UTF-8, absolute, and NUL-free; the resolved temp root\n")
-    after.push("    must not equal or sit inside OUT_DIR or the repository root (checked before --force).\n")
+    after.push("  - On non-dry-run invocations, when set and non-empty, TMPDIR must be valid UTF-8, absolute,\n")
+    after.push("    and NUL-free (empty falls back to the default temp root; on Windows, every set entry of\n")
+    after.push("    TEMP/TMP/TMPDIR is checked for UTF-8 and NUL, and the first non-empty one selects the\n")
+    after.push("    root). The resolved temp root must be an existing directory (exit 1 if missing/unusable)\n")
+    after.push("    and must not equal or sit inside OUT_DIR or the repository root (exit 2 if invalid or\n")
+    after.push("    overlapping; checked and empty staging dir created before --force clears outputs).\n")
     after.push("  - Scrubs all ambient BLOOD_* variables (retaining only BLOOD_JOBS and BLOOD_OFFLINE,\n")
     after.push("    plus resolved --cc and --cpu) and LLVM_PROFILE_FILE, and forces LC_ALL=C,\n")
     after.push("    BLOOD_STD_STORE=0, BLOOD_OBJ_CACHE=0, and a staged 0700 XDG_CACHE_HOME (leaving\n")
@@ -235,18 +234,11 @@ priv fn tls_audit_cli_spec() -> cli.Spec {
     )
 }
 
-priv fn tls_audit_env_str_strict(name: str) -> str needs { std.sys.Env } fails { TlsAuditError } {
-    let got = std.sys.Env.var_strict(name) catch {
-        std.Malformed { .. } => fail .Usage { message: "environment variable $name is not valid UTF-8" },
-    }
-    got ?? ""
-}
-
-priv fn tls_audit_resolve_config(move raw: TlsAuditCliArgs) -> TlsAuditConfig needs { std.sys.Env } fails { TlsAuditError } {
+priv fn tls_audit_resolve_config(move raw: TlsAuditCliArgs) -> TlsAuditConfig needs { std.sys.Env } fails { ToolError } {
     if raw.out_dir.is_empty() {
         fail .Usage { message: "missing required <out-dir> (run with --help for usage)" }
     }
-    let out_dir = tls_audit_strip_trailing_slashes(raw.out_dir)
+    let out_dir = strip_trailing_sep(raw.out_dir)
     let harness: TlsAuditHarness = match raw.harness {
         .Some(v) => tls_audit_parse_harness(v)?,
         .None => .Binsec,
@@ -261,11 +253,11 @@ priv fn tls_audit_resolve_config(move raw: TlsAuditCliArgs) -> TlsAuditConfig ne
     }
     let cc_spec = match raw.cc {
         .Some(v) => v,
-        .None => tls_audit_env_str_strict("BLOOD_CC")?,
+        .None => opt_env_str("BLOOD_CC")? ?? "",
     }
     let cpu = match raw.cpu {
         .Some(v) => v,
-        .None => tls_audit_env_str_strict("BLOOD_CPU")?,
+        .None => opt_env_str("BLOOD_CPU")? ?? "",
     }
     TlsAuditConfig {
         root: move raw.root,
@@ -415,14 +407,31 @@ priv fn tls_audit_format_metadata(cfg: TlsAuditConfig, spec: TlsAuditHarnessSpec
     out
 }
 
-priv fn tls_audit_write_stdout(text: str) needs { std.sys.Stdio } fails { TlsAuditError } {
+priv fn tls_audit_write_stdout(text: str) needs { std.sys.Stdio } fails { ToolError } {
     let _ = std.sys.Stdio.write_out_or_broken_pipe(text) catch {
         std.sys.IoError { kind, .. } => fail .Runtime { message: "write stdout: $kind" },
     }
 }
 
-priv fn tls_audit_tool_basename(path: str) -> str fails { TlsAuditError } {
+priv fn tls_audit_tool_basename(path: str) -> str fails { ToolError } {
     std.path.file_name(path) ?? fail .Runtime { message: "cannot determine tool name from path: $path" }
+}
+
+/// Drops `cc --version` lines that record local installation or config-file paths (`InstalledDir:`
+/// and `Configuration file:`) so `metadata.txt` omits local paths across install prefixes.
+priv fn tls_audit_strip_cc_version_paths(raw: str) -> str {
+    let out = ""
+    let first = true
+    for line in std.text.split(raw, "\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("InstalledDir:") || trimmed.starts_with("Configuration file:") {
+            continue
+        }
+        if !first { out.push("\n") }
+        out.push(line)
+        first = false
+    }
+    out
 }
 
 priv fn tls_audit_collect_metadata(
@@ -432,7 +441,7 @@ priv fn tls_audit_collect_metadata(
     base_env: std.sys.EnvMap,
     scrubbed_env: std.sys.EnvMap,
     watch: std.sys.SignalWatcher,
-) -> TlsAuditMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { TlsAuditError } {
+) -> TlsAuditMetadata needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { ToolError } {
     let cap = stage.cap_path
     let git_head = tls_audit_capture_required(
         tools.git, ["-C", repo_root.clone(), "rev-parse", "HEAD"], "", base_env, cap, .Inherit, "git rev-parse HEAD", watch,
@@ -445,9 +454,10 @@ priv fn tls_audit_collect_metadata(
     let blood_version = tls_audit_capture_required(
         tools.blood, ["--version"], stage.ws_dir, scrubbed_env, cap, .Merge, "blood --version", watch,
     )?
-    let cc_version_full = tls_audit_capture_required(
+    let cc_version_raw = tls_audit_capture_required(
         tools.cc, ["--version"], "", base_env, cap, .Merge, "cc --version", watch,
     )?
+    let cc_version_full = tls_audit_strip_cc_version_paths(cc_version_raw)
     let host_triple = tls_audit_capture_optional(
         tools.cc, ["-dumpmachine"], "", base_env, cap, .Discard, "cc -dumpmachine", watch,
     )? ?? "unknown"
@@ -480,7 +490,7 @@ priv fn tls_audit_collect_metadata(
 
 priv fn tls_audit_run_config(cfg: TlsAuditConfig) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
-    fails { TlsAuditError }
+    fails { ToolError }
 {
     if tls_audit_lstat_opt(cfg.out_dir)? is .Some(st) && st.kind is .Symlink {
         fail .Usage { message: "refusing symlink output path: ${cfg.out_dir}" }
@@ -489,7 +499,7 @@ priv fn tls_audit_run_config(cfg: TlsAuditConfig) -> u8
     let repo_root = tls_audit_find_repo_root(cfg.root)?
     let home_phys = tls_audit_resolve_home()
     tls_audit_validate_repo_root(repo_root, spec)?
-    let out_target = tls_audit_resolve_out_dir(cfg.out_dir, repo_root, home_phys)?
+    let out_target = tls_audit_resolve_out_dir(cfg.out_dir, repo_root, home_phys, spec)?
 
     let cc_label = tls_audit_pick_tool_label(cfg.cc_spec, "clang", "cc")
     let objdump_label = tls_audit_pick_tool_label(cfg.objdump_spec, "llvm-objdump", "objdump")
@@ -499,13 +509,14 @@ priv fn tls_audit_run_config(cfg: TlsAuditConfig) -> u8
         return 0u8
     }
 
+    let flavor = std.path.host_flavor()
     let tools = TlsAuditToolchain {
-        git: tls_audit_resolve_cmd("git", "git")?,
-        uname: tls_audit_resolve_cmd("uname", "uname")?,
-        blood: tls_audit_resolve_cmd(cfg.blood_spec, "blood compiler")?,
-        cc: tls_audit_resolve_cmd(cc_label, "C/LLVM compiler")?,
+        git: resolve_tool("git", "git", flavor, .BinaryOnly)?,
+        uname: resolve_tool("uname", "uname", flavor, .BinaryOnly)?,
+        blood: resolve_tool(cfg.blood_spec, "blood compiler", flavor, .BinaryOnly)?,
+        cc: resolve_tool(cc_label, "C/LLVM compiler", flavor, .BinaryOnly)?,
         objdump: match cfg.mode {
-            .Full => .Some(tls_audit_resolve_cmd(objdump_label, "disassembler")?),
+            .Full => .Some(resolve_tool(objdump_label, "disassembler", flavor, .BinaryOnly)?),
             .IrOnly => .None,
         },
     }
@@ -516,14 +527,14 @@ priv fn tls_audit_run_config(cfg: TlsAuditConfig) -> u8
     // HUP/INT/TERM held while TempDir.close_quiet removes the staged tree, and
     // create the staging directory before prepare_out_dir so a failing temp root
     // never clears existing outputs under --force.
-    let watch = tls_audit_open_signals()?
+    let watch = open_signals()?
     defer { std.sys.Signals.close(move watch) ?? () }
 
-    let stage_dir = tls_audit_create_stage_dir(tmp_root)?
+    let stage_dir = create_stage_dir(tmp_root, "blood-tls-audit-dump")?
     defer stage_dir.close_quiet()
-    tls_audit_check_signal(watch)?
+    check_signal(watch)?
 
-    let out_dir = tls_audit_prepare_out_dir(out_target, cfg.force, repo_root, home_phys)?
+    let out_dir = tls_audit_prepare_out_dir(out_target, cfg.force, repo_root, home_phys, spec)?
 
     let stage = tls_audit_stage_workspace(repo_root, stage_dir.path(), spec, watch)?
 
@@ -563,10 +574,10 @@ priv fn tls_audit_run_config(cfg: TlsAuditConfig) -> u8
         }
     }
 
-    tls_audit_check_signal(watch)?
-    tls_audit_write_regular_atomic(std.path.join(out_dir, "metadata.txt"), tls_audit_format_metadata(cfg, spec, meta))?
+    check_signal(watch)?
+    write_regular_atomic(std.path.join(out_dir, "metadata.txt"), tls_audit_format_metadata(cfg, spec, meta))?
     tls_audit_write_sha256_sums(out_dir, cfg.mode, watch)?
-    tls_audit_check_signal(watch)?
+    check_signal(watch)?
     tls_audit_write_stdout("$TLS_AUDIT_PROG: complete ($out_dir)\n")?
     0u8
 }
@@ -580,17 +591,7 @@ priv fn tls_audit_dispatch(args: [str]) -> u8
     try {
         let cfg = tls_audit_resolve_config(move parsed)?
         tls_audit_run_config(cfg)?
-    } catch {
-        TlsAuditError.Usage { message } => {
-            std.sys.Stdio.eprintln("$TLS_AUDIT_PROG: $message")
-            2u8
-        },
-        TlsAuditError.Runtime { message } => {
-            std.sys.Stdio.eprintln("$TLS_AUDIT_PROG: $message")
-            1u8
-        },
-        TlsAuditError.Interrupted { sig } => signal_exit_code(sig),
-    }
+    } catch { err => report_tool_error(TLS_AUDIT_PROG, err) }
 }
 
 priv fn tls_audit_dump(args: [str]) -> u8

@@ -73,6 +73,29 @@ test "own plan inout: unit and scalar calls propagate arg loans to borrow-bearin
     assert sa2 == "ok" && dsa2 == 0 && rsa2
 }
 
+priv const RESULT_EXTRA: str = """
+struct ViewOf { v: view str }
+fn text_read(text: view str, t: OwnedTag) -> view str from { text } { let _ = t.n; text }
+fn text_mut(text: view str, mut t: OwnedTag) -> view str from { text } { t.n = 1u64; text }
+fn text_held(text: view str, mut t: OwnedTag) -> ViewOf from { text } { t.n = 1u64; ViewOf { v: text } }
+fn text_either(text: view str, t: OwnedTag) -> view str from { text, t } { if text.len > 3u64 { text } else { t.s } }
+fn text_kept(mut into: ViewOf, t: view str) -> view str from { into } { into.v = t; into.v }
+
+"""
+
+test "own plan: a call's result doesn't borrow an argument that its callee says it can't" {
+    let tag = "let o = OwnedTag { s: std.text.concat(\"ab\", \"cd\"), n: 7u64 }"
+    let bodies: Vec<(str, str, bool)> = [
+        ("view str", "$tag; text_read(outer, o)", true), ("view str", "$tag; text_mut(outer, mut o)", true),
+        ("ViewOf", "$tag; text_held(outer, mut o)", true), ("view str", "$tag; text_either(outer, o)", false),
+        ("view str", "$tag; let into = ViewOf { v: outer }; let s: view str = o.s; text_kept(mut into, s)", false),
+    ]
+    for (result, body, accepted) in bodies {
+        let got = gate_whole_drop_probe(RESULT_EXTRA, "fn t(outer: view str) -> $result from { outer } { $body }", 1u32)?.0
+        assert (got == "ok") == accepted
+    }
+}
+
 test "own plan inout: fallible scalar calls, try-catch return, multiple mut params, and CallFn" {
     // 1. Fallible `-> u64 fails { Bad }` inside `try { ...? } catch { => return }` (including Cursor-like struct).
     let (f1, _, _, _, _, _) = gate_whole_drop_probe(INOUT_EXTRA, "fn t(outer: view str) -> u64 { let h = StrHolder { v: outer }; let k = try { let s = std.text.concat(\"ab\", \"cd\"); let vs: view str = s; ignore_str_fallible(mut h, vs)? } catch { Bad { .. } => return 0u64 }; k + h.v.len }", 2u32)?
@@ -356,4 +379,26 @@ test "own plan inout: s2_xfer_op zero-arg CallFn capture targets, keep_plain, an
     s2_tab_set_bit(mut sl4, uh_slot, 4u32)
     s2_xfer_op(ctx4, oz, mut rl4, mut sl4)
     assert s2_bit_has(sl4.bits, 1u64, mix_slot.to_u64(), 4u64) && !s2_bit_has(sl4.bits, 1u64, h_slot.to_u64(), 4u64)
+}
+
+priv fn input_buffer(input: u32) -> blood.OriginSource { .Storage { input, steps: [] } }
+
+/// The inputs a callee of three can't lend, when its result points into `result` and it stores `stored`.
+priv fn unlent_of(result: Vec<blood.OriginSource>, stored: Vec<blood.OriginSource>) -> Vec<u32> {
+    let sig = blood.FactsSig { hash: blood.zero_hash(), reads: [], changes: [[], [], []], origins: [], total: false, deterministic: true }
+    sig.result_origins = [[blood.ResultOrigin { out_steps: [], kind: .View, sources: result.clone() }]]
+    if stored.len() != 0 { sig.escapes = [blood.EscapeRow { into_param: 0, into_steps: [], kind: .View, sources: stored.clone() }] }
+    plan_unlent_inputs(sig)
+}
+
+test "own plan: a callee's result can't borrow the inputs that a full summary leaves out" {
+    assert unlent_of([input_buffer(0)], []) == [1, 2]
+    assert unlent_of([input_buffer(0), .Held { input: 2, steps: [] }, .CopiedReadOnly], []) == [1]
+    assert unlent_of([input_buffer(0)], [input_buffer(1)]) == [2]
+    for vague in [blood.OriginSource.TypeSlot { slot: 0, steps: [] }, blood.OriginSource.ScopedService { slot: 0 }] {
+        assert unlent_of([input_buffer(0), vague.clone()], []).is_empty() && unlent_of([input_buffer(0)], [vague.clone()]).is_empty()
+    }
+    assert unlent_of([], []).is_empty()
+    let unknown = blood.FactsSig { hash: blood.zero_hash(), reads: [], changes: [[], []], origins: [], total: false, deterministic: true }
+    assert plan_unlent_inputs(unknown).is_empty()
 }
