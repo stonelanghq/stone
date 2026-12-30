@@ -1,0 +1,92 @@
+/// LLVM lowering for `BirOp.CryptoCurve`: constant-time curve routines from s2n-bignum
+/// (`compiler/llvm/crypto/third_party/s2n-bignum`, generated into `s2n_x25519.blood`), run on
+/// x86-64 Linux CPUs with BMI2 (`mulx`) and ADX (`adcx`, `adox`).
+///
+/// - `CurveOp.X25519` (`try_crypto_x25519(mut out, k, u)`): `out = X25519(k, u)` (RFC 7748, with
+///   its scalar clamping and u-coordinate masking), through `curve25519_x25519_byte`.
+/// - `CurveOp.X25519Base` (`try_crypto_x25519_base(mut out, k)`): `out = X25519(k, 9)`, through
+///   `curve25519_x25519base_byte`.
+///
+/// Each routine is emitted as `module asm` that defines a weak hidden symbol, so every unit that
+/// uses it carries its own copy and the linker keeps one. It is called with the C convention and
+/// saves its own callee-saved registers. s2n-bignum leaves its scratch on the stack, so the
+/// `noinline` wrapper zeroes the [[S2N_CURVE_FRAME_BYTES]] below its own stack pointer after each
+/// call, which covers the routine's frame and return address.
+///
+/// Answers `true` after writing `out` when the cached `@__blood_has_bmi2_adx` probe finds both
+/// features. Answers `false` without writing `out` on every other target and CPU, when the target
+/// attributes turn off `bmi2` or `adx`, under `monotonic_contracts`, and in the BIR VM, so callers
+/// run their portable code. Every slice holds at least [[curve_op_len]] elements (bounds-checked).
+namespace compiler;
+
+/// Bytes of stack each s2n-bignum curve routine uses below its caller's stack pointer: the return
+/// address, six saved registers and a 488-byte frame (`subq $488, %rsp` in both routines).
+priv const S2N_CURVE_FRAME_BYTES: u64 = 544
+
+/// Zeroes [[S2N_CURVE_FRAME_BYTES]] below the stack pointer with `rep stosb`. LLVM writes an
+/// immediate as `$$n`; a Blood string spells each `$` as `$$`, so the text holds `$$$$`.
+priv fn s2n_curve_wipe_ir() -> str {
+    let f = S2N_CURVE_FRAME_BYTES
+    "  call void asm sideeffect \"leaq -${f}(%rsp), %rdi\\0A\\09movl $$$$${f}, %ecx\\0A\\09xorl %eax, %eax\\0A\\09rep stosb\", \"~{rdi},~{rcx},~{rax},~{memory},~{dirflag},~{fpsr},~{flags}\"()\n"
+}
+
+/// The routine `lines` as `module asm`, then `decl` so IR can call the symbol it defines.
+priv fn s2n_module_asm(lines: [str], decl: str) -> str {
+    let out: str = ""
+    for l in lines {
+        out.push("module asm \"")
+        out.push(l)
+        out.push("\"\n")
+    }
+    out.push(decl)
+    out
+}
+
+priv fn x25519_try_ir() -> str {
+    let out = "define internal fastcc i1 @__blood_try_x25519(ptr %out, ptr %k, ptr %u) noinline nounwind #0 {\nentry:\n"
+    out.push("  %has = call fastcc i1 @__blood_has_bmi2_adx()\n  br i1 %has, label %run, label %no\nrun:\n")
+    out.push("  call void @__blood_s2n_curve25519_x25519_byte(ptr %out, ptr %k, ptr %u)\n")
+    out.push(s2n_curve_wipe_ir())
+    out.push("  ret i1 true\nno:\n  ret i1 false\n}\n")
+    out
+}
+
+priv fn x25519_base_try_ir() -> str {
+    let out = "define internal fastcc i1 @__blood_try_x25519_base(ptr %out, ptr %k) noinline nounwind #0 {\nentry:\n"
+    out.push("  %has = call fastcc i1 @__blood_has_bmi2_adx()\n  br i1 %has, label %run, label %no\nrun:\n")
+    out.push("  call void @__blood_s2n_curve25519_x25519base_byte(ptr %out, ptr %k)\n")
+    out.push(s2n_curve_wipe_ir())
+    out.push("  ret i1 true\nno:\n  ret i1 false\n}\n")
+    out
+}
+
+/// Emits `BirOp.CryptoCurve`.
+pub fn emit_crypto_curve(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst_ok: u32, kind: CurveOp, outp: BirPlace, a: u32, b: u32, bounds: Bounds) fails { BodyGap } {
+    invalidate_union_caps(mut out, fe, outp)
+    let (op, olen) = slice_slot_parts(mut out, mut fe, c, m, mut memo, outp)?
+    let n = fresh_tmp(mut fe)
+    emit_ir2(mut out, fe, "  %cv_ap_~n = extractvalue { ptr, i64 } ~0, 0\n  %cv_al_~n = extractvalue { ptr, i64 } ~0, 1\n  %cv_bp_~n = extractvalue { ptr, i64 } ~1, 0\n  %cv_bl_~n = extractvalue { ptr, i64 } ~1, 1\n", n, reg_ssa(fe, a), reg_ssa(fe, b))
+    if !bounds_trap_free(bounds, fe.bounds) {
+        let need = curve_op_len(kind)
+        emit_ir1(mut out, fe, "  %cv_ob_~n = icmp ult i64 ~0, $need\n  %cv_ab_~n = icmp ult i64 %cv_al_~n, $need\n  %cv_bb_~n = icmp ult i64 %cv_bl_~n, $need\n  %cv_b0_~n = or i1 %cv_ob_~n, %cv_ab_~n\n  %cv_bad_~n = or i1 %cv_b0_~n, %cv_bb_~n\n", n, olen)
+        trap_guard(mut out, mut fe, TrapGuard { cond: "%cv_bad_$n", bad: "cv_trap_$n", ok: "cv_ok_$n" }, "bounds_check")
+    }
+    let rr = reg_ssa(fe, dst_ok)
+    if fe.monotonic_contracts || !(c.target is LlvmTarget.X86_64Linux) || mulx_adx_hw_disabled(c.target, c.target_attrs) {
+        emit_ir1(mut out, fe, "  ~0 = or i1 false, false\n", n, rr)
+        return
+    }
+    push_x86_has_bmi2_adx(mut fe.traps)
+    match kind {
+        CurveOp.X25519 => {
+            fe.traps.allocs.push(text_def_row("@__blood_s2n_curve25519_x25519_byte", s2n_module_asm(S2N_X25519_ASM, "declare void @__blood_s2n_curve25519_x25519_byte(ptr, ptr, ptr) nounwind\n"), true))
+            fe.traps.allocs.push(text_def_row("@__blood_try_x25519", x25519_try_ir(), true))
+            emit_ir2(mut out, fe, "  ~0 = call fastcc i1 @__blood_try_x25519(ptr ~1, ptr %cv_ap_~n, ptr %cv_bp_~n)\n", n, rr, op)
+        }
+        CurveOp.X25519Base => {
+            fe.traps.allocs.push(text_def_row("@__blood_s2n_curve25519_x25519base_byte", s2n_module_asm(S2N_X25519_BASE_ASM, "declare void @__blood_s2n_curve25519_x25519base_byte(ptr, ptr) nounwind\n"), true))
+            fe.traps.allocs.push(text_def_row("@__blood_try_x25519_base", x25519_base_try_ir(), true))
+            emit_ir2(mut out, fe, "  ~0 = call fastcc i1 @__blood_try_x25519_base(ptr ~1, ptr %cv_ap_~n)\n", n, rr, op)
+        }
+    }
+}
