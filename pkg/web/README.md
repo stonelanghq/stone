@@ -19,6 +19,7 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 | Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (tabs, copy, toggle, theme): `blood-tap.min.js`, **0 B WASM**. Tier 2: `blood-boot.min.js` + lazy `motion`/`net` chunks + WASM |
 | Fast reconciler | 56 B flat-arena `Tree`, boxed live state (`std.hot`), `BWOP` v4 single-decode UTF-16 string arena, prefix/suffix scan, `O(M log M)` LIS, automatic template cloning, and opt-in `View.memo` |
 | VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `TplBuilder`, `SlotTpl`, `SlotList`, `SlotBranch`, and `web.slots.serve` (zero dependency on `View`/`Reconciler`) |
+| Events | Delegated at the island root: `View.on` with `CLICK`, pointer, key, input, focus, `CONTEXT_MENU`, `WHEEL`, `SCROLL`, `PASTE`, drag and drop, and touch; `View.on_dom` for any other event by name, such as a custom element's `CustomEvent` |
 | Motion, net, and SSE | Dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `Num`), `v.load` / `v.on_fetch` / `c.fetch`, `v.on_route`, `web.net.events` |
 | Dev server + HMR | `pkg/web/dev` + `js/blood-dev.js`: state-preserving WASM, CSS, and server hot reload |
 | Graphics, audio, and edge | `Canvas2d`, `GpuBuf`, `AudioBuf` (`Cmds.{canvas2d,gpu,audio}`), and Cloudflare Worker adapter (`WorkerReq` / `WorkerAction`) |
