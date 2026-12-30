@@ -12,29 +12,42 @@
 /// The check reads the CFG, not the machine code the backend emits.
 namespace blood.own;
 
-/// Which temps and which root locals of one body hold secrets.
-priv struct CtTaint { temps: Vec<bool>, locals: Vec<bool> }
+/// Which temps and which root locals of one body hold secrets, and for each local and temp (locals
+/// first, then temps) the locals whose memory it may point into. A slice, buffer or view copied into
+/// another local still writes the original's memory, so a secret written through the copy marks the
+/// original too.
+priv struct CtTaint { temps: Vec<bool>, locals: Vec<bool>, alias: Vec<Vec<u32>>, ptr: Vec<bool> }
+
+/// What `Callee.SelfRef` means in the body being checked: the function's own `@ct` row, and
+/// whether its parameters are this body's locals. In a closure body `SelfRef` is still the function
+/// the closure is written in, whose parameters aren't the closure's.
+priv struct CtSelf { ct: Option<blood.SigCt>, own_locals: bool }
+
+priv fn ct_me(g: blood.cfg.Cfg) -> CtSelf { CtSelf { ct: g.header.ct.clone(), own_locals: true } }
 
 /// The first constant-time refusal in `g`, or `None`.
-pub fn check_ct(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
+pub fn check_ct(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> { ct_check_in(g, env, ct_me(g)) }
+
+priv fn ct_check_in(g: blood.cfg.Cfg, env: blood.Sigs, me: CtSelf) -> Option<blood.Diag> {
     // A closure body is never `@ct`: it gets the outside rules, which also catch a function that
-    // hands back a secret wrapped as a closure value.
+    // hands back a secret wrapped as a closure value, its own enclosing function included.
     for c in 0..g.closures.rows.len() {
-        if check_ct(g.closures.rows[c].body, env) is .Some(d) { return .Some(d) }
+        if ct_check_in(g.closures.rows[c].body, env, CtSelf { ct: me.ct.clone(), own_locals: false }) is .Some(d) { return .Some(d) }
     }
-    let .Some(ct) = g.header.ct.clone() else { return ct_plain(g, env) }
+    let own: Option<blood.SigCt> = if me.own_locals { g.header.ct.clone() } else { .None }
+    let .Some(ct) = own else { return ct_plain(g, env, me) }
     let t = ct_taint(g, env, ct)
     ct_sinks(g, env, ct, t)
 }
 
 /// Outside `@ct`: the first call that hands back a secret, through its result or a `mut`
 /// argument, or the first such function taken as a value.
-priv fn ct_plain(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
+priv fn ct_plain(g: blood.cfg.Cfg, env: blood.Sigs, me: CtSelf) -> Option<blood.Diag> {
     for b in 0..g.blocks.rows.len() {
         for id in g.blocks.rows[b].ops {
             match g.op(id) {
                 blood.cfg.Op.Call { callee, args, conventions, .. } => {
-                    let .Some(row) = ct_callee(g, env, callee) else { continue }
+                    let .Some(row) = ct_callee(g, env, callee, me) else { continue }
                     if row.secret_return {
                         return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this call returns a secret, which only an `@ct` function may hold"))
                     }
@@ -44,7 +57,7 @@ priv fn ct_plain(g: blood.cfg.Cfg, env: blood.Sigs) -> Option<blood.Diag> {
                         }
                     }
                 }
-                blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target }, .. } => if ct_value_refused(g, env, target) {
+                blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target }, .. } => if ct_value_refused(g, env, target, me) {
                     return .Some(ct_diag(blood.Code.SecretEscape, g.op_site(id), "this takes a function that hands back a secret as a value, and calls through it aren't checked"))
                 }
                 _ => {}
@@ -61,12 +74,24 @@ priv fn ct_mut_listed(row: blood.SigCt, conventions: [blood.Binder], i: u64) -> 
 
 /// Whether `target` is an `@ct` function that hands back a secret (its result, or a listed `mut`
 /// parameter): a call through it as a value would carry no `@ct` row.
-priv fn ct_value_refused(g: blood.cfg.Cfg, env: blood.Sigs, target: blood.Callee) -> bool {
-    let .Some(row) = ct_callee(g, env, target) else { return false }
+priv fn ct_value_refused(g: blood.cfg.Cfg, env: blood.Sigs, target: blood.Callee, me: CtSelf) -> bool {
+    let .Some(row) = ct_callee(g, env, target, me) else { return false }
     if row.secret_return { return true }
-    let .Some(params) = ct_callee_params(env, target) else { return true }
-    for i in row.secret { if i.to_u64() < params.len() && params[i.to_u64()].binder is blood.Binder.Mut { return true } }
+    for i in row.secret { if ct_param_mut(g, env, target, i.to_u64(), me) { return true } }
     false
+}
+
+/// Whether the callee's parameter `i` is `mut`: from its signature, or from this body's own locals
+/// when the function names itself. An unknown callee, or the enclosing function seen from a closure
+/// body, counts as `mut`.
+priv fn ct_param_mut(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, i: u64, me: CtSelf) -> bool {
+    match callee {
+        blood.Callee.SelfRef => !me.own_locals || (i < g.header.param_count.to_u64() && i < g.locals.rows.len() && g.locals.rows[i].binder is blood.Binder.Mut)
+        _ => match ct_callee_params(env, callee) {
+            .Some(params) => i < params.len() && params[i].binder is blood.Binder.Mut
+            .None => true
+        }
+    }
 }
 
 /// The callee's parameters, when it is a named function.
@@ -81,7 +106,7 @@ priv fn ct_callee_params(env: blood.Sigs, callee: blood.Callee) -> Option<Vec<bl
 }
 
 /// The `@ct` row of a call's callee, or `None` when it has none.
-priv fn ct_callee(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee) -> Option<blood.SigCt> {
+priv fn ct_callee(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee, me: CtSelf) -> Option<blood.SigCt> {
     match callee {
         blood.Callee.Slot { slot } => {
             let row = blood.row_at(env, blood.SlotPath { slots: [slot] }) ?? return .None
@@ -91,7 +116,7 @@ priv fn ct_callee(g: blood.cfg.Cfg, env: blood.Sigs, callee: blood.Callee) -> Op
                 _ => .None
             }
         }
-        blood.Callee.SelfRef => g.header.ct.clone()
+        blood.Callee.SelfRef => me.ct.clone()
         _ => .None
     }
 }
@@ -161,18 +186,168 @@ priv fn ct_any_secret(g: blood.cfg.Cfg, t: CtTaint, args: [blood.cfg.Arg]) -> bo
     false
 }
 
-/// Marks the root of every place operand secret (a `mut` operand may come back holding one).
+/// Marks the root of every place operand secret (a `mut` operand may come back holding one), and
+/// what it points into; a temp operand that points into memory (a sub-slice) marks what it points
+/// into too, since a store through it writes there.
 priv fn ct_mark_sites(g: blood.cfg.Cfg, mut t: CtTaint, args: [blood.cfg.Arg]) -> bool {
     let changed = false
     for a in args {
-        if a is blood.cfg.Arg.Site { site } && ct_mark_root(g, mut t, g.use_site(site).place) { changed = true }
+        match a {
+            blood.cfg.Arg.Site { site } => if ct_mark_mem(g, mut t, g.use_site(site).place, true) { changed = true }
+            blood.cfg.Arg.Temp { temp } => {
+                for l in t.alias[g.locals.rows.len() + blood.Ordinal.index(temp)].clone() { if ct_mark(mut t.locals, l.to_u64()) { changed = true } }
+            }
+        }
     }
+    changed
+}
+
+/// Whether a value of type `ty` can hold a pointer into memory, read once per body into `t.ptr`:
+/// the owner's `TypeQ.Reference` (a slice, view, `mut` handle or closure, inside whatever wraps
+/// it), `TypeQ.HasParam` (a generic that might be one) or `TypeQ.OwnsNonText` (owned heap storage:
+/// a `buf`, so `Vec` and `Map`, whose views point into it). Scalars, `str` and structs of them
+/// can't, so they never take part in aliasing. `std.sync.Shared<T>` holds its pointer as a
+/// `NonZeroU64` and comes out plain by design; no `@ct` function can reach through one today, since
+/// handle types have no `@ct` methods.
+priv fn ct_holds_ptr(t: CtTaint, ty: blood.TyId) -> bool {
+    let i = blood.Ordinal.index(ty)
+    i >= t.ptr.len() || t.ptr[i]
+}
+
+/// `ct_holds_ptr`'s answer for every type of the body, from the owner's classifier (which resolves
+/// a nominal's field types against its declaring signature).
+priv fn ct_ptr_types(g: blood.cfg.Cfg, env: blood.Sigs) -> Vec<bool> {
+    let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
+    let memo = type_memo_new()
+    let stack: Vec<StackFrame> = []
+    let out: Vec<bool> = []
+    for i in 0..g.types.nodes.len() {
+        let ty: blood.TyId = blood.Ordinal.of(i)
+        let r = tm_is_or(grants, g.types, env, mut memo, TypeQ.Reference, mut stack, 0u32, ty, 1, true)
+            || tm_is_or(grants, g.types, env, mut memo, TypeQ.HasParam, mut stack, 0u32, ty, 1, true)
+            || tm_is_or(grants, g.types, env, mut memo, TypeQ.OwnsNonText, mut stack, 0u32, ty, 1, true)
+        out.push(r)
+    }
+    out
+}
+
+/// The alias node of a place's root, or `None` for an arena root.
+priv fn ct_node(g: blood.cfg.Cfg, p: blood.cfg.PlaceId) -> Option<u64> {
+    match g.place_view(p).root {
+        blood.cfg.Root.Local { local } => .Some(blood.Ordinal.index(local))
+        blood.cfg.Root.Temp { temp } => .Some(g.locals.rows.len() + blood.Ordinal.index(temp))
+        blood.cfg.Root.Arena { .. } => .None
+    }
+}
+
+/// The locals a place's value may point into: its root local, and whatever that root points into.
+priv fn ct_points_into(g: blood.cfg.Cfg, t: CtTaint, p: blood.cfg.PlaceId) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if g.place_view(p).root is blood.cfg.Root.Local { local } { out.push(blood.Ordinal.index(local).to_u32()) }
+    if ct_node(g, p) is .Some(n) { for l in t.alias[n] { if !out.contains(l) { out.push(l) } } }
+    out
+}
+
+/// What an operand may point into.
+priv fn ct_arg_points(g: blood.cfg.Cfg, t: CtTaint, a: blood.cfg.Arg) -> Vec<u32> {
+    match a {
+        blood.cfg.Arg.Site { site } => ct_points_into(g, t, g.use_site(site).place)
+        blood.cfg.Arg.Temp { temp } => t.alias[g.locals.rows.len() + blood.Ordinal.index(temp)].clone()
+    }
+}
+
+/// Whether a call writes argument `i`: passed `mut`, or any operand of an intrinsic, which
+/// carries no conventions. Only written arguments' aliases go to written arguments, and that rests
+/// on the owner refusing (`cannot_mutate_immutable_borrow`) a write through anything a view
+/// argument lent, a stored pointer, or a `mut` slice rebound to an array; the guard tests in
+/// `ct_tests.blood` fail if it ever stops.
+priv fn ct_arg_written(conventions: Option<[blood.Binder]>, i: u64) -> bool {
+    match conventions { .Some(c) => i < c.len() && c[i] is blood.Binder.Mut, .None => true }
+}
+
+/// What a call may hand back into its result or `mut` arguments: whatever a pointer-holding
+/// argument points into (with `written`, only the arguments the call writes), and for a call
+/// through a callable local (a closure), that local and what it captured. A `mut` argument can
+/// only come back pointing into another written argument: the owner refuses a write through
+/// anything a view argument lent it, or through a pointer the callee stored.
+priv fn ct_call_points(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, callee: blood.Callee, args: [blood.cfg.Arg], conventions: Option<[blood.Binder]>, written: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..args.len() {
+        if written && !ct_arg_written(conventions, i) { continue }
+        if !ct_holds_ptr(t, ct_arg_ty(g, args[i])) { continue }
+        for l in ct_arg_points(g, t, args[i]) { if !out.contains(l) { out.push(l) } }
+    }
+    if callee is blood.Callee.Local { local } && local.to_u64() < g.locals.rows.len() {
+        if !out.contains(local) { out.push(local) }
+        for l in t.alias[local.to_u64()] { if !out.contains(l) { out.push(l) } }
+    }
+    out
+}
+
+/// The root locals of the place arguments whose type can't hold a pointer. Only a call's result
+/// may point into them: a fixed-size array passed as a slice (`mut a` for `mut [T]`) is cut by
+/// `buf_slice_mut` on the array itself, and `keep(mut a)` can hand that slice back. A written
+/// argument isn't given them: the owner refuses a write through a `mut` slice the callee rebound
+/// to an array (`out = a`).
+priv fn ct_call_roots(g: blood.cfg.Cfg, t: CtTaint, args: [blood.cfg.Arg]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in args {
+        if ct_holds_ptr(t, ct_arg_ty(g, a)) { continue }
+        if a is blood.cfg.Arg.Site { site } && g.place_view(g.use_site(site).place).root is blood.cfg.Root.Local { local } {
+            let l = blood.Ordinal.index(local).to_u32()
+            if !out.contains(l) { out.push(l) }
+        }
+    }
+    out
+}
+
+/// Gives the result `from` and `roots`, and every written place argument `wfrom`, what the
+/// written arguments point into (a callee may rebind one `mut` slice to another); whether any
+/// alias set grew.
+priv fn ct_call_aliases(g: blood.cfg.Cfg, env: blood.Sigs, mut t: CtTaint, dst: blood.cfg.TempId, args: [blood.cfg.Arg], conventions: Option<[blood.Binder]>, from: [u32], wfrom: [u32], roots: [u32]) -> bool {
+    let changed = false
+    let r = g.locals.rows.len() + blood.Ordinal.index(dst)
+    if ct_holds_ptr(t, g.temp_ty(dst)) {
+        if ct_alias_add(mut t, r, from) { changed = true }
+        if ct_alias_add(mut t, r, roots) { changed = true }
+    }
+    for i in 0..args.len() {
+        let written = ct_arg_written(conventions, i)
+        let .Some(site) = (if args[i] is blood.cfg.Arg.Site { site } { .Some(site) } else { .None }) else { continue }
+        let place = g.use_site(site).place
+        // Only a place that can hold a pointer can be handed one.
+        if written && ct_holds_ptr(t, g.place_view(place).ty) && ct_node(g, place) is .Some(n) && ct_alias_add(mut t, n, wfrom) { changed = true }
+    }
+    changed
+}
+
+/// Adds `from` to node `n`'s alias set; whether it grew.
+priv fn ct_alias_add(mut t: CtTaint, n: u64, from: [u32]) -> bool {
+    let changed = false
+    for l in from { if !t.alias[n].contains(l) { t.alias[n].push(l); changed = true } }
+    changed
+}
+
+/// Whether the place reaches memory a value points to: an element or a dereference.
+priv fn ct_through_memory(g: blood.cfg.Cfg, p: blood.cfg.PlaceId) -> bool {
+    for step in g.place_view(p).steps { if step is blood.cfg.Step.Element { .. } || step is blood.cfg.Step.Deref { return true } }
+    false
+}
+
+/// Marks the place's root secret and, when the write reaches memory (`writes_memory`, or an element
+/// or dereference step), every local the root points into; whether anything changed.
+priv fn ct_mark_mem(g: blood.cfg.Cfg, mut t: CtTaint, p: blood.cfg.PlaceId, writes_memory: bool) -> bool {
+    let changed = ct_mark_root(g, mut t, p)
+    if !(writes_memory || ct_through_memory(g, p)) { return changed }
+    let .Some(n) = ct_node(g, p) else { return changed }
+    for l in t.alias[n].clone() { if ct_mark(mut t.locals, l.to_u64()) { changed = true } }
     changed
 }
 
 /// The secret params and everything they reach, to a fixed point.
 priv fn ct_taint(g: blood.cfg.Cfg, env: blood.Sigs, ct: blood.SigCt) -> CtTaint {
-    let t = CtTaint { temps: Vec.filled(g.temps.rows.len(), false), locals: Vec.filled(g.locals.rows.len(), false) }
+    let nodes: u64 = g.locals.rows.len() + g.temps.rows.len()
+    let t = CtTaint { temps: Vec.filled(g.temps.rows.len(), false), locals: Vec.filled(g.locals.rows.len(), false), alias: [[] for _i in 0..nodes], ptr: ct_ptr_types(g, env) }
     for i in ct.secret { if i.to_u64() < t.locals.len() { t.locals[i.to_u64()] = true } }
     let changed = true
     while changed {
@@ -189,30 +364,67 @@ priv fn ct_taint(g: blood.cfg.Cfg, env: blood.Sigs, ct: blood.SigCt) -> CtTaint 
 /// What one op adds to the taint; whether it added anything.
 priv fn ct_flow(g: blood.cfg.Cfg, env: blood.Sigs, op: blood.cfg.Op, mut t: CtTaint) -> bool {
     match op {
-        blood.cfg.Op.Read { dst, site } => ct_root_secret(g, t, g.use_site(site).place) && ct_mark(mut t.temps, blood.Ordinal.index(dst))
-        blood.cfg.Op.Fill { dst, src } => t.temps[blood.Ordinal.index(src)] && ct_mark_root(g, mut t, dst)
-        blood.cfg.Op.Bind { local, site } => ct_root_secret(g, t, g.use_site(site).place) && ct_mark(mut t.locals, blood.Ordinal.index(local))
+        blood.cfg.Op.Read { dst, site } => {
+            let place = g.use_site(site).place
+            let n = g.locals.rows.len() + blood.Ordinal.index(dst)
+            let aliased = ct_holds_ptr(t, g.temp_ty(dst)) && ct_alias_add(mut t, n, ct_points_into(g, t, place))
+            let secret = ct_root_secret(g, t, place) && ct_mark(mut t.temps, blood.Ordinal.index(dst))
+            aliased || secret
+        }
+        blood.cfg.Op.Fill { dst, src } => {
+            let from = t.alias[g.locals.rows.len() + blood.Ordinal.index(src)].clone()
+            let aliased = ct_holds_ptr(t, g.temp_ty(src)) && ct_node(g, dst) is .Some(n) && ct_alias_add(mut t, n, from)
+            let secret = t.temps[blood.Ordinal.index(src)] && ct_mark_mem(g, mut t, dst, false)
+            aliased || secret
+        }
+        blood.cfg.Op.Bind { local, site } => {
+            let place = g.use_site(site).place
+            let li = blood.Ordinal.index(local)
+            let aliased = ct_holds_ptr(t, g.locals.rows[li].ty) && ct_alias_add(mut t, li, ct_points_into(g, t, place))
+            let changed = ct_root_secret(g, t, place) && ct_mark(mut t.locals, li)
+            // A `mut` binder writes through to what it binds.
+            let back = t.locals[li] && g.locals.rows[li].binder is blood.Binder.Mut && ct_mark_mem(g, mut t, place, true)
+            aliased || changed || back
+        }
         blood.cfg.Op.Make { dst, parts, .. } => {
-            for p in parts { if t.temps[blood.Ordinal.index(p)] { return ct_mark(mut t.temps, blood.Ordinal.index(dst)) } }
-            false
+            let n = g.locals.rows.len() + blood.Ordinal.index(dst)
+            let aliased = false
+            for p in parts { if ct_alias_add(mut t, n, t.alias[g.locals.rows.len() + blood.Ordinal.index(p)].clone()) { aliased = true } }
+            for p in parts { if t.temps[blood.Ordinal.index(p)] { return ct_mark(mut t.temps, blood.Ordinal.index(dst)) || aliased } }
+            aliased
         }
         blood.cfg.Op.Call { dst, callee, args, conventions, .. } => {
-            let .Some(row) = ct_callee(g, env, callee) else { return false }
-            let changed = row.secret_return && ct_mark(mut t.temps, blood.Ordinal.index(dst))
-            if ct_any_secret(g, t, args) && ct_mark_sites(g, mut t, args) { changed = true }
-            // A listed `mut` parameter may come back holding a secret whatever went in.
+            // A result may point into what the arguments point into (a `view` return), and a `mut`
+            // argument may come back pointing there too.
+            let from = ct_call_points(g, env, t, callee, args, .Some(conventions), false)
+            let wfrom = ct_call_points(g, env, t, callee, args, .Some(conventions), true)
+            let aliased = ct_call_aliases(g, env, mut t, dst, args, .Some(conventions), from, wfrom, ct_call_roots(g, t, args))
+            let .Some(row) = ct_callee(g, env, callee, ct_me(g)) else { return aliased }
+            let changed = aliased
+            if row.secret_return && ct_mark(mut t.temps, blood.Ordinal.index(dst)) { changed = true }
+            // A listed `mut` parameter may come back holding a secret whatever went in. An unlisted
+            // one can't: the callee's own check refuses that.
             for i in 0..args.len() {
-                if ct_mut_listed(row, conventions, i) && args[i] is blood.cfg.Arg.Site { site } && ct_mark_root(g, mut t, g.use_site(site).place) { changed = true }
+                if ct_mut_listed(row, conventions, i) && args[i] is blood.cfg.Arg.Site { site } && ct_mark_mem(g, mut t, g.use_site(site).place, true) { changed = true }
             }
             changed
         }
         blood.cfg.Op.Intrinsic { dst, row, args, .. } => {
-            if blood.intrinsics.public_result_id(row) || !ct_any_secret(g, t, args) { return false }
-            let changed = ct_mark(mut t.temps, blood.Ordinal.index(dst))
+            // A sub-slice points into what its source points into.
+            let from = ct_call_points(g, env, t, blood.Callee.SelfRef, args, .None, false)
+            let changed = ct_call_aliases(g, env, mut t, dst, args, .None, from, from, ct_call_roots(g, t, args))
+            if blood.intrinsics.public_result_id(row) || !ct_any_secret(g, t, args) { return changed }
+            if ct_mark(mut t.temps, blood.Ordinal.index(dst)) { changed = true }
             if ct_mark_sites(g, mut t, args) { changed = true }
             changed
         }
         blood.cfg.Op.Pure { dst, args, .. } => ct_any_secret(g, t, args) && ct_mark(mut t.temps, blood.Ordinal.index(dst))
+        // A closure value points into what it captures.
+        blood.cfg.Op.Closure { dst, captures, .. } => {
+            let from: Vec<u32> = []
+            for u in captures { for l in ct_points_into(g, t, g.use_site(u).place) { if !from.contains(l) { from.push(l) } } }
+            ct_alias_add(mut t, g.locals.rows.len() + blood.Ordinal.index(dst), from)
+        }
         _ => false
     }
 }
@@ -279,7 +491,7 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
     }
     match o {
         blood.cfg.Op.Pure { dst, scalar, args, traps } => {
-            if scalar is blood.cfg.Scalar.Const { target } && ct_value_refused(g, env, target) {
+            if scalar is blood.cfg.Scalar.Const { target } && ct_value_refused(g, env, target, ct_me(g)) {
                 return .Some(ct_diag(blood.Code.SecretEscape, loc, "this takes a function that hands back a secret as a value, and calls through it aren't checked"))
             }
             if !ct_any_secret(g, t, args) { return .None }
@@ -290,6 +502,9 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
             if ct_float_type(g, g.temp_ty(dst)) { return .Some(ct_diag(blood.Code.SecretFloat, loc, "this float is computed from a secret")) }
             .None
         }
+        blood.cfg.Op.Bind { local, site } => if t.locals[blood.Ordinal.index(local)] && g.locals.rows[blood.Ordinal.index(local)].binder is blood.Binder.Mut && ct_untracked(g, g.use_site(site).place) {
+            .Some(ct_diag(blood.Code.SecretEscape, loc, "this `mut` binding writes a secret where the check can't follow it"))
+        } else { .None }
         blood.cfg.Op.Fill { dst, src } => if t.temps[blood.Ordinal.index(src)] && ct_untracked(g, dst) {
             .Some(ct_diag(blood.Code.SecretEscape, loc, "this writes a secret where the check can't follow it"))
         } else { .None }
@@ -311,10 +526,14 @@ priv fn ct_op_sink(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, id: blood.cfg.
             }
             .None
         }
-        blood.cfg.Op.Call { callee, args, .. } => {
-            let row = ct_callee(g, env, callee)
-            if row is .Some(_) && ct_any_secret(g, t, args) && ct_untracked_site(g, args) {
-                return .Some(ct_diag(blood.Code.SecretEscape, loc, "this writes a secret where the check can't follow it"))
+        blood.cfg.Op.Call { callee, args, conventions, .. } => {
+            let row = ct_callee(g, env, callee, ct_me(g))
+            if row is .Some(r) {
+                for i in 0..args.len() {
+                    if ct_mut_listed(r, conventions, i) && args[i] is blood.cfg.Arg.Site { site } && ct_untracked(g, g.use_site(site).place) {
+                        return .Some(ct_diag(blood.Code.SecretEscape, loc, "this call writes a secret into a `mut` argument where the check can't follow it"))
+                    }
+                }
             }
             for i in 0..args.len() {
                 if !ct_arg_secret(g, t, args[i]) { continue }

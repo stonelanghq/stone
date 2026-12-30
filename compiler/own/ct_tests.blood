@@ -74,7 +74,7 @@ test "@ct refuses a secret while condition and a secret fail" {
 }
 
 /// The intrinsic-backed functions the cases below call, declared in a `std` namespace as `std` does.
-priv const CT_STD: str = "namespace std.ctp;\nfn to_f64(x: u64) -> f64 = @intrinsic(\"cast\")\nfn to_u8(x: u64) -> u8 = @intrinsic(\"cast\")\nfn to_u64(x: u8) -> u64 = @intrinsic(\"cast\")\nfn rotl(x: u64, n: u64) -> u64 = @intrinsic(\"rotate_left\")\nfn wsub(a: u64, b: u64) -> u64 = @intrinsic(\"wrapping_sub\")\nfn load64(bytes: [u8], at: u64) -> u64 = @intrinsic(\"load_u64_le\")\n"
+priv const CT_STD: str = "namespace std.ctp;\nfn to_f64(x: u64) -> f64 = @intrinsic(\"cast\")\nfn to_u8(x: u64) -> u8 = @intrinsic(\"cast\")\nfn to_u64(x: u8) -> u64 = @intrinsic(\"cast\")\nfn rotl(x: u64, n: u64) -> u64 = @intrinsic(\"rotate_left\")\nfn wsub(a: u64, b: u64) -> u64 = @intrinsic(\"wrapping_sub\")\nfn load64(bytes: [u8], at: u64) -> u64 = @intrinsic(\"load_u64_le\")\nfn slice_mut(mut b: buf<u64>, start: u64, end: u64) -> [u64] = @intrinsic(\"buf_slice_mut\")\n"
 
 priv fn ct_verdict_std(src: str, want: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
     compile_probe_closed("${CT_STD}namespace p;\n${src}", want)?.verdict
@@ -89,4 +89,151 @@ test "@ct passes integer casts, rotates, wrapping arithmetic and a load at a pub
 test "@ct refuses a secret converted to a float and a secret load offset" {
     assert ct_verdict_std("@ct(secret: [k, return]) fn f(k: u64) -> f64 { std.ctp.to_f64(k) }", ".f")? == "secret_float"
     assert ct_verdict_std("@ct(secret: [k, return]) fn f(b: [u8], k: u64) -> u64 { std.ctp.load64(b, k & 7) }", ".f")? == "secret_index"
+}
+
+test "@ct leaves an unlisted mut argument public after a call, so the caller may branch on it" {
+    let h = "@ct(secret: [k]) @overflow(wrap) fn h(k: u64, mut out: u64) { out = 0 }\n"
+    assert ct_verdict(h, ".h")? == "accepted"
+    assert ct_verdict("${h}@ct(secret: [k]) fn c(k: u64) -> u64 { let out: u64 = 1; h(k, mut out); if out == 0 { 1 } else { 2 } }", ".c")? == "accepted"
+}
+
+test "@ct refuses a secret left in a field of an unlisted mut parameter" {
+    assert ct_verdict("struct S { x: u64 }\n@ct(secret: [k]) fn f(k: u64, mut s: S) { s.x = k }", ".f")? == "secret_escape"
+}
+
+test "@ct refuses a secret written through a dereference" {
+    // u64, view u64, unit
+    let types = blood.Types { nodes: [blood.TyNode.Int { signed: false, bits: 64 }, blood.TyNode.View { elem: blood.Ordinal.of(0) }, blood.TyNode.Unit] }
+    let locals = blood.Column.new<blood.LocalId, blood.cfg.CfgLocal>()
+    blood.Column.append(mut locals, blood.cfg.CfgLocal { ty: blood.Ordinal.of(0), binder: blood.Binder.View })
+    blood.Column.append(mut locals, blood.cfg.CfgLocal { ty: blood.Ordinal.of(1), binder: blood.Binder.Mut })
+    let header = blood.cfg.FnHeader { ret: blood.Ordinal.of(2), param_count: 2, ct: .Some(blood.SigCt { secret: [0], secret_return: false }) }
+    let b = blood.check.CfgBuilder.start(types, locals, header)
+    let k = b.read(b.local(blood.Ordinal.of(0))?, blood.cfg.Use.Value)?
+    let through = b.step(b.local(blood.Ordinal.of(1))?, blood.cfg.Step.Deref, blood.Ordinal.of(0))
+    let _ = b.emit(blood.cfg.Op.Fill { dst: through, src: k })?
+    let unit = b.pure(blood.Ordinal.of(2), blood.cfg.Scalar.Lit { bits: 0 }, [])?
+    b.end(blood.cfg.Term.Return { value: unit })?
+    blood.cfg.seal(mut b.g, b.blocks, b.uses)
+    let d = check_ct(b.g, blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }) ?? fail NotFound {}
+    assert d.code is blood.Code.SecretEscape
+}
+
+test "@ct follows a secret written through a copy of a slice, as a `for x in mut xs` loop does" {
+    // The loop writes each element through a local copy of `xs`, which points into the same memory.
+    assert ct_verdict("@ct(secret: [k]) fn f(k: u64, mut xs: [u64]) { for x in mut xs { x = k } }", ".f")? == "secret_escape"
+    assert ct_verdict("@ct(secret: [k]) fn f(k: u64, mut xs: [u64]) { let ys: [u64] = xs; ys[0] = k }", ".f")? == "secret_escape"
+    // Listed, the same writes are fine, and a public value written through the copy is too.
+    assert ct_verdict("@ct(secret: [k, xs]) fn f(k: u64, mut xs: [u64]) { for x in mut xs { x = k } }", ".f")? == "accepted"
+    assert ct_verdict("@ct(secret: [k]) fn f(k: u64, mut xs: [u64]) { for x in mut xs { x = 0 } }", ".f")? == "accepted"
+}
+
+test "@ct marks a struct secret when a secret is written through a slice a callee stored in it" {
+    // The owner refuses this write without `@ct`; here `h` turns secret and goes to unchecked `put`.
+    let put = "struct Holder { s: [u64] }\nfn put(mut h: Holder, s: [u64]) { h.s = s }\n"
+    assert ct_verdict("${put}@ct(secret: [k]) fn f(k: u64, mut xs: [u64]) { let h = Holder { s: [] }; put(mut h, xs); h.s[0] = k }", ".f")? == "secret_escape"
+}
+
+test "@ct needn't follow a slice a stored closure hands back: storing a capturing closure is refused first" {
+    // If the language ever allows this, the check has to follow the closure's captures.
+    let refused: bool = try {
+        let _ = ct_verdict("@ct(secret: [k]) fn f(k: u64, mut xs: [u64]) { let g = || xs; let ys = g(); ys[0] = k }", ".f")?
+        false
+    } catch { blood.Unsupported { feature, .. } => feature is blood.Feature.Closure, _ => false }
+    assert refused
+}
+
+test "@ct can't name a body-less function: a @c_fn needs a body, so there's always one to check" {
+    let refused: bool = try {
+        let _ = ct_verdict("@c_fn(\"p_f\") @ct(secret: [k, return]) fn f(k: u64) -> u64", ".f")?
+        false
+    } catch { blood.Rejected { diags } => diags.len() > 0 && diags[0].code is blood.Code.Syntax, _ => false }
+    assert refused
+}
+
+test "@ct doesn't mark a slice secret because it went into the same call as a listed mut integer" {
+    let absorb = "@ct(secret: [acc]) @overflow(wrap) fn absorb(mut acc: u64, msg: [u8]) { acc = acc ^ msg.len }\n"
+    assert ct_verdict("${absorb}@ct(secret: [k]) @overflow(wrap) fn mac(k: u64, msg: [u8]) -> u64 { let acc: u64 = k; absorb(mut acc, msg); if msg[0] == 0 { 1 } else { 2 } }", ".mac")? == "accepted"
+    let state = "struct State { a: u64, b: u64 }\n@ct(secret: [st]) @overflow(wrap) fn absorb(mut st: State, data: [u8]) { st.a = st.a ^ data.len }\n"
+    assert ct_verdict("${state}@ct(secret: [k]) @overflow(wrap) fn mac(k: u64, data: [u8]) -> u64 { let st = State { a: k, b: 0 }; absorb(mut st, data); if data[0] == 0 { 1 } else { 2 } }", ".mac")? == "accepted"
+}
+
+test "@ct marks a struct secret when a secret is written through a slice stored in a struct nested in it" {
+    // A plain struct declared first, so a slot counted from the wrong signature names it.
+    let decls = "struct Plain { a: u64 }\nstruct Inner { s: [u64] }\nstruct Holder { p: Plain, i: Inner }\nfn put(mut h: Holder, s: [u64]) { h.i.s = s }\n"
+    assert ct_verdict("${decls}@ct(secret: [k]) fn f(k: u64, mut xs: [u64]) { let h = Holder { p: Plain { a: 0 }, i: Inner { s: [] } }; put(mut h, xs); h.i.s[0] = k }", ".f")? == "secret_escape"
+    // A struct of integers in the same position stays out of aliasing.
+    let plain = "struct Plain { a: u64 }\nstruct Counts { p: Plain, n: u64 }\n@ct(secret: [c]) @overflow(wrap) fn bump(mut c: Counts, msg: [u8]) { c.n = c.n + msg.len }\n"
+    assert ct_verdict("${plain}@ct(secret: [k]) @overflow(wrap) fn f(k: u64, msg: [u8]) -> u64 { let c = Counts { p: Plain { a: k }, n: 0 }; bump(mut c, msg); if msg[0] == 0 { 1 } else { 2 } }", ".f")? == "accepted"
+}
+
+test "@ct follows a secret written through a view of a mut buf" {
+    assert ct_verdict_std("@ct(secret: [k]) fn f(k: u64, mut b: buf<u64>) { let s = std.ctp.slice_mut(mut b, 0, 1); s[0] = k }", ".f")? == "secret_escape"
+    let view = "fn view(mut b: buf<u64>) -> [u64] { std.ctp.slice_mut(mut b, 0, 1) }\n"
+    assert ct_verdict_std("${view}@ct(secret: [k]) fn f(k: u64, mut b: buf<u64>) { let s = view(mut b); s[0] = k }", ".f")? == "secret_escape"
+    let own = "struct Own { items: buf<u64> }\nfn view(mut o: Own) -> [u64] { std.ctp.slice_mut(mut o.items, 0, 1) }\n"
+    assert ct_verdict_std("${own}@ct(secret: [k]) fn f(k: u64, mut o: Own) { let s = view(mut o); s[0] = k }", ".f")? == "secret_escape"
+    // A public value written the same ways is fine.
+    assert ct_verdict_std("@ct(secret: [k]) fn f(k: u64, mut b: buf<u64>) { let s = std.ctp.slice_mut(mut b, 0, 1); s[0] = 7 }", ".f")? == "accepted"
+    assert ct_verdict_std("${view}@ct(secret: [k]) fn f(k: u64, mut b: buf<u64>) { let s = view(mut b); s[0] = 7 }", ".f")? == "accepted"
+}
+
+test "@ct follows a secret written through a slice of a fixed-size array" {
+    // Passing `mut a` where a slice is expected takes a slice of the array's own storage.
+    let fill = "@ct(secret: [c, v]) fn fill(mut c: [u64], v: u64) { c[0] = v }\n"
+    assert ct_verdict("${fill}@ct(secret: [k]) fn f(k: u64, mut a: [u64; 4]) { fill(mut a, k) }", ".f")? == "secret_escape"
+    let keep = "fn keep(mut c: [u64]) -> [u64] from { c } { c }\n"
+    assert ct_verdict("${keep}@ct(secret: [k]) fn f(k: u64, mut a: [u64; 4]) { let s = keep(mut a); s[0] = k }", ".f")? == "secret_escape"
+    let blk = "struct Blk { b: [u8; 64] }\nfn keep(mut c: [u8]) -> [u8] from { c } { c }\n"
+    assert ct_verdict("${blk}@ct(secret: [k]) fn f(k: u8, mut st: Blk) { let s = keep(mut st.b); s[0] = k }", ".f")? == "secret_escape"
+    // A callee that keeps the slice public leaves the array public.
+    let zero = "@ct(secret: [v]) fn zero(mut c: [u64], v: u64) { c[0] = 0 }\n"
+    assert ct_verdict("${zero}@ct(secret: [k]) fn f(k: u64, mut a: [u64; 4]) { zero(mut a, k) }", ".f")? == "accepted"
+    assert ct_verdict("${keep}@ct(secret: [k]) fn f(k: u64, mut a: [u64; 4]) { let s = keep(mut a); s[0] = 7 }", ".f")? == "accepted"
+}
+
+test "@ct doesn't mark a plain argument secret because it went into a call beside a listed mut slice" {
+    let put = "struct Params { rounds: u64 }\n@ct(secret: [out]) fn put(mut out: [u8], p: Params) { out[0] = 0 }\n"
+    assert ct_verdict("${put}@ct(secret: [k, xs]) fn f(k: u64, mut xs: [u8]) -> u64 { let p = Params { rounds: 2 }; put(mut xs, p); if p.rounds == 0 { 1 } else { 2 } }", ".f")? == "accepted"
+    let bump = "@ct(secret: [out]) @overflow(wrap) fn bump(mut out: [u8], mut n: u64) { out[0] = 0; n = n + 1 }\n"
+    assert ct_verdict("${bump}@ct(secret: [k, xs]) @overflow(wrap) fn f(k: u64, mut xs: [u8]) -> u64 { let n: u64 = 0; bump(mut xs, mut n); if n == 0 { 1 } else { 2 } }", ".f")? == "accepted"
+}
+
+test "@ct leaves a view argument beside a listed mut slice public: nothing writes through what it lends" {
+    // `out = iv` is allowed, but the owner refuses a write through `out` afterwards, in the callee
+    // or the caller, so a secret can't land in `iv`.
+    let mix = "@ct(secret: [out]) fn mix(mut out: [u8], iv: [u8]) { out[0] = iv[0] }\n"
+    assert ct_verdict("${mix}@ct(secret: [k, xs]) fn f(k: u64, mut xs: [u8], iv: [u8]) -> u64 { mix(mut xs, iv); if iv[0] == 0 { 1 } else { 2 } }", ".f")? == "accepted"
+    assert ct_verdict("${mix}@ct(secret: [k, xs]) fn f(k: u64, mut xs: [u8]) -> u64 { let iv: [u8; 16] = [0; 16]; mix(mut xs, iv); if iv[0] == 0 { 1 } else { 2 } }", ".f")? == "accepted"
+    // An AEAD's shape: a secret key, a public nonce, a listed output.
+    let seal = "@ct(secret: [key, out]) fn seal(key: [u8], nonce: [u8], mut out: [u8]) { out[0] = key[0] ^ nonce[0] }\n"
+    assert ct_verdict("${seal}@ct(secret: [k, out]) fn f(k: [u8], mut out: [u8]) -> u64 { let nonce: [u8; 12] = [0; 12]; seal(k, nonce, mut out); if nonce[0] == 0 { 1 } else { 2 } }", ".f")? == "accepted"
+}
+
+test "@ct follows a mut slice a callee rebinds to another mut argument" {
+    // `out = iv` is allowed and the caller may then write through `xs`, so `xs` coming back
+    // holding a secret may mean `iv` holds it. Passed as a view, `iv` can't be written that way.
+    let mix = "@ct(secret: [out]) fn mix(mut out: [u8], mut iv: [u8]) { out = iv }\n"
+    assert ct_verdict("${mix}@ct(secret: [k, xs]) fn f(k: u8, mut xs: [u8], mut iv: [u8]) { mix(mut xs, mut iv) }", ".f")? == "secret_escape"
+    let view = "@ct(secret: [out]) fn mix(mut out: [u8], iv: [u8]) { out[0] = 0 }\n"
+    assert ct_verdict("${view}@ct(secret: [k, xs]) fn f(k: u8, mut xs: [u8], mut iv: [u8]) { mix(mut xs, iv) }", ".f")? == "accepted"
+}
+
+test "@ct needn't follow a mut slice rebound to an array: the owner refuses the write" {
+    let stash = "@ct(secret: [out]) fn stash(mut out: [u8], mut a: [u8; 16]) { out = a }\n"
+    assert ct_verdict("${stash}@ct(secret: [k, xs]) fn f(k: u8, mut xs: [u8], mut a: [u8; 16]) { stash(mut xs, mut a); xs[0] = k }", ".f")? == "cannot_mutate_immutable_borrow"
+}
+
+test "the owner refuses a write through a slice a view argument lent, which @ct relies on" {
+    // If either starts passing, `ct_arg_written` must give written arguments every argument's
+    // aliases again.
+    let stash = "fn stash(mut out: [u8], a: [u8]) { out = a }\n"
+    assert ct_verdict("${stash}fn f(k: u8, mut xs: [u8], a: [u8]) { stash(mut xs, a); xs[0] = k }", ".f")? == "cannot_mutate_immutable_borrow"
+    let keep = "fn keep(c: [u64]) -> [u64] from { c } { c }\n"
+    assert ct_verdict("${keep}fn f(k: u64, mut a: [u64; 4]) { let s = keep(a); s[0] = k }", ".f")? == "cannot_mutate_immutable_borrow"
+    let put = "struct Holder { s: [u64] }\nfn put(mut h: Holder, mut s: [u64]) { h.s = s }\n"
+    assert ct_verdict("${put}fn f(k: u64, mut xs: [u64]) { let h = Holder { s: [] }; put(mut h, mut xs); h.s[0] = k }", ".f")? == "cannot_mutate_immutable_borrow"
+    // A callee that only writes through `out` leaves it pointing where it did, so the write passes.
+    let copy = "fn copy(mut out: [u8], a: [u8]) { out[0] = a[0] }\n"
+    assert ct_verdict("${copy}fn f(k: u8, mut xs: [u8], a: [u8]) { copy(mut xs, a); xs[0] = k }", ".f")? == "accepted"
 }

@@ -1218,3 +1218,53 @@ test "dx wiring: @ct refuses a function that hands back a secret taken as a valu
         assert d.code is blood.Code.SecretEscape
     }
 }
+
+test "dx wiring: a closure body gets the outside @ct rules, and an @ct function may name itself as a value" {
+    provide { std.os.Libc } {
+        let inside = "namespace own;\n@ct(secret: [return])\nfn key() -> u64 { 7 }\nfn apply(f: || -> u64) -> u64 { f() }\nfn user() -> u64 { apply(|| key()) }\n"
+        let (d, _) = dx_stage_and_check_diag(inside, "own.user")?
+        assert d.code is blood.Code.SecretEscape
+        let selfref = "namespace own;\nfn keep(g: |u64| -> u64) -> u64 { 0 }\n@ct\nfn f(x: u64) -> u64 { keep(f) }\n"
+        assert try { let _ = dx_stage_and_check_diag(selfref, "own.f")?; false } catch { NotFound => true, _ => ? }
+    }
+}
+
+test "dx wiring: an @ct function may take itself as a value unless that hands back a secret" {
+    provide { std.os.Libc } {
+        let keep = "namespace own;\nfn keep(g: fn(u64) -> u64) -> u64 { 0 }\n"
+        // The same shape with a secret result is refused, so the other two reach the check.
+        let (d, _) = dx_stage_and_check_diag("${keep}@ct(secret: [x, return])\nfn f(x: u64) -> u64 { keep(f) }\n", "own.f")?
+        assert d.code is blood.Code.SecretEscape
+        for head in ["@ct", "@ct(secret: [x])"] {
+            assert try { let _ = dx_stage_and_check_diag("${keep}${head}\nfn f(x: u64) -> u64 { keep(f) }\n", "own.f")?; false } catch { NotFound => true, _ => ? }
+        }
+    }
+}
+
+test "dx wiring: a written closure that calls its enclosing @ct function hands back a secret" {
+    provide { std.os.Libc } {
+        let decls = "namespace own;\nfn keep(g: |u64| -> u64) -> u64 { 0 }\nfn apply(g: || -> u64) -> u64 { g() }\n"
+        for body in ["keep(|y| f(y))", "keep(|y| apply(|| f(y)))"] {
+            let (d, _) = dx_stage_and_check_diag("${decls}@ct(secret: [x, return])\nfn f(x: u64) -> u64 { ${body} }\n", "own.f")?
+            assert d.code is blood.Code.SecretEscape
+        }
+        // Without a secret result, the same closures are fine.
+        assert try { let _ = dx_stage_and_check_diag("${decls}@ct(secret: [x])\nfn f(x: u64) -> u64 { keep(|y| apply(|| f(y))) }\n", "own.f")?; false } catch { NotFound => true, _ => ? }
+    }
+}
+
+test "dx wiring: the owner refuses a write through a mut slice a closure rebound to a capture, which @ct relies on" {
+    // `ct_arg_written` gives written arguments no aliases from a closure argument; if one of these
+    // starts passing, it has to.
+    provide { std.os.Libc } {
+        let ret = "namespace own;\nfn mix(mut out: [u8], f: || -> [u8]) { out = f() }\nfn g(k: u8, mut xs: [u8], mut ys: [u8]) { mix(mut xs, || ys); xs[0] = k }\n"
+        let (d, _) = dx_stage_and_check_diag(ret, "own.g")?
+        assert d.code is blood.Code.CannotMutateImmutableBorrow
+        let arg = "namespace own;\nfn mix(mut out: [u8], f: |mut [u8]| -> ()) { f(mut out) }\nfn g(k: u8, mut xs: [u8], mut ys: [u8]) { mix(mut xs, |mut o: [u8]| -> () { o = ys }); xs[0] = k }\n"
+        let (d2, _) = dx_stage_and_check_diag(arg, "own.g")?
+        assert d2.code is blood.Code.CannotMutateImmutableBorrow
+        // A closure that only writes through the slice leaves the caller's write alone.
+        let plain = "namespace own;\nfn mix(mut out: [u8], f: |mut [u8]| -> ()) { f(mut out) }\nfn g(k: u8, mut xs: [u8]) { mix(mut xs, |mut o: [u8]| -> () { o[0] = 1 }); xs[0] = k }\n"
+        assert try { let _ = dx_stage_and_check_diag(plain, "own.g")?; false } catch { NotFound => true, _ => ? }
+    }
+}
