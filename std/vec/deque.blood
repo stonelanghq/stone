@@ -386,47 +386,61 @@ priv fn vd_take<T>(mut b: buf<T>) -> buf<T> {
     old
 }
 
-/// A buffer whose header is reached by address in [[vd_append_all]], so LLVM has to expect it to change.
+/// A buffer whose header is reached by address in [[vd_join]], so LLVM has to expect it to change.
 @interior_mut
 priv struct VdBufSlot<T> { items: buf<T> }
 priv fn vd_slot_addr<T>(slot: VdBufSlot<T>) -> u64 = @intrinsic("atomic_addr")
 
-/// [[vd_append_all]] over plain blocks `W` the size of an item: copies `from`'s blocks to the end of `to`,
-/// which has room for them, and empties `from`. Copying an item's bytes and forgetting where they were is what a move does, and `W` has no
-/// drop to run, so that's all that happens.
+/// [[vd_join]] over plain blocks `W` the size of an item. `to` has room for all of them. Copying an item's
+/// bytes and forgetting where they were is what a move does, and `W` has no drop to run, so that's all that
+/// happens.
 @inline(always)
-priv fn vd_append_blocks<W: std.Copy>(to: u64, from: u64) {
+priv fn vd_join_blocks<W: std.Copy>(to: u64, from: u64, at_start: bool) {
     let a: buf<W> = std.rt.cell_load_at<buf<W>>(to)
     let b: buf<W> = std.rt.cell_load_at<buf<W>>(from)
-    let n: u64 = b.len()
-    a.copy_from_slice(a.len(), b.slice(0, n), 0, n)
+    let (m, n): (u64, u64) = (a.len(), b.len())
+    a.copy_from_slice(m, b.slice(0, n), 0, n)
+    if at_start {
+        // The copy above only made `a` long enough.
+        a.copy_within(n, 0, m)
+        a.copy_from_slice(0, b.slice(0, n), 0, n)
+    }
     b.truncate(0)
     std.rt.cell_store_at<buf<W>>(to, move a)
     std.rt.cell_store_at<buf<W>>(from, move b)
 }
 
-/// Moves every item of `from` to the end of `to`, in order, and returns both. `from` keeps its storage.
+/// Whether [[vd_join]] has a block of `T`'s size.
+@inline(always)
+priv fn vd_has_block<T>() -> bool {
+    let size: u64 = std.mem.size_of<T>()
+    std.perf.steps() == 0 && (size == 1 || size == 2 || size == 4 || size == 12 || (size & 7 == 0 && size <= 48 && size != 0))
+}
+
+/// Moves every item of `from` to the end of `to`, in order, or to its start if [[vd_has_block]], and returns
+/// both. `from` keeps its storage.
+@inline(always)
 @overflow(wrap)
-priv fn vd_append_all<T>(move to: buf<T>, move from: buf<T>) -> (buf<T>, buf<T>) {
+priv fn vd_join<T>(move to: buf<T>, move from: buf<T>, at_start: bool) -> (buf<T>, buf<T>) {
     let n: u64 = from.len()
     if n == 0 { return (move to, move from) }
     // Here and not on blocks, which may need less alignment than `T`.
     to.reserve(n)
-    let size: u64 = std.mem.size_of<T>()
-    if std.perf.steps() == 0 && (size == 1 || size == 2 || size == 4 || size == 12 || (size & 7 == 0 && size <= 48 && size != 0)) {
+    if vd_has_block<T>() {
+        let size: u64 = std.mem.size_of<T>()
         let a: VdBufSlot<T> = VdBufSlot<T> { items: move to }
         let b: VdBufSlot<T> = VdBufSlot<T> { items: move from }
         let (at, of): (u64, u64) = (vd_slot_addr<T>(a), vd_slot_addr<T>(b))
-        if size == 1 { vd_append_blocks<u8>(at, of) }
-        else if size == 2 { vd_append_blocks<u16>(at, of) }
-        else if size == 4 { vd_append_blocks<u32>(at, of) }
-        else if size == 8 { vd_append_blocks<u64>(at, of) }
-        else if size == 12 { vd_append_blocks<(u32, u32, u32)>(at, of) }
-        else if size == 16 { vd_append_blocks<(u64, u64)>(at, of) }
-        else if size == 24 { vd_append_blocks<(u64, u64, u64)>(at, of) }
-        else if size == 32 { vd_append_blocks<(u64, u64, u64, u64)>(at, of) }
-        else if size == 40 { vd_append_blocks<(u64, u64, u64, u64, u64)>(at, of) }
-        else { vd_append_blocks<(u64, u64, u64, u64, u64, u64)>(at, of) }
+        if size == 1 { vd_join_blocks<u8>(at, of, at_start) }
+        else if size == 2 { vd_join_blocks<u16>(at, of, at_start) }
+        else if size == 4 { vd_join_blocks<u32>(at, of, at_start) }
+        else if size == 8 { vd_join_blocks<u64>(at, of, at_start) }
+        else if size == 12 { vd_join_blocks<(u32, u32, u32)>(at, of, at_start) }
+        else if size == 16 { vd_join_blocks<(u64, u64)>(at, of, at_start) }
+        else if size == 24 { vd_join_blocks<(u64, u64, u64)>(at, of, at_start) }
+        else if size == 32 { vd_join_blocks<(u64, u64, u64, u64)>(at, of, at_start) }
+        else if size == 40 { vd_join_blocks<(u64, u64, u64, u64, u64)>(at, of, at_start) }
+        else { vd_join_blocks<(u64, u64, u64, u64, u64, u64)>(at, of, at_start) }
         return (move a.items, move b.items)
     }
     let rest: [T] = from.slice_mut(0, n)
@@ -436,6 +450,15 @@ priv fn vd_append_all<T>(move to: buf<T>, move from: buf<T>) -> (buf<T>, buf<T>)
         to.push(move x)
     }
     (move to, move from)
+}
+
+/// `b` and how many items it holds before it grows.
+@inline(always)
+priv fn vd_room<T>(move b: buf<T>) -> (buf<T>, u64) {
+    let v: Vec<T> = Vec<T> { items: move b }
+    let room: u64 = v.cap()
+    let Vec { items } = move v
+    (move items, room)
 }
 
 @inline(always)
@@ -491,18 +514,41 @@ priv fn vd_clone_to<T: std.Clone>(to: u64, x: T) {
     std.rt.cell_store_at<T>(to, move y)
 }
 
-/// Moves every item to the back stack, in order.
+/// Moves every item to the back stack, in order. With items on both ends all of them move whichever stack they
+/// end up in. That's the front one, unless [[vd_gather_back]] saves an allocation.
 @overflow(wrap)
 priv fn vd_gather<T>(mut d: std.VecDeque<T>) {
     let fl: u64 = d.ends[0].len()
     if fl == 0 { return }
-    let all: buf<T> = vd_take<T>(mut d.ends[0])
-    let front: [T] = all.slice_mut(0, fl)
-    vd_reverse<T>(mut front)
-    let back: buf<T> = vd_take<T>(mut d.ends[1])
-    let (whole, spare): (buf<T>, buf<T>) = vd_append_all<T>(move all, move back)
+    if fl <= d.ends[1].len() / 32 && vd_has_block<T>() && vd_gather_back<T>(mut d) { return }
+    let front: buf<T> = vd_take<T>(mut d.ends[0])
+    let first: [T] = front.slice_mut(0, fl)
+    vd_reverse<T>(mut first)
+    let (whole, spare): (buf<T>, buf<T>) = vd_join<T>(move front, vd_take<T>(mut d.ends[1]), false)
     d.ends[0] = move spare
     d.ends[1] = move whole
+}
+
+/// [[vd_gather]] into the back stack's storage, for a few items in front of many: the front's would have to
+/// grow to hold them all. Answers whether it did, which takes room in the back's and none in the front's.
+@inline(never)
+@overflow(wrap)
+priv fn vd_gather_back<T>(mut d: std.VecDeque<T>) -> bool {
+    let fl: u64 = d.ends[0].len()
+    let n: u64 = d.len()
+    let (front, front_room): (buf<T>, u64) = vd_room<T>(vd_take<T>(mut d.ends[0]))
+    let (back, back_room): (buf<T>, u64) = vd_room<T>(vd_take<T>(mut d.ends[1]))
+    if front_room >= n || back_room < n {
+        d.ends[0] = move front
+        d.ends[1] = move back
+        return false
+    }
+    let (whole, spare): (buf<T>, buf<T>) = vd_join<T>(move back, move front, true)
+    let first: [T] = whole.slice_mut(0, fl)
+    vd_reverse<T>(mut first)
+    d.ends[0] = move spare
+    d.ends[1] = move whole
+    true
 }
 
 /// Lends the items as one slice, front to back, to loop over, sort or change in place:
