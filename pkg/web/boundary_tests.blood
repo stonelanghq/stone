@@ -1,0 +1,299 @@
+/// Tests for error boundaries: fallbacks, retry, the fault mark, IN_FAIL, snapshots and replay.
+namespace web
+
+@derive(Copy, Eq, Show, Default, Wire)
+priv struct BState {
+    pub n: i64 = 0i64
+    pub got: u16 = 0u16
+    pub ticks: u32 = 0u32
+}
+
+@derive(Copy)
+priv enum BMsg {
+    Inc
+    Load
+    Got(u16)
+    Tick
+}
+
+priv fn b_on(mut s: BState, move m: BMsg, mut c: Cmds<BMsg>) {
+    match move m {
+        .Inc => { s.n += 1i64 },
+        .Load => { c.fetch("feed", "/feed") },
+        .Got(code) => { s.got = code },
+        .Tick => { s.ticks += 1u32 },
+    }
+}
+
+priv fn b_draw(s: BState, mut v: View<BMsg>) {
+    v.main_el { v =>
+        v.button("inc", "Add", .Inc)
+        v.p { v => v.text("count ${s.n}") }
+        v.boundary("feed", { move f, v =>
+            v.p { v => v.text("Feed failed: ${f.what} in ${f.path}") }
+            v.retry("Try again")
+        }) { v =>
+            v.p { v => v.text("feed ${s.got}") }
+            v.button("load", "Load", .Load)
+            v.on_fetch("feed") { move r => if r is .Ok(rep) { .Got(rep.status) } else { .Got(1u16) } }
+            v.after("tick", std.time.seconds(1), .Tick)
+            v.boundary("inner", { move _f, v => v.p { v => v.text("Inner failed") } }) { v =>
+                v.p { v => v.text("inner ok") }
+            }
+        }
+    }
+}
+
+priv fn b_fallback(f: Fault, mut v: View<BMsg>) {
+    v.p { v => v.text("Island failed: ${f.what}") }
+    v.retry("Start over")
+}
+
+priv fn b_part() -> Part<BState, BMsg, Empty> { Part.new("bnd", b_draw, b_on).fallback(b_fallback) }
+
+test "a failed boundary draws its fallback and retry brings the body back" {
+    let t = TestApp.new(b_part(), Empty {})?
+    assert t.query_by_text("feed 0") is .Some(_)
+    t.fail_boundary("feed")
+    assert t.query_by_text("feed 0") is .None
+    assert t.query_by_text("inner ok") is .None
+    assert t.query_by_text("Feed failed: test in feed") is .Some(_)
+    // The rest of the island keeps working.
+    assert t.click(t.find_by_role("button", "Add")?)
+    assert t.query_by_text("count 1") is .Some(_)
+    assert t.click(t.find_by_role("button", "Try again")?)
+    assert t.query_by_text("feed 0") is .Some(_)
+    assert t.query_by_role("button", "Try again") is .None
+}
+
+test "an inner boundary fails alone" {
+    let t = TestApp.new(b_part(), Empty {})?
+    t.fail_boundary("inner")
+    assert t.query_by_text("Inner failed") is .Some(_)
+    assert t.query_by_text("feed 0") is .Some(_)
+    assert t.query_by_text("inner ok") is .None
+}
+
+test "a failed island draws Part.fallback and retry restores it" {
+    let t = TestApp.new(b_part(), Empty {})?
+    t.fail_island("bounds_check")
+    assert t.query_by_text("Island failed: bounds_check") is .Some(_)
+    assert t.query_by_role("button", "Add") is .None
+    assert t.click(t.find_by_role("button", "Start over")?)
+    assert t.query_by_text("count 0") is .Some(_)
+}
+
+test "a locked boundary ignores retry" {
+    let s = Store.new()
+    let id = Id.root().child("boundary:feed").raw()
+    s.mark_failed(id, Fault { what: "trap", path: "feed", part: "" }, true)
+    assert !s.clear_failed(id)
+    assert s.failure(id) is .Some(_)
+}
+
+test "the fault mark holds the open boundaries while a body draws, then empties" {
+    let mark = std.hot.box_new(FaultMark.new())
+    let v = View.from_core<BMsg>(ViewCore.new_render(Store.new(), false))
+    v.core.mark = mark
+    v.boundary("outer", { move _f, _v => () }) { v =>
+        v.boundary("deep", { move _f, _v => () }) { _v =>
+            let buf: [u8; 256] = [0u8; 256]
+            let n = read_fault_mark(mark, mut buf)
+            let r = WireIn.new(buf[0u64..n])
+            assert (r.u32() ?? 0u32) == 2u32
+            assert (r.u64() ?? 0u64) == Id.root().child("boundary:outer").raw()
+            assert (r.str() ?? "") == "outer"
+            assert (r.u64() ?? 0u64) == Id.root().child("boundary:deep").raw()
+            assert (r.str() ?? "") == "deep"
+        }
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let n = read_fault_mark(mark, mut buf)
+    let r = WireIn.new(buf[0u64..n])
+    assert (r.u32() ?? 9u32) == 0u32
+}
+
+priv fn islands_bnd(mut b: Bundle) { b.add(b_part()) }
+
+priv fn bnd_call(op: u32, h: u64, input: [u8]) -> Vec<u8> {
+    let buf: [u8; 16384] = [0u8; 16384]
+    let n = web.abi.serve(islands_bnd, op, h, 1u32, input, mut buf)
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(buf[i]) }
+    out
+}
+
+priv fn bnd_init() -> u64 {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 16] = [0u8; 16]
+    web.abi.serve(islands_bnd, ABI_INIT, 0u64, 0u32, empty, mut scratch)
+}
+
+priv fn bnd_open() -> u64 {
+    let empty: [u8; 0] = []
+    let h = bnd_init()
+    let ow = WireOut.new()
+    ow.str("bnd")
+    ow.u8(0u8)
+    ow.bytes(empty)
+    let _ = bnd_call(ABI_OPEN, h, ow.into_vec())
+    let _ = bnd_call(ABI_COMMIT, h, empty)
+    h
+}
+
+priv fn click_frame(path: [str]) -> Vec<u8> {
+    let id = Id.root()
+    for i in 0..path.len() { id = id.child(path[i]) }
+    let w = WireOut.new()
+    let empty: [u8; 0] = []
+    w.u8(IN_DOM)
+    w.u32(2u32)
+    w.u8(EV_CLICK)
+    w.u64(wire_mix(wire_mix(id.raw(), 0u64), EV_CLICK.to_u64()))
+    w.bytes(empty)
+    w.into_vec()
+}
+
+priv fn restore_frame(snap: [u8], recovering: bool) -> Vec<u8> {
+    let w = WireOut.new()
+    let empty: [u8; 0] = []
+    w.str("bnd")
+    w.u8(0u8)
+    w.bytes(empty)
+    w.bytes(snap)
+    w.u8(if recovering { 1u8 } else { 0u8 })
+    w.into_vec()
+}
+
+test "ABI_FAULT reports the mark box, and IN_FAIL makes the boundary draw its fallback" {
+    let empty: [u8; 0] = []
+    let h = bnd_open()
+    let scratch: [u8; 64] = [0u8; 64]
+    let mark = web.abi.serve(islands_bnd, ABI_FAULT, h, 0u32, empty, mut scratch)
+    assert mark != 0u64
+    // After a normal dispatch no boundary is open.
+    let _ = bnd_call(ABI_EVENT, h, click_frame(["inc"]))
+    let n = web.abi.serve(islands_bnd, ABI_FAULT, mark, 1u32, empty, mut scratch)
+    assert n == 4u64
+    assert scratch[0u64] == 0u8
+
+    let fw = WireOut.new()
+    fw.u8(IN_FAIL)
+    fw.u64(Id.root().child("boundary:feed").raw())
+    fw.str("bounds_check")
+    fw.str("feed")
+    fw.u8(0u8)
+    assert bnd_call(ABI_EVENT, h, fw.into_vec()).is_empty()
+    let patch = bnd_call(ABI_COMMIT, h, empty)
+    let text = std.text.from_utf8_lossy(patch)
+    assert text.contains("Feed failed: bounds_check in feed")
+    assert !text.contains("inner ok")
+
+    // id 0 fails the island, which draws Part.fallback.
+    let iw = WireOut.new()
+    iw.u8(IN_FAIL)
+    iw.u64(0u64)
+    iw.str("integer_overflow")
+    iw.str("")
+    iw.u8(0u8)
+    let _ = bnd_call(ABI_EVENT, h, iw.into_vec())
+    let p2 = std.text.from_utf8_lossy(bnd_call(ABI_COMMIT, h, empty))
+    assert p2.contains("Island failed: integer_overflow")
+}
+
+test "snapshots with the fault section restore in readers old and new" {
+    let empty: [u8; 0] = []
+    let h = bnd_open()
+    let fw = WireOut.new()
+    fw.u8(IN_FAIL)
+    fw.u64(Id.root().child("boundary:feed").raw())
+    fw.str("bounds_check")
+    fw.str("feed")
+    fw.u8(0u8)
+    let _ = bnd_call(ABI_EVENT, h, fw.into_vec())
+    let _ = bnd_call(ABI_COMMIT, h, empty)
+    let snap = bnd_call(ABI_SNAPSHOT, h, empty)
+
+    // What an older reader does: header, state, store, tree, and stop. Bytes remain after.
+    let sr = WireIn.new(snap)
+    assert (sr.u32() ?? 0u32) == SNAP_MAGIC
+    assert (sr.u32() ?? 0u32) == SNAP_VERSION
+    let _ = sr.str() ?? ""
+    let _ = sr.u32() ?? 0u32
+    let _ = sr.u64() ?? 0u64
+    let st = decode_raw<BState>(sr.bytes() ?? [])?
+    assert st.n == 0i64
+    let _store = read_store_snap(mut sr)?
+    assert read_tree_snap(mut sr) is .Some(_)
+    let tail = sr.remaining()
+    assert tail > 0u64
+
+    let force: [u8; 1] = [1u8]
+    // A new reader restores the failed set.
+    let h2 = bnd_init()
+    let r = bnd_call(ABI_RESTORE, h2, restore_frame(snap, false))
+    assert r[0u64] == 0u8
+    let p = std.text.from_utf8_lossy(bnd_call(ABI_COMMIT, h2, force))
+    assert p.contains("Feed failed")
+
+    // A new reader given an old snapshot (no fault section) restores with nothing failed.
+    let old = snap[0u64..snap.len() - tail].to_vec()
+    let h3 = bnd_init()
+    let r3 = bnd_call(ABI_RESTORE, h3, restore_frame(old, false))
+    assert r3[0u64] == 0u8
+    let p3 = std.text.from_utf8_lossy(bnd_call(ABI_COMMIT, h3, force))
+    assert p3.contains("feed 0")
+    assert !p3.contains("Feed failed")
+}
+
+priv fn fetch_reply(key: str, status: u16) -> Vec<u8> {
+    let w = WireOut.new()
+    let empty: [u8; 0] = []
+    w.u8(IN_FETCH)
+    w.str(key)
+    let pw = WireOut.new()
+    pw.u8(1u8)
+    pw.u16(status)
+    pw.bytes(empty)
+    w.bytes(pw.into_vec())
+    w.into_vec()
+}
+
+priv fn timer_fire(key: str) -> Vec<u8> {
+    let w = WireOut.new()
+    w.u8(IN_TIMER)
+    w.str(key)
+    w.into_vec()
+}
+
+test "replaying the inputs after a checkpoint rebuilds the same island, effects included" {
+    let empty: [u8; 0] = []
+    let h = bnd_open()
+    let checkpoint = bnd_call(ABI_SNAPSHOT, h, empty)
+    let inputs: Vec<Vec<u8>> = [
+        click_frame(["inc"]),
+        click_frame(["load"]),
+        fetch_reply("feed", 204u16),
+        timer_fire("tick"),
+        click_frame(["inc"]),
+    ]
+    for i in 0..inputs.len() { let _ = bnd_call(ABI_EVENT, h, inputs[i]) }
+    let live = bnd_call(ABI_SNAPSHOT, h, empty)
+
+    let h2 = bnd_init()
+    let _ = bnd_call(ABI_RESTORE, h2, restore_frame(checkpoint, true))
+    for i in 0..inputs.len() { let _ = bnd_call(ABI_EVENT, h2, inputs[i]) }
+    let replayed = bnd_call(ABI_SNAPSHOT, h2, empty)
+    assert replayed == live
+
+    // With the subscriptions restored, the first commit after recovery opens nothing again.
+    let h3 = bnd_init()
+    let _ = bnd_call(ABI_RESTORE, h3, restore_frame(live, true))
+    let quiet = bnd_call(ABI_COMMIT, h3, empty)
+    assert count_op(quiet, OP_CMD_TIMER) == 0u32
+    // A dev reload restore (no recovery flag) arms the timer again, as before.
+    let h4 = bnd_init()
+    let _ = bnd_call(ABI_RESTORE, h4, restore_frame(live, false))
+    let loud = bnd_call(ABI_COMMIT, h4, empty)
+    assert count_op(loud, OP_CMD_TIMER) == 1u32
+}
