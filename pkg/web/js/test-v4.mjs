@@ -595,4 +595,51 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (7/7 groups passed)");
+// 8. blood-core: adopting server text that differs takes the client's text.
+{
+  const te = new TextEncoder();
+  class Node8 {
+    constructor(tag, type = 1, val = "") {
+      this.tagName = tag.toUpperCase(); this.nodeType = type; this.nodeValue = val;
+      this.childNodes = []; this.parentNode = null; this.attrs = new Map(); this.listeners = new Map();
+    }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return this.parentNode.childNodes[i + 1] || null;
+    }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    setAttribute(k, v) { this.attrs.set(k, v); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(n, fn) { this.listeners.set(n, fn); }
+    removeEventListener() {}
+  }
+  const origDoc = globalThis.document;
+  globalThis.document = { createElement: (t) => new Node8(t), createTextNode: (x) => new Node8("#text", 3, x) };
+  const ops = [];
+  let arena = "";
+  const u8 = (v) => ops.push(v & 255);
+  const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+  const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+  const str = (x) => { const off = arena.length; arena += x; v32(off); v32(x.length); };
+  u8(14); u32(1); u32(0); u32(0); str("n=11"); // ADOPT_TEXT h=1 under root, child 0
+  const sb = te.encode(arena);
+  const adopt = new Uint8Array(24 + ops.length + sb.length);
+  const dv = new DataView(adopt.buffer);
+  dv.setUint32(0, 0x504f5742, true); dv.setUint16(4, 4, true); dv.setUint16(6, 1, true);
+  dv.setUint32(8, 1, true); dv.setUint32(12, 1, true); dv.setUint32(16, ops.length, true); dv.setUint32(20, sb.length, true);
+  adopt.set(ops, 24); adopt.set(sb, 24 + ops.length);
+  const rt = { wasmBytes: 0, call(op) { return op === 6 ? adopt : op === 1 ? new Uint8Array([1]) : new Uint8Array(0); } };
+  try {
+    const root = new Node8("div");
+    root.appendChild(new Node8("#text", 3, "n=0"));
+    mountIsland(root, rt, 1, "t");
+    assert.equal(root.childNodes[0].nodeValue, "n=11");
+    assert.equal(root.attrs.get("data-bw-hydrated"), "1");
+  } finally {
+    globalThis.document = origDoc;
+  }
+}
+
+console.log("ok: test-v4.mjs (8/8 groups passed)");
