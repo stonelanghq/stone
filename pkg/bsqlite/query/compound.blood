@@ -79,9 +79,11 @@ priv fn unique_rows(set_coll: [Option<Collation>], mut rows: Vec<OutRow>, bounda
 }
 
 /// combine_rows for arms that may have spilled. A plain UNION ALL of spooled
-/// arms keeps every chunk, left's rows then right's. Any other set operation
-/// reads its arms back into memory first, under the usual limit.
-priv fn combine_rel(mut w: Workspace, mut left: Relation, move right: Relation, op: SetOp, merge_sorted: bool) needs { std.sys.Fs } fails { Error } {
+/// arms keeps every chunk, left's rows then right's; UNION, EXCEPT and
+/// INTERSECT sort both sides on disk (rel_set_op), in runs of `at` bytes. A
+/// UNION ALL after one of those (which sorts) and VALUES arms read their arms
+/// back into memory first, under the usual limit.
+priv fn combine_rel(mut w: Workspace, q: Query, mut left: Relation, move right: Relation, op: SetOp, merge_sorted: bool, at: u64) needs { std.sys.Fs } fails { Error } {
     if left.spooled is .None && right.spooled is .None {
         combine_rows(mut left, move right, op, merge_sorted)?
         return
@@ -90,6 +92,10 @@ priv fn combine_rel(mut w: Workspace, mut left: Relation, move right: Relation, 
         match right.spooled { .Some(rs) => rs.real_aff, .None => false }
     if op is .UnionAll && !merge_sorted && !real_aff && right.cols.len() == left.cols.len() && right.values_shape is .None {
         rel_concat(mut w, mut left, move right, op)?
+        return
+    }
+    if (op is .Union | .Except | .Intersect) && right.cols.len() == left.cols.len() && right.values_shape is .None {
+        rel_set_op(mut w, q, mut left, move right, op, at)?
         return
     }
     rel_load(mut w, mut left)?
@@ -419,6 +425,7 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
     let short_one: bool = cap == .Some(1) && can_one && allow_one
     let defer_combine: bool = !all_ua && !short_one
     let arm_rels: Vec<Relation> = []
+    let arms_held: u64 = 0
     let merged_sort: bool = false
     let any_multi_values: bool = false
     let any_arm_coll: bool = false
@@ -480,8 +487,9 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
             rows.order_keys = std.mem.replace(mut keys, [])
             rows.order_wrapped_values = ai > 0 && child.value_rows.len() > 1
         }
-        // The rows combined so far stay in memory while this arm runs.
-        let result_held: u64 = result.retained
+        // The rows combined so far, and arms waiting to be combined, stay in
+        // memory while this arm runs.
+        let result_held: u64 = result.retained.saturating_add(arms_held)
         env.spill_held = env.spill_held.saturating_add(result_held)
         // Like child_result: arms spill only in a read, and not when they carry
         // an outer row (a correlated compound is rebuilt for every outer row).
@@ -521,10 +529,11 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
         }
         if defer_combine {
             if arm_rels.len() > 0 && rows.cols.len() != arm_rels[0].cols.len() { fail Error.Unsupported }
+            arms_held = arms_held.saturating_add(rows.retained)
             arm_rels.push(move rows)
         } else if arm.op is .Start { result = move rows }
         else {
-            combine_rel(mut p.work, mut result, move rows, arm.op, merged_sort)?
+            combine_rel(mut p.work, q, mut result, move rows, arm.op, merged_sort, order_spill_rel_at(p, env.retained.saturating_add(env.spill_held)))?
             if result.spooled is .Some { env.rel_pin = std.num.max(env.rel_pin, p.work.spool_top) }
             if (arm.op is .Union | .Intersect | .Except) && !short_one { merged_sort = true }
         }
@@ -546,7 +555,7 @@ priv fn compound_source(mut p: Pager, mut q: Query, schema: Schema, mut env: Sco
         for ai in 1..arm_rels.len() {
             let op: SetOp = q.arms[ai].op
             let rhs: Relation = std.mem.replace(mut arm_rels[ai], relation())
-            combine_rel(mut p.work, mut result, move rhs, op, merged_sort)?
+            combine_rel(mut p.work, q, mut result, move rhs, op, merged_sort, order_spill_rel_at(p, env.retained.saturating_add(env.spill_held)))?
             if result.spooled is .Some { env.rel_pin = std.num.max(env.rel_pin, p.work.spool_top) }
             if op is .Union | .Intersect | .Except { merged_sort = true }
         }
