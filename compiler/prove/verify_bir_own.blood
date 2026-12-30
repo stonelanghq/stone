@@ -56,6 +56,8 @@ pub struct OwnCanLendMemo {
     work: Vec<u32> = []
     stamp: u32 = 0u32
     types_len: u64 = 0u64
+    /// `own_callable_carrier_types`, built when a closure's loans first reach a `mut` argument.
+    priv callable: Vec<bool> = []
 }
 
 /// Per-module verification cache. Callers must create one `OwnMemo` per immutable `BirModule`
@@ -77,7 +79,13 @@ pub struct OwnMemo {
     counted_var_kids: Map<u64, i64> = Map.new()
     counted_var_types_len: u64 = 0u64
     has_entry: bool = true
-    priv defer_fork_layouts: bool = false
+    /// The module holds one unit being planned, with no header for what it calls: a question only a
+    /// header answers passes here, and the checks at link and before emission ask it again.
+    priv defer_to_link: bool = false
+    /// The functions whose own body claims `BirFunction.params_stay`.
+    priv params_stay: Set<u32> = Set.new<u32>()
+    /// What the last body checked may claim itself.
+    priv body_params_stay: bool = false
     priv fork_refs: ForkModRefs = .Unbuilt
     priv fork_fn_types: Option<Vec<bool>> = .None
 }
@@ -87,7 +95,9 @@ pub fn own_memo(m: compiler.BirModule) -> OwnMemo {
     let bad_simd = for i: u64 in 0..m.types.len() {
         if m.types[i] is compiler.BirTypeNode.Simd { width, .. } && !simd_width_ok(width) { break Option<u64>.Some { value: i } }
     } else { Option<u64>.None }
-    OwnMemo { abi, borrow_types: own_borrow_types(m, abi), cap_types: Option<Vec<compiler.BirTypeNode>>.None, linear_types: own_linear_types(m, abi), bad_simd }
+    let params_stay = Set.new<u32>()
+    for e in m.functions { if e.function.params_stay { let _ = params_stay.insert(e.def) } }
+    OwnMemo { abi, borrow_types: own_borrow_types(m, abi), cap_types: Option<Vec<compiler.BirTypeNode>>.None, linear_types: own_linear_types(m, abi), bad_simd, params_stay }
 }
 
 priv fn own_origin(f: compiler.BirFunction, bi: u32, ii: u32) -> Option<u32> {
@@ -1558,15 +1568,16 @@ priv enum ReferentRole {
     InoutCapture,
 }
 
-/// Closed 17-state classification of an interned `LoanSpec`:
+/// Closed 21-state classification of an interned `LoanSpec`:
 /// - `Referent` (3): parameter entry referent loan (`Entry`, `Forwarded`, `InoutCapture`).
-/// - `Capture` (4): `MakeStackFn` `ByPlace` capture (always stack-backed storage, read lazily).
+/// - `Capture` (8): `MakeStackFn` `ByPlace` capture (always stack-backed storage, read lazily).
+///   `stays` when the closure's body leaves no loan of it anywhere (`BirFunction.params_stay`).
 /// - `StackPlace` (2): `LendPlace` shared borrow of a frame slot's address.
 /// - `Place` (8): ordinary read, `Lend`, slice, or forwarded call-argument borrow.
 @derive(Copy, std.Eq)
 priv enum LoanKind {
     Referent { role: ReferentRole },
-    Capture { exclusive: bool, forwarded: bool },
+    Capture { exclusive: bool, forwarded: bool, stays: bool },
     StackPlace { forwarded: bool },
     Place { exclusive: bool, storage: bool, forwarded: bool },
 }
@@ -1785,7 +1796,7 @@ priv fn loan_kind_is_storage(kind: LoanKind) -> bool {
 priv fn loan_kind_as_call(kind: LoanKind) -> LoanKind {
     match kind {
         .Referent { .. } => .Referent { role: .Forwarded }
-        .Capture { exclusive, .. } => .Capture { exclusive, forwarded: true }
+        .Capture { exclusive, stays, .. } => .Capture { exclusive, forwarded: true, stays }
         .StackPlace { .. } => .StackPlace { forwarded: true }
         .Place { exclusive, storage, .. } => .Place { exclusive, storage, forwarded: true }
     }
@@ -2431,7 +2442,15 @@ priv fn own_inout_skip_spec(m: compiler.BirModule, f: compiler.BirFunction, memo
     }
     typed && sp.kind is .Capture { .. } && sp.lender.root.to_u64() < f.slots.len()
         && !own_ty_borrows(has_handle, dty)
-        && !own_arg_can_lend_memo(m, memo, mut cl, compiler.place_ty(f, sp.lender), dty, false)
+        && (sp.kind is .Capture { stays: true, .. } && own_only_a_body_fills(m, memo, mut cl, dty)
+            || !own_arg_can_lend_memo(m, memo, mut cl, compiler.place_ty(f, sp.lender), dty, false))
+}
+/// Whether a call can leave a closure's capture in a `ty` only by running the closure's body, which has
+/// answered for itself. A `ty` that can hold a callable could keep the closure, and one with interior
+/// mutability could share a cell with it.
+priv fn own_only_a_body_fills(m: compiler.BirModule, memo: compiler.AbiMemo, mut cl: OwnCanLendMemo, ty: u32) -> bool {
+    if cl.callable.len() != m.types.len() { cl.callable = own_callable_carrier_types(m, memo) }
+    ty.to_u64() < cl.callable.len() && !cl.callable[ty.to_u64()] && !compiler.has_interior_mut(m, memo, ty)
 }
 priv fn lt_copy_inout_word(m: compiler.BirModule, f: compiler.BirFunction, memo: compiler.AbiMemo, mut cl: OwnCanLendMemo, has_handle: Vec<bool>, typed: bool, only_root: bool, root_loans: LoanTable, mut arena: LoanArena, mut sloans: LoanTable, dlf: u32, droot: u32, dty: u32, wi: u64, bits: u64) {
     let mask = bits
@@ -2919,6 +2938,7 @@ priv fn own_check_return_word(
                 // those views; a slice of the buffer itself carries a separate loan on the
                 // frame's storage.
                 if sp.kind is .Referent { .. } { continue }
+                om.body_params_stay = false
                 if !(loan_kind_is_call(sp.kind) && own_owned_param_lender(f, sp.lender))
                     && ((loan_kind_is_storage(sp.kind) && own_frame_lender(m, f, own, sp.lender))
                         || own_lender_freed_at_return(m, f, own, mut om, sp.lender))
@@ -3231,7 +3251,9 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                             own_root_sync(lay, mut root_loans, sloans, b.root, blo, bhi)
                         }
                     }
-                    compiler.BirOp.MakeStackFn { dst, captures, .. } => {
+                    compiler.BirOp.MakeStackFn { dst, code, captures } => {
+                        let stays = om.defer_to_link || om.params_stay.contains(code)
+                        if om.defer_to_link { om.body_params_stay = false }
                         let (dlo, dhi) = own_reg_range(lay, dst)
                         for cap in captures {
                             if cap is compiler.BirCallArg.ByPlace { place, convention } {
@@ -3239,7 +3261,7 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                                 let is_inout = convention is compiler.ParamConvention.Inout
                                 if !(convention is compiler.ParamConvention.Move) {
                                     let kind: LoanKind = .Capture {
-                                        exclusive: is_inout, forwarded: false,
+                                        exclusive: is_inout, forwarded: false, stays,
                                     }
                                     let sid = arena_intern(mut arena, place, kind)
                                     for dlf: u64 in dlo..dhi { lt_set(mut rloans, dlf.to_u32(), sid) }
@@ -6431,7 +6453,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 }
                 let ty = f.reg_types[reg.to_u64()]
                 let lk = own_linear_kind(om.linear_types, ty)
-                if ty.to_u64() >= m.types.len() || (!om.defer_fork_layouts && lk == 2u8) {
+                if ty.to_u64() >= m.types.len() || (!om.defer_to_link && lk == 2u8) {
                     fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.Dimensions)
                 }
                 if step is .Publish && fork_ty_nonportable(m, mut om, ty) {
@@ -7018,7 +7040,9 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
             if exit_leak.get(bi) { fail own_fail(f, bi.to_u32(), f.blocks[bi].insts.len().to_u32(), OwnRule.LinearAtExit) }
         }
     }
+    om.body_params_stay = true
     if need_lenders { verify_bir_own_lenders(m, f, cfg, own, tracked, pl, slot_flags, move live_in, reg_words, move die_vals, move die_start, move die_end, mut om)? }
+    if f.params_stay && !om.body_params_stay { fail own_fail(f, 0, 0, OwnRule.BorrowedReturn) }
     OwnVerifyStats {
         peak_paths: path_it.peak_paths,
         peak_pend_holes: pend_holes.peak_nodes,
