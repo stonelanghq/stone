@@ -101,7 +101,7 @@ test "only a plain run on Linux makes big blocks: guard, scrub, no-cache and pro
     rt_host_free(guarded)
 }
 
-test "growth across 4 MiB moves into a mapping, mremap grows it, and a shrink below 4 MiB moves back" {
+test "growth from 2 MiB moves into a mapping, mremap grows it, and a shrink below the take size moves back" {
     if !bt_linux() { return }
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report({ =>
@@ -156,6 +156,56 @@ test "a buffer growing past 256 KiB moves into a mapping, a fresh one of that si
     rt_host_free(g)
     assert rt_load_u64(table, BIG_CACHE_AT) == g - BIG_HEAD
     big_cache_flush(table)
+}
+
+test "a malloc block that shrinks stays a malloc block, shrunk by realloc" {
+    if !bt_linux() { return }
+    let table: u64 = bt_fresh()
+    let cap0: u64 = 3000000u64
+    let h: u64 = buf_alloc_checked(cap0, 1u64, 0u64)
+    assert !big_holds(h)
+    bt_fill(h, cap0)
+    let g: u64 = bt_resize(h, cap0, 300000u64)
+    assert !big_holds(g) && bt_intact(g, 300000u64)
+    buf_free_bytes(g, 300000u64 + BUF_GUARD_BYTES)
+    assert rt_load_u64(table, BIG_CACHE_AT) == 0u64
+}
+
+test "big_left_malloc releases only whole host pages inside the block" {
+    if !bt_linux() { return }
+    let pg: u64 = rt_page_bytes()
+    assert pg >= 4096u64 && (pg & (pg - 1u64)) == 0u64
+    // A block whose end falls mid-page: the bytes past it on that page must survive the release,
+    // and so must the first page, which holds the block's start. 16 pages is 64 KiB or more.
+    let p: u64 = rt_host_alloc_aligned(20u64 * pg, pg)
+    assert p != 0u64
+    let data: u64 = p + 64u64
+    let bytes: u64 = 16u64 * pg + 100u64
+    assert bytes >= BIG_TAKE_MIN
+    rt_store_u64(p, 0u64, 7u64)
+    rt_store_u64(data + bytes, 0u64, 9u64)
+    rt_store_u64(p, 2u64 * pg, 5u64)
+    big_left_malloc(data, bytes)
+    assert rt_load_u64(p, 0u64) == 7u64 && rt_load_u64(data + bytes, 0u64) == 9u64
+    // A whole page inside the block went back and reads zero.
+    assert rt_load_u64(p, 2u64 * pg) == 0u64
+    rt_host_free(p)
+}
+
+test "the main thread is told from the threads it starts by the raw thread id" {
+    if !bt_linux() { return }
+    assert big_gettid_nr() != 0i64
+    provide { std.os.Libc, std.test.TrapChild, std.sys.Threads.Live } {
+        let (status, _) = std.test.child_report({ =>
+            assert big_on_main_thread()
+            let spawned = std.sys.Thread.spawn(0u64, { move _z => if big_on_main_thread() { 1u64 } else { 0u64 } })
+            match spawned {
+                .Ok(thread) => assert std.sys.Thread.join(move thread) == 0u64
+                .Err(_) => assert false
+            }
+        })?
+        assert status == 0
+    }
 }
 
 test "a malloc block already past 4 MiB keeps growing by realloc, never copied into a mapping" {

@@ -1945,7 +1945,8 @@ priv fn buf_block_flags(total: u64, align: u64, flags: u64) -> u64 {
     if (flags & CACHE_GUARD_ON) != 0u64 { return block_fresh_guarded(total, align) }
     let k: u64 = class_of(total);
     if k >= BUF_CACHE_CLASSES {
-        // 4 MiB and up on Linux: a mapping of its own, grown by `mremap` (`std/rt/big.blood`).
+        // On Linux, 4 MiB and up, or 64 KiB and up when the thread holds a freed mapping: a mapping
+        // of its own, grown by `mremap` (`std/rt/big.blood`).
         if std.os.target_os() == 0u8 && big_wants(total, align, flags) {
             let big: u64 = big_alloc(total);
             if big != 0u64 { return big }
@@ -3419,9 +3420,11 @@ priv fn buf_resize_realloc(data: u64, old_items: u64, new_cap: u64, k: u64, elem
     maybe_tune_glibc_mmap(span, flags);
     // Remove old `data` before `realloc` so a concurrent thread reusing the freed block cannot race.
     if std.os.target_os() < 2u8 && (flags & CACHE_PROF_LIVE_ON) != 0u64 { rt_prof_live_free(data) }
-    // A `malloc` block moves into a mapping only on its way across 4 MiB, a copy of under 4 MiB;
-    // one already past it (`calloc`'s, or a C caller's) keeps `realloc`, which grows it without one.
-    let fresh: u64 = if std.os.target_os() == 0u8 && (big_holds(data) || (old_items < BIG_MIN_BYTES && big_grows(span, flags))) {
+    // A `malloc` block moves into a mapping only when it grows ([[big_grows]]: past 256 KiB, or 64
+    // KiB with a cached mapping to take), a copy of under 4 MiB; a shrink keeps `realloc`, which
+    // shrinks in place, and so does a block already past 4 MiB (`calloc`'s, or a C caller's).
+    let grows: bool = span > std.u64.wrapping_add(old_items, BUF_GUARD_BYTES)
+    let fresh: u64 = if std.os.target_os() == 0u8 && (big_holds(data) || (grows && old_items < BIG_MIN_BYTES && big_grows(span, flags))) {
         buf_resize_big(data, old_items, span, flags)
     } else {
         provide { std.rt.RtSys } { std.rt.RtSys.realloc(data, span) }
@@ -3465,11 +3468,15 @@ priv fn buf_resize_big(data: u64, old_items: u64, span: u64, flags: u64) -> u64 
 /// next chunk's header after `data + bytes`, and glibc reads no other byte of a free block. A block
 /// under [[BIG_TAKE_MIN]] keeps its pages: it is the one the next round's buffer starts in before
 /// it moves to the cached mapping, and releasing it would fault the same pages in every round.
+/// The range is rounded to the host's real page size ([[rt_page_bytes]]), as `madvise` rounds it:
+/// on a 16 or 64 KiB page kernel a 4 KiB rounding would reach into the next chunk's page.
 @overflow(wrap)
 priv fn big_left_malloc(data: u64, bytes: u64) {
     if bytes < BIG_TAKE_MIN { return () }
-    let lo: u64 = (data + 4095u64) & 0xFFFF_FFFF_FFFF_F000u64
-    let hi: u64 = (data + bytes) & 0xFFFF_FFFF_FFFF_F000u64
+    let pg: u64 = rt_page_bytes()
+    if pg == 0u64 || (pg & (pg - 1u64)) != 0u64 { return () }
+    let lo: u64 = (data + pg - 1u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (pg - 1u64))
+    let hi: u64 = (data + bytes) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (pg - 1u64))
     if hi > lo {
         let _ = provide { std.rt.RtSys } { std.rt.RtSys.madvise(lo, hi - lo, SLAB_MADV_RELEASE) }
     }
