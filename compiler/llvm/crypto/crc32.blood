@@ -8,7 +8,9 @@
 /// 1..15 B tails (via `pshufb` on x86-64 SSSE3+, `tbl1` on AArch64 NEON, or
 /// portable `i128` shifts on generic x86-64). Uses `@llvm.x86.pclmulqdq` on
 /// x86-64 (gated once per call behind the cached `@__blood_has_pclmul` CPUID
-/// probe in `probes.blood`) and `@llvm.aarch64.neon.pmull64` on AArch64
+/// probe in `probes.blood`; inputs of 512 B and up go to a 512-bit `vpclmulqdq` front end instead
+/// when `@__blood_has_vpclmul512` finds AVX-512 and VPCLMULQDQ and the target attributes allow them)
+/// and `@llvm.aarch64.neon.pmull64` on AArch64
 /// (direct on `SimdIsa.NeonCrypto`, or gated once via Linux `getauxval(AT_HWCAP)`
 /// `HWCAP_PMULL` / Windows `IsProcessorFeaturePresent(30)`). Reuses attribute
 /// group `#3` (`+pclmul` on x86-64, `+aes` on AArch64) so no extra attribute
@@ -152,6 +154,8 @@ priv fn crc32_push_tail_fold(mut out: str, clmul_sym: str, tail: CrcTailMode) {
 /// Reflected IEEE 802.3 (`0x1DB710641`) folding constants `(x^(bits+32) mod P, x^(bits-32) mod P)`.
 priv const CRC32_K128_LO: u64 = 0x1751997d0
 priv const CRC32_K128_HI: u64 = 0x0ccaa009e
+priv const CRC32_K384_LO: u64 = 0x03db1ecdc
+priv const CRC32_K384_HI: u64 = 0x174359406
 priv const CRC32_K256_LO: u64 = 0x0f1da05aa
 priv const CRC32_K256_HI: u64 = 0x15a546366
 priv const CRC32_K512_LO: u64 = 0x154442bd4
@@ -237,6 +241,20 @@ priv fn crc32_push_absorb(mut out: str, clmul_sym: str, tag: str, ways: u64, off
     out.push("  %${tag}_ao = add i64 ${off_in}, ${bytes}\n  br label %${skip_lbl}\n")
 }
 
+/// Barrett-reduces the 128-bit `%acc_r` to the finished (inverted) CRC-32 `%final` with the 64-bit
+/// carry-less multiply `clmul_sym`. Shared by `crc32_fold_ir` and [[crc32_x86_zmm_ir]].
+priv fn crc32_push_reduce(mut out: str, clmul_sym: str) {
+    out.push("  %al = extractelement <2 x i64> %acc_r, i32 0\n  %ah = extractelement <2 x i64> %acc_r, i32 1\n")
+    out.push("  %f1 = call fastcc <2 x i64> ${clmul_sym}(i64 %al, i64 ${CRC32_K128_HI})\n  %ahv = insertelement <2 x i64> zeroinitializer, i64 %ah, i32 0\n  %g1 = xor <2 x i64> %f1, %ahv\n")
+    out.push("  %g1_128 = bitcast <2 x i64> %g1 to i128\n  %g1_lo32 = trunc i128 %g1_128 to i64\n  %g1_m = and i64 %g1_lo32, 4294967295\n  %g1_sh = lshr i128 %g1_128, 32\n")
+    out.push("  %f2 = call fastcc <2 x i64> ${clmul_sym}(i64 %g1_m, i64 5969371428)\n  %f2_128 = bitcast <2 x i64> %f2 to i128\n  %g2_128 = xor i128 %f2_128, %g1_sh\n")
+    out.push("  %g2_lo = trunc i128 %g2_128 to i64\n  %g2_m = and i64 %g2_lo, 4294967295\n")
+    out.push("  %br1 = call fastcc <2 x i64> ${clmul_sym}(i64 %g2_m, i64 8439010881)\n  %br1_lo = extractelement <2 x i64> %br1, i32 0\n  %br1_m = and i64 %br1_lo, 4294967295\n")
+    out.push("  %br2 = call fastcc <2 x i64> ${clmul_sym}(i64 %br1_m, i64 7976584769)\n  %br2_lo = extractelement <2 x i64> %br2, i32 0\n")
+    out.push("  %g3_lo = xor i64 %g2_lo, %br2_lo\n  %g3_hi = lshr i64 %g3_lo, 32\n  %c32 = trunc i64 %g3_hi to i32\n")
+    out.push("  %final = xor i32 %c32, -1\n")
+}
+
 /// Shared multi-way 128-bit folding + Barrett reduction body parameterized on the
 /// 64-bit carry-less multiply helper (`clmul_sym` and `clmul_sym + "_fold"`) and
 /// wide-tier stream width. After the wide loop, streams halve in parallel (`16 -> 8 -> 4 -> 2 -> 1`
@@ -314,15 +332,77 @@ priv fn crc32_fold_ir(fn_sym: str, clmul_sym: str, width: CrcFoldWidth, tail: Cr
     crc32_push_fold(mut out, CrcFoldSpec { clmul_sym, dst: "%accn", x: "%acc", d: "%d16" }, CRC32_K128_LO, CRC32_K128_HI)
     out.push("  %o16n = add i64 %o16, 16\n  br label %fold16_chk\n")
     crc32_push_tail_fold(mut out, clmul_sym, tail)
-    out.push("reduce:\n  %acc_r = phi <2 x i64> [ %acc, %tail_chk ], [ %tf_acc, %tail_fold ]\n  %al = extractelement <2 x i64> %acc_r, i32 0\n  %ah = extractelement <2 x i64> %acc_r, i32 1\n")
-    out.push("  %f1 = call fastcc <2 x i64> ${clmul_sym}(i64 %al, i64 ${CRC32_K128_HI})\n  %ahv = insertelement <2 x i64> zeroinitializer, i64 %ah, i32 0\n  %g1 = xor <2 x i64> %f1, %ahv\n")
-    out.push("  %g1_128 = bitcast <2 x i64> %g1 to i128\n  %g1_lo32 = trunc i128 %g1_128 to i64\n  %g1_m = and i64 %g1_lo32, 4294967295\n  %g1_sh = lshr i128 %g1_128, 32\n")
-    out.push("  %f2 = call fastcc <2 x i64> ${clmul_sym}(i64 %g1_m, i64 5969371428)\n  %f2_128 = bitcast <2 x i64> %f2 to i128\n  %g2_128 = xor i128 %f2_128, %g1_sh\n")
-    out.push("  %g2_lo = trunc i128 %g2_128 to i64\n  %g2_m = and i64 %g2_lo, 4294967295\n")
-    out.push("  %br1 = call fastcc <2 x i64> ${clmul_sym}(i64 %g2_m, i64 8439010881)\n  %br1_lo = extractelement <2 x i64> %br1, i32 0\n  %br1_m = and i64 %br1_lo, 4294967295\n")
-    out.push("  %br2 = call fastcc <2 x i64> ${clmul_sym}(i64 %br1_m, i64 7976584769)\n  %br2_lo = extractelement <2 x i64> %br2, i32 0\n")
-    out.push("  %g3_lo = xor i64 %g2_lo, %br2_lo\n  %g3_hi = lshr i64 %g3_lo, 32\n  %c32 = trunc i64 %g3_hi to i32\n")
-    out.push("  %final = xor i32 %c32, -1\n  ret i32 %final\n}\n")
+    out.push("reduce:\n  %acc_r = phi <2 x i64> [ %acc, %tail_chk ], [ %tf_acc, %tail_fold ]\n")
+    crc32_push_reduce(mut out, clmul_sym)
+    out.push("  ret i32 %final\n}\n")
+    out
+}
+
+/// `<8 x i64>` holding the fold constant pair `(lo, hi)` in each of its four 128-bit lanes.
+priv fn crc32_k512_vec(lo: u64, hi: u64) -> str {
+    "<8 x i64> <i64 ${lo}, i64 ${hi}, i64 ${lo}, i64 ${hi}, i64 ${lo}, i64 ${hi}, i64 ${lo}, i64 ${hi}>"
+}
+
+/// Pushes `dst = x * k ^ y` for 512-bit `x` and `y`: each 128-bit lane of `x` folded forward over
+/// the distance the constant `k` stands for, onto the same lane of `y`.
+priv fn crc32_push_fold512(mut out: str, dst: str, x: str, y: str, k: str) {
+    out.push("  ${dst}_l = call <8 x i64> @llvm.x86.pclmulqdq.512(<8 x i64> ${x}, ${k}, i8 0)\n")
+    out.push("  ${dst}_h = call <8 x i64> @llvm.x86.pclmulqdq.512(<8 x i64> ${x}, ${k}, i8 17)\n")
+    out.push("  ${dst}_t = xor <8 x i64> ${dst}_l, ${dst}_h\n  ${dst} = xor <8 x i64> ${dst}_t, ${y}\n")
+}
+
+/// Pushes `dst` = the 128-bit `x` folded forward by the distance of `(lo, hi)`, with nothing added.
+priv fn crc32_push_fold128(mut out: str, dst: str, x: str, lo: u64, hi: u64) {
+    out.push("  ${dst}_k0 = insertelement <2 x i64> poison, i64 ${lo}, i32 0\n  ${dst}_k = insertelement <2 x i64> ${dst}_k0, i64 ${hi}, i32 1\n")
+    out.push("  ${dst}_l = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> ${x}, <2 x i64> ${dst}_k, i8 0)\n")
+    out.push("  ${dst}_h = call <2 x i64> @llvm.x86.pclmulqdq(<2 x i64> ${x}, <2 x i64> ${dst}_k, i8 17)\n")
+    out.push("  ${dst} = xor <2 x i64> ${dst}_l, ${dst}_h\n")
+}
+
+/// The 512-bit `vpclmulqdq` front end of the x86-64 CRC-32 for inputs of at least 512 bytes, in
+/// attribute group [[GHASH_WIDE_ATTR_GROUP]] behind `@__blood_has_vpclmul512`: four `zmm`
+/// accumulators (16 streams of 16 bytes) fold 256 bytes a round with `K2048`, merge into one
+/// 512 bits apart with `K512`, take 64-byte steps while 64 bytes are left, and fold their four
+/// 128-bit lanes into one with `K384`, `K256` and `K128`. It reduces that accumulator over the bytes
+/// it covers (fewer than 64 left) to a finished CRC and hands the rest to `@__blood_crc32_ieee_x86`.
+/// `@__blood_crc32_ieee_dispatch` calls it, so the narrow function's own code is unchanged.
+priv fn crc32_x86_zmm_ir() -> str {
+    let k2048 = crc32_k512_vec(CRC32_K2048_LO, CRC32_K2048_HI)
+    let k512 = crc32_k512_vec(CRC32_K512_LO, CRC32_K512_HI)
+    let out: str = "define internal fastcc i32 @__blood_crc32_ieee_x86z(i32 %crc, ptr %buf, i64 %len) noinline nofree nosync memory(argmem: read) #${GHASH_WIDE_ATTR_GROUP} {\n"
+    out.push("entry:\n  %init = xor i32 %crc, -1\n  %init64 = zext i32 %init to i64\n  %ivz = insertelement <8 x i64> zeroinitializer, i64 %init64, i32 0\n")
+    out.push("  %r0 = load <8 x i64>, ptr %buf, align 1\n  %i0 = xor <8 x i64> %r0, %ivz\n")
+    for j in 1u64..4u64 {
+        out.push("  %p${j} = getelementptr inbounds i8, ptr %buf, i64 ${j * 64u64}\n  %i${j} = load <8 x i64>, ptr %p${j}, align 1\n")
+    }
+    out.push("  br label %loop\nloop:\n  %off = phi i64 [ 256, %entry ], [ %off1, %loop ]\n")
+    for j in 0u64..4u64 { out.push("  %a${j} = phi <8 x i64> [ %i${j}, %entry ], [ %n${j}, %loop ]\n") }
+    out.push("  %q = getelementptr inbounds i8, ptr %buf, i64 %off\n")
+    for j in 0u64..4u64 {
+        out.push("  %q${j} = getelementptr inbounds i8, ptr %q, i64 ${j * 64u64}\n  %d${j} = load <8 x i64>, ptr %q${j}, align 1\n")
+        crc32_push_fold512(mut out, "%n${j}", "%a${j}", "%d${j}", k2048)
+    }
+    out.push("  %off1 = add i64 %off, 256\n  %rem = sub i64 %len, %off1\n  %more = icmp uge i64 %rem, 256\n  br i1 %more, label %loop, label %merge\n")
+    out.push("merge:\n")
+    crc32_push_fold512(mut out, "%m1", "%n0", "%n1", k512)
+    crc32_push_fold512(mut out, "%m2", "%m1", "%n2", k512)
+    crc32_push_fold512(mut out, "%m3", "%m2", "%n3", k512)
+    out.push("  %ge64 = icmp uge i64 %rem, 64\n  br i1 %ge64, label %t64, label %lanes\n")
+    out.push("t64:\n  %to = phi i64 [ %off1, %merge ], [ %to1, %t64 ]\n  %tf = phi <8 x i64> [ %m3, %merge ], [ %tn, %t64 ]\n")
+    out.push("  %tp = getelementptr inbounds i8, ptr %buf, i64 %to\n  %td = load <8 x i64>, ptr %tp, align 1\n")
+    crc32_push_fold512(mut out, "%tn", "%tf", "%td", k512)
+    out.push("  %to1 = add i64 %to, 64\n  %trem = sub i64 %len, %to1\n  %tmore = icmp uge i64 %trem, 64\n  br i1 %tmore, label %t64, label %lanes\n")
+    out.push("lanes:\n  %lo = phi i64 [ %off1, %merge ], [ %to1, %t64 ]\n  %lf = phi <8 x i64> [ %m3, %merge ], [ %tn, %t64 ]\n")
+    for l in 0u64..4u64 {
+        out.push("  %e${l} = shufflevector <8 x i64> %lf, <8 x i64> poison, <2 x i32> <i32 ${2u64 * l}, i32 ${2u64 * l + 1u64}>\n")
+    }
+    crc32_push_fold128(mut out, "%w0", "%e0", CRC32_K384_LO, CRC32_K384_HI)
+    crc32_push_fold128(mut out, "%w1", "%e1", CRC32_K256_LO, CRC32_K256_HI)
+    crc32_push_fold128(mut out, "%w2", "%e2", CRC32_K128_LO, CRC32_K128_HI)
+    out.push("  %x01 = xor <2 x i64> %w0, %w1\n  %x012 = xor <2 x i64> %x01, %w2\n  %acc_r = xor <2 x i64> %x012, %e3\n")
+    crc32_push_reduce(mut out, "@__blood_crc32_x86_clmul")
+    out.push("  %rest = sub i64 %len, %lo\n  %rest_p = getelementptr inbounds i8, ptr %buf, i64 %lo\n")
+    out.push("  %r = tail call fastcc i32 @__blood_crc32_ieee_x86(i32 %final, ptr %rest_p, i64 %rest)\n  ret i32 %r\n}\n")
     out
 }
 
@@ -352,11 +432,21 @@ priv fn crc32_arm_fold1_ir() -> str {
     out
 }
 
-priv fn crc32_x86_dispatch_ir() -> str {
+/// With `zmm`, inputs of 512 bytes and up go to [[crc32_x86_zmm_ir]] when `@__blood_has_vpclmul512`
+/// says the CPU has it, here rather than in `@__blood_crc32_ieee_x86`, which stays a leaf.
+priv fn crc32_x86_dispatch_ir(zmm: bool) -> str {
     let out: str = ""
     out.push("define internal fastcc i32 @__blood_crc32_ieee_dispatch(i32 %crc, ptr %buf, i64 %len) #0 {\n")
     out.push("entry:\n  %hw = call fastcc i1 @__blood_has_pclmul()\n  br i1 %hw, label %use_hw, label %use_sw\n")
-    out.push("use_hw:\n  %rh = tail call fastcc i32 @__blood_crc32_ieee_x86(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rh\n")
+    if zmm {
+        out.push("use_hw:\n  %big = icmp uge i64 %len, 512\n  br i1 %big, label %z_chk, label %narrow\n")
+        out.push("z_chk:\n  %has_z = call fastcc i1 @__blood_has_vpclmul512()\n  br i1 %has_z, label %wide, label %narrow\n")
+        out.push("wide:\n  %rz = tail call fastcc i32 @__blood_crc32_ieee_x86z(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rz\n")
+        out.push("narrow:\n")
+    } else {
+        out.push("use_hw:\n")
+    }
+    out.push("  %rh = tail call fastcc i32 @__blood_crc32_ieee_x86(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rh\n")
     out.push("use_sw:\n  %rs = tail call fastcc i32 @__blood_crc32_ieee_sw(i32 %crc, ptr %buf, i64 %len)\n  ret i32 %rs\n}\n")
     out
 }
@@ -411,8 +501,15 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
             }
             traps.allocs.push(text_def_row("@__blood_crc32_x86_clmul", crc32_x86_clmul_ir(), true))
             traps.allocs.push(text_def_row("@__blood_crc32_x86_clmul_fold", crc32_x86_fold1_ir(), true))
+            // The 512-bit front end is emitted only where the target attributes leave AVX-512 to the probe.
+            let zmm = x86_target_feature_effective(target, attrs, isa, TARGET_FEATURE_AVX512_V4) != 0u16
+                && !vpclmul_hw_disabled(target, attrs)
+            if zmm {
+                push_x86_vpclmul512_rows(attrs, mut traps)
+                traps.allocs.push(text_def_row("@__blood_crc32_ieee_x86z", crc32_x86_zmm_ir(), true))
+            }
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_x86", crc32_fold_ir("@__blood_crc32_ieee_x86", "@__blood_crc32_x86_clmul", CrcFoldWidth.Wide8, tail), true))
-            traps.allocs.push(text_def_row("@__blood_crc32_ieee_dispatch", crc32_x86_dispatch_ir(), true))
+            traps.allocs.push(text_def_row("@__blood_crc32_ieee_dispatch", crc32_x86_dispatch_ir(zmm), true))
             "@__blood_crc32_ieee_dispatch"
         }
         LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => {
