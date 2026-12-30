@@ -9,17 +9,20 @@ const modulus = 139968;
 
 const alu = "GGCCGGGCGCGGTGGCTCACGCCTGTAATCCCAGCACTTTGGGAGGCCGAGGCGGGCGGATCACCTGAGGTCAGGAGTTCGAGACCAGCCTGGCCAACATGGTGAAACCCCGTCTCTACTAAAAATACAAAAATTAGCCGGGCGTGGTGGCGCGCGCCTGTAATCCCAGCTACTCGGGAGGCTGAGGCAGGAGAATCGCTTGAACCCGGGAGGCGGAGGTTGCAGTGAGCCGAGATCGCGCCACTGCACTCCAGCCTGGGCGACAGAGCGAGACTCCGTCTCAAAAA";
 
-/// A letter, and the chance of drawing it or one before it, as a share of `modulus`.
-const Letter = struct { byte: u8, up_to: f32 };
+/// Letters to draw from, and for each but the last the highest number that draws it or one before it. Rounding
+/// leaves the last one's share a little short of everything, so it takes what's left.
+fn Alphabet(comptime len: usize) type {
+    return struct { letters: *const [len]u8, up_to: [len - 1]u32 };
+}
 
-fn alphabet(comptime letters: []const u8, comptime chances: [letters.len]f64) [letters.len]Letter {
+fn alphabet(comptime letters: []const u8, comptime chances: [letters.len]f64) Alphabet(letters.len) {
     var sum: f64 = 0;
-    var made: [letters.len]Letter = undefined;
-    for (&made, letters, chances) |*to, byte, chance| {
+    var up_to: [letters.len - 1]u32 = undefined;
+    for (&up_to, chances[0 .. letters.len - 1]) |*to, chance| {
         sum += chance;
-        to.* = .{ .byte = byte, .up_to = @floatCast(sum * modulus) };
+        to.* = @intFromFloat(sum * modulus);
     }
-    return made;
+    return .{ .letters = letters[0..letters.len], .up_to = up_to };
 }
 
 const ambiguous = alphabet("acgtBDHKMNRSVWY", .{ 0.27, 0.12, 0.12, 0.27, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02, 0.02 });
@@ -29,18 +32,18 @@ const human = alphabet("acgt", .{ 0.3029549426680, 0.1979883004921, 0.1975473066
 const Random = struct {
     seed: u32 = 42,
 
-    fn next(random: *Random) f32 {
+    fn next(random: *Random) u32 {
         random.seed = (random.seed * 3877 + 29573) % modulus;
-        return @floatFromInt(random.seed);
+        return random.seed;
     }
 
-    /// Rounding leaves the last letter's share a little short of everything, so it takes what's left.
-    fn draw(random: *Random, letters: []const Letter) u8 {
-        const chance = random.next();
-        for (letters) |letter| {
-            if (chance < letter.up_to) return letter.byte;
-        }
-        return letters[letters.len - 1].byte;
+    /// Counts every share below the number instead of stopping at the first above it: where that is can't be
+    /// predicted, and a wrong guess costs more than the rest of the list.
+    fn draw(random: *Random, letters: []const u8, up_to: []const u32) u8 {
+        const number = random.next();
+        var at: usize = 0;
+        for (up_to) |highest| at += @intFromBool(highest < number);
+        return letters[at];
     }
 };
 
@@ -58,12 +61,12 @@ fn writeCopied(out: *Writer, comptime source: []const u8, n: u64) !void {
     }
 }
 
-fn writeRandom(out: *Writer, letters: []const Letter, n: u64, random: *Random) !void {
+fn writeRandom(out: *Writer, from: anytype, n: u64, random: *Random) !void {
     var line: [line_len + 1]u8 = undefined;
     var left = n;
     while (left > 0) {
         const width = @min(left, line_len);
-        for (line[0..width]) |*to| to.* = random.draw(letters);
+        for (line[0..width]) |*to| to.* = random.draw(from.letters, &from.up_to);
         line[width] = '\n';
         try out.writeAll(line[0 .. width + 1]);
         left -= width;
