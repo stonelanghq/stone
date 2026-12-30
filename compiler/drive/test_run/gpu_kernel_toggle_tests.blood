@@ -32,3 +32,43 @@ test "adding and removing @gpu.kernel on a warm store refuses, then passes, the 
         assert back.passed == 1u64 && back.refused == 0u64
     }
 }
+
+/// A suite whose test passes a `P` into the kernel `k`; `P`'s one field has type `field`. `k` holds
+/// only the `P`, so whether it fits the subset turns on `P`'s layout.
+priv fn gks_src(field: str, value: str) -> str {
+    "namespace app;\nstruct P { x: ${field} }\n@gpu.kernel\n@inline(never)\nfn k(p: P, n: u64) -> u64 { n }\ntest \"ks\" { assert k(P { x: ${value} }, 2u64) == 2u64 }\n"
+}
+
+test "editing a struct a kernel reaches reruns the link and changes its answer" {
+    // The link rechecks `k` with P's layout, read through the store: a stale read would keep the
+    // old answer after the field's type changes.
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved = bp_save_env(["BLOOD_TEST_COHORT", "BLOOD_NO_VERDICT_CACHE", "BLOOD_QUERY_V2_COLD"])
+        defer { bp_restore_env(saved) }
+        blood.drive_core.host_setenv("BLOOD_NO_VERDICT_CACHE", "1")
+        blood.drive_core.host_setenv("BLOOD_QUERY_V2_COLD", "")
+        let dir = std.os.temp_dir(sse_tmp(), "k2-gpu-struct")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(94), "")?
+        let targets: Vec<str> = ["src/suite_tests.blood"]
+        let path = "$dir/app/src/suite_tests.blood"
+        let root = kdc_write_suite(dir, gks_src("u64", "1u64"))?
+        let (plain, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
+        assert plain.passed == 1u64 && plain.refused == 0u64
+
+        std.sys.Fs.write(path, std.bytes.of_str(gks_src("f64", "1.5f64")))?
+        let (wide, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
+        assert wide.refused == 1u64 && wide.choices.len() == 1
+        assert (wide.choices[0].refusal ?? "").contains("kernel `app.k` holds an `f64`")
+
+        std.sys.Fs.write(path, std.bytes.of_str(gks_src("str", "\"ab\"")))?
+        let (owned, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
+        assert owned.refused == 1u64 && owned.choices.len() == 1
+        assert (owned.choices[0].refusal ?? "").contains("kernel `app.k` may allocate or free heap memory")
+
+        std.sys.Fs.write(path, std.bytes.of_str(gks_src("u64", "1u64")))?
+        let (back, _) = kdc_run(mut disk, dir, root, "db", id, targets, "", "")?
+        assert back.passed == 1u64 && back.refused == 0u64
+    }
+}
