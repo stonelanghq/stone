@@ -1,4 +1,3 @@
-/// The constant-time check. Inside a function marked `@ct`, a value is secret when it is read
 /// through a parameter listed in `@ct(secret: [..])` or is the result of a call to an
 /// `@ct(secret: [return])` function, or is computed from a secret. A secret may not decide a branch, index memory, take part in `/` or
 /// `%`, feed an operation that can trap, be a float, or reach code that isn't constant-time.
@@ -16,7 +15,7 @@ namespace blood.own;
 /// first, then temps) the locals whose memory it may point into. A slice, buffer or view copied into
 /// another local still writes the original's memory, so a secret written through the copy marks the
 /// original too.
-priv struct CtTaint { temps: Vec<bool>, locals: Vec<bool>, alias: Vec<Vec<u32>> }
+priv struct CtTaint { temps: Vec<bool>, locals: Vec<bool>, alias: Vec<Vec<u32>>, ptr: Vec<bool> }
 
 /// What `Callee.SelfRef` means in the body being checked: the function's own `@ct` row, and
 /// whether its parameters are this body's locals. In a closure body `SelfRef` is still the function
@@ -202,47 +201,29 @@ priv fn ct_mark_sites(g: blood.cfg.Cfg, mut t: CtTaint, args: [blood.cfg.Arg]) -
     changed
 }
 
-/// Whether a value of type `ty` can hold a pointer: a slice, buffer, string, view, function or
-/// closure, or an array, tuple, struct or enum with one inside. Plain integers, and structs of
-/// them, can't point anywhere, so they never take part in aliasing.
-priv fn ct_holds_ptr(g: blood.cfg.Cfg, env: blood.Sigs, ty: blood.TyId) -> bool {
-    ct_holds_ptr_in(env, g.types, ty, 0)
-}
-
-priv fn ct_holds_ptr_in(env: blood.Sigs, types: blood.Types, ty: blood.TyId, depth: u64) -> bool {
-    // A type this deep is treated as able to hold one rather than walked further.
-    if depth > 8 { return true }
+/// Whether a value of type `ty` can hold a pointer into memory: the owner's `TypeQ.Reference`
+/// (a slice, view, `mut` handle or closure, inside whatever wraps it) or `TypeQ.HasParam` (a
+/// generic that might be one), read once per body into `t.ptr`. Owned data (scalars, `str`, `Vec`,
+/// structs of them) can't, so it never takes part in aliasing.
+priv fn ct_holds_ptr(t: CtTaint, ty: blood.TyId) -> bool {
     let i = blood.Ordinal.index(ty)
-    if i >= types.nodes.len() { return true }
-    match types.nodes[i] {
-        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int { .. } | blood.TyNode.Float { .. } | blood.TyNode.Simd { .. } => false
-        blood.TyNode.Array { elem, .. } => ct_holds_ptr_in(env, types, elem, depth + 1)
-        blood.TyNode.Tuple { items } => {
-            for item in items { if ct_holds_ptr_in(env, types, item, depth + 1) { return true } }
-            false
-        }
-        blood.TyNode.Named { slot, .. } => ct_named_holds_ptr(env, slot, depth)
-        _ => true
-    }
+    i >= t.ptr.len() || t.ptr[i]
 }
 
-/// Whether a named struct or enum has a field that can hold a pointer. A generic parameter, or a
-/// type the signatures don't describe, counts as one that can.
-priv fn ct_named_holds_ptr(env: blood.Sigs, slot: blood.SlotPath, depth: u64) -> bool {
-    let row = blood.row_at(env, slot) ?? return true
-    if row.to_u64() >= env.sig_count() { return true }
-    let sig = env.sig_view(row.to_u64())
-    match sig.node {
-        blood.SigNode.Struct { fields, .. } => {
-            for f in fields { if ct_holds_ptr_in(env, sig.types, f.ty, depth + 1) { return true } }
-            false
-        }
-        blood.SigNode.Enum { variants, .. } => {
-            for v in variants { for f in v.fields { if ct_holds_ptr_in(env, sig.types, f.ty, depth + 1) { return true } } }
-            false
-        }
-        _ => true
+/// `ct_holds_ptr`'s answer for every type of the body, from the owner's classifier (which resolves
+/// a nominal's field types against its declaring signature).
+priv fn ct_ptr_types(g: blood.cfg.Cfg, env: blood.Sigs) -> Vec<bool> {
+    let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
+    let memo = type_memo_new()
+    let stack: Vec<StackFrame> = []
+    let out: Vec<bool> = []
+    for i in 0..g.types.nodes.len() {
+        let ty: blood.TyId = blood.Ordinal.of(i)
+        let r = tm_is_or(grants, g.types, env, mut memo, TypeQ.Reference, mut stack, 0u32, ty, 1, true)
+            || tm_is_or(grants, g.types, env, mut memo, TypeQ.HasParam, mut stack, 0u32, ty, 1, true)
+        out.push(r)
     }
+    out
 }
 
 /// The alias node of a place's root, or `None` for an arena root.
@@ -275,7 +256,7 @@ priv fn ct_arg_points(g: blood.cfg.Cfg, t: CtTaint, a: blood.cfg.Arg) -> Vec<u32
 priv fn ct_call_points(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, callee: blood.Callee, args: [blood.cfg.Arg]) -> Vec<u32> {
     let out: Vec<u32> = []
     for a in args {
-        if !ct_holds_ptr(g, env, ct_arg_ty(g, a)) { continue }
+        if !ct_holds_ptr(t, ct_arg_ty(g, a)) { continue }
         for l in ct_arg_points(g, t, a) { if !out.contains(l) { out.push(l) } }
     }
     if callee is blood.Callee.Local { local } && local.to_u64() < g.locals.rows.len() {
@@ -289,14 +270,14 @@ priv fn ct_call_points(g: blood.cfg.Cfg, env: blood.Sigs, t: CtTaint, callee: bl
 /// argument's pointer into a `mut` one); whether any alias set grew.
 priv fn ct_call_aliases(g: blood.cfg.Cfg, env: blood.Sigs, mut t: CtTaint, dst: blood.cfg.TempId, args: [blood.cfg.Arg], conventions: Option<[blood.Binder]>, from: [u32]) -> bool {
     let changed = false
-    if ct_holds_ptr(g, env, g.temp_ty(dst)) && ct_alias_add(mut t, g.locals.rows.len() + blood.Ordinal.index(dst), from) { changed = true }
+    if ct_holds_ptr(t, g.temp_ty(dst)) && ct_alias_add(mut t, g.locals.rows.len() + blood.Ordinal.index(dst), from) { changed = true }
     for i in 0..args.len() {
         // An intrinsic's operands carry no conventions, so every place operand counts as written.
         let written: bool = match conventions { .Some(c) => i < c.len() && c[i] is blood.Binder.Mut, .None => true }
         let .Some(site) = (if args[i] is blood.cfg.Arg.Site { site } { .Some(site) } else { .None }) else { continue }
         let place = g.use_site(site).place
         // Only a place that can hold a pointer can be handed one.
-        if written && ct_holds_ptr(g, env, g.place_view(place).ty) && ct_node(g, place) is .Some(n) && ct_alias_add(mut t, n, from) { changed = true }
+        if written && ct_holds_ptr(t, g.place_view(place).ty) && ct_node(g, place) is .Some(n) && ct_alias_add(mut t, n, from) { changed = true }
     }
     changed
 }
@@ -327,7 +308,7 @@ priv fn ct_mark_mem(g: blood.cfg.Cfg, mut t: CtTaint, p: blood.cfg.PlaceId, writ
 /// The secret params and everything they reach, to a fixed point.
 priv fn ct_taint(g: blood.cfg.Cfg, env: blood.Sigs, ct: blood.SigCt) -> CtTaint {
     let nodes: u64 = g.locals.rows.len() + g.temps.rows.len()
-    let t = CtTaint { temps: Vec.filled(g.temps.rows.len(), false), locals: Vec.filled(g.locals.rows.len(), false), alias: [[] for _i in 0..nodes] }
+    let t = CtTaint { temps: Vec.filled(g.temps.rows.len(), false), locals: Vec.filled(g.locals.rows.len(), false), alias: [[] for _i in 0..nodes], ptr: ct_ptr_types(g, env) }
     for i in ct.secret { if i.to_u64() < t.locals.len() { t.locals[i.to_u64()] = true } }
     let changed = true
     while changed {
@@ -347,20 +328,20 @@ priv fn ct_flow(g: blood.cfg.Cfg, env: blood.Sigs, op: blood.cfg.Op, mut t: CtTa
         blood.cfg.Op.Read { dst, site } => {
             let place = g.use_site(site).place
             let n = g.locals.rows.len() + blood.Ordinal.index(dst)
-            let aliased = ct_holds_ptr(g, env, g.temp_ty(dst)) && ct_alias_add(mut t, n, ct_points_into(g, t, place))
+            let aliased = ct_holds_ptr(t, g.temp_ty(dst)) && ct_alias_add(mut t, n, ct_points_into(g, t, place))
             let secret = ct_root_secret(g, t, place) && ct_mark(mut t.temps, blood.Ordinal.index(dst))
             aliased || secret
         }
         blood.cfg.Op.Fill { dst, src } => {
             let from = t.alias[g.locals.rows.len() + blood.Ordinal.index(src)].clone()
-            let aliased = ct_holds_ptr(g, env, g.temp_ty(src)) && ct_node(g, dst) is .Some(n) && ct_alias_add(mut t, n, from)
+            let aliased = ct_holds_ptr(t, g.temp_ty(src)) && ct_node(g, dst) is .Some(n) && ct_alias_add(mut t, n, from)
             let secret = t.temps[blood.Ordinal.index(src)] && ct_mark_mem(g, mut t, dst, false)
             aliased || secret
         }
         blood.cfg.Op.Bind { local, site } => {
             let place = g.use_site(site).place
             let li = blood.Ordinal.index(local)
-            let aliased = ct_holds_ptr(g, env, g.locals.rows[li].ty) && ct_alias_add(mut t, li, ct_points_into(g, t, place))
+            let aliased = ct_holds_ptr(t, g.locals.rows[li].ty) && ct_alias_add(mut t, li, ct_points_into(g, t, place))
             let changed = ct_root_secret(g, t, place) && ct_mark(mut t.locals, li)
             // A `mut` binder writes through to what it binds.
             let back = t.locals[li] && g.locals.rows[li].binder is blood.Binder.Mut && ct_mark_mem(g, mut t, place, true)
