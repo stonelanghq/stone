@@ -4,95 +4,196 @@ namespace bsqlite
 /// written to the statement's spill file as one run, the way SQLite's sorter
 /// moves runs to a temp file, so memory stays bounded while the query finishes.
 priv const ORDER_SPILL_AT: u64 = 64 << 20
+/// The least a run holds, so every run leaves the spool's 64 KiB memory buffer
+/// for the file.
+priv const ORDER_SPILL_MIN: u64 = 1 << 20
+/// At this many runs they are merged into one, bounding read buffers and the heap.
+priv const ORDER_SPILL_FANIN: u64 = 32
 
-/// Sorted runs of ORDER BY result rows, each in its own spool.
-priv struct OrderSpill { priv runs: Vec<Spool> = [], priv floor: u64 = 0 }
+/// Sorted runs of ORDER BY result rows, each in its own spool. `on` only for a
+/// top-level query whose rows are rendered (typed results stay in memory);
+/// `dir` is where a reader may open its unlinked sort spool.
+priv struct OrderSpill { priv runs: Vec<Spool> = [], priv floor: u64 = 0, priv on: bool = false, priv off: bool = false, priv dir: str = "" }
+
+/// The directory beside a database file, where a reader sorts through an unlinked spool.
+priv fn reader_sort_dir(path: str) -> str {
+    let dir = std.path.parent(path) ?? "."
+    if dir.len() == 0 { "." } else { dir }
+}
 
 /// SQLite's sorter spills once it holds the page cache's worth of rows, so an
-/// explicit `PRAGMA cache_size` lowers the spill point here too (64 KiB at
+/// explicit `PRAGMA cache_size` lowers the spill point here too (1 MiB at
 /// least). Without one it stays at ORDER_SPILL_AT.
 priv fn order_spill_at(p: Pager) -> u64 {
     let .Some(n) = p.cache_size else { return ORDER_SPILL_AT }
     if n == std.i64.MIN { return ORDER_SPILL_AT }
     let bytes: u64 = if n >= 0 { n.to_u64().saturating_mul(p.pool.geometry.size) } else { (0 - n).to_u64().saturating_mul(1024) }
-    std.num.min(std.num.max(bytes, 65536), ORDER_SPILL_AT)
+    std.num.min(std.num.max(bytes, ORDER_SPILL_MIN), ORDER_SPILL_AT)
 }
 
 /// Whether the rows collected so far should go to a run: an ORDER BY with no
-/// LIMIT, no DISTINCT and rendered output (typed results stay in memory).
-priv fn order_spill_due(q: Query, r: Results, out: Output, at: u64) -> bool {
-    r.retained >= at && q.order.len() > 0 && r.cap == 0 && !q.distinct &&
-        !q.defer_key_err && !(out.destination is .Typed)
+/// LIMIT and no DISTINCT.
+priv fn order_spill_due(q: Query, r: Results, at: u64) -> bool {
+    r.retained >= at && q.order.len() > 0 && r.cap == 0 && !q.distinct && !q.defer_key_err
 }
 
-/// Sort the collected rows and move them to a new run.
+/// Sort the collected rows and move them to a new run. Without a scratch file
+/// (an in-memory database, or a reader that can't create one beside its
+/// database) the spill turns itself off and the rows stay in memory under the
+/// usual limit, together with any runs already written.
 priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
+    if s.off || !s.on { return }
+    // A memory workspace keeps "spilled" bytes in RAM, which would only hide them from the limit.
+    if w.policy is .Memory { s.off = true; return }
+    // A reader writes no pages, but like SQLite's readers it may sort through an
+    // unlinked temp file, here beside its database.
+    if w.policy is .ReadOnly && ws_slot(w, .Spool) is .None {
+        if s.dir.len() == 0 { s.off = true; return }
+        match try { ws_unlinked(s.dir, ws_leaf(.Spool))? } {
+            .Ok(f) => w.spool_file = .Some(f),
+            .Err(_) => { s.off = true; return },
+        }
+    }
     if s.runs.len() == 0 { s.floor = w.spool_top }
+    let top = w.spool_top
     sort_results(q, mut r.rows)?
     let run = spool_new()
     let buf = std.bytes.Bytes.new()
-    for row in r.rows {
-        encode_out_row(row, mut buf)
-        spool_row(mut w, mut run, buf.view_of())?
+    let wrote = try {
+        for row in r.rows {
+            encode_out_row(row, mut buf)
+            spool_row(mut w, mut run, buf.view_of())?
+        }
+        bk_spool_flush(mut w, mut run)?
     }
-    bk_spool_flush(mut w, mut run)?
+    if wrote is .Err(e) {
+        rewind_spool(mut w, top)
+        if !(e is .Unsupported | .Io) { fail e }
+        s.off = true
+        return
+    }
     r.rows.clear()
     r.retained = 0
     s.runs.push(move run)
+    if s.runs.len() >= ORDER_SPILL_FANIN {
+        let compacted = try { order_spill_compact(mut w, q, mut s)? }
+        if compacted is .Err(e) { rewind_spool(mut w, s.floor); s.runs.clear(); fail e }
+    }
+}
+
+/// Merge every run into one new run past them in the spill file. Their space
+/// is not reused until the statement ends; the fan-in only bounds buffers.
+priv fn order_spill_compact(mut w: Workspace, q: Query, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
+    let merged = spool_new()
+    let none: Vec<OutRow> = []
+    let m = merge_new(mut w, q, mut s.runs, mut none)?
+    let buf = std.bytes.Bytes.new()
+    while merge_pop(mut w, q, mut m, mut s.runs, mut none)? is .Some(row) {
+        encode_out_row(row, mut buf)
+        spool_row(mut w, mut merged, buf.view_of())?
+    }
+    bk_spool_flush(mut w, mut merged)?
+    s.runs.clear()
+    s.runs.push(move merged)
+}
+
+/// A k-way merge over the runs and the sorted in-memory rows (source `runs.len()`),
+/// as a binary min-heap of source heads ordered by the in-memory comparator.
+priv struct Merge { priv heads: Vec<Option<OutRow>>, priv heap: Vec<u64>, priv mem: u64 = 0, priv buf: std.bytes.Bytes }
+
+priv fn merge_less(q: Query, m: Merge, a: u64, b: u64) -> bool fails { Error } {
+    let .Some(x) = m.heads[a] else { fail Error.Corrupt }
+    let .Some(y) = m.heads[b] else { fail Error.Corrupt }
+    order_cmp(q, x, y) is .Less
+}
+
+priv fn merge_sift_down(q: Query, mut m: Merge) fails { Error } {
+    let at: u64 = 0
+    let n = m.heap.len()
+    loop {
+        let l = at * 2 + 1
+        if l >= n { break }
+        let c = if l + 1 < n && merge_less(q, m, m.heap[l + 1], m.heap[l])? { l + 1 } else { l }
+        if !merge_less(q, m, m.heap[c], m.heap[at])? { break }
+        m.heap.swap(at, c)
+        at = c
+    }
+}
+
+priv fn merge_sift_up(q: Query, mut m: Merge) fails { Error } {
+    let at: u64 = m.heap.len() - 1
+    while at > 0 {
+        let parent = (at - 1) / 2
+        if !merge_less(q, m, m.heap[at], m.heap[parent])? { break }
+        m.heap.swap(at, parent)
+        at = parent
+    }
+}
+
+/// Load the next row of `src` into its head slot; false at its end.
+priv fn merge_fill(mut w: Workspace, mut m: Merge, mut runs: Vec<Spool>, mut rows: Vec<OutRow>, src: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if src == runs.len() {
+        if m.mem >= rows.len() { m.heads[src] = .None; return false }
+        m.mem += 1
+        m.heads[src] = .Some(std.mem.replace(mut rows[m.mem - 1], OutRow { vals: [], keys: [], ord: 0, bytes: 0 }))
+        return true
+    }
+    if !spool_next(mut w, mut runs[src], mut m.buf)? { m.heads[src] = .None; return false }
+    m.heads[src] = .Some(decode_out_row(m.buf.view_of())?)
+    true
+}
+
+priv fn merge_new(mut w: Workspace, q: Query, mut runs: Vec<Spool>, mut rows: Vec<OutRow>) -> Merge needs { std.sys.Fs } fails { Error } {
+    let m = Merge { heads: [], heap: [], buf: std.bytes.Bytes.new() }
+    for _ in 0..runs.len() + 1 { m.heads.push(.None) }
+    for src in 0..runs.len() + 1 {
+        if merge_fill(mut w, mut m, mut runs, mut rows, src)? {
+            m.heap.push(src)
+            merge_sift_up(q, mut m)?
+        }
+    }
+    m
+}
+
+/// The next row in order, or `.None` once every source is exhausted.
+priv fn merge_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>, mut rows: Vec<OutRow>) -> Option<OutRow> needs { std.sys.Fs } fails { Error } {
+    if m.heap.len() == 0 { return .None }
+    let src = m.heap[0]
+    let .Some(row) = std.mem.replace(mut m.heads[src], .None) else { fail Error.Corrupt }
+    if !merge_fill(mut w, mut m, mut runs, mut rows, src)? {
+        let last = m.heap.len() - 1
+        m.heap.swap(0, last)
+        m.heap.truncate(last)
+    }
+    if m.heap.len() > 0 { merge_sift_down(q, mut m)? }
+    .Some(row)
 }
 
 /// Merge every run with the rows still in memory and render them in order,
-/// skipping OFFSET rows. Spilling only happens without a LIMIT.
+/// skipping OFFSET rows (spilling only happens without a LIMIT). The spill
+/// file space goes back whether or not delivery finishes.
 priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
-    sort_results(q, mut r.rows)?
-    let heads: Vec<Option<OutRow>> = []
-    let buf = std.bytes.Bytes.new()
-    for i in 0..s.runs.len() {
-        heads.push(if spool_next(mut w, mut s.runs[i], mut buf)? { .Some(decode_out_row(buf.view_of())?) } else { .None })
-    }
-    let mem: u64 = 0
-    let skip: u64 = q.offset
-    let shown: u64 = 0
-    loop {
-        // The smallest head; the in-memory rows are one more sorted run.
-        let best: Option<u64> = .None
-        for i in 0..heads.len() {
-            let .Some(h) = heads[i] else { continue }
-            best = match best {
-                .None => .Some(i),
-                .Some(b) => {
-                    let .Some(cur) = heads[b] else { fail Error.Corrupt }
-                    if order_cmp(q, h, cur) is .Less { .Some(i) } else { .Some(b) }
-                }
-            }
+    let delivered = try {
+        sort_results(q, mut r.rows)?
+        let m = merge_new(mut w, q, mut s.runs, mut r.rows)?
+        let skip: u64 = q.offset
+        let shown: u64 = 0
+        while merge_pop(mut w, q, mut m, mut s.runs, mut r.rows)? is .Some(row) {
+            if skip > 0 { skip -= 1; continue }
+            if shown == 0 && mode.header { put_header(q, mut out)? }
+            render_row_vals(row, mut out)?
+            shown += 1
         }
-        let take_mem: bool = mem < r.rows.len() && match best {
-            .None => true,
-            .Some(b) => {
-                let .Some(cur) = heads[b] else { fail Error.Corrupt }
-                order_cmp(q, r.rows[mem], cur) is .Less
-            }
-        }
-        if !take_mem && best is .None { break }
-        let row: OutRow = if take_mem {
-            mem += 1
-            std.mem.replace(mut r.rows[mem - 1], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
-        } else {
-            let .Some(b) = best else { fail Error.Corrupt }
-            let next: Option<OutRow> = if spool_next(mut w, mut s.runs[b], mut buf)? { .Some(decode_out_row(buf.view_of())?) } else { .None }
-            let .Some(h) = std.mem.replace(mut heads[b], next) else { fail Error.Corrupt }
-            h
-        }
-        if skip > 0 { skip -= 1; continue }
-        if shown == 0 && mode.header { put_header(q, mut out)? }
-        render_row_vals(row, mut out)?
-        shown += 1
+        shown
     }
     r.rows.clear()
     r.retained = 0
     s.runs.clear()
     rewind_spool(mut w, s.floor)
-    shown
+    match delivered {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
 }
 
 priv fn encode_out_val(v: OwnedVal, mut out: std.bytes.Bytes) {

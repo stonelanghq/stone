@@ -538,6 +538,9 @@ priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: s
 }
 
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    // ORDER BY runs spilled before a failure give their file space back.
+    let spill_floor = p.work.spool_top
+    errdefer rewind_spool(mut p.work, spill_floor)
     // Seek the rightmost rowid directly for an unfiltered, ungrouped `max(rowid)`
     // (or rowid alias). Ungated on `p.fast_paths` and ahead of `try_fast_agg` so
     // both modes share one plan without scanning the table.
@@ -569,7 +572,13 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
     // A plain numeric ORDER BY with a bounded LIMIT compares unboxed keys and
     // materializes only the winners; any shape it cannot prove falls through.
     if p.fast_paths && !q.defer_key_err && index is .None && t.root != 0 && !t.without_rowid {
-        if fast_topk(mut p, q, t, mode, mut rel, mut out)? is .Some(done) { return done }
+        // An unbounded ORDER BY too big for memory fails before rendering a row;
+        // the general executor below finishes it by spilling sorted runs.
+        match try { fast_topk(mut p, q, t, mode, mut rel, mut out)? } {
+            .Ok(.Some(done)) => return done,
+            .Ok(.None) => (),
+            .Err(e) => if !(e is .ResourceLimit) || q.limit is .Some || mode.destination is .Typed { fail e },
+        }
         // Aggregation may accelerate a table walk (or a table-walk fallback after
         // an unforced index probe exhausts `probe_budget`), never override an index.
         // A late bail from the register scan goes straight to the general executor.
@@ -578,6 +587,10 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
+    if !(mode.destination is .Typed) && q.order.len() > 0 && q.limit is .None {
+        acc.spill.on = true
+        if p.files.main is .Some { acc.spill.dir = reader_sort_dir(p.files.path) }
+    }
     let wr_disj: Option<DisjunctiveIndex> = if t.without_rowid && q.filter is .Some(fe) &&
         has_disjunctive_conjunct(q, fe, 0) {
         let forced = q.sources.len() > 0 && q.sources[0].hint is .Force
