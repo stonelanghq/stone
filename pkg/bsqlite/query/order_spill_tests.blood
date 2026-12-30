@@ -187,3 +187,55 @@ test "an unbounded ORDER BY past 128 MiB on the fast top-k scan falls back to sp
         assert o.rows == 1700 && out.buf.len() == 1700 * 40_961
     }
 }
+
+/// `2 * half` rows whose second half repeats the first: `b` changes case (equal
+/// under NOCASE) and `c` turns each integer into the equal REAL; every fifth
+/// key has a NULL `c` in both halves. `d` is the same BLOB (with a NUL byte) in
+/// both halves, NULL for every seventh key.
+priv fn os_fill_dupes(mut db: Database, half: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, c, d BLOB);")?
+    let _ = db.exec("BEGIN;")?
+    let st = db.prepare("INSERT INTO t VALUES (?1, ?2 || printf('%.*c', 150, 'p'), ?3, ?4);")?
+    let filled = try {
+        for i in 0i64..(2 * half) {
+            let k = i % half
+            st.reset(mut db)?
+            st.bind(1, .Int(i))?
+            st.bind(2, OwnedVal.text(if i < half { "k$k" } else { "K$k" }))?
+            st.bind(3, if k % 5 == 0 { OwnedVal.Null } else if i < half { OwnedVal.Int(k % 300) } else { OwnedVal.Real((k % 300).to_f64()) })?
+            let blob: Vec<u8> = [(k % 251).to_u8(), 0u8, (k % 13).to_u8()]
+            st.bind(4, if k % 7 == 0 { OwnedVal.Null } else { OwnedVal.Blob(move blob) })?
+            let _ = st.step(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if filled is .Err(e) { fail e }
+    let _ = db.exec("COMMIT;")?
+}
+
+test "DISTINCT past the spill point merges keyed runs and keeps the first-seen rows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-distinct-spill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/distinct.db"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            // 75,000 kept rows of about 450 bytes with their keys, against a 1 MiB
+            // spill point: past the 32-run fan-in, so keyed runs are merged too.
+            os_fill_dupes(mut db, 75000)?
+            // SQLite keeps the first row of each key, here the whole first half in
+            // table order: lowercase b, INTEGER c, NULLs equal.
+            let (first, _) = os_tsv(mut db, "SELECT b, c, d FROM t WHERE a < 75000")?
+            assert os_same(mut db, "SELECT DISTINCT b, c, d FROM t", 75000)? == first
+            let (first_desc, _) = os_tsv(mut db, "SELECT c, b FROM t WHERE a < 75000 ORDER BY c DESC")?
+            assert os_same(mut db, "SELECT DISTINCT c, b FROM t ORDER BY c DESC", 75000)? == first_desc
+            let _ = os_same(mut db, "SELECT DISTINCT b FROM t LIMIT -1 OFFSET 74990", 75000)?
+        }
+        // A reader sorts through an unlinked spool beside the database.
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+        let (first, _) = os_tsv(mut ro, "SELECT b, c FROM t WHERE a < 75000")?
+        assert os_same(mut ro, "SELECT DISTINCT b, c FROM t", 75000)? == first
+    }
+}
