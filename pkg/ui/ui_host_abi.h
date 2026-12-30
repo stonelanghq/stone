@@ -149,6 +149,11 @@
 #define UI_A11Y_ROLE_EMBED        11u
 #define UI_A11Y_ROLE_RADIO_BUTTON 12u
 #define UI_A11Y_ROLE_IMAGE        13u
+// Sent only to a host that advertises UI_CAP_A11Y_TABLE.
+#define UI_A11Y_ROLE_TABLE         14u
+#define UI_A11Y_ROLE_ROW           15u
+#define UI_A11Y_ROLE_CELL          16u
+#define UI_A11Y_ROLE_COLUMN_HEADER 17u
 // UiA11yNode.flags bits matching pkg/ui/sem.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u
@@ -248,7 +253,7 @@
 #define UI_CAP_HIDE_TO_APP       (1uLL << 12)
 #define UI_CAP_A11Y              (1uLL << 13)
 #define UI_CAP_IME               (1uLL << 14)
-// Bits 15..=17 are reserved in pkg/ui/window/caps.blood (do not advertise until promoted).
+// Bits 15..=17 and 19 are reserved in pkg/ui/window/caps.blood (do not advertise until promoted).
 #define UI_CAP_QUAD_FROST        (1uLL << 18)
 #endif
 
