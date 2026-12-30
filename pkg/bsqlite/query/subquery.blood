@@ -2408,7 +2408,7 @@ priv fn enclosing_sub_slot(q: Query, sub: Subquery, cur: ExprId) -> Option<ExprI
     .None
 }
 
-priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) -> SubNeed fails { Error } {
+priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, filter: Option<ExprId>, done: [bool], mut tmp: std.bytes.Bytes, mut pinned: Vec<(u32, ExprKind, JsonLit)>) -> SubNeed fails { Error } {
     let chain: Vec<(ExprId, ExprId)> = []
     let cur: ExprId = target
     let steps: u64 = 0
@@ -2425,10 +2425,16 @@ priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [b
         steps += 1
     }
     let in_proj: SubNeed = .Skip
-    for ci in 0..q.cols.len() {
-        let rc = sub_needed_in_expr(mut q, row, q.cols[ci].expr, cur, done, mut tmp, mut pinned, 0)?
+    if filter is .Some(fe) {
+        let rc = sub_needed_in_expr(mut q, row, fe, cur, done, mut tmp, mut pinned, 0)?
         if rc is .Defer(_) { return rc }
-        if rc is .Need { in_proj = .Need; break }
+        if rc is .Need { in_proj = .Need }
+    } else {
+        for ci in 0..q.cols.len() {
+            let rc = sub_needed_in_expr(mut q, row, q.cols[ci].expr, cur, done, mut tmp, mut pinned, 0)?
+            if rc is .Defer(_) { return rc }
+            if rc is .Need { in_proj = .Need; break }
+        }
     }
     if in_proj is .Skip { return .Skip }
     let k: u64 = chain.len()
@@ -2439,6 +2445,20 @@ priv fn sub_needed_for_proj(mut q: Query, row: RowView, target: ExprId, done: [b
         if !(rk is .Need) { return rk }
     }
     .Need
+}
+
+/// Splits `e`'s top-level AND into the conjuncts that reach a per-row
+/// subquery and the rest.
+priv fn split_per_row_conjuncts(q: Query, e: ExprId, mut deferred: Vec<ExprId>, mut kept: Vec<ExprId>, depth: u32) {
+    if depth < MAX_EXPR_DEPTH && q.exprs[e.raw].kind is .And(a, b) && q.exprs[e.raw].collate is .None {
+        split_per_row_conjuncts(q, a, mut deferred, mut kept, depth + 1)
+        split_per_row_conjuncts(q, b, mut deferred, mut kept, depth + 1)
+        return
+    }
+    let hit: bool = for sub in q.subqueries {
+        if sub.per_row && expr_reaches(q, e, enclosing_sub_target(q, sub.target), 0) { break true }
+    } else { false }
+    if hit { deferred.push(e) } else { kept.push(e) }
 }
 
 priv fn reset_per_row_state(
@@ -2469,6 +2489,12 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let mat = relation()
     // Compute while q.order is still unpinned so pinning absorbed constants cannot mask subtype stripping.
     let order_strips: bool = order_strips_tvf_subtype(q, t)
+    // WHERE conjuncts that reach a per-row subquery wait until its value is
+    // known; the rest still filter (and pick indexes for) the scan.
+    let deferred: Vec<ExprId> = []
+    let kept: Vec<ExprId> = []
+    if q.filter is .Some(fe) { split_per_row_conjuncts(q, fe, mut deferred, mut kept, 0) }
+    let row_filter: Option<ExprId> = if deferred.len() > 0 { q.filter } else { .None }
     let scan_out: Outcome = {
         let q_saved_o = std.mem.replace(mut q.outer, .None)
         let q_saved_e = std.mem.replace(mut q.outer_extra, [])
@@ -2482,6 +2508,18 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         q.per_row_need_cols = move q_saved_need
         q.outer_track = move q_saved_trk
         q_scan.has_per_row_sub = false
+        for de in deferred {
+            q_scan.exprs[de.raw].kind = ExprKind.Truth(true)
+            q_scan.exprs[de.raw].json_lit = .None
+            q_scan.exprs[de.raw].collate = .None
+        }
+        if row_filter is .Some {
+            for ke in kept {
+                q.exprs[ke.raw].kind = ExprKind.Truth(true)
+                q.exprs[ke.raw].json_lit = .None
+                q.exprs[ke.raw].collate = .None
+            }
+        }
         q_scan.group_by.clear()
         q_scan.having = .None
         q_scan.distinct = false
@@ -2500,7 +2538,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             } else { false }
             if hit { break true }
         } else { false }
-        if !q.distinct && !order_uses_per_row {
+        if !q.distinct && !order_uses_per_row && row_filter is .None {
             q_scan.limit = q.limit
             q_scan.offset = q.offset
             if q.order.len() == 0 && q.offset == 0 && q.skip_proj > 0 { q_scan.skip_proj = q.skip_proj }
@@ -2625,7 +2663,15 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             let done: Vec<bool> = Vec.filled(q.subqueries.len(), false)
             let in_stack: Vec<bool> = Vec.filled(q.subqueries.len(), false)
             let stack: Vec<u64> = []
+            let dropped: bool = false
+            let skipped_where: Vec<bool> = if row_filter is .Some { Vec.filled(q.subqueries.len(), false) } else { [] }
             let sub_res = try {
+                for phase in 0u64..2 {
+                if phase == 0 && row_filter is .None { continue }
+                if phase == 1 {
+                    for si in 0..skipped_where.len() { if skipped_where[si] { done[si] = false } }
+                }
+                let need_root: Option<ExprId> = if phase == 0 { row_filter } else { .None }
                 for root_si in 0..q.subqueries.len() {
                     if !q.subqueries[root_si].per_row || done[root_si] { continue }
                     in_stack[root_si] = true
@@ -2633,7 +2679,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                     while stack.len() > 0 {
                         let si: u64 = stack[stack.len() - 1]
                         let target = q.subqueries[si].target
-                        let need: SubNeed = sub_needed_for_proj(mut q, rv, target, done.view_of(), mut acc.tmp, mut pinned)?
+                        let need: SubNeed = sub_needed_for_proj(mut q, rv, target, need_root, done.view_of(), mut acc.tmp, mut pinned)?
                         if need is .Defer(sj) && sj < done.len() && q.subqueries[sj].per_row && !done[sj] && !in_stack[sj] {
                             in_stack[sj] = true
                             stack.push(sj)
@@ -2641,6 +2687,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                         }
                         stack.truncate(stack.len() - 1)
                         in_stack[si] = false
+                        // The projection may still need one the WHERE skipped.
+                        if need is .Skip && phase == 0 { skipped_where[si] = true }
                         done[si] = true
                         if need is .Skip {
                             q.exprs[target.raw].kind = ExprKind.Lit(Val.Null)
@@ -2685,9 +2733,23 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 }
                     }
                 }
+                if phase == 0 && row_filter is .Some(fe) {
+                    let _ = pin_absorbed_consts(mut q, fe, mut pinned, 0)
+                    let mark: u64 = acc.tmp.len()
+                    let keep_row: bool = predicate(q, rv, fe, mut acc.tmp)? is .True
+                    acc.tmp.truncate(mark)
+                    if !keep_row { dropped = true; break }
+                }
+                }
             }
             restore_temp_desc(mut env, move saved_row_td)
             if sub_res is .Err(se) { fail se }
+            if dropped {
+                if env.statements > max_stmts { max_stmts = env.statements }
+                if env.spec_work > max_spec { max_spec = env.spec_work }
+                reset_per_row_state(mut q, mut env, mut pinned, base_lits, base_sets, mut set_charge, saved_orefs)
+                continue
+            }
             if env.statements > max_stmts { max_stmts = env.statements }
             if env.spec_work > max_spec { max_spec = env.spec_work }
             for ci in 0..q.cols.len() { let _ = pin_absorbed_consts(mut q, q.cols[ci].expr, mut pinned, 0) }
