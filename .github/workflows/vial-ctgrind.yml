@@ -1,0 +1,97 @@
+name: vial-ctgrind
+
+# Constant-time checks of std's crypto and pkg/tls under Valgrind (tools/ctgrind), built with the
+# pinned seed as Anomaly's crypto-ctgrind.yml does. A pull request that changes std/crypto, std/bytes,
+# pkg/tls or tools/ctgrind runs one leg, x86-64-v3 with thin LTO. Every night main runs all six
+# cpu x lto legs, and vial-nightly-alert reports a failed night. Branch protection doesn't require it.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'std/crypto/**'
+      - 'std/bytes.blood'
+      - 'std/bytes/**'
+      - 'pkg/tls/**'
+      - 'tools/ctgrind/**'
+      - '.github/workflows/vial-ctgrind.yml'
+  schedule:
+    - cron: '41 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vial-ctgrind-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Where curl finds the .curlrc that makes it retry, inside seed.sh too.
+  CURL_HOME: ${{ github.workspace }}/tools/vial/ci
+  # seed.sh would try this repository first, which has no Blood releases, and curl would retry the 404.
+  BLOOD_RELEASE_REPO: anomalyco/blood
+
+jobs:
+  ctgrind:
+    name: ctgrind (${{ matrix.cpu }}, lto ${{ matrix.lto }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: ${{ github.event_name == 'pull_request' && fromJSON('["x86-64-v3"]') || fromJSON('["x86-64-v3", "generic"]') }}
+        lto: ${{ github.event_name == 'pull_request' && fromJSON('["thin"]') || fromJSON('["off", "thin", "full"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install Valgrind, clang and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind clang lld binutils llvm
+      - name: Download the seed compiler
+        run: .github/release/seed.sh linux-x86_64
+      - name: Build the ctgrind driver
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/ctgrind-ws"
+          mkdir -p "$work/tools"
+          cp -R std "$work/std"
+          cp -R tools/ctgrind "$work/tools/ctgrind"
+          printf 'Workspace { members: ["std", "tools/ctgrind"] }\n' > "$work/workspace.blood"
+          cd "$work"
+          export BLOOD_STD_STORE=0 BLOOD_LTO=off BLOOD_OBJ_CACHE=0
+          blood load --stage-only --db .db .
+          blood build --db .db ctgrind.main -o "$RUNNER_TEMP/ctgrind"
+      - name: Run ctgrind
+        id: ctgrind
+        run: |
+          "$RUNNER_TEMP/ctgrind" --root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/ctgrind-logs" \
+            --cpu '${{ matrix.cpu }}' --lto '${{ matrix.lto }}' --include-known-leaks --arm64-div
+      - name: Write the job summary
+        if: always()
+        env:
+          RUN_OUTCOME: ${{ steps.ctgrind.outcome }}
+        run: |
+          set -eu
+          summary="$RUNNER_TEMP/ctgrind-logs/summary.md"
+          if [ -s "$summary" ] && [ ! -L "$summary" ]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$RUN_OUTCOME" = "success" ]; then
+            echo "::error::ctgrind succeeded without summary.md"
+            exit 1
+          fi
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctgrind-logs-${{ matrix.cpu }}-${{ matrix.lto }}
+          path: ${{ runner.temp }}/ctgrind-logs
+          if-no-files-found: ${{ steps.ctgrind.outcome == 'success' && 'error' || 'warn' }}
+          retention-days: 14
