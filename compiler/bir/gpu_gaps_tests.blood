@@ -11,27 +11,32 @@ priv fn gg_fn(ops: Vec<BirOp>) -> BirFunction {
     f
 }
 
+/// Types 0-7 are plain; 8 a buffer, 9 a `str`, 10 a struct, 11 a tuple holding it, 12 a view of
+/// the buffer, 13 an array of the struct, 14 a `mut` view of the buffer, 15 a closure.
 priv fn gg_types() -> Vec<BirTypeNode> {
-    [.Unit, .Scalar { scalar: .U64 }, .Scalar { scalar: .F32 }, .Scalar { scalar: .F64 }, .Array { elem: 3, len: 4 }, .Tuple { items: [1, 4] }, .Simd { lane: .F64, width: 2 }, .Slice { elem: 2 }]
+    [.Unit, .Scalar { scalar: .U64 }, .Scalar { scalar: .F32 }, .Scalar { scalar: .F64 }, .Array { elem: 3, len: 4 }, .Tuple { items: [1, 4] }, .Simd { lane: .F64, width: 2 }, .Slice { elem: 2 },
+     .Buf { elem: 1 }, .Str, .Struct { def: 0 }, .Tuple { items: [1, 10] }, .View { elem: 8 }, .Array { elem: 10, len: 2 }, .Mut { elem: 8 }, .Closure { params: [], ret: 1 }]
 }
 
 test "every GPU gap's code round-trips, and 0 or an unknown code is none" {
-    let gaps: [GpuGap; 11] = [.HeapAlloc, .Arena, .IndirectCall, .Ffi, .Host, .CpuOnly, .Unwind, .Needs, .Fails, .F64, .Recursion]
+    let gaps: [GpuGap; 12] = [.HeapAlloc, .Arena, .IndirectCall, .Ffi, .Host, .CpuOnly, .Unwind, .Needs, .Fails, .F64, .Recursion, .Named]
     let seen: Set<u8> = Set.new()
     for g in gaps {
         assert GpuGap.from_code(g.code()) == .Some(g)
-        assert g.code() >= 1u8 && g.code() <= 11u8
+        assert g.code() >= 1u8 && g.code() <= 12u8
         let _ = seen.insert(g.code())
     }
-    assert seen.len() == 11
+    assert seen.len() == 12
     assert GpuGap.from_code(0u8) is .None
-    assert GpuGap.from_code(12u8) is .None
+    assert GpuGap.from_code(13u8) is .None
 }
 
 test "gpu_op_gap allows plain ops and names the gap of each refused class" {
     assert gpu_op_gap(.Const { dst: 0, value: .Unit }) is .None
     assert gpu_op_gap(.Copy { dst: 0, src: 1 }) is .None
-    assert gpu_op_gap(.BufNew { dst: 0, elem_ty: 1 }) == .Some(.HeapAlloc)
+    // Heap memory is the heap classifier's call, not this list's; raw runtime memory is refused here.
+    assert gpu_op_gap(.BufNew { dst: 0, elem_ty: 1 }) is .None
+    assert gpu_op_gap(.RtAlloc { dst: 0, size: 1 }) == .Some(.CpuOnly)
     assert gpu_op_gap(.ArenaSave { dst: 0 }) == .Some(.Arena)
     assert gpu_op_gap(.MakeFn { dst: 0, code: 0, captures: [] }) == .Some(.IndirectCall)
     assert gpu_op_gap(.CallFn { dst: 0, callee: 1, args: [] }) == .Some(.IndirectCall)
@@ -48,11 +53,20 @@ test "gpu_type_has_f64 finds an f64 through arrays, tuples and vectors, and not 
     assert !gpu_type_has_f64(t, 99u32)
 }
 
+test "gpu_type_has_named finds a struct directly or inside a tuple or array, and fails closed off the table" {
+    let t = gg_types()
+    for i in 0..10 { assert !gpu_type_has_named(t, i.to_u32()) }
+    assert !gpu_type_has_named(t, 14u32) && !gpu_type_has_named(t, 15u32)
+    assert gpu_type_has_named(t, 10u32) && gpu_type_has_named(t, 11u32) && gpu_type_has_named(t, 13u32)
+    assert !gpu_type_has_named(t, 12u32)
+    assert gpu_type_has_named(t, 99u32)
+}
+
 test "gpu_gap_of names the first gap with its origin, and none for plain code" {
     let t = gg_types()
     assert gpu_gap_of(gg_fn([.Copy { dst: 0, src: 0 }]), t) is .None
-    // The second op is the first gap: origin 11.
-    assert gpu_gap_of(gg_fn([.Copy { dst: 0, src: 0 }, .BufNew { dst: 0, elem_ty: 1 }, .MonotonicNs { dst: 0 }]), t) == .Some((.HeapAlloc, .Some(11u32)))
+    // The third op is the first one outside the subset: origin 12.
+    assert gpu_gap_of(gg_fn([.Copy { dst: 0, src: 0 }, .BufNew { dst: 0, elem_ty: 1 }, .MonotonicNs { dst: 0 }]), t) == .Some((.Host, .Some(12u32)))
     let needs = gg_fn([])
     needs.needs = [3u32]
     assert gpu_gap_of(needs, t) == .Some((.Needs, .None))
@@ -66,4 +80,49 @@ test "gpu_gap_of names the first gap with its origin, and none for plain code" {
     let made = gg_fn([.Copy { dst: 0, src: 0 }, .Copy { dst: 1, src: 0 }])
     made.reg_types = [1u32, 3u32]
     assert gpu_gap_of(made, t) == .Some((.F64, .Some(11u32)))
+}
+
+test "gpu_gap_of refuses a register or slot that owns heap memory, at the instruction that makes it" {
+    let t = gg_types()
+    let made = gg_fn([.Copy { dst: 0, src: 0 }, .BufNew { dst: 1, elem_ty: 1 }])
+    made.reg_types = [1u32, 8u32]
+    assert gpu_gap_of(made, t) == .Some((.HeapAlloc, .Some(11u32)))
+    // A `str` parameter has no instruction to point at.
+    let param = gg_fn([])
+    param.reg_types = [9u32]
+    param.return_type = 9u32
+    assert gpu_gap_of(param, t) == .Some((.HeapAlloc, .None))
+    let slot = gg_fn([])
+    slot.slots = [BirSlot { id: 0, name: "s", ty: 8u32, kind: .Local }]
+    assert gpu_gap_of(slot, t) == .Some((.HeapAlloc, .None))
+    // A view of a buffer borrows it, so holding one is fine.
+    let view = gg_fn([])
+    view.reg_types = [1u32, 12u32]
+    assert gpu_gap_of(view, t) is .None
+}
+
+test "gpu_gap_of refuses a struct, before an f64 or heap memory, at the instruction that makes it" {
+    let t = gg_types()
+    let made = gg_fn([.Copy { dst: 0, src: 0 }, .Copy { dst: 1, src: 0 }])
+    made.reg_types = [3u32, 11u32]
+    assert gpu_gap_of(made, t) == .Some((.Named, .Some(11u32)))
+    let slot = gg_fn([])
+    slot.slots = [BirSlot { id: 0, name: "s", ty: 13u32, kind: .Local }]
+    assert gpu_gap_of(slot, t) == .Some((.Named, .None))
+}
+
+test "gpu_gap_of refuses growing a buffer it only borrows, by the heap classifier alone" {
+    // Nothing here owns heap memory: the slot is a `mut` view. Only the classifier sees the push.
+    let t = gg_types()
+    let push = gg_fn([.Copy { dst: 0, src: 0 }, .BufPush { place: BirPlace { root: 0, projections: [] }, elem: 0 }])
+    push.slots = [BirSlot { id: 0, name: "v", ty: 14u32, kind: .ParamInout }]
+    assert gpu_heap_gap(push, t) == .Some(.Some(11u32))
+    assert gpu_gap_of(push, t) == .Some((.HeapAlloc, .Some(11u32)))
+}
+
+test "gpu_gap_of refuses a closure value it holds, even one it never calls" {
+    let t = gg_types()
+    let held = gg_fn([])
+    held.reg_types = [1u32, 15u32]
+    assert gpu_gap_of(held, t) == .Some((.HeapAlloc, .None))
 }
