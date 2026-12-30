@@ -51,7 +51,7 @@ pub fn cover_term(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, out: str, s
     let term = run.ctx.f.blocks[b].term
     if term is .Trap {
         let regs = run.pads.regs.clone()
-        let pad = pad_for(mut run, m, mut memo, [], [], regs)?
+        let pad = pad_for(mut run, m, mut memo, [], [], regs, .None)?
         if pad is .Some { run.pads.spans.push(PadSpan { start, end: out.len(), trap: pad, call: pad }) }
     }
     for to in successors(term) {
@@ -71,8 +71,9 @@ pub fn cover_inst(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, out: str, s
         let kept = regs.clone()
         kept.retain(|r| !own.dead_uses.contains(r) || lent_to_call(op, own, r))
         let lent = run.pads.lends.during(op)
-        let call = pad_for(mut run, m, mut memo, own.changes, lent, kept)?
-        let trap = pad_for(mut run, m, mut memo, own.changes, lent, regs)?
+        let making: Option<InstPosition> = if op is .MakeStackFn { run.state.at } else { .None }
+        let call = pad_for(mut run, m, mut memo, own.changes, lent, kept, making)?
+        let trap = pad_for(mut run, m, mut memo, own.changes, lent, if only_reads(op) { regs } else { kept }, making)?
         if trap is .Some { run.pads.spans.push(PadSpan { start, end: out.len(), trap, call }) }
     }
     run.pads.regs.retain(|r| !own.dead_uses.contains(r))
@@ -85,6 +86,15 @@ pub fn cover_inst(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, out: str, s
             run.pads.regs.push(reg)
         }
     }
+}
+
+/// Whether `op` reads its operands and moves none of them, so that a trap check anywhere in its text
+/// finds them all still owned. Any other operation may have moved one by then, and what isn't freed
+/// for that reason leaks.
+priv fn only_reads(op: BirOp) -> bool {
+    op is .Unary | .Binary | .Cast | .MathUnary | .CarryArith | .LaneBinary | .LaneGet
+        | .CheckBounds | .BufGet { take: false, .. } | .BufLen | .BufSlice | .BufStrView | .SliceSub | .SliceLen
+        | .StrLen | .StrSlice | .StrEq | .StrByte | .LoadLe
 }
 
 /// Whether `op` only lent `reg`, whose last use it is, so that this body still drops it.
@@ -136,18 +146,18 @@ priv fn owned_slots(run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<
 }
 
 /// The pad that frees the owned slots and `regs`, or `None` when the body owns nothing.
-priv fn pad_for(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<SlotChange>, lent: Vec<u32>, regs: Vec<u32>) -> Option<u64> fails { BodyGap } {
+priv fn pad_for(mut run: FnEmit, m: BirModule, mut memo: EmitMemo, changes: Vec<SlotChange>, lent: Vec<u32>, regs: Vec<u32>, making: Option<InstPosition>) -> Option<u64> fails { BodyGap } {
     let slots = owned_slots(run, m, mut memo, changes, lent)
     let caps = run.state.stack_caps.len()
     if slots.is_empty() && regs.is_empty() && caps == 0 { return .None }
-    let key = "$slots $regs $caps"
+    let key = "$slots $regs $caps${if making is .Some(at) { " ${at.block}_${at.index}" } else { "" }}"
     if run.pads.ids.lookup(key) is .Some(id) { return .Some(id) }
     let id = run.pads.ids.len()
     run.pads.ids.insert(key, id)
     let pad = "trap_pad_$id:\n  %trap_lp_$id = landingpad { ptr, i32 } cleanup\n"
     for r in regs { drop_reg(mut pad, mut run.state, run.ctx, m, mut memo, r)? }
     for s in slots { free_slot(mut pad, mut run.state, run.ctx, m, mut memo, s)? }
-    drop_stack_caps(mut pad, mut run.state, run.ctx, m, mut memo)?
+    drop_stack_caps(mut pad, mut run.state, run.ctx, m, mut memo, making)?
     pad.push("  resume { ptr, i32 } %trap_lp_$id\n")
     run.pads.text.push(pad)
     .Some(id)
