@@ -1,0 +1,68 @@
+namespace blood.cfg;
+
+/// `src`'s function `want` through the checker, ownership and planning (which runs `Mode.Infer`
+/// and the verifier), with [[split_loop_sums]] applied first. Also whether the pass changed it.
+priv fn sst_plan(src: str, want: str) -> (compiler.BirFunction, bool) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = blood.own.compile_probe_closed(src, want)?
+    assert p.verdict == "accepted"
+    let rewritten = split_loop_sums(p.cfg)
+    let changed = rewritten is .Some
+    let g = rewritten ?? p.cfg.clone()
+    let checked = blood.own.check_body_full(g, p.env.clone(), p.callees.clone(), Option<u32>.None)?
+    let res = blood.link.plan_unit(checked, [], p.env.clone())?
+    (res.function, changed)
+}
+
+/// How many binary ops in `f` are a wrapping add, a checked add, a wrapping multiply.
+priv fn sst_counts(f: compiler.BirFunction) -> (u64, u64, u64) {
+    let wrap: u64 = 0
+    let checked: u64 = 0
+    let mul: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            let compiler.BirOp.Binary { op, .. } = inst.op else { continue }
+            if op is compiler.BirBinOp.IntAddWrap { wrap += 1 }
+            if op is compiler.BirBinOp.IntAddChecked { checked += 1 }
+            if op is compiler.BirBinOp.IntMulWrap { mul += 1 }
+        }
+    }
+    (wrap, checked, mul)
+}
+
+priv fn sst_unchanged(src: str, want: str) -> bool fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let (_, changed) = sst_plan(src, want)?
+    !changed
+}
+
+test "a slice sum is split into two wrapping half-sums and still plans and verifies" {
+    let (f, changed) = sst_plan("fn sum(xs: [u64]) -> u64 { let t: u64 = 0u64; for x in xs { t += x }; t }", ".sum")?
+    assert changed
+    // The original loop keeps its one checked add; the copy's half-sums wrap and check nothing.
+    let (wrap, checked, _) = sst_counts(f)
+    assert checked == 1 && wrap >= 1
+}
+
+test "a record sum whose term has checked ops is left as it is" {
+    // `a + 2 * b + 3 * c` can trap on its own; only plain terms are split for now.
+    let (_, changed) = sst_plan("struct Rec { a: u64, b: u64, c: u64 }\nfn recs(v: std.Vec<Rec>) -> u64 { let t: u64 = 0u64; for r in v { t += r.a + 2u64 * r.b + 3u64 * r.c }; t }", ".recs")?
+    assert !changed
+}
+
+test "a record sum of one field is split" {
+    let (f, changed) = sst_plan("struct Rec { a: u64, b: u64 }\nfn recs(v: std.Vec<Rec>) -> u64 { let t: u64 = 0u64; for r in v { t += r.b }; t }", ".recs")?
+    assert changed
+    let (wrap, checked, _) = sst_counts(f)
+    assert checked == 1 && wrap >= 1
+}
+
+test "split sums refuse a store, a call, a division, a signed total and a second read of the total" {
+    assert sst_unchanged("fn s(xs: [u64], mut ys: std.Vec<u64>) -> u64 { let t: u64 = 0u64; for x in xs { t += x; ys[0] = t }; t }", ".s")?
+    assert sst_unchanged("fn id(x: u64) -> u64 { x }\nfn c(xs: [u64]) -> u64 { let t: u64 = 0u64; for x in xs { t += id(x) }; t }", ".c")?
+    assert sst_unchanged("fn d(xs: [u64]) -> u64 { let t: u64 = 0u64; for x in xs { t += 100u64 / x }; t }", ".d")?
+    assert sst_unchanged("fn i(xs: [i64]) -> i64 { let t: i64 = 0i64; for x in xs { t += x }; t }", ".i")?
+    assert sst_unchanged("fn r(xs: [u64]) -> u64 { let t: u64 = 0u64; let m: u64 = 0u64; for x in xs { t += x; m = t }; m }", ".r")?
+}
+
+test "split sums refuse a read the loop's counter doesn't index" {
+    assert sst_unchanged("fn n(xs: [u64]) -> u64 { let t: u64 = 0u64; for i in 0u64..xs.len { t += xs[i / 2u64] }; t }", ".n")?
+}
