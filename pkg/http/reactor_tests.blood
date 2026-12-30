@@ -1866,6 +1866,81 @@ priv fn ask(port: u16, request: [u8], status: u16, body: str) -> bool needs { st
     text.starts_with("HTTP/1.1 ${status} ") && text.contains("\r\n\r\n${body}")
 }
 
+priv layer CoresApp: App {
+    fn routes(mut b: RouterBuilder) fails { RouteConflict } {
+        b.add(Method.Get, "/", 0u32)?
+    }
+    fn handle(mut req: Request) -> Response {
+        if req.route_id() == 0u32 { Response.ok("core") } else { Response.status(404u16) }
+    }
+}
+
+test "serve_cores runs one App per core on one port and every core stops on its own tick" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = std.num.max<u64>(std.tasks.Tasks.width(), 1u64)
+        let port_seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let cores_up: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let cores_clean: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let client_ok: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let cores_failed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let listening: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        let options: ServeOptions = ServeOptions { tick_ms: .Some(2), drain_ms: 100 }
+        let failed: Option<std.sys.IoError> = try {
+            scope {
+                let client: std.tasks.Task<(), std.sys.IoError> = fork {
+                    defer std.sync.Atomic.store(done, true, std.sync.Ordering.Release)
+                    assert listening.wait_timeout(10_000_000_000u64)
+                    let port: u16 = std.sync.Atomic.load(port_seen, std.sync.Ordering.Acquire).to_u16()
+                    for _ in 0..8 {
+                        if ask(port, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 200, "core")? {
+                            let _ = client_ok.fetch_add(1, std.sync.Ordering.AcqRel)
+                        }
+                    }
+                }
+                let served: Result<(), std.sys.IoError> = try serve_cores(0, options, { listener =>
+                    let _ = cores_up.fetch_add(1, std.sync.Ordering.AcqRel)
+                    let port: Option<u16> = try std.sys.Net.local_port(listener)
+                    std.sync.Atomic.store(port_seen, (port ?? 0u16).to_u64(), std.sync.Ordering.Release)
+                    listening.notify_all()
+                    provide { CoresApp } {
+                        try {
+                            serve_on(listener, options, |_ms: u64| -> TickAction {
+                                if std.sync.Atomic.load(done, std.sync.Ordering.Acquire) { TickAction.Stop } else { TickAction.Continue }
+                            })?
+                            let _ = cores_clean.fetch_add(1, std.sync.Ordering.AcqRel)
+                        } catch {
+                            std.sys.IoError { .. } => { let _ = cores_failed.fetch_add(1, std.sync.Ordering.AcqRel) },
+                            RouteConflict.Duplicate { .. }
+                                | RouteConflict.AmbiguousParam { .. }
+                                | RouteConflict.AmbiguousAffix { .. }
+                                | RouteConflict.DuplicateRouteId { .. }
+                                | RouteConflict.InvalidPattern { .. }
+                                | RouteConflict.BacktrackLimitExceeded { .. } => { let _ = cores_failed.fetch_add(1, std.sync.Ordering.AcqRel) },
+                        }
+                    }
+                })
+                let joined: Result<(), std.sys.IoError> = std.tasks.Task.join<(), std.sys.IoError>(move client)
+                if served is .Err(err) { fail err }
+                if joined is .Err(err) { fail err }
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        let _ = std.sync.Atomic.into_inner<bool>(move done)
+        let _ = std.sync.Atomic.into_inner<u64>(move port_seen)
+        let up: u64 = std.sync.Atomic.into_inner<u64>(move cores_up)
+        let clean: u64 = std.sync.Atomic.into_inner<u64>(move cores_clean)
+        let oks: u64 = std.sync.Atomic.into_inner<u64>(move client_ok)
+        let core_failures: u64 = std.sync.Atomic.into_inner<u64>(move cores_failed)
+        listening.close()
+        if failed is .Some(err) { fail err }
+        assert core_failures == 0 && up == width && clean == width
+        assert oks == 8
+    }
+}
+
 test "serve_on_signals_handler serves a linear Handler's own 200/405/404 and drains on its TickHook" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
         let listener: std.os.Fd = listen(0)?

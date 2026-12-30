@@ -165,6 +165,28 @@ layer App.Hello: http.App {
 
 `main` provides it the same way: `provide { std.sys.Host, App.Hello } { http.serve(8080)? }`.
 
+### Every core
+
+`http.serve` runs on one core. In production, `http.serve_cores` runs one server per core on the same port, each with its own App layer:
+
+```blood
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let options = http.ServeOptions { addr: http.ANY_ADDR }
+        http.serve_cores(8080, options, { listener =>
+            provide { App.Hello } {
+                try { http.serve_on(listener, options, { _ => .Continue })? } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("a core stopped: $kind"),
+                    err => std.sys.Stdio.eprintln("a core stopped: ${err}"),
+                }
+            }
+        })?
+    }
+}
+```
+
+The kernel spreads new connections across the cores. Each core has its own copy of the layer, so keep state the cores share in a `std.sync.Shared`.
+
 ### Traps and recoverable failures
 
 A [runtime trap](../../docs/guide/traps.md) in a handler or server callback exits the entire server process with status `101`, even on a `WorkerPool`. The runtime prints the trap to stderr and skips `defer` and graceful drain. All open connections close. A process supervisor can restart the server, but in-flight requests are lost.

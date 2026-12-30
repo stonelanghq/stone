@@ -881,6 +881,44 @@ pub fn serve_on(listener: std.os.Fd, options: ServeOptions, on_tick: |u64| -> Ti
     serve_router_on(listener.borrow().raw_fd(), has_native, mut none, router, options, on_tick)?
 }
 
+/// Serves on every core the task pool may use. Opens one listener per core on `options.addr:port`
+/// (`SO_REUSEPORT`, so the kernel spreads new connections across them) and calls `serve_one` once
+/// per listener, each on its own thread. `serve_one` provides that core's [[App]] and serves it,
+/// usually with [[serve_on]], and handles its own failure:
+///
+/// ```blood
+/// http.serve_cores(8080, options, { listener =>
+///     provide { App.Hello } {
+///         try { http.serve_on(listener, options, { _ => .Continue })? } catch {
+///             std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("a core stopped: $kind"),
+///             err => std.sys.Stdio.eprintln("a core stopped: ${err}"),
+///         }
+///     }
+/// })?
+/// ```
+///
+/// Each core runs its own copy of the App layer, so state the cores share belongs in a
+/// `std.sync.Shared`. A core that stops leaves the others serving; this returns once all have
+/// stopped. [[std.mem.prepare_heap_for_threads]] runs before the cores start. `@inline` lets the
+/// checker see the layer each core uses, so a layer whose state can't cross threads is refused.
+@inline
+pub fn serve_cores(port: u16, options: ServeOptions, serve_one: |std.os.Fd| -> ())
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cores: u64 = std.num.max<u64>(std.tasks.Tasks.width(), 1u64)
+    let shards: ListenerShards = listen_shards(options.addr, port, cores)?
+    std.mem.prepare_heap_for_threads()
+    let listeners: [std.os.Fd] = shards.fds.view_linear()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..listeners.len {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { serve_one(listeners[i]) }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+    }
+    shards.close()
+}
+
 /// Serves like [[serve_on]], draining as soon as `signals` delivers a signal or `on_tick` returns
 /// [[TickAction.Stop]]. Reuses [[SignalCycle]] for poll registration, no-fd wait capping, and
 /// drain transitions. `listener` and `signals` remain owned by the caller.
