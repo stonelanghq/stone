@@ -14,7 +14,10 @@ const ABI = {
 const EV_NAMES = {
   1: "click", 2: "pointerdown", 3: "pointermove", 4: "pointerup", 5: "pointercancel",
   10: "keydown", 11: "keyup", 12: "input", 13: "change",
-  14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick",
+  14: "focusin", 15: "focusout", 36: "submit", 37: "dblclick", 38: "contextmenu",
+  39: "wheel", 40: "scroll", 41: "paste", 42: "dragstart", 43: "dragenter", 44: "dragover",
+  45: "dragleave", 46: "drop", 47: "dragend", 48: "touchstart", 49: "touchmove",
+  50: "touchend", 51: "touchcancel",
 };
 
 const TRAP_NAMES = [
@@ -219,7 +222,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   root.__bh = 0;
   const keys = new Map(); // BigInt -> Node
   const templates = new Map(); // tplId -> { proto, steps, refs, leaf }
-  const attached = new Map(); // evCode -> [name, fn]
+  const attached = new Map(); // evCode -> [name, captureFn, bubbleFn, passive]
+  const dynNames = new Map(); // View.on_dom code -> name, from DEF_EVENTS
+  const waiting = new Map(); // View.on_dom code with handlers but no name yet -> flags
 
   function assignSeq(node, did) {
     nodes[did] = node;
@@ -292,16 +297,47 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   const reduced = (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) ? 1 : 0;
 
+  const mods = (e) => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+
   function encodeKeyPayload(e) {
     const composing = !!(e.isComposing || e.keyCode === 229);
-    const m = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0)
-      | (e.metaKey ? 8 : 0) | (composing ? 16 : 0) | (e.repeat ? 32 : 0);
-    return new Writer(32).str(e.key || "").u8(m).done();
+    return new Writer(32).str(e.key || "").u8(mods(e) | (composing ? 16 : 0) | (e.repeat ? 32 : 0)).done();
   }
 
   function encodeDomPayload(evCode, e, el) {
-    if ((evCode >= 1 && evCode <= 5) || evCode === 37) {
+    if ((evCode >= 1 && evCode <= 5) || evCode === 37 || evCode === 38) {
       return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
+    }
+    if (evCode === 39) {
+      return new Writer(32).f32(e.deltaX || 0).f32(e.deltaY || 0).f32(e.deltaZ || 0).u8(e.deltaMode || 0)
+        .f32(e.clientX || 0).f32(e.clientY || 0).u8(mods(e)).done();
+    }
+    if (evCode === 40) {
+      const t = e.target || el;
+      return new Writer(24).f32(t.scrollTop || 0).f32(t.scrollLeft || 0).f32(t.scrollWidth || 0)
+        .f32(t.scrollHeight || 0).f32(t.clientWidth || 0).f32(t.clientHeight || 0).done();
+    }
+    if (evCode === 41) return new Writer(64).str(e.clipboardData?.getData("text/plain") ?? "").done();
+    if (evCode >= 42 && evCode <= 47) {
+      const dt = e.dataTransfer;
+      return new Writer(32).f32(e.clientX || 0).f32(e.clientY || 0)
+        .str((evCode === 46 && dt?.getData("text/plain")) || "").u32(dt?.files?.length || 0).done();
+    }
+    if (evCode >= 48 && evCode <= 51) {
+      const w = new Writer(64);
+      for (const list of [e.touches, e.changedTouches]) {
+        const n = Math.min(list?.length || 0, 255);
+        w.u8(n);
+        for (let i = 0; i < n; i++) w.u32(list[i].identifier).f32(list[i].clientX).f32(list[i].clientY);
+      }
+      return w.done();
+    }
+    if (evCode >= 128) {
+      const d = e.detail;
+      let detail = "";
+      if (typeof d === "string") detail = d;
+      else if (d !== undefined && d !== null) { try { detail = JSON.stringify(d) ?? ""; } catch {} }
+      return new Writer(64).str(detail).str(String(e.target?.value ?? "")).done();
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
@@ -377,16 +413,51 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     return true;
   }
 
-  function ensureDelegated(evCode) {
-    if (attached.has(evCode)) return;
-    const name = EV_NAMES[evCode];
-    if (!name) return;
-    const fn = (e) => {
+  // Bubbling events run in the bubble phase. Ones that don't bubble (scroll, many custom
+  // element events) can only be seen in the capture phase, and reach a handler on their target
+  // only. Built-in codes bubble except scroll; View.on_dom names listen in both phases.
+  // Passive until a handler asks for preventDefault.
+  function attach(evCode, name, passive) {
+    const run = (e) => {
       if (evCode === 12 && isRepeatedCommit(e)) return;
-      bubble(evCode, name, e, e.target);
+      if (e.bubbles !== false) return bubble(evCode, name, e, e.target);
+      const t = e.target, h = t?.__bh;
+      if (h !== undefined && nodes[h] === t) fireOn(t, evCode, name, e);
     };
-    root.addEventListener(name, fn);
-    attached.set(evCode, [name, fn]);
+    const cap = evCode === 40 || evCode >= 128 ? (e) => { if (e.bubbles === false) run(e); } : null;
+    const bub = evCode !== 40 ? (e) => { if (e.bubbles !== false) run(e); } : null;
+    if (cap) root.addEventListener(name, cap, { capture: true, passive });
+    if (bub) root.addEventListener(name, bub, { passive });
+    attached.set(evCode, [name, cap, bub, passive]);
+  }
+
+  function detachOne(evCode) {
+    const [name, cap, bub] = attached.get(evCode);
+    if (cap) root.removeEventListener(name, cap, { capture: true });
+    if (bub) root.removeEventListener(name, bub);
+    attached.delete(evCode);
+  }
+
+  function defEvent(code, name) {
+    dynNames.set(code, name);
+    const cur = attached.get(code);
+    if (cur) {
+      if (cur[0] !== name) { detachOne(code); attach(code, name, cur[3]); }
+    } else if (waiting.has(code)) {
+      const flags = waiting.get(code);
+      waiting.delete(code);
+      ensureDelegated(code, flags);
+    }
+  }
+
+  function ensureDelegated(evCode, flags) {
+    const passive = (flags & 1) === 0;
+    const cur = attached.get(evCode);
+    if (cur && (passive || !cur[3])) return;
+    const name = EV_NAMES[evCode] ?? dynNames.get(evCode);
+    if (!name) { waiting.set(evCode, (waiting.get(evCode) ?? 0) | flags); return; }
+    if (cur) detachOne(evCode);
+    attach(evCode, name, passive);
     if (evCode === 12 && !compAttached) {
       compAttached = true;
       onCompStart = (e) => {
@@ -412,8 +483,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
   }
 
   function detachDelegated() {
-    for (const [name, fn] of attached.values()) root.removeEventListener(name, fn);
-    attached.clear();
+    for (const code of [...attached.keys()]) detachOne(code);
+    dynNames.clear();
+    waiting.clear();
     if (compAttached) {
       root.removeEventListener("compositionstart", onCompStart);
       root.removeEventListener("compositionend", onCompEnd);
@@ -642,14 +714,14 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             const evCode = r.u8(), flags = r.u8(), id = r.u64();
             if (el) {
               el.__bk = evCode; el.__bf = flags; el.__bs = id; el.__bl = undefined;
-              if (!attached.has(evCode)) ensureDelegated(evCode);
+              ensureDelegated(evCode, flags);
             }
           } else {
             const bl = new Array(n * 3);
             for (let j = 0; j < n; j++) {
               const evCode = r.u8(), flags = r.u8(), id = r.u64();
               bl[j * 3] = evCode; bl[j * 3 + 1] = flags; bl[j * 3 + 2] = id;
-              if (el && !attached.has(evCode)) ensureDelegated(evCode);
+              if (el) ensureDelegated(evCode, flags);
             }
             if (el) { el.__bk = undefined; el.__bf = 0; el.__bs = undefined; el.__bl = bl; }
           }
@@ -868,7 +940,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
             const off = r.u8(), ev = r.u8(), sl = r.u32(), el = refs[off];
             if (el) {
               bindOne(el, ev, ev === 36 ? 1 : 0, sl);
-              if (!attached.has(ev)) ensureDelegated(ev);
+              ensureDelegated(ev, ev === 36 ? 1 : 0);
             }
           }
           if (attach !== 0) {
@@ -897,7 +969,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           const el = nodes[r.u32()], ev = r.u8(), fl = r.u8(), sl = r.u32();
           if (el) {
             bindOne(el, ev, fl, sl);
-            if (!attached.has(ev)) ensureDelegated(ev);
+            ensureDelegated(ev, fl);
           }
           break;
         }
@@ -913,6 +985,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
               if (el) fn(el, data);
             }
           });
+          break;
+        }
+        case 39: { // DEF_EVENTS (View.on_dom names for codes c0..c0+n)
+          const c0 = r.u8(), n = r.u8();
+          for (let j = 0; j < n; j++) defEvent(c0 + j, r.str());
           break;
         }
         default:

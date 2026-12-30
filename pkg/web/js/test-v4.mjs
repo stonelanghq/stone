@@ -595,4 +595,164 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   }
 }
 
-console.log("ok: test-v4.mjs (7/7 groups passed)");
+// 8. blood-core: wheel/scroll/touch codes, passive listeners, target-only non-bubbling events,
+//    and View.on_dom names that arrive in OP_DEF_EVENTS after the handlers that use them.
+{
+  class El {
+    constructor(tag) { this.tagName = tag.toUpperCase(); this.nodeType = 1; this.childNodes = []; this.attrs = new Map(); this.ls = new Map(); }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    appendChild(c) { c.parentNode = this; this.childNodes.push(c); return c; }
+    removeChild(c) { this.childNodes.splice(this.childNodes.indexOf(c), 1); c.parentNode = null; }
+    setAttribute(k, v) { this.attrs.set(k, v); }
+    removeAttribute(k) { this.attrs.delete(k); }
+    addEventListener(n, fn, o) {
+      if (!this.ls.has(n)) this.ls.set(n, []);
+      this.ls.get(n).push({ fn, capture: !!o?.capture, passive: !!o?.passive });
+    }
+    removeEventListener(n, fn, o) {
+      const l = (this.ls.get(n) || []).filter((x) => x.fn !== fn || x.capture !== !!o?.capture);
+      if (l.length) this.ls.set(n, l); else this.ls.delete(n);
+    }
+    // The root's capture listeners, then its bubble listeners, as the browser runs them.
+    emit(n, ev) {
+      const l = this.ls.get(n) || [];
+      for (const x of l) if (x.capture) x.fn(ev);
+      for (const x of l) if (!x.capture) x.fn(ev);
+    }
+    set textContent(_v) { this.childNodes = []; }
+  }
+  const origDoc = globalThis.document;
+  globalThis.document = { createElement: (t) => new El(t), createTextNode: () => new El("#text") };
+  const enc = new TextEncoder();
+  function mk(epoch, count, body, arena) {
+    const sb = enc.encode(arena);
+    const out = new Uint8Array(24 + body.length + sb.length);
+    const dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x504f5742, true); dv.setUint16(4, 4, true); dv.setUint16(6, 1, true);
+    dv.setUint32(8, epoch, true); dv.setUint32(12, count, true);
+    dv.setUint32(16, body.length, true); dv.setUint32(20, sb.length, true);
+    out.set(body, 24); out.set(sb, 24 + body.length);
+    return out;
+  }
+  let bytes = [], arena = "";
+  const u8 = (v) => bytes.push(v & 255);
+  const u16 = (v) => { u8(v); u8(v >> 8); };
+  const u32 = (v) => { u8(v); u8(v >> 8); u8(v >> 16); u8(v >> 24); };
+  const u64 = (v) => { u32(v); u32(0); };
+  const v32 = (v) => { while (v >= 128) { u8((v & 127) | 128); v >>>= 7; } u8(v); };
+  const str = (s) => { v32(arena.length); arena += s; v32(s.length); };
+  const take = (epoch, count) => { const p = mk(epoch, count, new Uint8Array(bytes), arena); bytes = []; arena = ""; return p; };
+  const handlers = (h, list) => { u8(12); u32(h); u16(list.length); for (const [c, f, id] of list) { u8(c); u8(f); u64(id); } };
+
+  // Outer div (h1): wheel 40, scroll 41, touchmove 44. Inner div (h2): scroll 42 and View.on_dom
+  // code 128 (43). The name for 128 comes last, after the handlers that use it.
+  u8(1); u32(1); str("div"); u64(0);
+  handlers(1, [[39, 0, 40], [40, 0, 41], [49, 0, 44]]);
+  u8(1); u32(2); str("div"); u64(0);
+  handlers(2, [[40, 0, 42], [128, 0, 43]]);
+  u8(4); u32(1); u32(2);
+  u8(4); u32(0); u32(1);
+  u8(39); u8(128); u8(1); str("chart:select");
+  const mountPatch = take(1, 7);
+
+  const got = [];
+  let reply = new Uint8Array(0); // the patch the next event's call returns
+  const rt = {
+    wasmBytes: 0,
+    call(op, _id, input) {
+      if (op === 3) return mountPatch;
+      if (op !== 2) return new Uint8Array(0);
+      const dv = new DataView(input.buffer, input.byteOffset, input.byteLength);
+      const n = dv.getUint32(14, true);
+      got.push({ ev: input[5], hid: Number(dv.getBigUint64(6, true)), pl: input.slice(18, 18 + n) });
+      const r = reply;
+      reply = new Uint8Array(0);
+      return r;
+    },
+  };
+  // Sends one event whose reply is `patch`, the way patches reach a mounted island.
+  const deliver = (root, inner, patch) => { reply = patch; root.emit("scroll", { bubbles: false, target: inner }); got.length = 0; };
+  try {
+    const root = new El("div");
+    const inst = mountIsland(root, rt, 1, "ev");
+    const outer = root.childNodes[0], inner = outer.childNodes[0];
+    const ls = (n) => root.ls.get(n) || [];
+
+    // Listeners stay passive while no handler prevents. Bubbling codes listen in the bubble
+    // phase, scroll in the capture phase, and View.on_dom names in both.
+    assert.deepEqual(ls("wheel").map((x) => [x.capture, x.passive]), [[false, true]]);
+    assert.deepEqual(ls("touchmove").map((x) => [x.capture, x.passive]), [[false, true]]);
+    assert.deepEqual(ls("scroll").map((x) => [x.capture, x.passive]), [[true, true]]);
+    assert.deepEqual(ls("chart:select").map((x) => [x.capture, x.passive]), [[true, true], [false, true]]);
+
+    // scroll doesn't bubble: only the scrolled element's handler runs, with its offsets and sizes.
+    inner.scrollTop = 120; inner.scrollLeft = 0; inner.scrollWidth = 300; inner.scrollHeight = 900;
+    inner.clientWidth = 300; inner.clientHeight = 200;
+    root.emit("scroll", { bubbles: false, target: inner });
+    assert.equal(got.length, 1);
+    assert.equal(got[0].hid, 42);
+    const sv = new DataView(got[0].pl.buffer, got[0].pl.byteOffset);
+    assert.deepEqual([0, 4, 8, 12, 16, 20].map((o) => sv.getFloat32(o, true)), [120, 0, 300, 900, 300, 200]);
+    got.length = 0;
+
+    // wheel bubbles from inner to outer's handler: deltas, mode, position, ctrl (a pinch).
+    root.emit("wheel", { bubbles: true, target: inner, deltaX: 0, deltaY: -2.5, deltaZ: 0, deltaMode: 1, clientX: 7, clientY: 9, ctrlKey: true });
+    assert.equal(got.length, 1);
+    assert.equal(got[0].hid, 40);
+    const wv = new DataView(got[0].pl.buffer, got[0].pl.byteOffset);
+    assert.deepEqual([wv.getFloat32(0, true), wv.getFloat32(4, true), wv.getUint8(12), wv.getFloat32(13, true), wv.getFloat32(17, true), wv.getUint8(21)], [0, -2.5, 1, 7, 9, 2]);
+    got.length = 0;
+
+    // Touches: fingers down, then the changed ones, each id, x, y.
+    root.emit("touchmove", { bubbles: true, target: inner, touches: [{ identifier: 3, clientX: 1, clientY: 2 }, { identifier: 4, clientX: 5, clientY: 6 }], changedTouches: [{ identifier: 4, clientX: 5, clientY: 6 }] });
+    assert.deepEqual([...got[0].pl], [...new Uint8Array([2, 3, 0, 0, 0, 0, 0, 128, 63, 0, 0, 0, 64, 4, 0, 0, 0, 0, 0, 160, 64, 0, 0, 192, 64, 1, 4, 0, 0, 0, 0, 0, 160, 64, 0, 0, 192, 64])]);
+    got.length = 0;
+
+    // A custom element's event by name: object detail as JSON, then the target's value.
+    inner.value = "q3";
+    root.emit("chart:select", { bubbles: true, target: inner, detail: { id: 7 } });
+    assert.equal(got.length, 1);
+    assert.equal(got[0].ev, 128);
+    assert.equal(got[0].hid, 43);
+    const dv = new DataView(got[0].pl.buffer, got[0].pl.byteOffset);
+    const dn = dv.getUint32(0, true);
+    assert.equal(new TextDecoder().decode(got[0].pl.subarray(4, 4 + dn)), '{"id":7}');
+    assert.equal(new TextDecoder().decode(got[0].pl.subarray(8 + dn)), "q3");
+    got.length = 0;
+
+    // A wheel handler with prevent makes its listener active, and preventDefault then works.
+    handlers(1, [[39, 1, 40]]);
+    // Code 129 has a handler before its name: nothing listens until the name arrives.
+    handlers(2, [[40, 0, 42], [129, 0, 45]]);
+    deliver(root, inner, take(2, 2));
+    assert.deepEqual(ls("wheel").map((x) => x.passive), [false]);
+    let prevented = 0;
+    root.emit("wheel", { bubbles: true, target: outer, preventDefault() { prevented++; } });
+    assert.equal(prevented, 1);
+    assert.equal(ls("chart:other").length, 0);
+    got.length = 0;
+
+    // The name for 129 arrives, and 128 is renamed: listeners follow both.
+    u8(39); u8(128); u8(2); str("chart:hover"); str("chart:other");
+    deliver(root, inner, take(3, 1));
+    assert.equal(ls("chart:select").length, 0);
+    assert.equal(ls("chart:hover").length, 2);
+    root.emit("chart:other", { bubbles: true, target: inner, detail: "plain" });
+    assert.equal(got.length, 1);
+    assert.equal(got[0].ev, 129);
+    assert.equal(got[0].hid, 45);
+    assert.equal(new TextDecoder().decode(got[0].pl.subarray(4, 9)), "plain");
+
+    inst.unmount();
+    assert.equal(root.ls.size, 0);
+  } finally {
+    globalThis.document = origDoc;
+  }
+}
+
+console.log("ok: test-v4.mjs (8/8 groups passed)");

@@ -15,7 +15,8 @@ Run upstream's `bun` commands from `pkg/web` (they expect `js/` and `target/` th
 Keep these when pulling, and add a line here for each new one.
 
 - The manifests name workspace packages plainly instead of `source: .Blood`.
-- `web.dev` provides `tls.Disabled`: Vial's `http.ClientFetch` needs a `tls.Tls` layer.
+- `web.dev` depends on `tls` and provides `tls.Disabled`: Vial's `http.ClientFetch` needs a `tls.Tls` layer.
+- Event codes 38 to 51, `View.on_dom` and `OP_DEF_EVENTS` (39) are Vial's: `events.blood` and `events_tests.blood`, the `OP_DEF_EVENTS` writer in `op.blood`, two `dom_events` fields in `store.blood`, step 5 of `emit_effects` in `motion_ops.blood`, one line in `abi.blood`'s `lite_commit`, the Events row in `README.md`, `js/blood-core.js` with both rebuilt `.min.js` bundles, and group 8 of `js/test-v4.mjs`. If upstream takes those numbers, move ours.
 - `pkg/web/diff.blood`, `diff_lis.blood` and `diff_tpl.blood` are `pkg/web/diff/reconcile.blood`, `lis.blood` and `tpl.blood`, for Vial's folder-shape ratchet. The commands below map them.
 
 ## Pulling upstream
@@ -25,12 +26,13 @@ From a Vial clone, on a new branch off `main`. `OLD` is the commit named above, 
 ```sh
 git fetch https://github.com/anomalyco/blood-web.git dev
 OLD=fe2e5533e2b62fe3bba2ee3dc16521279a2ce63a NEW=$(git rev-parse FETCH_HEAD)
-git diff --binary $OLD $NEW -- pkg ':!pkg/web/diff*.blood' | git apply -3
+git diff --binary $OLD $NEW -- pkg ':!pkg/web/diff.blood' ':!pkg/web/diff_lis.blood' ':!pkg/web/diff_tpl.blood' \
+  | git apply -3 --allow-empty
 for m in diff:reconcile diff_lis:lis diff_tpl:tpl; do
-  git diff $OLD $NEW -- pkg/web/${m%:*}.blood | sed "s|pkg/web/${m%:*}.blood|pkg/web/diff/${m#*:}.blood|g" | git apply -3
+  git diff $OLD $NEW -- pkg/web/${m%:*}.blood | sed "s|pkg/web/${m%:*}.blood|pkg/web/diff/${m#*:}.blood|g" | git apply -3 --allow-empty
 done
 git diff --binary $OLD $NEW -- . ':!pkg' ':!examples/blood-lang' ':!.github' ':!.gitignore' \
-  ':!.gitattributes' ':!package.lock' ':!workspace.blood' | git apply -3 --directory=pkg/web
+  ':!.gitattributes' ':!package.lock' ':!workspace.blood' | git apply -3 --allow-empty --directory=pkg/web
 ```
 
-Resolve conflicts, update the commit and date above, and commit the pull alone, apart from any Vial fix it needs. With `OLD` set to the empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) and `NEW` set to the commit above, these commands rebuild the import; the only differences from `pkg/web` today are the Vial changes listed above.
+`--allow-empty` keeps a part with no upstream changes from failing with "No valid patches in input". Resolve conflicts, update the commit and date above, and commit the pull alone, apart from any Vial fix it needs. With `OLD` set to the empty tree (`4b825dc642cb6eb9a060e54bf8d69288fbee4904`) and `NEW` set to the commit above, these commands rebuild the import; the only differences from `pkg/web` today are the Vial changes listed above.
