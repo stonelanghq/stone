@@ -722,6 +722,63 @@ test "flow_callback_captures: Storable bounds skip mut-sink capture deposits sou
     assert !s_kept.lent_only.contains(1u32) && !s_kept.transient.contains(1u32)
 }
 
+/// A callback's result takes its captures only when the result's type can hold a borrow, as a `mut`
+/// sink does. Stored in a `mut` formal, the needless loan had the next write refused as a write
+/// through a read parameter.
+test "flow_callback_captures: a Storable result holds none of the callback's captures" {
+    let defs = """
+        struct Pair2<X, Y> { x: X, y: Y }
+        struct Tagged<T> { val: T, tag: view str }
+        struct Map<T> { values: buf<T>, free: u32 }
+        struct Inner<T> { rows: Map<std.Option<T>> }
+        struct Outer<T> { inner: Inner<T> }
+        fn Map.values_mut<T>(mut m: Map<T>) -> [T] { std.buf.slice_mut<T>(mut m.values, 0, 1) }
+        fn swap<T: std.Storable>(mut at: T, move with: T) -> T { let old = move at; at = move with; old }
+        fn replace<T: std.Storable>(mut at: T, move with: T) -> T { swap(mut at, move with) }
+        fn Inner.put<T: std.Storable>(mut i: Inner<T>, move item: std.Option<T>) {
+            let rows = Map.values_mut(mut i.rows)
+            let _ = replace(mut rows[0], move item)
+        }
+        fn Outer.put<T: std.Storable>(mut o: Outer<T>, move item: std.Option<T>) { Inner.put(mut o.inner, move item) }
+
+        """
+    let twice = "${defs}fn twice<T: std.Storable>(mut o: Outer<T>, made: () -> std.Option<T>) { Outer.put(mut o, made()); Outer.put(mut o, std.Option<T>.None) }"
+    assert sct_storable_verdict(twice, ".twice")? == "accepted"
+    let drain = "${defs}fn drain<T: std.Storable>(mut o: Outer<T>, more: () -> bool, run: (mut Outer<T>) -> std.Option<T>) { while more() { let rest = run(mut o); Outer.put(mut o, move rest) } }"
+    assert sct_storable_verdict(drain, ".drain")? == "accepted"
+
+    for ret in ["T", "std.Option<T>", "Pair2<T, u64>"] {
+        let sig = sct_storable_sig("${defs}fn run<T: std.Storable>(made: () -> ${ret}) -> ${ret} { made() }", ".run")?
+        std.r#test.assert_msg(sig.result_origins[0].len() == 0, ret)
+    }
+
+    // `T: std.Storable` may turn out to be text. A closure hands a slice back as its own copy, and
+    // can't put one in a struct, a list or an option at all.
+    let cut = "${defs}struct Word { s: str }\nfn run<T: std.Storable>(made: () -> T) -> T { made() }\nfn cut() -> "
+    let local = "let local = std.text.concat(\"over\", \"twenty-four bytes long!!\"); "
+    assert sct_storable_verdict("${cut}str { ${local}run<str>({ => local[0..25] }) }", ".cut")? == "accepted"
+    assert sct_storable_verdict("${cut}Word { ${local}run<Word>({ => Word { s: local[0..25] } }) }", ".cut")? == "view_escapes"
+    assert sct_storable_verdict("${cut}std.Option<str> { ${local}run<std.Option<str>>({ => std.Option<str>.Some { value: local[0..25] } }) }", ".cut")? == "view_escapes"
+    assert sct_storable_verdict("${cut}(str, u64) { ${local}run<(str, u64)>({ => (local[0..25], 1) }) }", ".cut")? == "view_escapes"
+
+    // Anything in the result that may hold a borrow keeps the loan.
+    for (bounds, ret) in [
+        ("T", "T"),
+        ("T: std.Copy", "T"),
+        ("T: std.Clone", "std.Option<T>"),
+        ("T: std.Storable, U", "Pair2<T, U>"),
+        ("T: std.Storable", "Tagged<T>"),
+        ("T: std.Storable", "Pair2<T, view str>"),
+        ("T: std.Storable", "Pair2<T, str>"),
+        ("T: std.Storable", "str"),
+    ] {
+        let sig = sct_storable_sig("${defs}fn run<${bounds}>(made: () -> ${ret}) -> ${ret} { made() }", ".run")?
+        std.r#test.assert_msg(sig.result_origins[0].any(|r| sct_has_held_param(r.sources, 0u32)), "<${bounds}> ${ret}")
+    }
+    let dangles = "${defs}fn run<T: std.Storable>(made: () -> Tagged<T>) -> Tagged<T> { made() }\nfn bad(n: u64) -> Tagged<u64> { let local = std.text.concat(\"over\", \"twenty-four bytes long!!\"); let r: view str = local; run<u64>({ => Tagged<u64> { val: n, tag: r } }) }"
+    assert sct_storable_verdict(dangles, ".bad")? == "view_escapes"
+}
+
 /// Regression (b881): `flow_may_borrow`, `flow_ty_may_borrow`, and `flow_callback_captures` fail
 /// closed (`true`) for `kind_refused is Option.Some` (even when `holds_ref` and `has_param` are
 /// false), out-of-range `TyId`s, and unresolved nominals.
@@ -739,6 +796,8 @@ test "flow_callback_captures: refused and unresolved nominals fail closed" {
     assert flow_ty_may_borrow(d_ref, c_st.flow.loans, v_ty)
     assert flow_may_borrow(d_ref, sct_ty(9999))
     assert flow_ty_may_borrow(d_ref, c_st.flow.loans, sct_ty(9999))
+    assert !flow_storable_result(d_ref, c_st.flow.loans, v_ty)
+    assert !flow_storable_result(d_ref, c_st.flow.loans, sct_ty(9999))
 
     let missing = blood.TyNode.Named { slot: blood.SlotPath { slots: [0u16] }, args: [] }
     let cb_miss = blood.TyNode.Closure {
