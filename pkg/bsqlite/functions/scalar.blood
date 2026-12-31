@@ -9,13 +9,13 @@ priv fn computed(bytes: [u8], text: bool, mut tmp: std.bytes.Bytes) -> Val fails
 priv fn computed_json(bytes: [u8], mut tmp: std.bytes.Bytes) -> Val fails { Error } {
     let at: u64 = tmp.len()
     push_bounded(mut tmp, bytes)?
-    Val.JsonText { off: at.to_u32(), len: bytes.len.to_u32() }
+    Val.AggJsonText { off: at.to_u32(), len: bytes.len.to_u32() }
 }
 
 priv fn storage_name(v: Val) -> str {
     match v {
         .Null => "null", .Int => "integer", .Real => "real",
-        .Text | .LitText | .AggText | .JsonText => "text",
+        .Text | .LitText | .AggText | .JsonText | .LitJsonText | .AggJsonText => "text",
         .Blob | .LitBlob | .AggBlob => "blob",
     }
 }
@@ -855,9 +855,9 @@ priv fn arg_text_range(x: Val, rendered: std.bytes.Bytes, start: u64, end: u64, 
     let skip = start.to_u32()
     let len = (end - start).to_u32()
     match x {
-        .Text { off, .. } | .Blob { off, .. } => .Text { off: off + skip, len },
-        .LitText { off, .. } | .LitBlob { off, .. } => .LitText { off: off + skip, len },
-        .AggText { off, .. } | .AggBlob { off, .. } | .JsonText { off, .. } => .AggText { off: off + skip, len },
+        .Text { off, .. } | .JsonText { off, .. } | .Blob { off, .. } => .Text { off: off + skip, len },
+        .LitText { off, .. } | .LitJsonText { off, .. } | .LitBlob { off, .. } => .LitText { off: off + skip, len },
+        .AggText { off, .. } | .AggJsonText { off, .. } | .AggBlob { off, .. } => .AggText { off: off + skip, len },
         .Int(_) | .Real(_) => computed(rendered.view_range(start, end), true, mut tmp)?,
         .Null => .Null,
     }
@@ -953,18 +953,23 @@ priv fn eval_round(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.By
     if x is .Null || (args.len > 1 && y is .Null) { return Val.Null }
     let buf: Buf = row.buf(q, tmp)
     let xf: f64 = real_of(numeric(x, buf))
-    let mut_places: i64 = if args.len > 1 { integer_value(y, buf) } else { 0 }
-    if mut_places < 0 { mut_places = 0 }
     if std.f64.is_nan(xf) { return Val.Null }
-    if std.f64.is_infinite(xf) { return Val.Real(xf) }
-    if mut_places > 30 { return Val.Real(xf) }
-    let p: u64 = if mut_places.to_u64() > 18 { 18 } else { mut_places.to_u64() }
-    let fixed: str = std.text.fmt_f64_fixed(xf, p)
-    let r: Option<f64> = parse_f64_opt(fixed)
-    match r {
-        .Some(v) => Val.Real(v),
-        .None => Val.Real(xf),
+    // SQLite rounds by printing "%#!.*f" with 0..30 places and parsing it back.
+    // Past 2^52 every double is whole (this also passes infinities through).
+    if xf < -4503599627370496.0 || xf > 4503599627370496.0 { return Val.Real(xf) }
+    let places: i64 = std.num.min(std.num.max(if args.len > 1 { integer_value(y, buf) } else { 0 }, 0), 30)
+    // The digits SQLite's printf keeps ("!" allows 20), as m * 10^e.
+    let (m, e) = decimal_parts(std.f64.abs(xf), 0 - places, 20)
+    // A value that rounds to zero loses its sign, as in SQLite's printf.
+    if m == 0 { return Val.Real(0.0) }
+    let mag: f64 = if m <= 9007199254740992 && e <= 0 && e >= -22 {
+        // Both operands are exact, so the quotient is rounded once (Clinger).
+        let k: u64 = (0 - e).to_u64()
+        m.to_f64() / (FIVE[k].to_f64() * (1u64 << k).to_f64())
+    } else {
+        parse_f64_opt("${m}e$e") ?? std.f64.abs(xf)
     }
+    Val.Real(if xf < 0.0 { -mag } else { mag })
 }
 
 priv fn eval_sign(q: Query, row: RowView, args: [ExprId], mut tmp: std.bytes.Bytes) -> Val fails { Error } {

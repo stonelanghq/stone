@@ -177,10 +177,13 @@ priv fn x_bound_ev_pos(gen: Vec<blood.SigGeneric>, evs: Vec<blood.EvidenceId>, p
 
 /// A spliced inner call's layer-state arguments in pre-order: `None` for each state argument
 /// already passed for a layer provided inside `src`, `Some(place)` for each state place inherited
-/// from the outer call's stateful layer evidence.
-priv fn x_call_state_plan(src: Cfg, m: XMap, id: blood.EvidenceId, env: blood.Sigs, mut plan: Vec<Option<(PlaceId, Option<blood.LocalId>)>>, depth: u32, site: blood.Site) fails { ExpandCfgStop } {
+/// from the outer call's stateful layer evidence. `stateless` holds the rows already found to pass
+/// none, since nested evidence is shared and following every path doubles the work at each level.
+priv fn x_call_state_plan(src: Cfg, m: XMap, id: blood.EvidenceId, env: blood.Sigs, mut plan: Vec<Option<(PlaceId, Option<blood.LocalId>)>>, mut stateless: Set<u64>, depth: u32, site: blood.Site) fails { ExpandCfgStop } {
     let idx = blood.Ordinal.index(id)
     if depth > 64 || idx >= src.evidence.len() { fail x_bad() }
+    if stateless.contains(idx) { return }
+    let before = plan.len()
     match src.evidence[idx] {
         blood.Evidence.Bound => {
             let ps = m.ev_state[idx]
@@ -198,9 +201,10 @@ priv fn x_call_state_plan(src: Cfg, m: XMap, id: blood.EvidenceId, env: blood.Si
                     for _ in state { plan.push(Option<(PlaceId, Option<blood.LocalId>)>.None) }
                 }
             }
-            for child in inner { self(src, m, child, env, mut plan, depth + 1, site)? }
+            for child in inner { self(src, m, child, env, mut plan, mut stateless, depth + 1, site)? }
         }
     }
+    if plan.len() == before { let _ = stateless.insert(idx) }
 }
 
 priv fn x_ev(m: XMap, e: blood.EvidenceId) -> blood.EvidenceId fails { ExpandCfgStop } {
@@ -626,6 +630,48 @@ priv fn x_copy_callee_closure(mut x: XOut, mut d: XG, ctx: XCopyCtx, mut uses: V
     Op.Closure { dst: mapped_dst, closure: id, captures: kept_sites }
 }
 
+/// Copies a zero-capture, non-inline, unadapted `Op.Intrinsic.closure` (a fork cleanup body) from
+/// a spliced callee's closure table into `x.closures`.
+priv fn x_copy_callee_intrinsic_closure(
+    mut x: XOut, ctx: XCopyCtx, closure: blood.ClosureId,
+) -> blood.ClosureId fails { ExpandCfgStop } {
+    let ci = blood.Ordinal.index(closure)
+    if ci >= ctx.m.table.rows.len() { fail x_bad() }
+    let src_cl = ctx.m.table.rows[ci].clone()
+    if src_cl.captures.len() != 0 || src_cl.inline is .Some(_) || !(src_cl.adapter is .None) {
+        fail x_bad()
+    }
+    let mapped_params: Vec<blood.LocalId> = [x_local(ctx.m, p, ctx.site)? for p in src_cl.params]
+    let mapped_ret = x_ty(ctx.m, src_cl.ret)?
+    let mapped_role = match src_cl.body.header.fork_role.payload_ty() {
+        .Some(p) => src_cl.body.header.fork_role.with_payload(x_ty(ctx.m, p)?)
+        .None => src_cl.body.header.fork_role
+    }
+    // Reuse an already-copied cleanup closure sharing the same mapped parameter local (e.g. a
+    // spliced callee whose two-exit `defer` shares one cleanup closure) so lifting an enclosing
+    // closure never admits the same parameter `LocalId` twice.
+    if mapped_params.len() != 0 {
+        for i in 0..x.closures.rows.len() {
+            let cur = x.closures.rows[i]
+            if cur.captures.len() == 0 && cur.inline is .None && cur.adapter is .None
+                && cur.ret == mapped_ret && cur.params == mapped_params
+                && cur.body.header.fork_role == mapped_role
+            {
+                return blood.Ordinal.of(i)
+            }
+        }
+    }
+    let aliases: Vec<Option<XAlias>> = Vec.filled(ctx.m.locals.len(), .None)
+    let (new_body, child_extra) = x_copy_body(
+        mut x, src_cl.body, ctx.m, move aliases, false, ctx.suppress_all,
+    )?
+    if child_extra.len() != 0 { fail x_bad() }
+    blood.push_id(mut x.closures, CfgClosure {
+        params: mapped_params, captures: [], capture_modes: [],
+        ret: mapped_ret, body: new_body, inline: .None, adapter: .None,
+    })
+}
+
 /// Whether `scalar` changes semantics between `OverflowMode.Wrap` and checked overflow.
 priv fn x_pure_overflow_sensitive(scalar: Scalar) -> bool {
     match scalar {
@@ -704,7 +750,8 @@ priv fn x_op(mut x: XOut, mut d: XG, ctx: XCopyCtx, mut uses: Vec<Option<UseId>>
         Op.Call { evidence, .. } => if evidence.len() != 0 {
             if ctx.m.origin is XMapOrigin.Callee {
                 let plan: Vec<Option<(PlaceId, Option<blood.LocalId>)>> = []
-                for eid in evidence { x_call_state_plan(ctx.src, ctx.m, eid, x.env, mut plan, 0, ctx.site)? }
+                let stateless = Set.new<u64>()
+                for eid in evidence { x_call_state_plan(ctx.src, ctx.m, eid, x.env, mut plan, mut stateless, 0, ctx.site)? }
                 Option.Some { value: plan }
             } else { Option.None }
         } else { Option.None }
@@ -778,6 +825,18 @@ priv fn x_op(mut x: XOut, mut d: XG, ctx: XCopyCtx, mut uses: Vec<Option<UseId>>
             cl.adapter = mapped_adapter
             let id = blood.push_id(mut x.closures, cl)
             Op.Closure { dst, closure: id, captures: captures.clone() }
+        }
+        Op.Intrinsic { dst, row, args, type_args, closure: .Some(closure) } => {
+            let id = if ctx.m.origin is XMapOrigin.Callee {
+                x_copy_callee_intrinsic_closure(mut x, ctx, closure)?
+            } else {
+                let ci = blood.Ordinal.index(closure)
+                if ci >= x.closures.rows.len() { fail x_bad() }
+                closure
+            }
+            Op.Intrinsic {
+                dst, row, args: args.clone(), type_args: type_args.clone(), closure: .Some(id),
+            }
         }
         other => other.clone()
     }

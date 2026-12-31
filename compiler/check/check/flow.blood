@@ -1,7 +1,9 @@
 namespace blood.check;
 
 /// `let`, blocks and `if`. Single-pass bidirectional elaboration over `InferTable`.
-pub struct LetParts { written: std.meta.Ty, value: std.meta.Expr, name: str, body: std.meta.Expr }
+/// `last` is the local that the rest of the body ends with, "" when it ends with something else. A run
+/// of `let`s looks it up once for all of them.
+pub struct LetParts { written: std.meta.Ty, value: std.meta.Expr, name: str, body: std.meta.Expr, last: Option<str> = .None }
 
 /// A `let` whose initializer checked: the local its binding makes and the value bound to it.
 @derive(Copy)
@@ -31,15 +33,19 @@ pub fn flow(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, b
 /// Check a block's statements in order, collecting each refused statement's diagnostics into
 /// `s.recovered_diags` and returning whether any statement diverges.
 pub fn flow_block_stmts(env: Env, mut s: State, r: Request, stmts: Vec<std.meta.Expr>) -> bool fails { blood.Unsupported } {
+    if stmts.len() == 0 { return false }
+    let req = statement(r, stmts[0])
+    flow_stmts(env, mut s, mut req, stmts)?
+}
+
+/// [[flow_block_stmts]] with a request of the caller's, which lends its scope to each statement.
+priv fn flow_stmts(env: Env, mut s: State, mut req: Request, stmts: Vec<std.meta.Expr>) -> bool fails { blood.Unsupported } {
     let dead: bool = false
-    if stmts.len() != 0 {
-        let req = statement(r, stmts[0])
-        for stmt in stmts {
-            req.expr = stmt
-            let (stmt_dead, refused) = block_stmt(env, mut s, req)?
-            push_recovered_diags(mut s, move refused)
-            if stmt_dead { dead = true }
-        }
+    for stmt in stmts {
+        req.expr = stmt
+        let (stmt_dead, refused) = block_stmt(env, mut s, req)?
+        push_recovered_diags(mut s, move refused)
+        if stmt_dead { dead = true }
     }
     dead
 }
@@ -91,7 +97,26 @@ pub fn flow_tail_is_local(env: Env, body: std.meta.Expr, name: str) -> TailLocal
     }
 }
 
-/// One `let` in a chained `Let.body` chain walked iteratively by `flow_let` (b1770).
+/// The local that `body` ends with, through `let`s and blocks, whatever they bind on the way.
+priv fn flow_run_last(env: Env, body: std.meta.Expr) -> str {
+    let n = env.d.exprs.len()
+    loop (cur: std.meta.Expr = body, left: u64 = n) {
+        if left == 0 || cur.id >= n { break "" }
+        match env.d.exprs[cur.id] {
+            .Local { name } => break name.clone()
+            .Block { has_tail: true, tail, .. } => continue(tail, left - 1)
+            .Let { body: rest, .. } | .Destructure { body: rest, .. } => continue(rest, left - 1)
+            _ => break ""
+        }
+    }
+}
+
+/// [[flow_tail_is_local]] for a `let`: only the one whose name the body ends with has to walk it.
+priv fn flow_let_reach(env: Env, p: LetParts) -> TailLocal {
+    if p.last is .Some(last) && last != p.name { .None } else { flow_tail_is_local(env, p.body, p.name) }
+}
+
+/// One `let` in a run walked iteratively by `flow_let` (b1770).
 @derive(Copy)
 pub struct LetFrame { expr: std.meta.Expr, scope: u64, dead: bool, value_ty: Option<blood.TyId> }
 
@@ -102,10 +127,11 @@ priv struct LetModes {
     priv body: Mode
 }
 
-priv struct LetStep {
-    priv frame: LetFrame
-    priv body_elab: Mode
-    priv finish_elab: Mode
+/// What `flow_let` has opened of a run of `let`s and statements: `finish_elab` is the mode the step
+/// itself is checked under.
+priv enum RunStep {
+    Let { frame: LetFrame, body_elab: Mode, finish_elab: Mode }
+    Stmts { expr: std.meta.Expr, dead: bool, finish_elab: Mode }
 }
 
 priv fn flow_ty_is_vec(
@@ -255,7 +281,7 @@ priv fn flow_let_modes(
         }
         let body_elab = if flow_mode_borrows_vec(env, mut s, cur_ctx.elab, at)?
             && flow_mode_is_vec(env, mut s, val_mode, at)?
-            && flow_tail_is_local(env, p.body, p.name) is .Direct | .Nested
+            && flow_let_reach(env, p) is .Direct | .Nested
         {
             val_mode
         } else {
@@ -264,7 +290,7 @@ priv fn flow_let_modes(
         return LetModes { open, reach: .None, value: val_mode, body: body_elab }
     }
     if cur_ctx.elab is .Check { expected, origin } {
-        let reach = flow_tail_is_local(env, p.body, p.name)
+        let reach = flow_let_reach(env, p)
         if reach is .None { return LetModes { open, reach, value: .Synth, body: cur_ctx.elab } }
         let val_mode = flow_open_tail_mode(env, mut s, p.value, expected, origin, reach, at)?
         let body = if reach is .Direct || val_mode is .Check { .. } {
@@ -279,6 +305,8 @@ priv fn flow_let_modes(
 
 pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let saved_depth = s.elab.depth
+    let last = flow_run_last(env, p.body)
+    p.last = .Some(last.clone())
     let body_req = child_as_mode(r, p.body, r.ctx.elab)
     let (id0, dead0, value_ty0, body_elab0) =
         flow_let_bind(env, mut s, r.expr, r.ctx, p, mut body_req)?
@@ -296,7 +324,7 @@ pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fai
     let scope0 = s.b.open_scope([blood.Ordinal.of(id0.to_u64())])
     let f0 = LetFrame { expr: r.expr, scope: scope0, dead: dead0, value_ty: value_ty0 }
     let next = p.body
-    let extra: Vec<LetStep> = []
+    let extra: Vec<RunStep> = []
     let b = try {
         let can_iter = saved_depth > 0 || s.elab.managed
         let max_exprs = env.d.exprs.len()
@@ -304,7 +332,7 @@ pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fai
             match env.d.exprs[next.id] {
                 std.meta.ExprNode.Let { ty: written, value, name, body } => {
                     let cur_expr = next
-                    let cur_p = LetParts { written, value, name: name.clone(), body }
+                    let cur_p = LetParts { written, value, name: name.clone(), body, last: .Some(last.clone()) }
                     let finish_elab = body_ctx.elab
                     s.elab.depth = s.elab.depth + 1
                     visit_expr(mut s, cur_expr)?
@@ -314,8 +342,17 @@ pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fai
                     body_req.scope.push(Binding { name: name.clone(), local: id })
                     let sc = s.b.open_scope([blood.Ordinal.of(id.to_u64())])
                     let frame = LetFrame { expr: cur_expr, scope: sc, dead, value_ty }
-                    extra.push(LetStep { frame, body_elab, finish_elab })
+                    extra.push(.Let { frame, body_elab, finish_elab })
                     next = body
+                }
+                std.meta.ExprNode.Block { stmts, has_tail: true, tail } if flow_run_goes_on(env, tail) => {
+                    s.elab.depth = s.elab.depth + 1
+                    visit_expr(mut s, next)?
+                    body_ctx.mode = .Plain
+                    body_req.ctx = Context { mode: .Plain, value: .Discard, elab: .Synth }
+                    let dead = flow_stmts(env, mut s, mut body_req, stmts)?
+                    extra.push(.Stmts { expr: next, dead, finish_elab: body_ctx.elab })
+                    next = tail
                 }
                 _ => break
             }
@@ -329,10 +366,17 @@ pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fai
         let k = extra.len()
         while k > 0 {
             k -= 1
-            let fr = extra[k].frame
-            let fr_ctx = Context { mode: .Plain, value: r.ctx.value, elab: extra[k].body_elab }
-            out = flow_let_finish(env, mut s, fr_ctx, fr, out)?
-            out = expr_finish_step(env, mut s, extra[k].finish_elab, fr.expr, out)?
+            out = match extra[k] {
+                .Let { frame, body_elab, finish_elab } => {
+                    let fr_ctx = Context { mode: .Plain, value: r.ctx.value, elab: body_elab }
+                    let done = flow_let_finish(env, mut s, fr_ctx, frame, out)?
+                    expr_finish_step(env, mut s, finish_elab, frame.expr, done)?
+                }
+                .Stmts { expr: block, dead, finish_elab } => {
+                    let done = flow_block_tail(env, mut s, block, out, dead)?
+                    expr_finish_step(env, mut s, finish_elab, block, done)?
+                }
+            }
             s.elab.depth = s.elab.depth - 1
             check_view_diags(mut s)?
         }
@@ -351,6 +395,11 @@ pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fai
     }
     let f0_ctx = Context { mode: r.ctx.mode, value: r.ctx.value, elab: body_elab0 }
     flow_let_finish(env, mut s, f0_ctx, f0, b)?
+}
+
+/// Whether a block's tail is a `let`, or another block, that `flow_let` can go on with in its loop.
+priv fn flow_run_goes_on(env: Env, tail: std.meta.Expr) -> bool {
+    tail.id < env.d.exprs.len() && env.d.exprs[tail.id] is std.meta.ExprNode.Let | std.meta.ExprNode.Block
 }
 
 /// Checks one `let`'s initializer and binds its local, keeping `req`'s scope for the body and
@@ -632,7 +681,21 @@ pub fn return_expr(env: Env, mut s: State, r: Request, value: std.meta.Expr) -> 
 /// Leaves the function with value `n` from here: from a block literal's body or a defer's action,
 /// by a Nonlocal return its stub or each copy takes.
 pub fn flow_return(env: Env, mut s: State, n: u32, origin: std.meta.Expr) fails { blood.Unsupported } {
-    let Option.Some(temp) = v_value_as(env, mut s, n, s.ret)? else { return }
+    if n.to_u64() >= s.vals.len() { fail v_bad(s, n) }
+    let want = (elab_try_zonk(mut s, s.ret)?) ?? s.ret
+    let ret_n = if !s.b.is_dead() && !flow_dead(s, n) && !v_is_dead(s, n) {
+        elab_settle_place_ty(mut s, n)?
+        let got = s.vals[n.to_u64()].ty
+        let same_temp = s.vals[n.to_u64()].shape is VShape.Temp { temp } && v_same_ty(env, s, s.b.g.temp_ty(temp), want)
+        if (ty_open(mut s, want) || ty_open(mut s, got)) && !same_temp {
+            elab_defer_coerce(mut s, n, want, .View, .Plain, origin)?
+        } else {
+            n
+        }
+    } else {
+        n
+    }
+    let Option.Some(temp) = v_value_as(env, mut s, ret_n, want)? else { return }
     v_at(mut s, origin.id.to_u32())
     v_leave(env, mut s, temp)?
 }

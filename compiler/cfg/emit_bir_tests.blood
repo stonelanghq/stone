@@ -669,12 +669,6 @@ priv fn bench_loop_once(g: Cfg, layout: TempLayout, env: WriteEnv) -> compiler.B
     emit_bir(e, p)?
 }
 
-priv fn bench_digest(bytes: Vec<u8>) -> u64 {
-    let h: u64 = 14695981039346656037
-    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64) }
-    h
-}
-
 /// A many-block loop graph plans and emits to the same packed function: the digest is the
 /// function's wire bytes, so a plan change that reaches emission fails here.
 test "a 46-block loop graph plans and emits to the same packed function" {
@@ -683,7 +677,7 @@ test "a 46-block loop graph plans and emits to the same packed function" {
     let env = writer_fixture().env.clone()
     let first = bench_loop_once(g, layout, env)?
     assert first.blocks.len() == g.blocks.rows.len()
-    assert bench_digest(compiler.pack_function(first, Option.None)) == 1920746147942528228
+    assert std.hash.fnv1a(compiler.pack_function(first, .None)) == 1920746147942528228
     for k in 0..20 { assert (bench_loop_once(g, layout, env)?).blocks.len() == first.blocks.len() }
 }
 
@@ -3201,6 +3195,21 @@ test "write_call_muts filters non-direct calls and handles empty, none, and trun
     assert res[2].args[0] == [Vec.new<compiler.BirMutStep>(), [compiler.BirMutStep.Field { field_idx: 1u64 }]]
 }
 
+test "write_call_muts keeps only the arguments that no call to a callee lets its result borrow" {
+    let t = writer_fixture()
+    let o0 = wcm_push_call(mut t.graph, blood.Callee.Slot { slot: 0 }, [])
+    let o1 = wcm_push_call(mut t.graph, blood.Callee.Slot { slot: 0 }, [])
+    let o2 = wcm_push_call(mut t.graph, blood.Callee.Slot { slot: 1 }, [])
+    let o3 = wcm_push_call(mut t.graph, blood.Callee.Slot { slot: 1 }, [])
+    for (op, target) in [(o0, 7u32), (o1, 7u32), (o2, 8u32), (o3, 8u32)] { t.env.call_refs.insert(op, target) }
+    t.env.set_op(o0, OpEmit { unlent: [0, 2] })
+    t.env.set_op(o1, OpEmit { unlent: [2, 3] })
+    t.env.set_op(o2, OpEmit { unlent: [1] })
+    let res = write_call_muts(t.env, t.graph)
+    assert [r.callee for r in res] == [7, 8]
+    assert res[0].unlent == [2] && res[1].unlent.len() == 0
+}
+
 test "write_call_muts preserves op order when call_refs keys are unsorted and distinguishes Some([])" {
     let t = writer_fixture()
     let o0 = wcm_push_call(mut t.graph, blood.Callee.Slot { slot: 0 }, [blood.Binder.Mut])
@@ -4072,7 +4081,7 @@ priv fn eb_buf_get_run(n_flags: u64, dst_idx: u64) -> (Option<WriteGap>, u64) {
     (got, out.len())
 }
 
-priv fn eb_buf_drop_from_run(n_flags: u64, owned: bool, move ops: Vec<Vec<OpTempPlan>>) -> (Option<WriteGap>, u64) {
+priv fn eb_buf_drop_from_run(n_flags: u64, owned: bool, move ops: Vec<Vec<OpTempPlan>>, row: blood.intrinsics.IntrinsicId = .BufDropFrom) -> (Option<WriteGap>, u64) {
     let fx = writer_fixture()
     let buf_ty = dup_push_ty(mut fx.env, .Buf { elem: 0u32 })
     let unit_ty = dup_push_ty(mut fx.env, .Unit)
@@ -4089,7 +4098,7 @@ priv fn eb_buf_drop_from_run(n_flags: u64, owned: bool, move ops: Vec<Vec<OpTemp
     let out: Vec<compiler.BirInst> = []
     let no_targs: Vec<blood.TyId> = []
     let got: Option<WriteGap> = try {
-        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan, oi, dst: 2u32, args, type_args: no_targs, regs, origin: Option<u32>.None }, blood.intrinsics.IntrinsicId.BufDropFrom, mut memo, mut out)?
+        write_intrinsic(IntrinsicCtx { env: fx.env, g: fx.graph, plan, oi, dst: 2u32, args, type_args: no_targs, regs, origin: Option<u32>.None }, row, mut memo, mut out)?
         Option<WriteGap>.None
     } catch {
         gap => Option.Some(gap)
@@ -4118,6 +4127,10 @@ test "write_intrinsic fails closed on out-of-bounds temp flags and ops in BufGet
     assert dnr is .Some(.Shape) && dnnr == 0
     let (dok, dnok) = eb_buf_drop_from_run(1, true, [[OpTempPlan { single_use_dead: [t0] }]])
     assert dok is Option.None && dnok == 4
+    let (ddp, ddnp) = eb_buf_drop_from_run(1, false, [], .BufDropFromDiscard)
+    assert ddp is .Some(.Shape) && ddnp == 0
+    let (ddok, ddnok) = eb_buf_drop_from_run(1, true, [[OpTempPlan { single_use_dead: [t0] }]], .BufDropFromDiscard)
+    assert ddok is Option.None && ddnok == 4
 }
 
 priv fn eb_view_str_lend_run(src_ty: u32, with_regs: bool) -> (Option<WriteGap>, Vec<compiler.BirInst>) {
@@ -4830,4 +4843,42 @@ test "typed writer: offset_of defers padded @repr(C, nopad) structs while foldin
         }
         assert got32.contains(err32) && got32.contains("before field `b`")
     }
+}
+
+test "emit_bir lowers len-1 Shape.Repeat through MakeTuple and keeps other lengths as repeat" {
+    let fx = writer_fixture()
+    // 5: [str; 0], 6: [str; 1], 7: [str; 2] (str is index 1, u64 is index 0).
+    fx.env.module.types.push(.Array { elem: 1u32, len: 0u32 })
+    fx.env.module.types.push(.Array { elem: 1u32, len: 1u32 })
+    fx.env.module.types.push(.Array { elem: 1u32, len: 2u32 })
+    let t0: TempId = blood.Ordinal.of(0u64)
+    let t1: TempId = blood.Ordinal.of(1u64)
+    let t2: TempId = blood.Ordinal.of(2u64)
+    let oi: OpId = blood.Ordinal.of(0u64)
+    for (len, aty) in [(0u32, 5u32), (1u32, 6u32), (2u32, 7u32)] {
+        let regs: Vec<u32> = [1u32, 0u32, aty]
+        let ctx = OpCtx {
+            env: fx.env, g: fx.graph, plan: fx.plan, oi, regs, origin: .None, mode: .Full,
+        }
+        let out: Vec<compiler.BirInst> = []
+        write_make_op(ctx, t2, Shape.Repeat, [t0, t1], mut out)?
+        assert out.len() == 1u64
+        if len == 1u32 {
+            assert out[0].op is .MakeTuple { dst: 2u32, ty, elems }
+                && ty == aty && elems == [0u32]
+        } else {
+            assert out[0].op is .MakeArrayRepeat { dst: 2u32, elem_ty: 1u32, len: got, elem: 0u32 }
+                && got == len
+        }
+    }
+    let regs: Vec<u32> = [1u32, 0u32, 6u32]
+    let ctx = OpCtx {
+        env: fx.env, g: fx.graph, plan: fx.plan, oi, regs, origin: .None, mode: .Full,
+    }
+    let bad_out: Vec<compiler.BirInst> = []
+    let bad = try {
+        write_make_op(ctx, t2, Shape.Repeat, [t0], mut bad_out)?
+        false
+    } catch { WriteGap.Shape => true, e => fail e }
+    assert bad
 }

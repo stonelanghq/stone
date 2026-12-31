@@ -2,7 +2,7 @@
 /// so it declares its own `@intrinsic("region_slice_new")`.
 namespace std;
 
-pub fn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic("region_slice_new");
+pub fn std.slice.new<T: std.Clone>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic("region_slice_new");
 
 /// Swaps items `i` and `j` bitwise in place with zero copies, retains, or drops.
 /// Traps `bounds_check` past the end.
@@ -15,6 +15,18 @@ pub fn std.slice.len<T: ?Discard>(xs: [T]) -> u64 = @intrinsic("slice_len");
 
 /// Whether the slice holds no elements, at the same one header read.
 pub fn std.slice.is_empty<T: ?Discard>(xs: [T]) -> bool { xs.len == 0 }
+
+/// Borrows the first item, or `None` when there isn't one.
+@inline
+pub fn std.slice.first<T>(xs: [T]) -> Option<view T> {
+    if xs.is_empty() { .None } else { .Some(xs[0]) }
+}
+
+/// Borrows the last item, or `None` when there isn't one.
+@inline
+pub fn std.slice.last<T>(xs: [T]) -> Option<view T> {
+    if xs.is_empty() { .None } else { .Some(xs[xs.len() - 1]) }
+}
 
 pub fn std.slice.swap<T: ?Discard>(mut xs: [T], i: u64, j: u64) {
     slice_swap_raw<T>(xs, i, j)
@@ -230,7 +242,7 @@ pub fn std.slice.sort<T: std.Ord>(mut xs: [T]) {
         slice_insertion_sort_plain<T, UseOrd<T>>(mut xs, 0, n, ord, |_a: T, _b: T| -> Ordering { Ordering.Equal });
         return
     };
-    if finish_trivial_ord<T>(mut xs) { return };
+    if finish_ordered<T, UseOrd<T>>(mut xs, ord, |_a: T, _b: T| -> Ordering { Ordering.Equal }) { return };
     if std.mem.size_of<T>() <= 16 {
         if n <= SORT_STACK_MAX {
             sort_stack_direct_u8<T>(mut xs)
@@ -260,7 +272,7 @@ pub fn std.slice.sort_by<T>(mut xs: [T], cmp: |T, T| -> Ordering fails E) fails 
         slice_insertion_sort_plain<T, UseClosure<T>>(mut xs, 0, n, ord, cmp)?;
         return
     };
-    if finish_trivial_by<T>(mut xs, cmp)? { return };
+    if finish_ordered<T, UseClosure<T>>(mut xs, ord, cmp)? { return };
     if n <= SORT_STACK_MAX {
         sort_by_stack<T, UseClosure<T>>(mut xs, ord, cmp)?
     } else {
@@ -281,55 +293,58 @@ pub fn std.slice.sort_indexed_by<T>(mut xs: [T], cmp: |T, T| -> Ordering fails E
         slice_insertion_sort_plain<T, UseClosure<T>>(mut xs, 0, n, ord, cmp)?;
         return
     };
-    if finish_trivial_by<T>(mut xs, cmp)? { return };
+    if finish_ordered<T, UseClosure<T>>(mut xs, ord, cmp)? { return };
     sort_indexed_core<T, UseClosure<T>>(mut xs, ord, cmp)?
 }
 
-/// Returns `true` if `xs` is already sorted by `std.Ord.cmp`, or reverses strictly descending
-/// `xs` in place (clearing `desc` on equal adjacent items so reversal stays stable).
+/// How many integers [[finish_ordered]] looks at one by one. A slice in no order nearly always shows
+/// it within these, without paying for a whole [[ORDERED_BLOCK]].
+priv const ORDERED_HEAD: u64 = 8;
+/// How many integers [[finish_ordered]] checks for each branch after that: enough that vector
+/// instructions do the work, about 2.5 instructions a `u64` where one by one takes 13.
+priv const ORDERED_BLOCK: u64 = 64;
+
+/// Finishes a slice that needs no sorting and answers whether it did: one already in order stays as it
+/// is, and one that only falls is reversed. Equal neighbours aren't a fall, because reversing would
+/// swap them. The first pair settles which of the two `xs` can be.
 @overflow(wrap)
-priv fn finish_trivial_ord<T: std.Ord>(mut xs: [T]) -> bool {
+priv fn finish_ordered<T, O: SortOrder<T>>(mut xs: [T], ord: O, cmp: |T, T| -> Ordering fails E) -> bool fails E requires xs.len >= 2 {
     let n: u64 = xs.len;
-    let asc: bool = true;
-    let desc: bool = true;
-    let ti: u64 = 1;
-    while ti < n && (asc || desc) {
-        if std.Ord.cmp(xs[ti], xs[ti - 1]) is Ordering.Less { asc = false } else { desc = false };
-        ti = ti + 1
+    let falling: bool = order_cmp<T, O>(ord, xs[1], xs[0], cmp)? is Ordering.Less;
+    // A comparator is called one pair at a time, so that it's never asked about a pair past the first break.
+    let head: u64 = if SortOrder.is_direct(ord) && sl_is_eq_int<T>() && n > ORDERED_HEAD { ORDERED_HEAD } else { n };
+    for i in 2..head {
+        let fell: bool = order_cmp<T, O>(ord, xs[i], xs[i - 1], cmp)? is Ordering.Less;
+        if fell != falling { return false }
     };
-    if asc { return true };
-    if desc {
-        for rk in 0..(n >> 1) { slice_swap_raw<T>(xs, rk, n - 1 - rk) };
-        return true
+    let at: u64 = head;
+    while at < n {
+        let end: u64 = if n - at > ORDERED_BLOCK { at + ORDERED_BLOCK } else { n };
+        let expected: u64 = if falling { end - at } else { 0 };
+        if count_falls<T, O>(xs, at, end, ord, cmp)? != expected { return false };
+        at = end
     };
-    false
+    if falling { for i in 0..(n >> 1) { slice_swap_raw<T>(xs, i, n - 1 - i) } };
+    true
 }
 
-/// Returns `true` if `xs` is already sorted by `cmp`, or reverses strictly descending `xs` in
-/// place (clearing `desc` on equal adjacent items so reversal stays stable).
+/// How many of the items `from..to` are less than the one before them.
+@inline(always)
 @overflow(wrap)
-priv fn finish_trivial_by<T>(mut xs: [T], cmp: |T, T| -> Ordering fails E) -> bool fails E {
-    let n: u64 = xs.len;
-    let asc: bool = true;
-    let desc: bool = true;
-    let ti: u64 = 1;
-    while ti < n && (asc || desc) {
-        if cmp(xs[ti], xs[ti - 1])? is Ordering.Less { asc = false } else { desc = false };
-        ti = ti + 1
+priv fn count_falls<T, O: SortOrder<T>>(xs: [T], from: u64, to: u64, ord: O, cmp: |T, T| -> Ordering fails E) -> u64 fails E requires from > 0 && to <= xs.len {
+    let falls: u64 = 0;
+    for i in from..to {
+        if order_cmp<T, O>(ord, xs[i], xs[i - 1], cmp)? is Ordering.Less { falls = falls + 1 }
     };
-    if asc { return true };
-    if desc {
-        for rk in 0..(n >> 1) { slice_swap_raw<T>(xs, rk, n - 1 - rk) };
-        return true
-    };
-    false
+    falls
 }
 
 /// Applies the global `u32` permutation `perm[lo..hi]` to `xs[lo..hi]` in place via cycle swaps,
-/// leaving `perm[lo..hi]` equal to the identity map `lo..hi`.
+/// leaving `perm[lo..hi]` equal to the identity map `lo..hi`. Returns early if `perm` is
+/// shorter than `xs`, or if `lo..hi` is empty or past `xs.len()`.
 @overflow(wrap)
 priv fn apply_perm_u32_range<T>(mut xs: [T], mut perm: [u32], lo: u64, hi: u64) {
-    if hi > xs.len || hi > perm.len || lo >= hi { return };
+    if hi > xs.len() || perm.len() < xs.len() || lo >= hi { return }
     for i in lo..hi {
         let cur: u64 = i;
         let next: u64 = perm[cur].to_u64();
@@ -626,6 +641,21 @@ priv fn sort_runs_u8_small<T, O: SortOrder<T>>(mut a: [u8; 256], n: u64, run: u6
     in_order > (n >> 2)
 }
 
+/// Copies `count` bytes from `src[from..from + count]` into `dst[at..at + count]`, returning
+/// early if either range extends past the 256-byte plane. Kept out of line so each monomorphized
+/// merge shares one copy loop instead of duplicating vectorized tails.
+@inline(never)
+@overflow(wrap)
+priv fn copy_u8_plane(mut dst: [u8; 256], at: u64, src: [u8; 256], from: u64, count: u64) {
+    if at > SORT_STACK_MAX || from > SORT_STACK_MAX { return }
+    if count > SORT_STACK_MAX - at || count > SORT_STACK_MAX - from { return }
+    let i: u64 = 0
+    while i < count {
+        dst[at + i] = src[from + i]
+        i += 1
+    }
+}
+
 /// Stable cached forward index merge of `src[lo..mid]` and `src[mid..hi]` into `dst[lo..hi]`
 /// for wide `T` and fallible closure comparators (direct `Ord` with `size_of<T>() <= 8` routes to
 /// [[sort_stack_direct_u8]]).
@@ -647,8 +677,10 @@ priv fn merge_u8_by<T, O: SortOrder<T>>(src: [u8; 256], mut dst: [u8; 256], lo: 
             ai = src[i & 255].to_u64()
         }
     };
-    while i < mid { dst[k & 255] = src[i & 255]; i = i + 1; k = k + 1 };
-    while j < hi { dst[k & 255] = src[j & 255]; j = j + 1; k = k + 1 }
+    let left_rem: bool = i < mid
+    let from: u64 = if left_rem { i } else { j }
+    let end: u64 = if left_rem { mid } else { hi }
+    if from < end { copy_u8_plane(mut dst, k, src, from, end - from) }
 }
 
 /// Single bottom-up bidirectional merge pass of width `size` from `src` into `dst` with 1-step
@@ -800,6 +832,42 @@ priv fn sort_stack_direct_u8<T: std.Ord>(mut xs: [T]) {
     if from_a { apply_perm_u8_by<T>(mut xs, mut a, n) } else { apply_perm_u8_by<T>(mut xs, mut b, n) }
 }
 
+/// Single bottom-up merge pass of width `size` from `src` into `dst` for [[sort_by_stack]].
+/// Lets alternating plane directions share one pass body while staying inlinable for
+/// single-caller comparator devirtualization.
+@overflow(wrap)
+priv fn merge_pass_u8_by<T, O: SortOrder<T>>(
+    src: [u8; 256],
+    mut dst: [u8; 256],
+    n: u64,
+    size: u64,
+    check_mid: bool,
+    xs: [T],
+    ord: O,
+    cmp: (T, T) -> Ordering fails E,
+) fails E {
+    let step: u64 = size << 1
+    let lo: u64 = 0
+    while lo < n {
+        let mid: u64 = if lo + size < n { lo + size } else { n }
+        let hi: u64 = if lo + step < n { lo + step } else { n }
+        let ordered: bool = mid <= lo || mid >= hi || (
+            check_mid && !(order_cmp<T, O>(
+                ord,
+                xs[src[(mid - 1) & 255].to_u64()],
+                xs[src[mid & 255].to_u64()],
+                cmp,
+            )? is Ordering.Greater)
+        )
+        if ordered {
+            copy_u8_plane(mut dst, lo, src, lo, hi - lo)
+        } else {
+            merge_u8_by<T, O>(src, mut dst, lo, mid, hi, xs, ord, cmp)?
+        }
+        lo = lo + step
+    }
+}
+
 /// Zero-allocation stable sort for `2 <= n <= 256` on stack `u8` index planes after the
 /// already-sorted check; `xs` is untouched if `cmp` fails.
 @overflow(wrap)
@@ -816,27 +884,14 @@ priv fn sort_by_stack<T, O: SortOrder<T>>(mut xs: [T], ord: O, cmp: |T, T| -> Or
     };
     let from_a: bool = true; let size: u64 = run;
     while size < n {
-        let step: u64 = size << 1; let lo: u64 = 0;
-        while lo < n {
-            let mid: u64 = if lo + size < n { lo + size } else { n };
-            let hi: u64 = if lo + step < n { lo + step } else { n };
-            if from_a {
-                if mid <= lo || mid >= hi || (check_mid && !(order_cmp<T, O>(ord, xs[a[(mid - 1) & 255].to_u64()], xs[a[mid & 255].to_u64()], cmp)? is Ordering.Greater)) {
-                    for p in lo..hi { b[p & 255] = a[p & 255] }
-                } else {
-                    merge_u8_by<T, O>(a, mut b, lo, mid, hi, xs, ord, cmp)?
-                }
-            } else {
-                if mid <= lo || mid >= hi || (check_mid && !(order_cmp<T, O>(ord, xs[b[(mid - 1) & 255].to_u64()], xs[b[mid & 255].to_u64()], cmp)? is Ordering.Greater)) {
-                    for p in lo..hi { a[p & 255] = b[p & 255] }
-                } else {
-                    merge_u8_by<T, O>(b, mut a, lo, mid, hi, xs, ord, cmp)?
-                }
-            };
-            lo = lo + step
-        };
-        from_a = !from_a; size = step
-    };
+        if from_a {
+            merge_pass_u8_by<T, O>(a, mut b, n, size, check_mid, xs, ord, cmp)?
+        } else {
+            merge_pass_u8_by<T, O>(b, mut a, n, size, check_mid, xs, ord, cmp)?
+        }
+        from_a = !from_a
+        size = size << 1
+    }
     if from_a { apply_perm_u8_by<T>(mut xs, mut a, n) } else { apply_perm_u8_by<T>(mut xs, mut b, n) }
 }
 
@@ -891,6 +946,22 @@ priv fn insertion_sort_idx<T, O: SortOrder<T>>(mut w: [u32], lo: u64, hi: u64, x
     hits
 }
 
+/// Copies `count` indices forward from `w[from..from + count]` into disjoint
+/// `w[at..at + count]`, returning early if either range extends past `w.len()`.
+/// Kept out of line so each monomorphized merge shares one copy loop; callers pass `mut w[..]`
+/// so the outer slice header stays unaliased across the call.
+@inline(never)
+@overflow(wrap)
+priv fn copy_u32_plane(mut w: [u32], at: u64, from: u64, count: u64) {
+    let len: u64 = w.len()
+    if at > len || from > len || count > len - at || count > len - from { return }
+    let i: u64 = 0
+    while i < count {
+        w[at + i] = w[from + i]
+        i += 1
+    }
+}
+
 /// Stable index merge of `w[src_at + lo..src_at + mid]` and `w[src_at + mid..src_at + hi]` into
 /// `w[dst_at + lo..dst_at + hi]`, taking the left run on ties. Uses cached forward merge when
 /// `predictable` indicates ordered or duplicate-heavy runs, and bidirectional branchless merge
@@ -903,9 +974,7 @@ priv fn merge_idx<T, O: SortOrder<T>>(mut w: [u32], src_at: u64, dst_at: u64, lo
     let db: u64 = dst_at + lo;
     let de: u64 = dst_at + hi;
     if mid <= lo || mid >= hi || (predictable && !(order_cmp<T, O>(ord, xs[w[src_at + mid - 1].to_u64()], xs[w[src_at + mid].to_u64()], cmp)? is Ordering.Greater)) {
-        let p: u64 = sb;
-        let q: u64 = db;
-        while p < se { w[q] = w[p]; p = p + 1; q = q + 1 };
+        copy_u32_plane(mut w[..], db, sb, se - sb)
         return
     };
     let sm: u64 = src_at + mid;
@@ -934,8 +1003,10 @@ priv fn merge_idx<T, O: SortOrder<T>>(mut w: [u32], src_at: u64, dst_at: u64, lo
                 au = ai.to_u64();
             }
         };
-        while i < sm { w[k] = w[i]; i = i + 1; k = k + 1 };
-        while j < se { w[k] = w[j]; j = j + 1; k = k + 1 };
+        let left_rem: bool = i < sm
+        let from: u64 = if left_rem { i } else { j }
+        let end: u64 = if left_rem { sm } else { se }
+        if from < end { copy_u32_plane(mut w[..], k, from, end - from) }
         return
     };
     merge_idx_bidir<T, O>(mut w, sb, sm, se, db, de, xs, ord, cmp)?
@@ -973,15 +1044,20 @@ priv fn merge_idx_bidir<T, O: SortOrder<T>>(mut w: [u32], sb: u64, sm: u64, se: 
         let sr: u64 = if take_r { 1u64 } else { 0u64 };
         j += sr; i += sr ^ 1u64; k += 1;
     };
-    while i <= il && k <= kr {
-        w[k] = w[i];
-        i = i + 1;
-        k = k + 1;
-    };
-    while j <= jr && k <= kr {
-        w[k] = w[j];
-        j = j + 1;
-        k = k + 1;
+    if k <= kr {
+        let left_rem: bool = i <= il
+        let from: u64 = if left_rem { i } else { j }
+        let last: u64 = if left_rem { il } else { jr }
+        if from <= last {
+            let src_n: u64 = last - from + 1
+            let dst_n: u64 = kr - k + 1
+            let count: u64 = if src_n < dst_n { src_n } else { dst_n }
+            // This runs once for every pair of runs and copies a few indices. Natively a call costs more
+            // than the loop: 14% more instructions to sort u32 values.
+            if std.os.target() is .Wasm { copy_u32_plane(mut w[..], k, from, count) } else {
+                for n in 0..count { w[k + n] = w[from + n] }
+            }
+        }
     }
 }
 
@@ -1071,8 +1147,6 @@ priv fn slice_insertion_sort_plain<T, O: SortOrder<T>>(mut xs: [T], lo: u64, hi:
 /// Items at or below this many are sorted where they stand rather than partitioned.
 priv const SORT_UNSTABLE_INSERTION: u64 = 16;
 
-@inline priv fn sl_type_id_lo<T: ?Discard>() -> u64 = @intrinsic("type_id_lo");
-@inline priv fn sl_type_id_hi<T: ?Discard>() -> u64 = @intrinsic("type_id_hi");
 @inline priv fn sl_slice_ptr<T: ?Discard>(s: [T]) -> u64 = @intrinsic("rt_slice_ptr");
 @inline priv fn sl_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
 @inline priv fn sl_load_u64(base: u64, off: u64) -> u64 = @intrinsic("rt_load_u64");
@@ -1084,27 +1158,23 @@ priv const SORT_UNSTABLE_INSERTION: u64 = 16;
 priv struct SlSliceSlot<T> { slice: [T] }
 priv fn sl_slot_addr<T>(slot: SlSliceSlot<T>) -> u64 = @intrinsic("atomic_addr");
 
-@inline priv fn sl_is_type<A: ?Discard, B: ?Discard>() -> bool {
-    sl_type_id_lo<A>() == sl_type_id_lo<B>() && sl_type_id_hi<A>() == sl_type_id_hi<B>()
-}
-
 @inline priv fn sl_is_eq_int<T: ?Discard>() -> bool {
-    sl_is_type<T, u8>() || sl_is_type<T, i8>() || sl_is_type<T, u16>() || sl_is_type<T, i16>()
-        || sl_is_type<T, u32>() || sl_is_type<T, i32>() || sl_is_type<T, u64>() || sl_is_type<T, i64>()
-        || sl_is_type<T, bool>()
+    std.mem.same_type<T, u8>() || std.mem.same_type<T, i8>() || std.mem.same_type<T, u16>() || std.mem.same_type<T, i16>()
+        || std.mem.same_type<T, u32>() || std.mem.same_type<T, i32>() || std.mem.same_type<T, u64>() || std.mem.same_type<T, i64>()
+        || std.mem.same_type<T, bool>()
 }
 
 @inline priv fn sl_u32_radix_kind<T: ?Discard>() -> u8 {
-    if sl_is_type<T, u32>() { 1u8 }
-    else if sl_is_type<T, i32>() { 2u8 }
-    else if sl_is_type<T, f32>() { 3u8 }
+    if std.mem.same_type<T, u32>() { 1u8 }
+    else if std.mem.same_type<T, i32>() { 2u8 }
+    else if std.mem.same_type<T, f32>() { 3u8 }
     else { 0u8 }
 }
 
 @inline priv fn sl_u64_radix_kind<T: ?Discard>() -> u8 {
-    if sl_is_type<T, u64>() { 1u8 }
-    else if sl_is_type<T, i64>() { 2u8 }
-    else if sl_is_type<T, f64>() { 3u8 }
+    if std.mem.same_type<T, u64>() { 1u8 }
+    else if std.mem.same_type<T, i64>() { 2u8 }
+    else if std.mem.same_type<T, f64>() { 3u8 }
     else { 0u8 }
 }
 
@@ -1450,6 +1520,10 @@ priv fn sl_str_lt_from(v0: u64, v1: u64, v2: u64, p0: u64, p1: u64, p2: u64, dep
 
 @overflow(wrap)
 priv fn sort_str_ins_raw(base: u64, lo: u64, hi: u64, depth: u64) {
+    // Copy 24-byte `str` slots with constant-length `sl_memcpy` so word 0 keeps pointer
+    // provenance; keep the `u64` loads read-only for `sl_str_lt_from`.
+    let tmp: [u64; 3] = [0u64; 3]
+    let tp: u64 = sl_slice_ptr<u64>(tmp[0..3])
     let i: u64 = lo + 1u64
     while i < hi {
         let off_i: u64 = i * 24u64
@@ -1461,9 +1535,8 @@ priv fn sort_str_ins_raw(base: u64, lo: u64, hi: u64, depth: u64) {
         let p1: u64 = sl_load_u64(base, off_p + 8u64)
         let p2: u64 = sl_load_u64(base, off_p + 16u64)
         if sl_str_lt_from(v0, v1, v2, p0, p1, p2, depth) {
-            sl_store_u64(base, off_i, p0)
-            sl_store_u64(base, off_i + 8u64, p1)
-            sl_store_u64(base, off_i + 16u64, p2)
+            sl_memcpy(tp, 0u64, base, off_i, 24u64)
+            sl_memcpy(base, off_i, base, off_p, 24u64)
             let j: u64 = i - 1u64
             while j > lo {
                 let off_q: u64 = (j - 1u64) * 24u64
@@ -1472,21 +1545,18 @@ priv fn sort_str_ins_raw(base: u64, lo: u64, hi: u64, depth: u64) {
                 let q2: u64 = sl_load_u64(base, off_q + 16u64)
                 if sl_str_lt_from(v0, v1, v2, q0, q1, q2, depth) {
                     let off_j: u64 = j * 24u64
-                    sl_store_u64(base, off_j, q0)
-                    sl_store_u64(base, off_j + 8u64, q1)
-                    sl_store_u64(base, off_j + 16u64, q2)
+                    sl_memcpy(base, off_j, base, off_q, 24u64)
                     j -= 1u64
                 } else {
                     break
                 }
             }
             let off_j: u64 = j * 24u64
-            sl_store_u64(base, off_j, v0)
-            sl_store_u64(base, off_j + 8u64, v1)
-            sl_store_u64(base, off_j + 16u64, v2)
+            sl_memcpy(base, off_j, tp, 0u64, 24u64)
         }
         i += 1u64
     }
+    let _ = sl_slice_ptr<u64>(tmp[0..3]).black_box()
 }
 
 /// Zero-allocation iterative 257-bucket in-place American Flag MSD radix sort for native 24-byte
@@ -1498,6 +1568,10 @@ priv fn sort_unstable_str_msd<T: std.Ord>(mut xs: [T]) {
     let n: u64 = xs.len
     if n < 2u64 || n > std.u32.MAX_U64 { return }
     let base: u64 = sl_slice_ptr<T>(xs)
+    // Two disjoint 24-byte slots alternate via `hold ^ 24u64` so each cycle step performs two
+    // constant-length `sl_memcpy` calls and preserves `str` pointer provenance.
+    let tmp: [u64; 6] = [0u64; 6]
+    let tp: u64 = sl_slice_ptr<u64>(tmp[0..6])
     let cur: [u32; 257] = [0u32; 257]
     let end: [u32; 257] = [0u32; 257]
     let st_lo: [u32; 2048] = [0u32; 2048]
@@ -1566,6 +1640,8 @@ priv fn sort_unstable_str_msd<T: std.Ord>(mut xs: [T]) {
                 let v2: u64 = sl_load_u64(base, off_p + 16u64)
                 let dst_b: u64 = sl_str_word_bucket(v0, v1, v2, depth)
                 if dst_b != b {
+                    let hold: u64 = 0u64
+                    sl_memcpy(tp, 0u64, base, off_p, 24u64)
                     loop {
                         let dpos: u64 = cur[dst_b].to_u64()
                         cur[dst_b] = cur[dst_b] + 1u32
@@ -1573,16 +1649,14 @@ priv fn sort_unstable_str_msd<T: std.Ord>(mut xs: [T]) {
                         let t0: u64 = sl_load_u64(base, off_d)
                         let t1: u64 = sl_load_u64(base, off_d + 8u64)
                         let t2: u64 = sl_load_u64(base, off_d + 16u64)
-                        sl_store_u64(base, off_d, v0)
-                        sl_store_u64(base, off_d + 8u64, v1)
-                        sl_store_u64(base, off_d + 16u64, v2)
-                        v0 = t0; v1 = t1; v2 = t2
-                        dst_b = sl_str_word_bucket(v0, v1, v2, depth)
+                        let next_hold: u64 = hold ^ 24u64
+                        sl_memcpy(tp, next_hold, base, off_d, 24u64)
+                        sl_memcpy(base, off_d, tp, hold, 24u64)
+                        hold = next_hold
+                        dst_b = sl_str_word_bucket(t0, t1, t2, depth)
                         if dst_b == b { break }
                     }
-                    sl_store_u64(base, off_p, v0)
-                    sl_store_u64(base, off_p + 8u64, v1)
-                    sl_store_u64(base, off_p + 16u64, v2)
+                    sl_memcpy(base, off_p, tp, hold, 24u64)
                 }
                 cur[b] = cur[b] + 1u32
             }
@@ -1607,6 +1681,7 @@ priv fn sort_unstable_str_msd<T: std.Ord>(mut xs: [T]) {
             }
         }
     }
+    let _ = sl_slice_ptr<u64>(tmp[0..6]).black_box()
     let _ = xs.len.black_box()
 }
 /// Sorts `xs` in place by `std.Ord.cmp`, allocating nothing on the heap and copying no item.
@@ -1642,7 +1717,7 @@ pub fn std.slice.sort_unstable<T: std.Ord>(mut xs: [T]) {
         }
         if n > SORT_UNSTABLE_INSERTION && finish_ordered_ord<T>(mut xs) { return }
         // Exclude freestanding wasm32 (target_os == 3, matching std/rt/str.blood) so rt_memcmp is 64-bit.
-        if n >= 512u64 && sl_is_type<T, str>() && std.mem.size_of<str>() == 24u64 && std.os.target_os() != 3u8
+        if n >= 512u64 && std.mem.same_type<T, str>() && std.mem.size_of<str>() == 24u64 && std.os.target_os() != 3u8
             && std.rt.STR_DATA == 0u64 && std.rt.STR_LEN == 1u64 && std.rt.STR_CAP == 2u64
             && std.perf.steps() == 0u64 {
             sort_unstable_str_msd<T>(mut xs)
@@ -2637,11 +2712,10 @@ priv fn f64_bits_from_key(k: u64) -> u64 {
     if (t >> 63) == 1u64 { t ^ 0x8000_0000_0000_0000u64 } else { ~t }
 }
 
-/// Canonical order key for stable `f64` radix sort: equal `std.Ord.cmp` values share one key
-/// (`-0.0`/`+0.0` and every NaN), while `from_raw(to_raw(x))` preserves exact original bits.
+/// Canonical order key from raw IEEE-754 `f64` bits for stable radix sort: equal `std.Ord.cmp`
+/// values share one key (`-0.0`/`+0.0` and every NaN), while `from_raw(to_raw(x))` keeps bits.
 @inline @overflow(wrap)
-priv fn f64_stable_key(x: f64) -> u64 {
-    let b: u64 = x.to_bits();
+priv fn f64_stable_key_bits(b: u64) -> u64 {
     let mag: u64 = b & 0x7FFF_FFFF_FFFF_FFFFu64;
     if mag > 0x7FF0_0000_0000_0000u64 { return 0xFFFF_FFFF_FFFF_FFFFu64 };
     if mag == 0u64 { return 0x7FF0_0000_0000_0000u64 };
@@ -2676,10 +2750,9 @@ priv fn f32_bits_from_key(k: u32) -> u32 {
     if (t >> 31) == 1u32 { t ^ 0x8000_0000u32 } else { ~t }
 }
 
-/// Canonical order key for stable `f32` radix sort; same contract as `f64_stable_key`.
+/// Canonical order key for stable `f32` radix sort; same contract as `f64_stable_key_bits`.
 @inline @overflow(wrap)
-priv fn f32_stable_key(x: f32) -> u32 {
-    let b: u32 = x.to_bits();
+priv fn f32_stable_key_bits(b: u32) -> u32 {
     let mag: u32 = b & 0x7FFF_FFFFu32;
     if mag > 0x7F80_0000u32 { return 0xFFFF_FFFFu32 };
     if mag == 0u32 { return 0x7F80_0000u32 };
@@ -2692,7 +2765,7 @@ impl RadixWord for f64 {
     @inline fn to_raw(x: Self) -> u64 { x.to_bits() }
     @inline fn from_raw(w: u64) -> Self { std.f64.from_bits(w) }
     @inline fn to_radix(x: Self) -> u64 { f64_order_key_bits(x.to_bits()) }
-    @inline fn to_stable_radix(x: Self) -> u64 { f64_stable_key(x) }
+    @inline fn to_stable_radix(x: Self) -> u64 { f64_stable_key_bits(x.to_bits()) }
     @inline fn from_radix(k: u64) -> Self { std.f64.from_bits(f64_bits_from_key(k)) }
     @inline fn ordered_from_radix(k: u64) -> Self { std.f64.from_bits(k) }
     @inline fn ordered_to_radix(o: Self) -> u64 { o.to_bits() }
@@ -2703,7 +2776,7 @@ impl RadixWord for f32 {
     @inline fn to_raw(x: Self) -> u64 { x.to_bits().to_u64() }
     @inline fn from_raw(w: u64) -> Self { std.f32.from_bits(w.to_u32()) }
     @inline fn to_radix(x: Self) -> u64 { f32_order_key_bits(x.to_bits()).to_u64() }
-    @inline fn to_stable_radix(x: Self) -> u64 { f32_stable_key(x).to_u64() }
+    @inline fn to_stable_radix(x: Self) -> u64 { f32_stable_key_bits(x.to_bits()).to_u64() }
     @inline fn from_radix(k: u64) -> Self { std.f32.from_bits(f32_bits_from_key(k.to_u32())) }
     @inline fn ordered_from_radix(k: u64) -> Self { std.f32.from_bits(k.to_u32()) }
     @inline fn ordered_to_radix(o: Self) -> u64 { o.to_bits().to_u64() }
@@ -3338,7 +3411,7 @@ priv fn radix_lsd8_run_u32<T: RadixWord + std.Copy, K: RadixKey<T> + std.Copy>(m
 }
 
 @inline priv fn radix_is_small<T>(n: u64) -> bool {
-    n < RADIX_INSERT_LEN || (n == RADIX_INSERT_LEN && (sl_is_type<T, f64>() || sl_is_type<T, f32>()))
+    n < RADIX_INSERT_LEN || (n == RADIX_INSERT_LEN && (std.mem.same_type<T, f64>() || std.mem.same_type<T, f32>()))
 }
 
 priv fn radix_sort<T: RadixWord + std.Copy + std.Ord>(mut xs: [T]) {
@@ -3558,9 +3631,9 @@ priv fn radix_msd_inplace_32<T: RadixWord + std.Copy>(mut xs: [T], _shift: u64) 
 priv fn try_radix_stack_any<T>(mut xs: [T]) -> bool {
     let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
     let a: u64 = sl_slot_addr<T>(slot);
-    let ok: bool = if sl_is_type<T, u64>() { let s: [u64] = std.rt.rt_slice_mut_at<u64>(a); radix_try_stack<u64>(mut s) }
-        else if sl_is_type<T, i64>() { let s: [i64] = std.rt.rt_slice_mut_at<i64>(a); radix_try_stack<i64>(mut s) }
-        else if sl_is_type<T, f64>() { let s: [f64] = std.rt.rt_slice_mut_at<f64>(a); radix_try_stack<f64>(mut s) }
+    let ok: bool = if std.mem.same_type<T, u64>() { let s: [u64] = std.rt.rt_slice_mut_at<u64>(a); radix_try_stack<u64>(mut s) }
+        else if std.mem.same_type<T, i64>() { let s: [i64] = std.rt.rt_slice_mut_at<i64>(a); radix_try_stack<i64>(mut s) }
+        else if std.mem.same_type<T, f64>() { let s: [f64] = std.rt.rt_slice_mut_at<f64>(a); radix_try_stack<f64>(mut s) }
         else { false };
     let _ = slot.slice.len;
     ok
@@ -3569,9 +3642,9 @@ priv fn try_radix_stack_any<T>(mut xs: [T]) -> bool {
 priv fn sort_unstable_radix32_any<T>(mut xs: [T]) {
     let slot: SlSliceSlot<T> = SlSliceSlot<T> { slice: xs };
     let a: u64 = sl_slot_addr<T>(slot);
-    if sl_is_type<T, u32>() { let s: [u32] = std.rt.rt_slice_mut_at<u32>(a); radix_msd_inplace_32<u32>(mut s, 24u64) }
-    else if sl_is_type<T, i32>() { let s: [i32] = std.rt.rt_slice_mut_at<i32>(a); radix_msd_inplace_32<i32>(mut s, 24u64) }
-    else if sl_is_type<T, f32>() { let s: [f32] = std.rt.rt_slice_mut_at<f32>(a); radix_msd_inplace_32<f32>(mut s, 24u64) };
+    if std.mem.same_type<T, u32>() { let s: [u32] = std.rt.rt_slice_mut_at<u32>(a); radix_msd_inplace_32<u32>(mut s, 24u64) }
+    else if std.mem.same_type<T, i32>() { let s: [i32] = std.rt.rt_slice_mut_at<i32>(a); radix_msd_inplace_32<i32>(mut s, 24u64) }
+    else if std.mem.same_type<T, f32>() { let s: [f32] = std.rt.rt_slice_mut_at<f32>(a); radix_msd_inplace_32<f32>(mut s, 24u64) };
     let _ = slot.slice.len
 }
 
@@ -3582,9 +3655,7 @@ priv fn stable_radix_run<T: RadixWord + std.Copy + std.Ord>(mut xs: [T]) {
     let n: u64 = xs.len;
     if n < 2u64 { return };
     if n >= 256u64 && n <= std.u32.MAX_U64 {
-        if finish_trivial_ord<T>(mut xs) {
-            return
-        };
+        if finish_ordered<T, UseOrd<T>>(mut xs, UseOrd<T> {}, |_a: T, _b: T| -> Ordering { Ordering.Equal }) { return };
         let scratch: buf<T> = std.buf.filled<T>(n, RadixWord.zero_word());
         let sc: [T] = scratch.slice_mut(0, n);
         if std.mem.size_of<T>() == 4u64 {
