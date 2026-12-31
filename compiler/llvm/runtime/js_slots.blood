@@ -1,0 +1,202 @@
+/// The slots behind `std.js.Value`.
+///
+/// The loader keeps every JavaScript value a program holds in one array, and a `Value` is an index
+/// into it. This file decides which indices are taken. JavaScript only reads and writes the ones it
+/// is given, so taking or freeing a slot is a few instructions here and no call out.
+///
+/// Free slots are a list in linear memory. A freed slot still holds its value until `JS_CLEAR_BATCH`
+/// of them have gathered: the entries from `@__stone_js_clean` up are the ones JavaScript hasn't been
+/// told to clear. Those are never given out, so an import that fails to store its result gives
+/// `undefined`, not a value the program already dropped.
+namespace compiler;
+
+/// Slots 0 to 3 always hold null, undefined, true and false: they're never taken, freed or cloned.
+pub const JS_FIXED_SLOTS: u32 = 4
+
+/// How many freed slots one call into JavaScript clears.
+priv const JS_CLEAR_BATCH: u32 = 64
+
+/// The first allocation of the free list, in slots.
+priv const JS_FIRST_CAP: u32 = 64
+
+/// The largest list that still doubles: twice this many 4-byte entries is 2 GiB, which `realloc`
+/// refuses. Past it, doubling again would wrap.
+priv const JS_LAST_CAP: u32 = 268435456
+
+/// Whether a program's runtime unit defines the slot functions.
+@derive(Eq, bind.Pack, Copy)
+pub enum JsSlots { Absent, Used }
+
+/// The runtime functions compiled code calls on slots.
+@derive(Copy)
+pub enum JsSlotFn { Alloc, Clone, Drop }
+
+pub fn JsSlotFn.symbol(f: JsSlotFn) -> str {
+    match f {
+        .Alloc => "@__stone_js_slot_alloc"
+        .Clone => "@__stone_js_slot_clone"
+        .Drop => "@__stone_js_slot_drop"
+    }
+}
+
+/// Whether `ty` is `std.js.Value`, by the memo's struct index.
+priv fn memo_is_js_value(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    m.types[ty.to_u64()] is .Struct { def } && memo_struct_row(memo, def) is .Some(row)
+        && m.structs[row.to_u64()].repr is .JsSlot
+}
+
+/// Why a build for `triple` refuses `std.js.Value`.
+priv fn js_value_refusal(triple: str) -> BodyGap {
+    BodyGap { reason: "std.js.Value holds a JavaScript value, which exists only on wasm32, and is reachable on $triple" }
+}
+
+/// Declares `f` in a unit that calls it.
+priv fn push_js_slot_decl(mut traps: TrapSiteTable, rt_mode: RtMode, f: JsSlotFn) {
+    let sym = f.symbol()
+    if trap_has_site_key(mut traps, sym) { return }
+    let link = rt_visibility(rt_mode)
+    let line = match f {
+        .Alloc => "declare ${link}i32 ${sym}() nounwind"
+        .Clone => "declare ${link}i32 ${sym}(i32) nounwind"
+        .Drop => "declare ${link}void ${sym}(i32) nounwind"
+    }
+    trap_push_site(mut traps, decl_row(sym, move line))
+}
+
+/// Defines the slot functions in the runtime unit of a wasm32 program that uses `std.js.Value`.
+priv fn push_js_runtime(mut out: str, link: str, slots: JsSlots) {
+    if slots is .Used { push_js_slots(mut out, link) }
+}
+
+/// The functions on slot numbers.
+///
+/// The list has room for every slot ever handed out, made when the slot is first taken, so a drop
+/// never allocates. A new slot is made only when no cleared one is free, so there are never more than
+/// the most values held at once and `JS_CLEAR_BATCH` together.
+priv fn push_js_slots(mut out: str, link: str) {
+    out.push("declare void @__stone_js_copy(i32, i32) nounwind ${js_import("copy")}\n")
+    out.push("declare void @__stone_js_clear(ptr, i32) nounwind ${js_import("clear")}\n")
+    out.push("@__stone_js_free = ${link}global ptr null, align 4\n")
+    out.push("@__stone_js_len = ${link}global i32 0, align 4\n")
+    out.push("@__stone_js_clean = ${link}global i32 0, align 4\n")
+    out.push("@__stone_js_cap = ${link}global i32 0, align 4\n")
+    out.push("@__stone_js_top = ${link}global i32 ${JS_FIXED_SLOTS}, align 4\n\n")
+    push_ir_fn(mut out, "define ${link}i32 @__stone_js_slot_alloc() #0", [
+        ("entry", [
+            "%clean = load i32, ptr @__stone_js_clean, align 4",
+            "%none = icmp eq i32 %clean, 0",
+            "br i1 %none, label %fresh, label %reuse",
+        ]),
+        // Takes the last cleared slot and moves the last uncleared one into its place.
+        ("reuse", [
+            "%at = sub nuw i32 %clean, 1",
+            "%base = load ptr, ptr @__stone_js_free, align 4",
+            "%from = getelementptr inbounds i32, ptr %base, i32 %at",
+            "%slot = load i32, ptr %from, align 4",
+            "%len = load i32, ptr @__stone_js_len, align 4",
+            "%last = sub nuw i32 %len, 1",
+            "%end = getelementptr inbounds i32, ptr %base, i32 %last",
+            "%moved = load i32, ptr %end, align 4",
+            "store i32 %moved, ptr %from, align 4",
+            "store i32 %last, ptr @__stone_js_len, align 4",
+            "store i32 %at, ptr @__stone_js_clean, align 4",
+            "ret i32 %slot",
+        ]),
+        // `%top` can't wrap: `@__stone_js_grow` traps long before.
+        ("fresh", [
+            "%top = load i32, ptr @__stone_js_top, align 4",
+            "%next = add nuw i32 %top, 1",
+            "%used = sub nuw i32 %next, ${JS_FIXED_SLOTS}",
+            "%cap = load i32, ptr @__stone_js_cap, align 4",
+            "%full = icmp ugt i32 %used, %cap",
+            "br i1 %full, label %grow, label %take",
+        ]),
+        ("grow", ["call void @__stone_js_grow(i32 %cap)", "br label %take"]),
+        ("take", ["store i32 %next, ptr @__stone_js_top, align 4", "ret i32 %top"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__stone_js_grow(i32 %cap) cold noinline #0", [
+        ("entry", [
+            "%huge = icmp ugt i32 %cap, ${JS_LAST_CAP}",
+            "br i1 %huge, label %oom, label %size",
+        ]),
+        ("size", [
+            "%old = load ptr, ptr @__stone_js_free, align 4",
+            "%first = icmp eq i32 %cap, 0",
+            "%twice = shl nuw i32 %cap, 1",
+            "%want = select i1 %first, i32 ${JS_FIRST_CAP}, i32 %twice",
+            "%bytes = shl nuw i32 %want, 2",
+            "%new = call ptr @realloc(ptr %old, i32 %bytes)",
+            "%null = icmp eq ptr %new, null",
+            "br i1 %null, label %oom, label %ok",
+        ]),
+        ("oom", ["call void @__blood_trap_arena_out_of_memory(ptr @.rt_site) #1", "unreachable"]),
+        ("ok", [
+            "store ptr %new, ptr @__stone_js_free, align 4",
+            "store i32 %want, ptr @__stone_js_cap, align 4",
+            "ret void",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__stone_js_slot_drop(i32 %slot) #0", [
+        ("entry", ["%fixed = icmp ult i32 %slot, ${JS_FIXED_SLOTS}", "br i1 %fixed, label %done, label %push"]),
+        // More free slots than were ever made means one was freed twice.
+        ("push", [
+            "%len = load i32, ptr @__stone_js_len, align 4",
+            "%top = load i32, ptr @__stone_js_top, align 4",
+            "%made = sub nuw i32 %top, ${JS_FIXED_SLOTS}",
+            "%sound = icmp ult i32 %len, %made",
+            "br i1 %sound, label %keep, label %twice",
+        ]),
+        ("twice", ["call void @__blood_trap_double_free(ptr @.rt_site) #1", "unreachable"]),
+        ("keep", [
+            "%base = load ptr, ptr @__stone_js_free, align 4",
+            "%at = getelementptr inbounds i32, ptr %base, i32 %len",
+            "store i32 %slot, ptr %at, align 4",
+            "%next = add nuw i32 %len, 1",
+            "store i32 %next, ptr @__stone_js_len, align 4",
+            "%clean = load i32, ptr @__stone_js_clean, align 4",
+            "%held = sub nuw i32 %next, %clean",
+            "%full = icmp uge i32 %held, ${JS_CLEAR_BATCH}",
+            "br i1 %full, label %clear, label %done",
+        ]),
+        ("clear", ["call void @__stone_js_flush()", "br label %done"]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__stone_js_flush() noinline #0", [
+        ("entry", [
+            "%len = load i32, ptr @__stone_js_len, align 4",
+            "%clean = load i32, ptr @__stone_js_clean, align 4",
+            "%none = icmp eq i32 %len, %clean",
+            "br i1 %none, label %done, label %clear",
+        ]),
+        ("clear", [
+            "%base = load ptr, ptr @__stone_js_free, align 4",
+            "%at = getelementptr inbounds i32, ptr %base, i32 %clean",
+            "%n = sub nuw i32 %len, %clean",
+            "call void @__stone_js_clear(ptr %at, i32 %n)",
+            "store i32 %len, ptr @__stone_js_clean, align 4",
+            "br label %done",
+        ]),
+        ("done", ["ret void"]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__stone_js_slot_clone(i32 %slot) #0", [
+        ("entry", ["%fixed = icmp ult i32 %slot, ${JS_FIXED_SLOTS}", "br i1 %fixed, label %same, label %copy"]),
+        ("same", ["ret i32 %slot"]),
+        ("copy", [
+            "%new = call i32 @__stone_js_slot_alloc()",
+            "call void @__stone_js_copy(i32 %slot, i32 %new)",
+            "ret i32 %new",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__stone_js_live() #0", [
+        ("entry", [
+            "%top = load i32, ptr @__stone_js_top, align 4",
+            "%len = load i32, ptr @__stone_js_len, align 4",
+            "%used = sub nuw i32 %top, ${JS_FIXED_SLOTS}",
+            "%live = sub nuw i32 %used, %len",
+            "ret i32 %live",
+        ]),
+    ])
+}
+
+/// The attributes that import a function from the loader's `stone:js` module as `name`.
+priv fn js_import(name: str) -> str { "\"wasm-import-module\"=\"stone:js\" \"wasm-import-name\"=\"$name\"" }

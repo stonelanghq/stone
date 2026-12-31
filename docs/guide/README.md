@@ -19,6 +19,7 @@ Offline reference cards in `share/guide/` (`share/blood/guide/` on Windows); wor
 | [`ui`](ui.md) | pkg/ui native GUI, pkg/tui terminal UI, pkg/terminal (App, Style, tokens) |
 | [`perf`](perf.md) | blood profile, blood bench, @budget, @overflow, SIMD, hidden clones, files and sockets |
 | [`ffi`](ffi.md) | Declaring C code, extern service, @export, abi.C, library builds, WebAssembly |
+| [`js`](js.md) | std.js.Value in WebAssembly, and the rules for its loader |
 | [`style`](style.md) | Everyday Prefer/Avoid idioms, package/file layout, visibility, fluent config, build DSLs |
 | [`naming`](naming.md) | Canonical vocabulary, lookup/ownership suffixes, predicates, avoiding stutter |
 | [`traps`](traps.md) | Common compiler/runtime traps, CLI refusals, and what Blood does not have yet |
