@@ -157,6 +157,34 @@ priv fn tf_caller_wire(target: str, caller_id: u64, callee_id: u64) -> BirWire {
     BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
 }
 
+/// A `(u64, u64) -> u64` unit running one `Crc32cRawU64`, built for `-march=<cpu>` with the SIMD ISA
+/// the driver derives from that flag.
+priv fn tf_crc32c_unit(target: str, attrs: TargetCpuAttrs, features: u16, sym_id: u64) -> UnitInput fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [ty_scalar(BirScalar.U64)]
+    m.refs = [tcallee(sym_id)]
+    let insts: Vec<BirInst> = [
+        ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+        ir_probe_copy_load(1, BirPlace { root: 1, projections: [] }),
+        ir_probe_inst(.Binary { dst: 2, operand_ty: 0, op: .Crc32cRawU64, lhs: 0, rhs: 1 }),
+    ]
+    let params: Vec<BirParam> = [
+        BirParam { name: "state", slot: 0, ty: 0, convention: .Read },
+        BirParam { name: "word", slot: 1, ty: 0, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "state", ty: 0, kind: .ParamValue },
+        BirSlot { id: 1, name: "word", ty: 0, kind: .ParamValue },
+    ]
+    m.functions.push(BirFunctionEntry { def: 0, function: ir_probe_fn(0, params, slots, 0, [0, 0, 0], insts, 2) })
+    let w = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: .None }
+    let u = ir_probe_unit(w, [])?
+    u.target_attrs = attrs.clone()
+    u.simd_isa = simd_isa_for(LlvmTarget.X86_64Linux, ["-march=${attrs.cpu}"])
+    u.function.target_features = features
+    u
+}
+
 priv fn tf_define_line(ir: str) -> str {
     for line in ir.split("\n") {
         if line.starts_with("define ") { break line.clone() }
@@ -240,7 +268,13 @@ test "x86_target_feature_effective, x86_target_feature_llvm_str, and fn_simd_isa
     assert x86_target_feature_effective(lx, v3, avx2, TARGET_FEATURE_AVX512_V4 | TARGET_FEATURE_VAES) == 97u16
     assert x86_target_feature_effective(lx, v3, avx2, 0x007Fu16) == 0x007Fu16
     assert x86_target_feature_effective(lx, v3, avx2, 0u16) == 0u16
-    assert x86_target_feature_effective(lx, v3, avx2, 0x80u16) == 0u16
+    // `crc32` implies nothing, and nothing implies it.
+    assert x86_target_feature_effective(lx, v3, avx2, TARGET_FEATURE_CRC32) == TARGET_FEATURE_CRC32
+    assert x86_target_feature_effective(lx, v3, avx2, TARGET_FEATURE_AES | TARGET_FEATURE_CRC32) == 0xA0u16
+    assert x86_target_feature_effective(lx, v3, avx2, TARGET_FEATURE_ALL_MASK) == 0x00FFu16
+    assert x86_target_feature_effective(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-crc32" }, avx2, TARGET_FEATURE_CRC32) == 0u16
+    assert x86_target_feature_effective(lx, TargetCpuAttrs { cpu: "x86-64-v3", features: "-crc32" }, avx2, TARGET_FEATURE_AES) == 32u16
+    assert x86_target_feature_effective(lx, v3, avx2, 0x100u16) == 0u16
 
     let no_vnni = TargetCpuAttrs { cpu: "x86-64-v3", features: "-avx512vnni" }
     assert x86_target_feature_effective(lx, no_vnni, avx2, 2u16) == 0u16
@@ -454,6 +488,69 @@ test "target_feature emits distinct attr groups for avx512_vbmi, aes, and vaes a
         let _ = tf_compile_asm(cc, "tf_vbmi", x64, ["-O3"], ir_vbmi)?
         let _ = tf_compile_asm(cc, "tf_aes", x64, ["-O3"], ir_aes)?
         let _ = tf_compile_asm(cc, "tf_vaes", x64, ["-O3"], ir_vaes)?
+    }
+}
+
+test "target_feature crc32 lowers Crc32cRawU64 to crc32q in that function only, and baseline keeps the fallback" {
+    provide { std.os.Libc } {
+        let x64 = "x86_64-pc-linux-gnu"
+        let base = TargetCpuAttrs { cpu: "x86-64", features: "" }
+        let intr = "@llvm.x86.sse42.crc32.64.64"
+        let sw = "@__blood_crc32c_raw_u64"
+
+        // `@target_feature(x86: "crc32")` on an `x86-64` build: group #144 (16 + 128) adds only
+        // `+crc32`, and the op calls the intrinsic, declared once.
+        assert simd_isa_for(LlvmTarget.X86_64Linux, ["-march=x86-64"]) is SimdIsa.Generic
+        let ir_tf = emit_fn_unit(tf_crc32c_unit(x64, base, TARGET_FEATURE_CRC32, 0xA301u64)?)?
+        assert tf_define_line(ir_tf).ends_with("#144 {")
+        let a144 = tf_attr_line(ir_tf, 144u16)
+        assert a144.contains("\"target-cpu\"=\"x86-64\"") && a144.contains("\"target-features\"=\"+crc32\"")
+        assert !a144.contains("avx512") && !a144.contains("prefer-vector-width")
+        assert std.text.count(ir_tf, "declare i64 ${intr}(i64, i64)") == 1u64
+        assert ir_tf.contains("call i64 ${intr}(i64 %crc_s_")
+        assert !ir_tf.contains(sw)
+
+        // The same body without the word stays on the build's baseline: #0 and the portable helper.
+        let ir_base = emit_fn_unit(tf_crc32c_unit(x64, base, 0u16, 0xA302u64)?)?
+        assert tf_define_line(ir_base).ends_with("#0 {")
+        assert !ir_base.contains(intr) && !ir_base.contains("+crc32") && !ir_base.contains("attributes #144")
+        assert ir_base.contains("define internal fastcc i64 ${sw}(")
+
+        // A build that turns `crc32` off folds the word away, as for the other words.
+        let off = TargetCpuAttrs { cpu: "x86-64", features: "-crc32" }
+        let ir_off = emit_fn_unit(tf_crc32c_unit(x64, off, TARGET_FEATURE_CRC32, 0xA303u64)?)?
+        assert tf_define_line(ir_off).ends_with("#0 {")
+        assert !ir_off.contains(intr) && !ir_off.contains("attributes #144") && ir_off.contains(sw)
+
+        // Words combine where all of them are allowed: `aes` + `crc32` on `x86-64-v3` is #176.
+        // On `x86-64` `aes` isn't, so the whole mask folds, as for any word mix.
+        let v3 = TargetCpuAttrs { cpu: "x86-64-v3", features: "" }
+        let ir_both = emit_fn_unit(tf_crc32c_unit(x64, v3, TARGET_FEATURE_AES | TARGET_FEATURE_CRC32, 0xA304u64)?)?
+        assert tf_define_line(ir_both).ends_with("#176 {")
+        assert tf_attr_line(ir_both, 176u16).contains("\"target-features\"=\"+aes,+crc32\"")
+        assert ir_both.contains("call i64 ${intr}(") && !ir_both.contains(sw)
+        let ir_both_base = emit_fn_unit(tf_crc32c_unit(x64, base, TARGET_FEATURE_AES | TARGET_FEATURE_CRC32, 0xA307u64)?)?
+        assert tf_define_line(ir_both_base).ends_with("#0 {") && ir_both_base.contains(sw)
+
+        // `x86-64-v2` (SSSE3 ISA) takes the word too.
+        let v2 = TargetCpuAttrs { cpu: "x86-64-v2", features: "" }
+        assert simd_isa_for(LlvmTarget.X86_64Linux, ["-march=x86-64-v2"]) is SimdIsa.X86Ssse3
+        let ir_v2 = emit_fn_unit(tf_crc32c_unit(x64, v2, TARGET_FEATURE_CRC32, 0xA305u64)?)?
+        assert tf_define_line(ir_v2).ends_with("#144 {") && ir_v2.contains("call i64 ${intr}(") && !ir_v2.contains(sw)
+
+        // The default `x86-64-v3` build already has `crc32`: the op lowers to the intrinsic
+        // without the word, and the word adds `+crc32` to a target that has it.
+        let ir_v3 = emit_fn_unit(tf_crc32c_unit(x64, v3, 0u16, 0xA306u64)?)?
+        assert tf_define_line(ir_v3).ends_with("#0 {") && ir_v3.contains("call i64 ${intr}(") && !ir_v3.contains(sw)
+
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let asm_tf = tf_compile_asm(cc, "tf_crc32", x64, ["-O3", "-march=x86-64"], ir_tf)?
+        assert asm_tf.contains("crc32q")
+        let asm_base = tf_compile_asm(cc, "tf_crc32_base", x64, ["-O3", "-march=x86-64"], ir_base)?
+        assert !asm_base.contains("crc32q") && !asm_base.contains("crc32b")
+        let asm_off = tf_compile_asm(cc, "tf_crc32_off", x64, ["-O3", "-march=x86-64"], ir_off)?
+        assert !asm_off.contains("crc32q")
     }
 }
 
