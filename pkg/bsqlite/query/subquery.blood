@@ -2489,36 +2489,46 @@ priv fn reset_per_row_state(
 
 /// Scans one outer window (`wq`, its lower bound at `lo_e`) into `mat`. A
 /// scan that fails with an expression error is read again one row at a
-/// time up to the failing row: the rows before it come back with the error,
-/// which the caller raises only if it needs another row, as SQLite would
-/// (it tests WHERE terms row by row and stops at the LIMIT).
-priv fn scan_window(mut p: Pager, mut wq: Query, lo_e: u32, t: TableRef, s: Schema, mut env: Scope, mode: Run, mut mat: Relation) -> (Plan, Option<Error>) needs { std.sys.Fs } fails { Error } {
-    let template: Query = wq.clone()
-    let sink = Output.memory()
-    let r = try { run_plan(mut p, mut wq, t, s, mut env, [], .None, mode, mut mat, mut sink)? }
-    let err: Error = match r {
-        .Ok(o) => return (o.plan, .None),
-        .Err(e) => e,
-    }
-    if !(err is .IntegerOverflow | .Sql) { fail err }
-    let lim: u64 = template.limit ?? std.u64.MAX
-    let lo: i64 = match template.exprs[lo_e].kind {
+/// time up to the failing row, from copies of `tpl` (the window query
+/// before its bound, limit and offset are set; mut only to borrow it): the rows before it come
+/// back with the error, which the caller raises only if it needs another
+/// row, as SQLite would (it tests WHERE terms row by row and stops at the
+/// LIMIT).
+priv fn scan_window(mut p: Pager, mut wq: Query, mut tpl: Option<Query>, lo_e: u32, t: TableRef, s: Schema, mut env: Scope, mode: Run, mut mat: Relation, mut plan: Plan, mut werr: Option<Error>) needs { std.sys.Fs } fails { Error } {
+    // Read before the scan, which may change wq; copies are made only if it fails.
+    let lim: u64 = wq.limit ?? std.u64.MAX
+    let off: u64 = wq.offset
+    let lo: i64 = match wq.exprs[lo_e].kind {
         .CmpCol(c) => match c.lit { .Int(n) => n, _ => std.i64.MIN },
         _ => std.i64.MIN,
     }
+    let sink = Output.memory()
+    let r = try { run_plan(mut p, mut wq, t, s, mut env, [], .None, mode, mut mat, mut sink)? }
+    let err: Error = match r {
+        .Ok(o) => {
+            plan = o.plan
+            werr = .None
+            return
+        }
+        .Err(e) => e,
+    }
+    if !(err is .IntegerOverflow | .Sql) { fail err }
+    let .Some(tq) = tpl else { fail err }
     mat = relation()
     let got: u64 = 0
     while got < lim {
-        let q1: Query = template.clone()
+        let q1: Query = tq.clone()
         q1.exprs[lo_e].kind = ExprKind.CmpCol(CmpCol { col: ROWID_COL, op: CMP_GE, lit: Val.Int(lo), aff: .Integer, coll: .Binary })
         q1.limit = .Some(1)
-        if got > 0 { q1.offset = 0 }
+        q1.offset = if got == 0 { off } else { 0 }
         let one = relation()
         let s1 = Output.memory()
         let r1 = try { run_plan(mut p, mut q1, t, s, mut env, [], .None, mode, mut one, mut s1)? }
         if r1 is .Err(e1) {
             if !(e1 is .IntegerOverflow | .Sql) { fail e1 }
-            return (Plan.TableScan, .Some(e1))
+            plan = Plan.TableScan
+            werr = .Some(e1)
+            return
         }
         let .Some(row) = (try one.rows.pop()).ok() else { break }
         let rid: i64 = match row.vals[0] { .Int(n) => n, _ => fail Error.Corrupt }
@@ -2528,7 +2538,8 @@ priv fn scan_window(mut p: Pager, mut wq: Query, lo_e: u32, t: TableRef, s: Sche
         if rid == std.i64.MAX { break }
         lo = rid + 1
     }
-    (Plan.TableScan, .None)
+    plan = Plan.TableScan
+    werr = .None
 }
 
 /// Outer rows a per-row runner reads in its first window (see win_ok); each
@@ -2672,8 +2683,8 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         let msink = Output.memory()
         let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
         if win_q is .Some {
-            let (wpl, we) = scan_window(mut p, mut q_scan, win_lo_e, t, s, mut env, scan_mode, mut mat)?
-            win_err = we
+            let wpl = Plan.TableScan
+            scan_window(mut p, mut q_scan, mut win_q, win_lo_e, t, s, mut env, scan_mode, mut mat, mut wpl, mut win_err)?
             Outcome { rows: 0, plan: wpl, peak_rows: 0 }
         } else {
             run_plan(mut p, mut q_scan, t, s, mut env, ids, index, scan_mode, mut mat, mut msink)?
@@ -2926,9 +2937,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         let wsink = Output.memory()
         let wmode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
         env.outer_windows += 1
-        let (wpl, we) = scan_window(mut p, mut wq, win_lo_e, t, s, mut env, wmode, mut mat)?
-        scan_plan = wpl
-        win_err = we
+        scan_window(mut p, mut wq, mut win_q, win_lo_e, t, s, mut env, wmode, mut mat, mut scan_plan, mut win_err)?
         // Charge first: the defer releases mat_charge, so it may only hold
         // bytes that were actually charged.
         let next_charge: u64 = mat.retained
