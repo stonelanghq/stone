@@ -190,22 +190,30 @@ priv fn reg_uconst_bw(ops: Vec<BirOp>, defs: Vec<Option<CounterDef>>, reg: u32, 
 /// If `lhs + rhs` at `add_flat` in `in_block_id` adds constant `1` (of width `bw`) to an earlier
 /// whole-place load of some slot in `in_block_id`, answers `(slot, load_flat)`.
 priv fn add_one_of_slot(ops: Vec<BirOp>, defs: Vec<Option<CounterDef>>, in_block_id: u64, add_flat: u64, bw: u64, lhs: u32, rhs: u32) -> Option<(u32, u64)> {
-    let base: u32 = if reg_uconst_bw(ops, defs, rhs, bw) is .Some(1) {
-        lhs
-    } else if reg_uconst_bw(ops, defs, lhs, bw) is .Some(1) {
-        rhs
-    } else { return .None }
+    match add_const_of_slot(ops, defs, in_block_id, add_flat, bw, lhs, rhs) {
+        .Some((slot, flat, 1u64)) => .Some((slot, flat))
+        _ => .None
+    }
+}
+
+/// `load(slot) + k` for a constant `k >= 1` loaded earlier in the same block: `(slot, load flat, k)`.
+priv fn add_const_of_slot(ops: Vec<BirOp>, defs: Vec<Option<CounterDef>>, in_block_id: u64, add_flat: u64, bw: u64, lhs: u32, rhs: u32) -> Option<(u32, u64, u64)> {
+    let (base, k) = match (reg_uconst_bw(ops, defs, rhs, bw), reg_uconst_bw(ops, defs, lhs, bw)) {
+        (.Some(k), _) if k >= 1u64 => (lhs, k)
+        (_, .Some(k)) if k >= 1u64 => (rhs, k)
+        _ => return .None
+    }
     if base.to_u64() >= defs.len() { return .None }
     let .Some(bd) = defs[base.to_u64()] else { return .None }
     if bd.block != in_block_id || bd.flat >= add_flat { return .None }
     match ops[bd.flat] {
-        BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => .Some((place.root, bd.flat))
+        BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => .Some((place.root, bd.flat, k))
         _ => .None
     }
 }
 
 /// Borrowed function-wide def/block tables and per-loop body-stamp and single-write summary passed
-/// to [[latch_steps_unit]].
+/// to [[latch_step]].
 priv struct LatchLoopState {
     priv block_of: view buf<u64>
     priv defs: view Vec<Option<CounterDef>>
@@ -225,45 +233,54 @@ priv fn latch_via_order_ok(then_bb: u64, vw_block: u64, vw_flat: u64, load_block
     vw_block == then_bb && !(load_block == then_bb && load_flat <= vw_flat)
 }
 
-/// Whether `src` stored at `(wb, write_flat)` is `load(hdr.i_slot) + 1`, either directly in
+/// `(k, add)` when `src` stored at `(wb, write_flat)` is `load(hdr.i_slot) + k` for a constant
+/// `k >= 1`, with the add op that computes it (checked, no-wrap or wrapping), either directly in
 /// `body \ {hdr.header}` or through a single-write `via` slot written in `hdr.then_bb` (the shape
 /// `for` loops lower to). Uses the precomputed per-loop `plain` slot-write summary in `state` so
 /// each latch check is O(1).
-priv fn latch_steps_unit(
+priv fn latch_step(
     ops: Vec<BirOp>, f: BirFunction, m: BirModule,
     state: LatchLoopState, hdr: CounterHeader, wb: u64, write_flat: u64, src: u32,
-) -> bool {
-    if src.to_u64() >= state.defs.len() { return false }
-    let .Some(sd) = state.defs[src.to_u64()] else { return false }
-    if sd.block == hdr.header || sd.block >= f.blocks.len() || state.body_mark.get(sd.block) != state.body_gen { return false }
-    if sd.block == wb && sd.flat >= write_flat { return false }
+) -> Option<(u64, BirBinOp)> {
+    if src.to_u64() >= state.defs.len() { return .None }
+    let .Some(sd) = state.defs[src.to_u64()] else { return .None }
+    if sd.block == hdr.header || sd.block >= f.blocks.len() || state.body_mark.get(sd.block) != state.body_gen { return .None }
+    if sd.block == wb && sd.flat >= write_flat { return .None }
     match ops[sd.flat] {
         BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } if (bin is .IntAddChecked | .IntAddNoWrap | .IntAddWrap) && (match unsigned_scalar_of(m, operand_ty) { .Some(s) => bit_width(s) == hdr.bw_i, .None => false }) => {
-            match add_one_of_slot(ops, state.defs, sd.block, sd.flat, hdr.bw_i, lhs, rhs) {
-                .Some(p) => p.0 == hdr.i_slot
-                .None => false
+            match add_const_of_slot(ops, state.defs, sd.block, sd.flat, hdr.bw_i, lhs, rhs) {
+                .Some((slot, _, k)) if slot == hdr.i_slot => .Some((k, bin))
+                _ => .None
             }
         }
         BirOp.LoadPlace { place, .. } if place.projections.len() == 0 => {
             let via = place.root
             let vu = via.to_u64()
-            if via == hdr.i_slot || vu >= state.plain.len() || !state.plain.get(vu) { return false }
-            if !(match unsigned_scalar_of(m, f.slots[vu].ty) { .Some(s) => bit_width(s) == hdr.bw_i, .None => false }) { return false }
-            if state.sw_mark.get(vu) != state.sw_gen || state.sw_count.get(vu) != 1u64 { return false }
+            if via == hdr.i_slot || vu >= state.plain.len() || !state.plain.get(vu) { return .None }
+            if !(match unsigned_scalar_of(m, f.slots[vu].ty) { .Some(s) => bit_width(s) == hdr.bw_i, .None => false }) { return .None }
+            if state.sw_mark.get(vu) != state.sw_gen || state.sw_count.get(vu) != 1u64 { return .None }
             let vw_flat = state.sw_flat.get(vu)
-            if !latch_via_order_ok(hdr.then_bb, state.block_of.get(vw_flat), vw_flat, sd.block, sd.flat) { return false }
+            if !latch_via_order_ok(hdr.then_bb, state.block_of.get(vw_flat), vw_flat, sd.block, sd.flat) { return .None }
             if ops[vw_flat] is BirOp.StorePlace { place: vp, src: inner } && vp.projections.len() == 0 {
-                if inner.to_u64() >= state.defs.len() { return false }
+                if inner.to_u64() >= state.defs.len() { return .None }
                 if state.defs[inner.to_u64()] is .Some(id) && id.block == hdr.then_bb && id.flat < vw_flat && ops[id.flat] is BirOp.Binary { operand_ty, op: bin, lhs, rhs, .. } && (bin is .IntAddChecked | .IntAddNoWrap | .IntAddWrap) && (match unsigned_scalar_of(m, operand_ty) { .Some(s) => bit_width(s) == hdr.bw_i, .None => false }) {
-                    match add_one_of_slot(ops, state.defs, hdr.then_bb, id.flat, hdr.bw_i, lhs, rhs) {
-                        .Some(p) => p.0 == hdr.i_slot
-                        .None => false
+                    match add_const_of_slot(ops, state.defs, hdr.then_bb, id.flat, hdr.bw_i, lhs, rhs) {
+                        .Some((slot, _, k)) if slot == hdr.i_slot => .Some((k, bin))
+                        _ => .None
                     }
-                } else { false }
-            } else { false }
+                } else { .None }
+            } else { .None }
         }
-        _ => false
+        _ => .None
     }
+}
+
+/// Whether [[latch_step]] finds the step `+1`.
+priv fn latch_steps_unit(
+    ops: Vec<BirOp>, f: BirFunction, m: BirModule,
+    state: LatchLoopState, hdr: CounterHeader, wb: u64, write_flat: u64, src: u32,
+) -> bool {
+    latch_step(ops, f, m, state, hdr, wb, write_flat, src) is .Some((1u64, _))
 }
 
 @inline

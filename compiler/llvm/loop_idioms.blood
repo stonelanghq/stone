@@ -1,5 +1,5 @@
 /// Guarded single-latch loop-idiom detection (scalar-element `memcpy`, little-endian wide reads,
-/// and reverse swaps) for LLVM emission, paired with `push_loop_idiom_precheck` in
+/// reverse swaps, and byte counts) for LLVM emission, paired with `push_loop_idiom_precheck` in
 /// `body/terminators.blood`.
 namespace compiler;
 
@@ -69,6 +69,7 @@ pub enum LoopIdiomKind {
     ByteCopy { copy: ByteCopyIdiom }
     ReadLe { read: ReadLeIdiom }
     ReverseSwap { swap: ReverseSwapIdiom }
+    Count { count: CountIdiom }
 }
 
 pub struct LoopIdiom {
@@ -161,11 +162,15 @@ priv struct IdiomScratch {
     priv entry_preds: Vec<u64>
 }
 
-priv struct IdiomLoopCfg {
+/// A loop with one entry, one latch and one exit: the header's test, its first body block, the exit, and
+/// the mark its blocks carry.
+@derive(Copy)
+priv struct IdiomFrame {
     priv cond: u32
+    priv body: u64
     priv else_bb: u32
+    priv latch: u64
     priv h_gen: u32
-    priv seq: IdiomSeq
 }
 
 @derive(Copy)
@@ -372,6 +377,13 @@ priv fn idiom_temps_unused_outside(f: BirFunction, ops: Vec<BirOp>, start: buf<u
     true
 }
 
+/// Whether nothing outside the matched loop, nor its ownership, sees what an idiom leaves out.
+priv fn idiom_loop_ok(c: FnCtx, m: BirModule, ops: Vec<BirOp>, start: buf<u64>, seq: IdiomSeq, sc: IdiomScratch, h_gen: u32, h: u64, lifetimes: Vec<LifetimeMark>, watch_slots: Vec<u32>, temps: Vec<u32>, mut def_mark: StampBuf) -> bool {
+    idiom_temps_unused_outside(c.f, ops, start, sc.body_mark, h_gen, temps)
+        && idiom_ownership_clean(m, c, seq, [b.to_u32() for b in sc.body_list], h, lifetimes, watch_slots)
+        && idiom_no_escaped_defs(c.f, ops, start, seq, sc.body_mark, h_gen, mut def_mark)
+}
+
 priv fn idiom_header_clean(ctx: IdiomCtx, cond_pos: u64) -> bool {
     for pos: u64 in 0u64..ctx.seq.hdr_end {
         let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
@@ -484,7 +496,8 @@ priv fn idiom_fn_starts(c: FnCtx, m: BirModule, ops: Vec<BirOp>, blocks: Vec<Deb
         return Option<buf<u64>>.None
     }
     // `ReadLe` needs a `u8` read; `ByteCopy` needs both a copyable read and write; `ReverseSwap`
-    // needs a proved element swap. Skip CFG setup on read-only or write-only non-`u8` functions.
+    // needs a proved element swap; `Count` needs a `u8` read or a byte of a text. Skip CFG setup on
+    // read-only or write-only non-`u8` functions.
     let has_copy_read = false
     let has_copy_write = false
     let has_idiom_op = for op in ops {
@@ -506,6 +519,7 @@ priv fn idiom_fn_starts(c: FnCtx, m: BirModule, ops: Vec<BirOp>, blocks: Vec<Deb
                 has_copy_write = true
             }
             .SwapPlaces { a, b } if idiom_is_proved_elem_swap(m, c, a, b) => break true
+            .StrByte => break true
             _ => ()
         }
     } else { false }
@@ -606,25 +620,23 @@ priv fn idiom_build_seq(f: BirFunction, start: buf<u64>, h: u64, latch_u: u64, p
     Option<IdiomSeq>.Some(IdiomSeq { steps, hdr_end, latch: latch_u })
 }
 
-priv fn idiom_match_loop_cfg(cfg: IdiomCfg, start: buf<u64>, h: u64, e0: u64, e1: u64, mut sc: IdiomScratch) -> Option<IdiomLoopCfg> {
+priv fn idiom_match_frame(cfg: IdiomCfg, h: u64, e0: u64, e1: u64, mut sc: IdiomScratch) -> Option<IdiomFrame> {
     let nb = cfg.f.blocks.len()
     // Require a single distinct latch block strictly distinct from `h`.
     let latch_u = cfg.h_latches.get(e0).to_u64()
     let single_latch = latch_u < nb && latch_u != h && cfg.entry_reach.get(latch_u) != 0u8 && for ei: u64 in (e0 + 1u64)..e1 {
         if cfg.h_latches.get(ei).to_u64() != latch_u { break false }
     } else { true }
-    if !single_latch { return Option<IdiomLoopCfg>.None }
-    let BirTerminator.Branch { cond, then_bb, else_bb, .. } = cfg.f.blocks[h].term else { return Option<IdiomLoopCfg>.None }
+    if !single_latch { return .None }
+    let BirTerminator.Branch { cond, then_bb, else_bb, .. } = cfg.f.blocks[h].term else { return .None }
     let tb = then_bb.to_u64()
     let eb = else_bb.to_u64()
-    if tb >= nb || eb >= nb || tb == h || eb == h || tb == eb { return Option<IdiomLoopCfg>.None }
-    let BirTerminator.Jump { target: latch_target } = cfg.f.blocks[latch_u].term else { return Option<IdiomLoopCfg>.None }
-    if latch_target.to_u64() != h { return Option<IdiomLoopCfg>.None }
-    let .Some(h_gen) = idiom_collect_loop_body(cfg, h, latch_u, tb, eb, mut sc) else { return Option<IdiomLoopCfg>.None }
-    if !idiom_verify_single_entry(cfg, h, latch_u, h_gen, mut sc) { return Option<IdiomLoopCfg>.None }
-    let .Some(path) = idiom_collect_chain(cfg, h, latch_u, tb, h_gen, mut sc) else { return Option<IdiomLoopCfg>.None }
-    let .Some(seq) = idiom_build_seq(cfg.f, start, h, latch_u, path) else { return Option<IdiomLoopCfg>.None }
-    Option<IdiomLoopCfg>.Some(IdiomLoopCfg { cond, else_bb, h_gen, seq })
+    if tb >= nb || eb >= nb || tb == h || eb == h || tb == eb { return .None }
+    let BirTerminator.Jump { target: latch_target } = cfg.f.blocks[latch_u].term else { return .None }
+    if latch_target.to_u64() != h { return .None }
+    let .Some(h_gen) = idiom_collect_loop_body(cfg, h, latch_u, tb, eb, mut sc) else { return .None }
+    if !idiom_verify_single_entry(cfg, h, latch_u, h_gen, mut sc) { return .None }
+    .Some(IdiomFrame { cond, body: tb, else_bb, latch: latch_u, h_gen })
 }
 
 priv fn idiom_match_header(ctx: IdiomCtx, h: u64, cond: u32) -> Option<IdiomHeader> {
@@ -986,7 +998,7 @@ priv fn idiom_try_reverse_swap(c: FnCtx, hdr_ctx: IdiomCtx, hdr: IdiomHeader) ->
         || (idiom_is_idx_load(ctx, ia, sw_pos, hi_slot) && idiom_is_idx_load(ctx, ib, sw_pos, lo_slot))
     if !idx_match { return Option.None }
     let BirOp.StorePlace { src: lo_src, .. } = ctx.ops[ctx.seq.steps.flat[lw_pos]] else { return Option.None }
-    let .Some(lo_add_flat) = idiom_match_unit_step(ctx, lo_slot, lo_src, lw_pos) else { return Option.None }
+    let .Some(lo_add_flat) = idiom_match_unit_step(ctx, lo_slot, 64, lo_src, lw_pos) else { return Option.None }
     let BirOp.StorePlace { src: hi_src, .. } = ctx.ops[ctx.seq.steps.flat[hw_pos]] else { return Option.None }
     let .Some(hi_sub_flat) = idiom_match_unit_dec(ctx, hi_slot, hi_src, hw_pos) else { return Option.None }
     let allowed: [u64; 2] = [lo_add_flat, hi_sub_flat]
@@ -1002,7 +1014,7 @@ priv fn idiom_try_reverse_swap(c: FnCtx, hdr_ctx: IdiomCtx, hdr: IdiomHeader) ->
     Option.Some((LoopIdiomKind.ReverseSwap { swap: ReverseSwapIdiom { lo_slot, hi_slot, buf_slot, scalar } }, watch_slots, out_temps))
 }
 
-/// Scans `f` for single-latch, straight-line loops that admit a guarded fast path on non-loop
+/// Scans `f` for single-latch loops that admit a guarded fast path on non-loop
 /// header entry:
 /// 1. Guarded scalar copy: `while j < take { dst[d0 + j] = src[s0 + j]; j += 1 }` for `bool` and
 ///    `BirScalar` elements across distinct `dst` (`Array`, `Slice`/`Mut<Slice>`, or `never_static`
@@ -1012,6 +1024,8 @@ priv fn idiom_try_reverse_swap(c: FnCtx, hdr_ctx: IdiomCtx, hdr: IdiomHeader) ->
 ///    with `W` in `{2, 4, 8}` on little-endian targets into a `u16`/`u32`/`u64` accumulator `v`.
 /// 3. Proved two-pointer reverse swap: `while lo < hi { seq.swap(lo, hi); lo += 1; hi -= 1 }` on a
 ///    `never_static` scalar `Buf` (or 1-field wrapper) with `Bounds.Proved` on both endpoints.
+/// 4. Byte count: `while i < n { if src[base + i] == k { count += 1 }; i += 1 }`, with any comparison and
+///    an optional `& mask`, on targets with byte lanes. See [[idiom_match_count]].
 /// Returns an empty list whenever `steps` is on or `bounds` is unchecked.
 priv fn plan_loop_idioms(c: FnCtx, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>, frame: ValueFrame, slot_homes: Vec<SlotHome>, lifetimes: Vec<LifetimeMark>, steps: StepCount, bounds: BoundsPolicy) -> Vec<LoopIdiom> {
     let result: Vec<LoopIdiom> = Vec.new()
@@ -1031,22 +1045,35 @@ priv fn plan_loop_idioms(c: FnCtx, m: BirModule, ops: Vec<BirOp>, blocks: Vec<De
     let env = IdiomSlotEnv { frame, slot_homes, param_of }
     let sc = IdiomScratch { body_mark: StampBuf.new(), entry_mark: StampBuf.new(), chain_mark: StampBuf.new(), body_list: Vec.new(), entry_preds: Vec.new() }
     let def_mark = StampBuf.new()
+    let has_byte_lanes = target_profile(c.target).arch is .X86_64 | .Aarch64
+    let no_seq = IdiomSeq { steps: IdiomStep.SoA.with_capacity(0), hdr_end: 0, latch: 0 }
     let empty_s: Vec<u32> = Vec.new()
     let empty_p: Vec<u64> = Vec.new()
     for h: u64 in 1u64..nb {
         let e0 = h_counts.get(h)
         let e1 = h_counts.get(h + 1u64)
         if e0 == e1 || entry_reach.get(h) == 0u8 { continue }
-        let .Some(loop_cfg) = idiom_match_loop_cfg(cfg, start, h, e0, e1, mut sc) else { continue }
+        let .Some(shape) = idiom_match_frame(cfg, h, e0, e1, mut sc) else { continue }
+        let .Some(path) = idiom_collect_chain(cfg, h, shape.latch, shape.body, shape.h_gen, mut sc) else {
+            if !has_byte_lanes { continue }
+            let base = IdiomCtx { m, f, ops, defs, seq: no_seq, env, temps: empty_s, temp_wpos: empty_p, plain_kind, body_mark: sc.body_mark, h_gen: shape.h_gen }
+            if idiom_match_count(c, base, cfg, shape, sc, start, h) is .Some(found) {
+                if idiom_loop_ok(c, m, ops, start, found.seq, sc, shape.h_gen, h, lifetimes, found.watch_slots, found.temps, mut def_mark) {
+                    result.push(LoopIdiom { header: h.to_u32(), exit_bb: shape.else_bb, body: [b.to_u32() for b in sc.body_list], kind: .Count { count: found.count } })
+                }
+            }
+            continue
+        }
+        let .Some(seq) = idiom_build_seq(f, start, h, shape.latch, path) else { continue }
         // Keep `hdr_ctx` temp-free so header match, `idiom_scan_body`, and `idiom_match_read_le_width` cannot resolve through body temps; `ctx` adds `body.temps`/`temp_wpos`.
-        let hdr_ctx = IdiomCtx { m, f, ops, defs, seq: loop_cfg.seq, env, temps: empty_s, temp_wpos: empty_p, plain_kind, body_mark: sc.body_mark, h_gen: loop_cfg.h_gen }
-        let .Some(hdr) = idiom_match_header(hdr_ctx, h, loop_cfg.cond) else { continue }
+        let hdr_ctx = IdiomCtx { m, f, ops, defs, seq, env, temps: empty_s, temp_wpos: empty_p, plain_kind, body_mark: sc.body_mark, h_gen: shape.h_gen }
+        let .Some(hdr) = idiom_match_header(hdr_ctx, h, shape.cond) else { continue }
         let resolved: Option<(LoopIdiomKind, Vec<u32>, Vec<u32>)> = match idiom_scan_body(c, hdr_ctx, hdr) {
             .Some(body) => {
-                let ctx = IdiomCtx { m, f, ops, defs, seq: loop_cfg.seq, env, temps: body.temps, temp_wpos: body.temp_wpos, plain_kind, body_mark: sc.body_mark, h_gen: loop_cfg.h_gen }
+                let ctx = IdiomCtx { m, f, ops, defs, seq, env, temps: body.temps, temp_wpos: body.temp_wpos, plain_kind, body_mark: sc.body_mark, h_gen: shape.h_gen }
                 // Verify counter step is `idx_slot + 1` (directly or through a loop-local temp).
-                let step_opt: Option<u64> = match ops[loop_cfg.seq.steps.flat[body.iw_pos]] {
-                    BirOp.StorePlace { src: inc_src, .. } => idiom_match_unit_step(ctx, hdr.idx_slot, inc_src, body.iw_pos)
+                let step_opt: Option<u64> = match ops[seq.steps.flat[body.iw_pos]] {
+                    BirOp.StorePlace { src: inc_src, .. } => idiom_match_unit_step(ctx, hdr.idx_slot, 64, inc_src, body.iw_pos)
                     _ => Option<u64>.None
                 }
                 match step_opt {
@@ -1071,12 +1098,8 @@ priv fn plan_loop_idioms(c: FnCtx, m: BirModule, ops: Vec<BirOp>, blocks: Vec<De
             .None => idiom_try_reverse_swap(c, hdr_ctx, hdr)
         }
         let .Some((kind, watch_slots, used_temps)) = resolved else { continue }
-        let body_u32: Vec<u32> = Vec.with_capacity(sc.body_list.len())
-        for bv in sc.body_list { body_u32.push(bv.to_u32()) }
-        if !idiom_temps_unused_outside(f, ops, start, sc.body_mark, loop_cfg.h_gen, used_temps) { continue }
-        if !idiom_ownership_clean(m, c, loop_cfg.seq, body_u32, h, lifetimes, watch_slots) { continue }
-        if !idiom_no_escaped_defs(f, ops, start, loop_cfg.seq, sc.body_mark, loop_cfg.h_gen, mut def_mark) { continue }
-        result.push(LoopIdiom { header: h.to_u32(), exit_bb: loop_cfg.else_bb, body: body_u32, kind })
+        if !idiom_loop_ok(c, m, ops, start, seq, sc, shape.h_gen, h, lifetimes, watch_slots, used_temps, mut def_mark) { continue }
+        result.push(LoopIdiom { header: h.to_u32(), exit_bb: shape.else_bb, body: [b.to_u32() for b in sc.body_list], kind })
     }
     result
 }
