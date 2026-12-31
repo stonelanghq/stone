@@ -42,9 +42,15 @@ const measure = (build, name, rounds) => {
   for (let i = 0; i < 25; i++) { const start = process.hrtime.bigint(); run(rounds); best = Math.min(best, Number(process.hrtime.bigint() - start) / rounds); }
   return best;
 };
+const answer = (build, name, rounds) => {
+  try { return load(build)[`lists_${name}`](rounds); } catch (e) {
+    if (!(e instanceof WebAssembly.RuntimeError)) throw e;
+    throw new Error(`${name} trapped in the ${build} build. Is ${process.env.BLOOD || 'blood'} built from this checkout? A compiler only works with the std it was built with.`, { cause: e });
+  }
+};
 console.log(`Node ${process.versions.node}, ${counts ? 'instructions' : 'ns'} a round`);
 for (const [name, rounds] of Object.entries(KERNELS)) {
-  const answers = new Set(Object.keys(BUILDS).map(build => load(build)[`lists_${name}`](rounds)));
+  const answers = new Set(Object.keys(BUILDS).map(build => answer(build, name, rounds)));
   if (answers.size > 1) throw new Error(`${name} answers differently in each build: ${[...answers].join(' and ')}`);
   const each = Object.keys(BUILDS).map(build => (counts ? (count(build, name, 60) - count(build, name, 20)) / 40 / rounds : measure(build, name, rounds)));
   console.log(name.padEnd(12), ...each.map((n, i) => `${Object.keys(BUILDS)[i]} ${n.toFixed(1)}`.padEnd(20)));
