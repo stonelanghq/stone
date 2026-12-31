@@ -25,7 +25,7 @@ Write read param: `cannot_mutate_immutable_borrow`; move out: `moved_read_param`
 6. `rows[i].n = ..` writes in place; `let r = rows[i]` views (`live_view`).
 7. `mut` place empty between statements, full at exit (`mut_place_empty`).
 8. Copy out of element, never move (`move_from_index`); plain bits move.
-9. Returned view carries sources' origins (`from { a, b }` sets ceiling); locals cannot escape (`view_escapes`).
+9. Returned view carries sources' origins (`from { a, b }` sets ceiling); locals cannot escape (`view_escapes`). A `const`'s text lives for the whole run: `NAMES[i]` or `WORDS[0..2]` of a `const` may be returned. A `const` array is copied into each function, so a slice of it can't: declare bytes as `const B: [u8] = b".."` and return `[u8]`.
 10. Arena slice confined to its `provide { std.mem.Arena }` block (`region_escape_return`).
 11. `view T` field keeps lender live through holder move/clone.
 12. `Vec<view str>` accepted (`std.text.split_views`); `Vec<str>` never views.

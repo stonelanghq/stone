@@ -4607,3 +4607,87 @@ test "own plan gate: borrowed coalesce and conditional loop take isolate lender 
         assert out.status is .Code { code: 0 }
     }
 }
+
+test "own plan gate: a view of a constant's text can be returned" {
+    let consts = "namespace p;\nconst WORDS: str = \"ab cd\"\nconst NAMES: [str; 2] = [\"ab\", \"cd\"]\n"
+    let bodies: Vec<str> = [
+        "fn f() -> view str { WORDS }",
+        "fn f() -> view str { WORDS[0u64..2u64] }",
+        "fn f(lo: u64, hi: u64) -> view str { WORDS[lo..hi] }",
+        "fn f(i: u64) -> view str { NAMES[i] }",
+        "fn f(i: u64) -> view str { NAMES[i][0u64..1u64] }",
+        "fn f(c: bool) -> view str { if c { WORDS[0u64..2u64] } else { \"none\" } }",
+        "fn f(c: bool, i: u64) -> view str { if c { NAMES[i] } else { \"none\" } }",
+    ]
+    let errs: Vec<str> = []
+    for body in bodies {
+        let got = gate_plan_slice_status("${consts}${body}", ".f")?
+        if !got.starts_with("ok:") { errs.push("${body} => ${got}") }
+    }
+    let msg = ""
+    for e in errs { msg = if msg == "" { e.clone() } else { "${msg}; ${e}" } }
+    std.r#test.assert_msg(errs.len() == 0, msg)
+}
+
+test "own plan gate: a view of text this frame frees is still refused beside a constant" {
+    let consts = "namespace p;\nstruct T { name: str, n: u64 }\nconst WORDS: str = \"ab cd\"\nconst NAMES: [str; 2] = [\"ab\", \"cd\"]\n"
+    let bodies: Vec<str> = [
+        "fn f() -> view str { let s = std.text.concat(WORDS, \"!\"); s[0u64..2u64] }",
+        "fn f(c: bool) -> view str { let s = WORDS; if c { s = std.text.concat(\"x\", \"y\") }; s[0u64..2u64] }",
+        "fn f(i: u64) -> view str { let a = NAMES; a[0] = std.text.concat(\"x\", \"y\"); a[i] }",
+        "fn f() -> view str { let t = T { name: std.text.concat(WORDS, \"!\"), n: 1u64 }; t.name }",
+        "fn f(move s: str, c: bool) -> view str { if c { WORDS[0u64..2u64] } else { s[0u64..1u64] } }",
+    ]
+    let errs: Vec<str> = []
+    for body in bodies {
+        let got = gate_plan_slice_status("${consts}${body}", ".f")?
+        if got.starts_with("ok:") { errs.push("${body} => ${got}") }
+    }
+    let msg = ""
+    for e in errs { msg = if msg == "" { e.clone() } else { "${msg}; ${e}" } }
+    std.r#test.assert_msg(errs.len() == 0, msg)
+}
+
+/// `src`'s `.f` after the plan, with its last constant load turned into a call returning the same type:
+/// the register, its ownership and every store stay as they were, so only where the text comes from
+/// changes. Answers the verifier's rule before and after the change.
+priv fn gate_const_to_call(src: str) -> (Option<blood.prove.OwnRule>, Option<blood.prove.OwnRule>) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid } {
+    let run = gate_run(src, ".f")?
+    let f = run.f.clone()
+    let at: Option<(u64, u64)> = .None
+    for bi in 0..f.blocks.len() {
+        for ii in 0..f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].op is compiler.BirOp.LoadConstDef { .. } { at = .Some((bi, ii)) }
+        }
+    }
+    let (b, i) = at ?? fail NotFound {}
+    let compiler.BirOp.LoadConstDef { dst, def_hash } = f.blocks[b].insts[i].op else { fail NotFound {} }
+    f.blocks[b].insts[i].op = compiler.BirOp.Call { dst, callee: def_hash, args: [] }
+    (gate_own_rule(run.module, run.f), gate_own_rule(run.module, f))
+}
+
+priv fn gate_own_rule(m: compiler.BirModule, f: compiler.BirFunction) -> Option<blood.prove.OwnRule> {
+    try { blood.prove.verify_bir_own(m, f)?; Option<blood.prove.OwnRule>.None } catch { blood.prove.OwnInvalid { rule, .. } => Option.Some(rule) }
+}
+
+priv fn gate_rule_name(rule: Option<blood.prove.OwnRule>) -> str {
+    if rule is .Some(r) { blood.Name.name(r) } else { "accepted" }
+}
+
+/// The planner refuses such a body from source, so the verifier's own refusal is tested on compiled
+/// code. `verify_bir_own_tests` covers a slot with two stores.
+test "own plan gate: the verifier alone refuses a returned view once its constant is a call" {
+    let consts = "namespace p;\nconst WORDS: str = \"ab cd\"\nconst NAMES: [str; 2] = [\"ab\", \"cd\"]\n"
+    let bodies: Vec<str> = [
+        "fn f() -> view str { WORDS }",
+        "fn f() -> view str { WORDS[0u64..2u64] }",
+        "fn f(i: u64) -> view str { NAMES[i] }",
+    ]
+    let msg = ""
+    for body in bodies {
+        let (before, after) = gate_const_to_call("${consts}${body}")?
+        if !(before is .None) { msg.push("\n${body} => ${gate_rule_name(before)} before the change") }
+        if !(after is .Some(blood.prove.OwnRule.BorrowedReturn)) { msg.push("\n${body} => ${gate_rule_name(after)} after the change") }
+    }
+    std.r#test.assert_msg(msg.len() == 0, msg)
+}
