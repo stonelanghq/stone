@@ -140,30 +140,44 @@ priv fn mu_next_id(mut p: Pager, primary: TreeSpec, name: str, mut d: Decode) ->
     fail Error.ResourceLimit
 }
 
-/// An UPDATE or DELETE whose subqueries read a statement CTE, on a target
-/// with a trigger or a foreign key action that this statement fires: those
-/// write other tables mid-statement, which a CTE body may read (see
-/// statement_cte_risky). An UPDATE OR REPLACE also deletes.
-priv fn statement_ctes_settled(cat: Catalog, prog: Program) fails { Error } {
+/// An UPDATE or DELETE whose subqueries read a statement CTE, when the
+/// statement fires a trigger on the target or a foreign key action from it:
+/// those write other tables mid-statement, which a CTE body may read (see
+/// statement_cte_risky). An `UPDATE OF` trigger fires only for its columns;
+/// an UPDATE OR REPLACE also deletes, which fires DELETE triggers only under
+/// recursive_triggers; foreign key actions run only under foreign_keys.
+priv fn statement_ctes_settled(cat: Catalog, prog: Program, state: RuleState) fails { Error } {
     let update: bool = prog.body is .Update
     let m: Mutation = match prog.body { .Update(m) | .Delete(m) => m, _ => return }
-    let any: bool = for sub in m.query.subqueries { if sub.with.len() > 0 { break true } } else { false }
-    if !any { return }
+    let reads: bool = for sub in m.query.subqueries {
+        let hit: bool = for c in sub.with { if sql_has_name(sub.sql, c.name) { break true } } else { false }
+        if hit { break true }
+    } else { false }
+    if !reads { return }
     let .Some(objects) = cat.objects else { return }
-    let deletes: bool = !update || m.policy == .Some(.Replace)
+    let deletes: bool = !update || (m.policy == .Some(.Replace) && state.recursive)
     let target: ObjectRef = match m.target {
         .Table(id) => table_object(cat, id)?,
         .View(o) | .Virtual(o) => o,
     }
     for rule in objects.triggers {
         if rule.target != target { continue }
-        if (update && rule.verb is .Update) || (deletes && rule.verb is .Delete) { fail Error.Unsupported }
+        if deletes && rule.verb is .Delete { fail Error.Unsupported }
+        if update && rule.verb is .Update {
+            let fires: bool = rule.update_of.len() == 0 || for col in rule.update_of {
+                let set: bool = for name in m.mentioned { if name_eq(name, col) { break true } } else { false }
+                if set { break true }
+            } else { false }
+            if fires { fail Error.Unsupported }
+        }
     }
+    if !state.foreign_keys { return }
     if m.target is .Table(id) {
         let name: str = cat.schema.tables[id.raw].name
+        let fk_deletes: bool = !update || m.policy == .Some(.Replace)
         for r in objects.references {
             if !name_eq(r.parent_name, name) { continue }
-            if (update && !(r.update is .NoAction | .Restrict)) || (deletes && !(r.remove is .NoAction | .Restrict)) {
+            if (update && !(r.update is .NoAction | .Restrict)) || (fk_deletes && !(r.remove is .NoAction | .Restrict)) {
                 fail Error.Unsupported
             }
         }
@@ -1158,6 +1172,8 @@ priv fn execute_dml(mut p: Pager, cat: Catalog, prog: Program, sql: [u8], src: D
     errdefer { p.attempt = make_attempt(p, work) }
     state.callbacks = false
     state.repair = false
+    // Before fts_begin_dml, so a refusal leaves no FTS batch open.
+    statement_ctes_settled(cat, prog, state)?
     if cat.schema.fts.len() != 0 {
         fts_begin_dml(mut p, cat, prog, mut work.fts, mut facts, mut tmp)?
     }
@@ -1167,7 +1183,6 @@ priv fn execute_dml(mut p: Pager, cat: Catalog, prog: Program, sql: [u8], src: D
     } else if !p.trusted_schema {
         prepare_triggers(mut p, cat, mut state, prog)?
     }
-    statement_ctes_settled(cat, prog)?
     let (returning, single_insert) = match prog.body {
         .Select(_) => fail Error.Usage,
         .Insert(ins) => {
