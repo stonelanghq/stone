@@ -1,0 +1,67 @@
+namespace bsqlite;
+
+priv fn wd_fill(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE z(q INTEGER PRIMARY KEY, v); INSERT INTO z VALUES (1, 'a'), (2, 'b'), (3, 'c'); CREATE TABLE u(k INT, w); INSERT INTO u VALUES (1, 10), (2, 20), (2, 21), (5, 50);")?
+}
+
+test "a WITH before INSERT, REPLACE, UPDATE or DELETE scopes its CTEs to the statement, as in SQLite" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/with-dml.db", "/")?
+        defer Database.close(move db)
+        wd_fill(mut db)?
+        // A CTE named like the target: DELETE still removes from the table,
+        // and its subquery reads the CTE. An inner WITH shadows the
+        // statement's, and a later CTE sees an earlier one.
+        let _ = db.exec("WITH c AS (SELECT k, sum(w) s FROM u GROUP BY k) UPDATE z SET v = (SELECT s FROM c WHERE c.k = z.q);")?
+        let _ = db.exec("WITH z(q) AS (SELECT 1) DELETE FROM z WHERE q IN (SELECT q FROM z);")?
+        let _ = db.exec("WITH c(i) AS (SELECT 3), d(j) AS (SELECT i + 1 FROM c) INSERT INTO z SELECT j, 'd' FROM d;")?
+        let _ = db.exec("WITH c(i) AS (SELECT 1) INSERT INTO z WITH c(i) AS (SELECT 9) SELECT i, 'x' FROM c;")?
+        let _ = db.exec("WITH c(i) AS (SELECT 2), d(j) AS (SELECT i * 10 FROM c) UPDATE u SET w = (SELECT j FROM d) WHERE k = (SELECT i FROM c);")?
+        let _ = db.exec("WITH c(i) AS (SELECT 2) UPDATE u SET w = (WITH c(i) AS (SELECT 99) SELECT i FROM c) WHERE k = 5;")?
+        // sqlite3 3.55.0's tables after the same statements.
+        assert cw_tsv(mut db, "SELECT q, v FROM z ORDER BY q")? == "2\t41\n3\t\n4\td\n9\tx\n"
+        assert cw_tsv(mut db, "SELECT k, w FROM u ORDER BY k, w")? == "1\t10\n2\t20\n2\t20\n5\t99\n"
+        // Prepared: parameters beside a statement CTE in an UPDATE, and inside
+        // one in an INSERT. (A parameter inside a CTE body read by an UPDATE's
+        // subquery is refused, with or without this change, as it is in an
+        // inner WITH: `UPDATE u SET w = (WITH c(i) AS (SELECT ?1) ...)`.)
+        let up = db.prepare("WITH c(i) AS (SELECT 6) UPDATE u SET w = (SELECT i FROM c) + ?1 WHERE k = ?2;")?
+        let ran = try {
+            up.bind(1, .Int(1))?
+            up.bind(2, .Int(1))?
+            let _ = up.step(mut db)?
+        }
+        checked_finish(move up, mut db)?
+        if ran is .Err(e) { fail e }
+        let ins = db.prepare("WITH c(i) AS (SELECT ?1) INSERT INTO z SELECT ?2, i FROM c;")?
+        let ran2 = try {
+            ins.bind(1, .Int(7))?
+            ins.bind(2, .Int(30))?
+            let _ = ins.step(mut db)?
+        }
+        checked_finish(move ins, mut db)?
+        if ran2 is .Err(e) { fail e }
+        assert cw_tsv(mut db, "SELECT q, v FROM z ORDER BY q")? == "2\t41\n3\t\n4\td\n9\tx\n30\t7\n"
+        assert cw_tsv(mut db, "SELECT k, w FROM u ORDER BY k, w")? == "1\t7\n2\t20\n2\t20\n5\t99\n"
+        // A WITH that a SELECT follows is still a read.
+        assert cw_tsv(mut db, "WITH c(i) AS (SELECT 5) SELECT i FROM c")? == "5\n"
+    }
+}
+
+test "a statement CTE that can vary, and a WITH inside a trigger body, are refused" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/with-dml-refused.db", "/")?
+        defer Database.close(move db)
+        wd_fill(mut db)?
+        // SQLite evaluates a CTE used twice once; an UPDATE here runs it in
+        // each subquery, so random() would differ between the two.
+        assert (try db.exec("WITH c(i) AS (SELECT random()) UPDATE z SET v = (SELECT i FROM c) - (SELECT i FROM c);")) is .Err(.Unsupported)
+        assert (try db.exec("WITH c(i) AS (SELECT changes()) DELETE FROM z WHERE q = (SELECT i FROM c);")) is .Err(.Unsupported)
+        // An INSERT runs its source in one scope, as a SELECT does.
+        db.set_random_seed([0x41u8; 32])?
+        let _ = db.exec("WITH c(i) AS (SELECT abs(random()) % 1 + 7) INSERT INTO z SELECT i, i FROM c;")?
+        assert cw_tsv(mut db, "SELECT q, v FROM z WHERE q = 7")? == "7\t7\n"
+        // sqlite3 3.55.0: near "INSERT": syntax error.
+        assert (try db.exec("CREATE TABLE log(m); CREATE TRIGGER tz AFTER INSERT ON z BEGIN WITH c AS (SELECT 1) INSERT INTO log SELECT * FROM c; END;")) is .Err(.Sql(_))
+    }
+}

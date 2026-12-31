@@ -61,6 +61,8 @@ priv struct InsertProgram {
     priv tuples: ValueList = ValueList { fields: [], expressions: [] },
     priv upsert: Option<UpsertPlan> = .None,
     priv suffix_bytes: u64 = 0,
+    /// The statement's own WITH, declared where the SELECT source runs.
+    priv with: Vec<CommonTable> = [],
 }
 priv enum ProgramBody {
     Select(Query), Update(Mutation), Delete(Mutation), Insert(InsertProgram),
@@ -233,12 +235,78 @@ priv fn main_name(mut p: Parser) -> str fails { Error } {
     main_name_qualified(mut p)?.0
 }
 
+/// A WITH that a write statement follows (`WITH c AS (...) UPDATE ...`)
+/// makes that statement a write; any other WITH starts a read.
 priv fn is_read(b: [u8], t: Token) -> bool {
-    tok_is(b, t, "SELECT") || tok_is(b, t, "WITH") || tok_is(b, t, "VALUES")
+    if tok_is(b, t, "WITH") { return !is_dml_verb(b, statement_verb(b, t)) }
+    tok_is(b, t, "SELECT") || tok_is(b, t, "VALUES")
 }
 
 priv fn is_dml(b: [u8], t: Token) -> bool {
+    is_dml_verb(b, statement_verb(b, t))
+}
+
+priv fn is_dml_verb(b: [u8], t: Token) -> bool {
     tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") || tok_is(b, t, "UPDATE") || tok_is(b, t, "DELETE")
+}
+
+/// The statement's verb: `t` itself, or for a leading WITH the first
+/// SELECT, VALUES, INSERT, REPLACE, UPDATE or DELETE outside the CTE
+/// list's parentheses (the list has only names, AS, NOT, MATERIALIZED,
+/// RECURSIVE, commas and parenthesized columns and bodies at that level).
+/// An unbalanced `)`, a `;` or the end comes back as is.
+priv fn statement_verb(b: [u8], t: Token) -> Token {
+    if !tok_is(b, t, "WITH") { return t }
+    let depth: u64 = 0
+    let u: Token = lex_at(b, tok_after(t))
+    while u.kind != TK_END && u.kind != TK_BAD {
+        if tok_punct(b, u, '(') { depth += 1 }
+        else if tok_punct(b, u, ')') {
+            if depth == 0 { return u }
+            depth -= 1
+        } else if depth == 0 {
+            if tok_punct(b, u, ';') || tok_is(b, u, "SELECT") || tok_is(b, u, "VALUES") || is_dml_verb(b, u) { return u }
+        }
+        u = lex_at(b, tok_after(u))
+    }
+    u
+}
+
+/// A write statement's own `WITH` list, parsed into CommonTables whose
+/// bodies keep their offsets in the statement (parameter slots map).
+priv fn statement_ctes(mut p: Parser) -> Vec<CommonTable> fails { Error } {
+    if !p.consume("WITH") { return [] }
+    let holder: Query = empty_query()
+    parse_ctes(mut p, mut holder)?
+    move holder.ctes
+}
+
+/// A CTE body that can give another result each time it runs (RNG, change
+/// counters). SQLite evaluates a statement CTE used more than once only once,
+/// but an UPDATE or DELETE here runs it in each subquery that reads it, and
+/// for a correlated one on each row.
+priv fn cte_body_varies(sql: str) -> bool {
+    let b: [u8] = sql
+    let t: Token = lex_at(b, 0)
+    while t.kind != TK_END && t.kind != TK_BAD {
+        let n: Token = lex_at(b, tok_after(t))
+        if tok_punct(b, n, '(') && (tok_is(b, t, "random") || tok_is(b, t, "randomblob") ||
+            tok_is(b, t, "changes") || tok_is(b, t, "total_changes") || tok_is(b, t, "last_insert_rowid")) {
+            return true
+        }
+        t = n
+    }
+    false
+}
+
+/// Gives every top-level subquery of `q` the statement's CTEs.
+priv fn attach_statement_ctes(mut q: Query, with: [CommonTable]) {
+    if with.len == 0 { return }
+    for sub in mut q.subqueries {
+        let list: Vec<CommonTable> = Vec.with_capacity(with.len)
+        for c in with { list.push(c.clone()) }
+        sub.with = move list
+    }
 }
 
 /// Preserve statement-relative coordinates in cached compilers. The scanner
@@ -295,7 +363,8 @@ priv fn scan_extent(sql: [u8], main: Token, mut out: TokenSink) -> SqlExtent fai
             }
         }
     }
-    let track_sub = tok_is(sql, main, "INSERT") || tok_is(sql, main, "REPLACE")
+    let verb = statement_verb(sql, main)
+    let track_sub = tok_is(sql, verb, "INSERT") || tok_is(sql, verb, "REPLACE")
     let t = main
     let ret: Option<u64> = .None
     let conflict: Option<u64> = .None
@@ -590,6 +659,7 @@ priv fn assignments(
 
 priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<SlotSource>, views: [ViewSource]) -> Program fails { Error } {
     let p = Parser { b: sql, toks: tokenize(sql)?, params: [], pos: 0, slots }
+    let with: Vec<CommonTable> = statement_ctes(mut p)?
     if update { p.expect("UPDATE")? } else {
         p.expect("DELETE")?
         p.expect("FROM")?
@@ -612,6 +682,10 @@ priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<Slot
     }
     q.projected = q.exprs.len()
     if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
+    if q.subqueries.len() > 0 {
+        for c in with { if cte_body_varies(c.sql) { fail Error.Unsupported } }
+    }
+    attach_statement_ctes(mut q, with.view_of())
     let deferred: bool = q.subqueries.len() != 0 && (dest is .Table(_) || dest is .Virtual(_))
     // Keep distinctly aliased view UPDATEs at `is_main_table: false` until
     // materialized-view WHERE resolution and pre-binding operand folding land.
@@ -732,7 +806,8 @@ priv fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots
     if source.kind == TK_END { fail Error.Sql { at: source.off } }
     if stop < tok_after(source) || stop > ret || ret > b.len { fail Error.Sql { at: ret } }
     let head: [u8] = b[0..source.off]
-    let p = Parser { b: head, toks: tokenize(head)?, params: [], pos: 0 }
+    let p = Parser { b: head, toks: tokenize(head)?, params: [], pos: 0, slots: slot_source(slots, 0) }
+    let with: Vec<CommonTable> = statement_ctes(mut p)?
     let policy: Option<ConflictPolicy> = if p.consume("REPLACE") { .Some(.Replace) } else {
         p.expect("INSERT")?
         conflict_policy(mut p)?
@@ -808,7 +883,7 @@ priv fn compile_insert(b: [u8], cat: Catalog, scanned: Option<InsertTail>, slots
     if dest is .Virtual && returning is .Some { fail Error.Unsupported }
     let key = if slots is .Some || b.len > SS_KEY_TEXT { std.bytes.Bytes.new() } else { ss_insert_key(b) ?? ss_key(SS_INSERT, b) }
     let body: ProgramBody = .Insert(InsertProgram {
-        target: dest, policy, targets, input, returning, tuples, upsert, suffix_bytes: b.len - stop,
+        target: dest, policy, targets, input, returning, tuples, upsert, suffix_bytes: b.len - stop, with,
     })
     Program { epoch: cat.epoch, key, holes: [], parameter_count: 0, body }
 }
@@ -837,9 +912,10 @@ priv fn compile_session(sql: str, cat: Catalog, params: [OwnedVal], views: [View
         }
     }
     if params.len != 0 { fail Error.Usage }
-    if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { return compile_insert(sql, cat, .None, .None, views)? }
-    if tok_is(b, t, "UPDATE") { return compile_change(sql, cat, true, .None, views)? }
-    if tok_is(b, t, "DELETE") { return compile_change(sql, cat, false, .None, views)? }
+    let verb = statement_verb(b, t)
+    if tok_is(b, verb, "INSERT") || tok_is(b, verb, "REPLACE") { return compile_insert(sql, cat, .None, .None, views)? }
+    if tok_is(b, verb, "UPDATE") { return compile_change(sql, cat, true, .None, views)? }
+    if tok_is(b, verb, "DELETE") { return compile_change(sql, cat, false, .None, views)? }
     fail Error.Sql { at: t.off }
 }
 
@@ -934,9 +1010,10 @@ priv fn cache_match_with(cache: Programs, sql: str, epoch: Epoch, params: [Owned
     let t = lex_at(b, 0)
     let first: u8 = 0
     let second: u8 = 0
+    let verb = statement_verb(b, t)
     if is_read(b, t) { first = SS_SELECT; second = SS_POINT }
-    else if tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") { first = SS_INSERT }
-    else if tok_is(b, t, "UPDATE") || tok_is(b, t, "DELETE") { first = SS_CHANGE; second = SS_OPERAND }
+    else if tok_is(b, verb, "INSERT") || tok_is(b, verb, "REPLACE") { first = SS_INSERT }
+    else if tok_is(b, verb, "UPDATE") || tok_is(b, verb, "DELETE") { first = SS_CHANGE; second = SS_OPERAND }
     if ss_match_kind(cache, sql, epoch, params, first, mut key)? is .Some(id) { return .Some(id) }
     ss_match_kind(cache, sql, epoch, params, second, mut key)?
 }
