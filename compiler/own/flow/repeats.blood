@@ -1,0 +1,161 @@
+/// Loans that lie past the level where a type repeats.
+///
+/// A type that contains itself (`struct Tree { v: [u64], kids: Vec<Tree> }`) has view slots only down
+/// to the level where it repeats, so a body tracks a fixed number of them. The loans of every
+/// position below that level are kept on one slot above it, its *repeat slot*: the value's root
+/// (`BodyDomains.unslotted_cut_roots`) or, behind a handle, the place where the type comes round
+/// again (`BodyDomains.repeat_slots`), which folds what lies under it as any cut slot does
+/// (`flow_fold_slot`).
+///
+/// Each use of a repeat slot says which of its loans it means:
+/// - a store below the level lands on it too (`flow_path_add_tree`);
+/// - a read below a root takes what it holds, less the loans on the root's own storage
+///   (`flow_past_repeat_words`);
+/// - a slice copied out from below the level is read-only (`flow_bound_deep_copy`), and so is one that a
+///   call returns or stores (`flow_bound_deep_words`);
+/// - a question about the storage at or above the level (who lent it, whether it may be written, what
+///   a write to it goes through) sees only the loans on that storage (`flow_lent_words`).
+///
+/// The cost is precision: two positions below one repeat slot count as holding each other's loans.
+namespace blood.own;
+
+/// The root that keeps the loans of `at`, a position past the level where the root's type repeats, or
+/// the nearest slot between the two. `None` when `at` has a slot of its own or lies past no such level.
+priv fn flow_root_repeat_slot(d: BodyDomains, at: OwnPathId) -> Option<OwnPathId> {
+    let ix = blood.Ordinal.index(at)
+    if d.path_past_repeat.len() == 0 || !d.path_past_repeat[ix] || d.path_view_slot[ix] is .Some { return .None }
+    let above = d.tree.paths[ix].up
+    while above is .Some(slot) {
+        let si = blood.Ordinal.index(slot)
+        if d.path_view_slot[si] is .Some { return .Some(slot) }
+        above = d.tree.paths[si].up
+    }
+    .None
+}
+
+/// The slot that keeps the loans of `at` when it has none of its own: one that folds what lies under it
+/// (`flow_fold_slot`), or the root of a recursive value (`flow_root_repeat_slot`).
+priv fn flow_keeping_slot(d: BodyDomains, at: OwnPathId) -> Option<OwnPathId> {
+    match flow_fold_slot(d, at) { .Some(fold) => .Some(fold), .None => flow_root_repeat_slot(d, at) }
+}
+
+/// What `slot` keeps for position `at`: all it holds, unless it is the root of a recursive value `at`
+/// lies in, whose loans on its own storage are not `at`'s.
+priv fn flow_kept_words(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, sc: OriginScratch, slot: OwnPathId, at: OwnPathId) -> Vec<u64> {
+    if slot != at && d.unslotted_cut_roots.contains(slot) { return flow_past_repeat_words(g, d, loans, sc, slot) }
+    flow_path_words(d, sc, slot, false)
+}
+
+/// Whether `slot` is a repeat slot.
+priv fn flow_is_repeat_slot(d: BodyDomains, slot: OwnPathId) -> bool {
+    d.unslotted_cut_roots.contains(slot) || d.repeat_slots.contains(slot)
+}
+
+/// What a position below recursive root `slot` holds: the loans of `slot` but those on its own storage.
+/// Not simply what `flow_on_own_storage` leaves: a parameter's entry loan is on its storage, but a value
+/// read out of the parameter still borrows from the caller, so that loan is traded and not dropped.
+priv fn flow_past_repeat_words(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, sc: OriginScratch, slot: OwnPathId) -> Vec<u64> {
+    let bits = flow_path_words(d, sc, slot, false)
+    for li in own_bits(bits, loans.metas.len()) {
+        if flow_in_place_loan(g, loans, li) { own_clear(mut bits, 0, li) }
+    }
+    flow_free_own_place(loans, mut bits)
+    bits
+}
+
+/// Trades the loan on a recursive parameter's own place for the one on what the parameter holds
+/// (`LoanTable.recursive_held`): a value taken out of it keeps its lenders, not the parameter.
+priv fn flow_free_own_place(loans: LoanTable, mut bits: Vec<u64>) {
+    for (entry, held) in loans.recursive_held {
+        if !own_bit(bits, 0, blood.Ordinal.index(entry)) { continue }
+        own_clear(mut bits, 0, blood.Ordinal.index(entry))
+        own_set(mut bits, 0, blood.Ordinal.index(held))
+    }
+}
+
+/// Whether `loan` is on what a parameter holds past the level where its type repeats.
+priv fn flow_param_holds_deep(d: BodyDomains, loan: LoanMeta) -> bool {
+    flow_held_entry_slot(d, loan) is .Some(from) && flow_is_repeat_slot(d, from)
+}
+
+/// Makes a copy that holds `words` read-only when one of them is on what a parameter holds deep. All that
+/// lies there has one loan, so a copy put back beside the original would look like two slices.
+priv fn flow_bound_deep_words(d: BodyDomains, loans: LoanTable, mut words: Vec<u64>) {
+    let bound = loans.deep_copy_bound ?? return
+    if own_bits(words, loans.metas.len()).any({ li => flow_param_holds_deep(d, loans.metas[li]) }) {
+        own_set(mut words, 0, blood.Ordinal.index(bound))
+    }
+}
+
+/// `flow_bound_deep_words` for each slot of `into`, the root of a value just copied. What lies behind a
+/// handle in it isn't copied: `let s = t.kids[..]` names the same nodes. A copied `T` is a value of its own.
+priv fn flow_bound_deep_copy(d: BodyDomains, loans: LoanTable, mut sc: OriginScratch, into: OwnPathId) {
+    if loans.deep_copy_bound is .None { return }
+    let rows: Vec<(ViewSlotId, Vec<u64>)> = []
+    for slot in sc.touched {
+        let path = d.view_slots[blood.Ordinal.index(slot)]
+        if !own_path_covers(d.tree, into, path) || flow_behind_handle(d, path) { continue }
+        if !handle_is_ref(path_handle(d, path)) && !flow_is_repeat_slot(d, path) { continue }
+        let words = flow_path_words(d, sc, path, false)
+        flow_bound_deep_words(d, loans, mut words)
+        rows.push((slot, move words))
+    }
+    for row in rows { flow_slot_add(mut sc, row.0, row.1) }
+}
+
+/// Whether the slot at `level` says nothing about the storage of `path`, a place at or under it:
+/// `level` is a repeat slot, and no handle on the way from it to `path` lends that storage.
+priv fn flow_stands_for_deeper(d: BodyDomains, level: OwnPathId, path: OwnPathId) -> bool {
+    if !flow_is_repeat_slot(d, level) { return false }
+    let at: Option<OwnPathId> = .Some(path)
+    while at is .Some(value) {
+        if handle_is_ref(path_handle(d, value)) { return false }
+        if value == level { return true }
+        at = d.tree.paths[blood.Ordinal.index(value)].up
+    }
+    false
+}
+
+/// Whether loan `li`, held at `level`, is on the storage of the value there: it says where the value
+/// sits, or it is the entry loan of the parameter the value is part of.
+priv fn flow_on_own_storage(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, level: OwnPathId, li: u64) -> bool {
+    let meta = loans.metas[li]
+    if !(meta.role is .Entry) { return flow_in_place_loan(g, loans, li) }
+    meta.lender_len > 0 && own_path_overlaps(d.tree, loans.lender_pool[meta.lender_off.to_u64()], level)
+}
+
+/// Those of `words`, held at `slot`, that are on the storage of the value there (`flow_on_own_storage`).
+priv fn flow_own_storage_words(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, slot: OwnPathId, words: Vec<u64>) -> Vec<u64> {
+    let own = Vec.filled(words.len(), 0u64)
+    for li in own_bits(words, loans.metas.len()) {
+        if flow_on_own_storage(g, d, loans, slot, li) { own_set(mut own, 0, li) }
+    }
+    own
+}
+
+/// The loans that keep the storage of `path` lent: `flow_inherited_words`, but a repeat slot on the way
+/// up adds only those on its own storage. A slice of `k.kids` borrows what `k` borrows, not what a
+/// grandchild of `k` holds.
+priv fn flow_lent_words(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, sc: OriginScratch, path: OwnPathId) -> Vec<u64> {
+    let out = Vec.filled(sc.word_stride.to_u64(), 0u64)
+    let at: Option<OwnPathId> = .Some(path)
+    while at is .Some(level) {
+        if flow_stands_for_deeper(d, level, path) {
+            live_or(mut out, 0, flow_own_storage_words(g, d, loans, level, flow_path_words(d, sc, level, false)), 0, out.len())
+        } else if flow_path_any(d, sc, level, false) {
+            flow_path_or_into(d, sc, level, false, mut out)
+            break
+        }
+        at = d.tree.paths[blood.Ordinal.index(level)].up
+    }
+    out
+}
+
+/// Takes out of `words`, held at `slot`, what two positions `slot` stands for cannot share: a loan on
+/// the storage of a recursive value names the value and no slice in it.
+priv fn flow_drop_unshared(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, slot: OwnPathId, mut words: Vec<u64>) {
+    let root = flow_root(d, d.tree.paths[blood.Ordinal.index(slot)].root) ?? return
+    if !d.unslotted_cut_roots.contains(root) { return }
+    let own = flow_own_storage_words(g, d, loans, slot, words)
+    for k in 0..words.len() { words[k] = words[k] & ~own[k] }
+}

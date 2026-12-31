@@ -232,7 +232,7 @@ priv fn flow_seed_source(
                     && handle_is_ref(path_handle(ctx.d, path))
                     && !callee_own_slot
                     && flow_targets_hold_ref_to(ctx.g, ctx.env, ctx.d, targets, target_steps, arg_ty, steps)
-                let src = if is_slot { flow_slot_source(ctx.g, ctx.d, ctx.m, path) } else { flow_source(ctx.g, ctx.d, ctx.m, path) }
+                let src = flow_lent_source(ctx, path, source, is_slot)
                 let seed_kind = flow_seed_kind(ctx.g, ctx.d, op, binder, steps, path, kind, is_slot)
                 let lid = flow_mint(mut loans, Option<blood.cfg.PlaceId>.None, [path], seed_kind, op, blood.cfg.Point.BeforeOp { op }, move src, LoanRole.Result)
                 let li = blood.Ordinal.index(lid)
@@ -243,6 +243,13 @@ priv fn flow_seed_source(
         }
     }
     false
+}
+/// The source of the loan a call's result takes on argument place `path`. What a recursive value holds
+/// past the level where its type repeats has no place of its own to name, so a `Held` loan on it names
+/// the value's root but lives on in what the value holds.
+priv fn flow_lent_source(ctx: FlowLoanCtx, path: OwnPathId, source: blood.OriginSource, is_slot: bool) -> LoanSource {
+    if source is .Held && ctx.d.unslotted_cut_roots.contains(path) { return .Reborrow { root: ctx.d.tree.paths[blood.Ordinal.index(path)].root } }
+    if is_slot { flow_slot_source(ctx.g, ctx.d, ctx.m, path) } else { flow_source(ctx.g, ctx.d, ctx.m, path) }
 }
 /// Whether `op` is an intrinsic that moves or copies its `move` operand verbatim without
 /// borrowing from behind any handle it holds (so `flow_seed_moved` does not mint a child loan
@@ -541,9 +548,10 @@ priv fn flow_seed_entry_loans(
         // place of this frame (`flow_held_entry_slot`). A clone of the element keeps the views
         // it held and nothing of `v`, which stays free to write (`v.push(v.items[0].clone())`);
         // a borrow of `v`'s storage is a use loan of its own.
-        // A slot standing for handles further in (`c[]` of `mut c: [[[u64]; 1]; 1]`) is a handle.
+        // A slot standing for handles further in (`c[]` of `mut c: [[[u64]; 1]; 1]`) is a handle,
+        // unless it is a repeat slot, which holds what lies deeper and is no handle itself.
         if binder == .Mut && has_steps && handle == .Storage
-            && !flow_entry_opaque_path(ctx.d, path) {
+            && (!flow_entry_opaque_path(ctx.d, path) || flow_is_repeat_slot(ctx.d, path)) {
             if !folds_view && vi >= ctx.d.type_slot_count
                 && flow_extra_uncut_slot(ctx.g, ctx.env, ctx.d, mut memo, mut uncut_tys, path) {
                 continue
@@ -565,6 +573,14 @@ priv fn flow_seed_entry_loans(
         let loan = flow_mint(mut loans, Option<blood.cfg.PlaceId>.None, [path], kind, zero, blood.cfg.Point.BlockEntry { block: ctx.g.entry }, move source, LoanRole.Entry)
         if folds_view { loans.metas[blood.Ordinal.index(loan)].folds_view = true }
         if loans.entry_param_loans[i] is Option.None { loans.entry_param_loans[i] = Option.Some { value: loan } }
+        // A value read out of a recursive parameter borrows what the parameter holds, not its place.
+        // The loan is a `View` even for a `move` parameter, whose own loan is `Mut`. A slice may still be
+        // written through it where it lies (`check_held_entry_slot_safe`), not through a copy
+        // (`flow_bound_deep_copy`).
+        if ctx.d.unslotted_cut_roots.contains(path) {
+            let held = flow_mint(mut loans, .None, [], .View, zero, .BlockEntry { block: ctx.g.entry }, .External(.Held { input: i.to_u32(), steps: [] }), .Entry)
+            loans.recursive_held.push((loan, held))
+        }
         // A read-only open position (`flow_read_only_open`: `x: T`, `b.v`, `a[0]` of `a: [T; 1]`,
         // `v.v` behind a `view`) is, on a `T = [u64]` instance, the caller's slice itself: a
         // copy or `.clone()` of it carries this read-only bound wherever it is copied out from,
@@ -1255,6 +1271,9 @@ priv fn flow_loans(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, m: ModeRes
     let uncut_tys: Vec<Option<bool>> = []
     let fold_memos = fold_memos_new()
     flow_seed_entry_loans(ctx, zero, mut esc_memo, mut uncut_tys, mut fold_memos, mut loans)
+    if loans.metas.any({ loan => flow_param_holds_deep(d, loan) }) {
+        loans.deep_copy_bound = .Some(flow_mint(mut loans, .None, [], .View, zero, .BlockEntry { block: g.entry }, .Static, .Copy))
+    }
     flow_seed_param_behind(ctx, mut esc_memo, mut fold_memos, mut loans)
     flow_seed_use_loans(ctx, holders, mut loans)
     let defs = own_temp_defs(g, TempDefMode.Last)
