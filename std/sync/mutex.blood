@@ -189,6 +189,8 @@ priv fn mutex_lock_raw_slow(state_a: u64, initial: u32) {
         }
         parked = true;
         std.rt.park_u32_raw(state_a, MUTEX_LOCKED_CONTENDED);
+        // One look, where [[mutex_lock_slow_inner]] waits a little ([[mutex_after_wake]]): this lock is for the runtime
+        // itself, also for the lock checker and a deterministic scheduler, where nothing may depend on the clock.
         cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Relaxed);
         continue
     }
@@ -257,27 +259,53 @@ pub fn std.rt.mutex_lock_no_hint_at(state_a: u64, owner_a: u64) {
     if ld_ts != 0u64 { std.rt.lockdep_after_acquire(ld_ts, state_a, std.dbg_site()) }
 }
 
-/// How often [[mutex_after_wake]] looks, and how many pauses it makes before each look. A look takes the word away
-/// from the thread that's using it, so they're a little apart.
+/// How often [[mutex_after_wake]] looks. All the looks and the waits before them take about 3 microseconds.
 priv const MUTEX_WAKE_LOOKS: u32 = 12u32;
-priv const MUTEX_WAKE_PAUSES: u32 = 8u32;
+
+/// How many multiplications [[mutex_wait_a_look]] does one after the other, about a quarter of a microsecond. They bound
+/// the wait because each takes about three cycles on current x86-64 and arm64 cores. A pause takes 10 to 140, and
+/// reading the clock would keep every test that can reach a `Mutex` out of the VM.
+priv const MUTEX_LOOK_MULTIPLIES: u32 = 200u32;
 
 /// The lock word for a thread that was just woken. Often another one has taken the lock before this one was awake.
-/// Going back to sleep takes far longer than most holders do, so it waits a little for the lock to come free. Under
+/// Going back to sleep takes far longer than most holders do, so it waits a little for the lock to come free. The
+/// looks are a little apart, because each one moves the word's cache line away from the thread that's using it. Under
 /// the VM no other thread can change the word meanwhile, so it doesn't wait.
-@inline
+@inline(never)
 priv fn mutex_after_wake(state_a: u64) -> u32 {
+    let (word, _) = mutex_look_until_free(state_a);
+    word
+}
+
+/// The lock word [[mutex_after_wake]] saw last, and how often it waited for another look.
+@inline(always)
+priv fn mutex_look_until_free(state_a: u64) -> (u32, u32) {
     let cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Relaxed);
+    let looks: u32 = 0;
     if std.perf.steps() == 0 {
-        let looks: u32 = 0;
-        while (cur == MUTEX_LOCKED || cur == MUTEX_LOCKED_CONTENDED) && looks < MUTEX_WAKE_LOOKS {
-            for _ in 0..MUTEX_WAKE_PAUSES { std.rt.spin_loop_hint() };
+        while mutex_is_held(cur) && looks < MUTEX_WAKE_LOOKS {
+            let _ = mutex_wait_a_look();
             cur = std.rt.atomic_load_at<u32>(state_a, Ordering.Relaxed);
             looks = looks + 1;
         }
     }
-    cur
+    (cur, looks)
 }
+
+/// Waits a little between two looks. Each multiplication needs the one before, so they can't overlap, and the compiler
+/// can't see through `black_box`, so it can't work them out ahead or do them only once. Returns their product, which
+/// shows a test that all of them were done.
+@inline(always) @overflow(wrap)
+priv fn mutex_wait_a_look() -> u64 {
+    std.rt.spin_loop_hint();
+    std.rt.spin_loop_hint();
+    let x: u64 = 1;
+    for _ in 0..MUTEX_LOOK_MULTIPLIES { x = std.u64.black_box(x * 0x9e37_79b9_7f4a_7c15u64) }
+    x
+}
+
+@inline(always)
+priv fn mutex_is_held(word: u32) -> bool { word == MUTEX_LOCKED || word == MUTEX_LOCKED_CONTENDED }
 
 @cold
 priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bool, suspendable: bool) {
