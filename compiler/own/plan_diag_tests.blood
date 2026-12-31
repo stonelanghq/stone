@@ -446,6 +446,75 @@ test "generic borrow hints explain std.Storable for owned state and copied local
     assert !blood.diag.diag_hint(borrowed, names).contains("std.Storable")
 }
 
+test "a closure lends a generic place to a callback only under std.Storable, and the hint says so" {
+    let hdr = """
+        ${STRICT_STD}${P0_STD}namespace p
+        struct State { n: u32 }
+        struct Tagged { tag: view str }
+        struct Pair<A, B> { a: A, b: B }
+        fn run(f: (u32) -> u32) -> u32 { f(1) }
+        fn nest(f: () -> u32) -> u32 { f() }
+
+        """
+    let names = blood.drive_core.slot_names_of(.Some(
+        blood.Presentation { name: "p.lend", docs: "", locals: [], slots: [], type_params: ["R", "S"] },
+    ))
+    // `back` may keep a view of its own in the place it is lent, whatever it returns.
+    let open: Vec<str> = [
+        "fn lend<R: std.Storable, S>(mut s: S, back: (mut S, u32) -> u32) -> u32 { run({ x => back(mut s, x) }) }",
+        "fn lend<R: std.Storable, S>(mut s: S, back: (mut S, u32) -> ()) -> u32 { run({ x => back(mut s, x); x }) }",
+        "fn lend<R: std.Storable, S>(mut s: S, back: (mut S, u32) -> u32) -> u32 { nest({ => run({ x => back(mut s, x) }) }) }",
+    ]
+    for c in open {
+        let pb = compile_probe_closed("${hdr}${c}", ".lend")?
+        std.r#test.assert_msg(pb.verdict == "view_escapes", "verdict=${pb.verdict} src=${c}")
+        let d = pd_reject(pb.cfg, pb.env, pb.callees)?
+        assert pd_tag_num(d.args, "storable_param") == .Some(1u64)
+        let hint = blood.diag.diag_hint(d, names)
+        std.r#test.assert_msg(hint.contains("add `S: std.Storable`") && !hint.contains(".clone()"), "hint=${hint} src=${c}")
+        let msg = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Rejected { diags: [move d] }, names))
+        std.r#test.assert_msg(!msg.contains("storable_param"), "msg=${msg}")
+        let bounded = c.replace("S>(", "S: std.Storable>(")
+        let fixed = compile_probe_closed("${hdr}${bounded}", ".lend")?.verdict
+        std.r#test.assert_msg(fixed == "accepted", "verdict=${fixed} src=${bounded}")
+    }
+
+    // No such hint for a place that holds a view under any bound, nor where the closure stores the
+    // value itself, which the bound doesn't change.
+    let held: Vec<str> = [
+        "fn lend<R, S: std.Clone>(mut s: S, t: S) -> u32 { run({ x => s = t.clone(); x }) }",
+        "fn lend<R, S: std.Clone>(mut s: S, each: ((S) -> u32) -> u32) -> u32 { each({ y => s = y.clone(); 1 }) }",
+        "fn lend(mut s: Tagged, back: (mut Tagged, u32) -> u32) -> u32 { run({ x => back(mut s, x) }) }",
+        "fn lend(mut s: Tagged, t: view str) -> u32 { run({ x => s.tag = t; x }) }",
+        "fn lend<R, S>(mut s: Pair<S, view str>, back: (mut Pair<S, view str>) -> u32) -> u32 { run({ x => back(mut s) }) }",
+    ]
+    for c in held {
+        let pb = compile_probe_closed("${hdr}${c}", ".lend")?
+        std.r#test.assert_msg(pb.verdict == "view_escapes", "verdict=${pb.verdict} src=${c}")
+        let d = pd_reject(pb.cfg, pb.env, pb.callees)?
+        assert !pd_has_tag(d.args, "storable_param")
+        assert !blood.diag.diag_hint(d, names).contains("std.Storable")
+    }
+
+    // A named type that owns its data needs no bound.
+    let known = "fn lend(mut s: State, back: (mut State, u32) -> u32) -> u32 { run({ x => back(mut s, x) }) }"
+    assert compile_probe_closed("${hdr}${known}", ".lend")?.verdict == "accepted"
+}
+
+test "a generic lend tells its caller what the callback may keep, even when it returns a u32" {
+    let hdr = """
+        ${STRICT_STD}${P0_STD}namespace p
+        struct Tagged { tag: view str }
+        fn lend<S>(mut s: S, back: (mut S) -> u32) -> u32 { back(mut s) }
+        fn text() -> str { "abc" }
+
+        """
+    let kept = "fn keep() -> u64 { let s = Tagged { tag: \"x\" }; { let t = text(); let _ = lend(mut s, { mut d => d.tag = t; 1 }) }; s.tag.len }"
+    assert compile_probe_closed("${hdr}${kept}", ".keep")?.verdict == "view_escapes"
+    let outlives = "fn keep() -> u64 { let s = Tagged { tag: \"x\" }; let t = text(); let _ = lend(mut s, { mut d => d.tag = t; 1 }); s.tag.len }"
+    assert compile_probe_closed("${hdr}${outlives}", ".keep")?.verdict == "accepted"
+}
+
 test "generic borrow hints cover move callbacks, rvalues, destructured bindings, and wrappers" {
     let hdr = "${STRICT_STD}${P0_STD}namespace p\n"
     let pres_p = blood.Presentation { name: "p.run", docs: "", locals: [], slots: [], type_params: ["P"] }
