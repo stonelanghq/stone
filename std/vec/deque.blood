@@ -496,6 +496,7 @@ priv fn vd_copy_numbers<T: std.Clone>(d: std.VecDeque<T>) -> buf<T> {
 }
 
 /// The items of a deque that isn't empty, front to back, each cloned to its place.
+@inline(never)
 @overflow(wrap)
 priv fn vd_copy_items<T: std.Clone>(d: std.VecDeque<T>) -> buf<T> {
     let n: u64 = d.len()
@@ -520,7 +521,46 @@ priv fn vd_clone_to<T: std.Clone>(to: u64, x: T) {
 priv fn vd_gather<T>(mut d: std.VecDeque<T>) {
     let fl: u64 = d.ends[0].len()
     if fl == 0 { return }
-    if fl <= d.ends[1].len() / 32 && vd_has_block<T>() && vd_gather_back<T>(mut d) { return }
+    if d.ends[1].len() == 0 {
+        let front: [T] = d.ends[0].slice_mut(0, fl)
+        if fl >= vd_reverse_min<T>() { vd_reverse<T>(mut front) } else { vd_reverse_slice<T>(mut front) }
+        std.slice.swap<buf<T>>(mut d.ends, 0, 1)
+        return
+    }
+    vd_gather_both<T>(mut d)
+}
+
+/// The fewest items that [[vd_reverse]] is quicker for than trading them one by one.
+@inline(always)
+priv fn vd_reverse_min<T>() -> u64 {
+    let size: u64 = std.mem.size_of<T>()
+    if size == 1 || size == 2 || size == 4 || size == 8 || size == 12 { 16 } else if size == 16 { 64 } else { std.u64.MAX }
+}
+
+/// [[vd_gather]] for two or three items with some on both ends: the back's go on top of the front's, in order.
+@inline(always)
+priv fn vd_gather_few<T>(mut d: std.VecDeque<T>) {
+    if d.ends[0].len() == 2 {
+        let front: [T] = d.ends[0].slice_mut(0, 2)
+        front.swap(0, 1)
+    }
+    let x: T = d.ends[1].pop()
+    if d.ends[1].len() == 1 {
+        let y: T = d.ends[1].pop()
+        d.ends[0].push(move y)
+    }
+    d.ends[0].push(move x)
+    std.slice.swap<buf<T>>(mut d.ends, 0, 1)
+}
+
+/// [[vd_gather]] with items on both ends.
+@inline(never)
+@overflow(wrap)
+priv fn vd_gather_both<T>(mut d: std.VecDeque<T>) {
+    let fl: u64 = d.ends[0].len()
+    let bl: u64 = d.ends[1].len()
+    if fl + bl <= 3 { return vd_gather_few<T>(mut d) }
+    if fl <= bl / 32 && vd_has_block<T>() && vd_gather_back<T>(mut d) { return }
     let front: buf<T> = vd_take<T>(mut d.ends[0])
     let first: [T] = front.slice_mut(0, fl)
     vd_reverse<T>(mut first)
@@ -574,13 +614,9 @@ pub fn std.VecDeque.for_each<T>(d: std.VecDeque<T>, f: |T| -> () fails E) fails 
 
 /// A list of the items, front to back, each cloned.
 pub fn std.VecDeque.to_vec_cloned<T: std.Clone>(d: std.VecDeque<T>) -> Vec<T> {
-    if std.perf.steps() == 0 && std.mem.size_of<T>() != 0 && d.len() != 0 {
-        // Pushing wins for a few numbers, and for a `str` by itself, but not for a struct with one.
-        if vd_is_number<T>() {
-            if d.len() >= 24 { return Vec<T> { items: vd_copy_numbers<T>(d) } }
-        } else if !std.mem.same_type<T, str>() {
-            return Vec<T> { items: vd_copy_items<T>(d) }
-        }
+    // Pushing wins for a few items, and for a `str` by itself, but not for a struct with one.
+    if !std.mem.same_type<T, str>() && std.mem.size_of<T>() != 0 && std.perf.steps() == 0 && d.len() >= (if std.mem.size_of<T>() < 24 { 24 } else { 4 }) {
+        return Vec<T> { items: if vd_is_number<T>() { vd_copy_numbers<T>(d) } else { vd_copy_items<T>(d) } }
     }
     let out: Vec<T> = Vec.with_capacity(d.len())
     let fl: u64 = d.ends[0].len()
@@ -589,38 +625,51 @@ pub fn std.VecDeque.to_vec_cloned<T: std.Clone>(d: std.VecDeque<T>) -> Vec<T> {
     out
 }
 
-/// Whether an item of `s` equals `x`, looking from its end first if `back`: a deque's front stack has the
-/// items nearest the front there. Text has its own search. Of other items over 8 bytes, 4 are compared
-/// between branches, since comparing two may take a while, and of smaller ones 16.
-@inline(always)
-@overflow(wrap)
-priv fn vd_has<T: std.Eq>(s: [T], x: T, back: bool) -> bool {
-    if std.mem.same_type<T, str>() { return str_find<T>(s, x, back) < s.len }
-    if std.mem.size_of<T>() > 8 { vd_has_in<T>(s, x, back, 4) } else { vd_has_in<T>(s, x, back, 16) }
-}
-
-@inline(always)
-@overflow(wrap)
-priv fn vd_has_in<T: std.Eq>(s: [T], x: T, back: bool, step: u64) -> bool {
+/// Whether an item of `s` equals `x`, comparing 16 items between branches. The loop is
+/// [[std.Vec.contains]]'s own: having that call this one made it 1.3 times slower on 100 `u32`s.
+@inline
+priv fn vd_has<T: std.Eq>(s: [T], x: T) -> bool {
     let n: u64 = s.len
-    let blocks: u64 = n / step
-    let rest: u64 = n - blocks * step
-    // The items that don't fill a block are the last ones looked at, whichever end comes first.
+    let blocks: u64 = n / 16
     for blk in 0..blocks {
-        let at: u64 = if back { n - (blk + 1) * step } else { blk * step }
-        let chunk: [T] = s[at..at + step]
+        let chunk: [T] = s[blk * 16..blk * 16 + 16]
         let hit: u8 = 0
-        for k in 0..step { hit = hit | (if std.Eq.eq(chunk[k], x) { 1u8 } else { 0u8 }) }
+        for k in 0..16u64 { hit = hit | (if std.Eq.eq(chunk[k], x) { 1u8 } else { 0u8 }) }
         if hit != 0 { return true }
     }
-    for k in 0..rest { if std.Eq.eq(s[if back { rest - 1 - k } else { n - rest + k }], x) { return true } }
+    for i in blocks * 16..n { if std.Eq.eq(s[i], x) { return true } }
     false
+}
+
+/// [[vd_has]] with 4 items between branches, for ones that may take a while to compare.
+@inline(always)
+@overflow(wrap)
+priv fn vd_has_by_four<T: std.Eq>(s: [T], x: T) -> bool {
+    let n: u64 = s.len
+    let blocks: u64 = n / 4
+    for blk in 0..blocks {
+        let chunk: [T] = s[blk * 4..blk * 4 + 4]
+        let hit: u8 = 0
+        for k in 0..4u64 { hit = hit | (if std.Eq.eq(chunk[k], x) { 1u8 } else { 0u8 }) }
+        if hit != 0 { return true }
+    }
+    for i in blocks * 4..n { if std.Eq.eq(s[i], x) { return true } }
+    false
+}
+
+/// [[vd_has]] the way that suits `T`. Text has its own search.
+@inline(always)
+priv fn vd_has_any<T: std.Eq>(s: [T], x: T) -> bool {
+    let size: u64 = std.mem.size_of<T>()
+    if std.mem.same_type<T, str>() { return str_find<T>(s, x, false) < s.len }
+    if size == 16 || size == 24 || size == 32 { return vd_has_by_four<T>(s, x) }
+    vd_has(s, x)
 }
 
 /// Whether an item equals `x`.
 @inline
 pub fn std.VecDeque.contains<T: std.Eq>(d: std.VecDeque<T>, x: T) -> bool {
-    vd_has<T>(d.ends[0].slice(0, d.ends[0].len()), x, true) || vd_has<T>(d.ends[1].slice(0, d.ends[1].len()), x, false)
+    vd_has_any<T>(d.ends[0].slice(0, d.ends[0].len()), x) || vd_has_any<T>(d.ends[1].slice(0, d.ends[1].len()), x)
 }
 
 /// Which stack holds logical index `i`, and where in it. Past the end the place is past the back stack's.
@@ -730,10 +779,8 @@ pub fn std.VecDeque.truncate<T>(mut d: std.VecDeque<T>, len: u64) {
     vd_drop_range<T>(mut d.ends[0], 0, fl - len)
 }
 
-priv fn vd_memmove(dst: u64, doff: u64, src: u64, soff: u64, n: u64) = @intrinsic("rt_memmove")
-
 /// Drops `b[from..to]` and moves the rest down. Swaps keep every slot filled, so only the dropped items
-/// reach the end that's cut off. Numbers have nothing to drop, so they're written over.
+/// reach the end that's cut off.
 @overflow(wrap)
 priv fn vd_drop_range<T>(mut b: buf<T>, from: u64, to: u64) {
     if from >= to { return }
@@ -741,13 +788,7 @@ priv fn vd_drop_range<T>(mut b: buf<T>, from: u64, to: u64) {
     let count: u64 = to - from
     if to < n {
         let s: [T] = b.slice_mut(0, n)
-        if vd_is_number<T>() && std.perf.steps() == 0 {
-            let size: u64 = std.mem.size_of<T>()
-            let at: u64 = sl_slice_ptr<T>(s)
-            vd_memmove(at, from * size, at, to * size, (n - to) * size)
-        } else {
-            for i in to..n { s.swap(i - count, i) }
-        }
+        for i in to..n { s.swap(i - count, i) }
     }
     b.truncate(n - count)
 }
