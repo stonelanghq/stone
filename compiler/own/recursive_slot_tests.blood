@@ -229,10 +229,107 @@ test "a walk that writes elements is refused on a tree of read-only slices" {
     assert rs_call_verdict("fn set(mut t: Tree, x: [u64]) { for k in mut t.kids { for j in mut k.kids { j.v = x } } }\nfn f(mut e: [u64], r: [u64]) { let t = Tree { v: e, kids: [Tree { v: e, kids: [Tree { v: e, kids: [] }] }] }\n set(mut t, r)\n t.kids[0].kids[0].v[0] = 1 }")? == "cannot_mutate_immutable_borrow"
 }
 
-test "a clone of a node deep in a read-only tree stays read-only in a list" {
-    let clone = "let b: std.Vec<Tree> = [t.kids[0].kids[0].clone()]\n for k in mut b { k.kids[0].v[0] = 1 }"
-    assert rs_call_verdict("fn f(t: Tree) { ${clone} }")? == "cannot_mutate_immutable_borrow"
-    assert rs_call_verdict("fn f(move t: Tree) { ${clone} }")? == "accepted"
+test "a clone of a node deep in a tree holds the tree's slices read-only" {
+    let walk = "for k in mut b { k.kids[0].v[0] = 1 }"
+    assert rs_call_verdict("fn f(t: Tree) { let b: std.Vec<Tree> = [t.kids[0].kids[0].clone()]\n ${walk} }")? == "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("fn f(move t: Tree) { let b: std.Vec<Tree> = [t.kids[0].kids[0].clone()]\n ${walk} }")? == "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("fn f(move t: Tree) { let b: std.Vec<Tree> = [move t]\n ${walk} }")? == "accepted"
+}
+
+test "a slice copied to another depth of a tree cannot be written through the tree" {
+    let write = "fn walk(mut t: Tree) { t.v[0] = 1\n t.kids[0].v[0] = 2 }\n"
+    let refused = "cannot_mutate_immutable_borrow"
+    assert rs_walk_verdict("${write}fn f(mut t: Tree) { for k in mut t.kids { k.v = k.kids[0].v\n walk(mut k) } }")? == refused
+    assert rs_walk_verdict("${write}fn f(mut t: Tree) { for k in mut t.kids { k.v = k.kids[0].clone().v\n walk(mut k) } }")? == refused
+    assert rs_walk_verdict("${write}fn first(t: Tree) -> [u64] { t.v }\nfn f(mut t: Tree) { for k in mut t.kids { k.v = first(k.kids[0])\n walk(mut k) } }")? == refused
+    assert rs_walk_verdict("${write}fn f(mut t: Tree) { for k in mut t.kids { let c = k.kids[0].clone()\n std.Vec.push<Tree>(mut k.kids, move c)\n walk(mut k) } }")? == refused
+    assert rs_walk_verdict("${write}fn f(mut t: Tree) { for k in mut t.kids { walk(mut k) } }")? == "accepted"
+}
+
+test "plain data copied to another depth of a tree holds its slices read-only" {
+    let hit = "fn hit(mut w: One) { if move w is .One { s } { s[0] = 1 }\n w = One.None }\n"
+    for (defs, field, first, second) in [
+        ("", "[u64]", "t.w[0] = 1", "t.kids[0].w[0] = 2"),
+        ("struct W { s: [u64] }\n", "W", "t.w.s[0] = 1", "t.kids[0].w.s[0] = 2"),
+        ("struct V { s: [u64] }\nstruct W { v: V, n: u64 }\n", "W", "t.w.v.s[0] = 1", "t.kids[0].w.v.s[0] = 2"),
+        ("struct W<T> { x: T }\n", "W<[u64]>", "t.w.x[0] = 1", "t.kids[0].w.x[0] = 2"),
+        ("struct W { s: [u64] }\n", "[W; 1]", "t.w[0].s[0] = 1", "t.kids[0].w[0].s[0] = 2"),
+        ("enum One { None, One { s: [u64] } }\n${hit}", "One", "hit(mut t.w)", "hit(mut t.kids[0].w)"),
+    ] {
+        let node = "${defs}struct Node { w: ${field}, kids: std.Vec<Node> }\nfn set(mut a: ${field}, b: ${field}) { a = b }\nfn call(g: () -> ${field}) -> ${field} { g() }\nfn walk(mut t: Node) { ${first}\n ${second} }\n"
+        let misses = ""
+        for (copy, want) in [
+            ("", "accepted"),
+            ("k.w = k.kids[0].w\n ", "cannot_mutate_immutable_borrow"),
+            ("let q = k.kids[0].w\n k.w = q\n ", "cannot_mutate_immutable_borrow"),
+            ("let q = k.kids[0].w\n set(mut k.w, q)\n ", "cannot_mutate_immutable_borrow"),
+            ("k.w = move k.kids[0].w\n ", "check:move_from_index"),
+            ("let q = call({ => k.kids[0].w })\n k.w = q\n ", "view_escapes"),
+        ] {
+            let got = rs_walk_verdict("${node}fn f(mut t: Node) { for k in mut t.kids { ${copy}walk(mut k) } }")?
+            if got != want { misses.push("${copy}: ${got}; ") }
+        }
+        for (store, want) in [
+            ("t.w = m.kids[0].w", "accepted"),
+            ("t.w = t.kids[0].kids[0].w", "cannot_mutate_immutable_borrow"),
+            ("set(mut t.w, t.kids[0].kids[0].w)", "cannot_mutate_immutable_borrow"),
+        ] {
+            let got = rs_walk_verdict("${node}fn f(mut t: Node, mut m: Node) { ${store}\n walk(mut t) }")?
+            if got != want { misses.push("${store}: ${got}; ") }
+        }
+        std.r#test.assert_msg(misses == "", "${field}: ${misses}")
+    }
+}
+
+test "a row that owns something and holds a slice cannot be copied to another depth of a tree" {
+    let node = "struct W { b: std.Vec<u8>, s: [u64] }\nstruct Node { w: W, kids: std.Vec<Node> }\nfn walk(mut t: Node) { t.w.s[0] = 1\n t.kids[0].w.s[0] = 2 }\n"
+    let misses = ""
+    for (copy, want) in [
+        ("", "accepted"),
+        ("k.w = k.kids[0].w\n ", "mut_place_empty"),
+        ("let q = k.kids[0].w\n k.w = q\n ", "live_view"),
+        ("k.w = k.kids[0].w.clone()\n ", "cannot_mutate_immutable_borrow"),
+    ] {
+        let got = rs_walk_verdict("${node}fn f(mut t: Node) { for k in mut t.kids { ${copy}walk(mut k) } }")?
+        if got != want { misses.push("${copy}: ${got}; ") }
+    }
+    std.r#test.assert_msg(misses == "", misses)
+}
+
+test "a tree whose child list is a slice can be written where it lies" {
+    let node = "struct Flat { v: [u64], kids: [Flat] }\nfn walk(mut t: Flat) { t.v[0] = 1\n t.kids[0].v[0] = 2 }\n"
+    assert rs_walk_verdict("${node}fn f(mut t: Flat, mut y: [u64]) { t.kids[0].v[0] = 1\n t.kids[0].v = y\n walk(mut t) }")? == "accepted"
+}
+
+test "a slice handed back out of a tree by a function that may write it is still the tree's" {
+    let defs = "fn walk(mut t: Tree) { t.v[0] = 1\n t.kids[0].kids[0].v[0] = 2 }\nfn deep(mut t: Tree) -> [u64] { t.kids[0].kids[0].v }\n"
+    let f = "fn f(mut t: Tree, mut y: [u64]) { let q = deep(mut t)\n t.v = STORED\n walk(mut t) }"
+    assert rs_walk_verdict("${defs}${f.replace("STORED", "y")}")? == "accepted"
+    assert rs_walk_verdict("${defs}${f.replace("STORED", "q")}")? == "live_view"
+}
+
+test "a copy from deep in a parameter cannot be written for now, even when nothing else uses it" {
+    let defs = "struct W { s: [u64] }\nstruct Node { w: W, kids: std.Vec<Node> }\nstruct Line { a: [Node; 1] }\n"
+    assert rs_call_verdict("${defs}fn f(mut rows: [Line]) { rows[0].a[0].kids[0].w.s[0] = 1 }")? == "accepted"
+    assert rs_call_verdict("${defs}fn f(mut rows: [Line]) { let w = rows[0].a[0].kids[0].w\n w.s[0] = 1 }")? == "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("fn f(mut t: Tree) { let b: std.Vec<Tree> = [t.kids[0].kids[0].clone()]\n for k in mut b { k.kids[0].v[0] = 1 } }")? == "cannot_mutate_immutable_borrow"
+}
+
+test "a node read out of a read-only tree cannot be written" {
+    let refused = "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("fn f(t: Tree) { let c = t.kids[0]\n c.kids[0].kids[0].v[0] = 1 }")? == refused
+    assert rs_call_verdict("fn f(t: Tree) { for k in t.kids { let c = k\n c.kids[0].v[0] = 1 } }")? == refused
+    assert rs_call_verdict("fn f(t: Tree, mut o: Tree) { o.kids[0].kids[0].v = t.kids[0].kids[0].v\n o.kids[0].kids[0].v[0] = 1 }")? == refused
+}
+
+test "a copy of a slice of trees writes the same trees" {
+    assert rs_call_verdict("fn f(mut ts: [Tree]) { let s = ts\n s[0].kids[0].v[0] = 1 }")? == "accepted"
+}
+
+test "a walk hands on the children of a child it reached in a loop" {
+    let write = "fn walk(mut t: Tree) { t.v[0] = 1\n t.kids[0].v[0] = 2 }\n"
+    assert rs_walk_verdict("${write}fn f(mut t: Tree) { for k in mut t.kids { walk(mut k.kids[0]) } }")? == "accepted"
+    assert rs_walk_verdict("${write}fn f(mut t: Tree) { for k in mut t.kids { for j in mut k.kids { walk(mut j) } } }")? == "accepted"
 }
 
 test "a slice stored into a tree of two types is in one place of it" {
