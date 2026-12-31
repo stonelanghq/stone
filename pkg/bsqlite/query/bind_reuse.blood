@@ -23,7 +23,9 @@ priv struct OuterPatch {
 priv struct BindReuse {
     priv depth: u64,
     /// The child right after `bind_query` on its first run, outer scopes cleared.
-    priv snapshot: Option<Query> = .None,
+    /// Empty or one Query: held on the heap, so moving a BindReuse (the
+    /// runner does several times a run) doesn't copy a whole Query.
+    priv snapshot: Vec<Query> = [],
     priv patches: Vec<OuterPatch> = [],
     /// Bind produced something the patches can't account for: always bind.
     priv off: bool = false,
@@ -31,6 +33,113 @@ priv struct BindReuse {
     priv armed: bool = false,
     /// Bytes of `snapshot` charged to `env.retained`; the runner releases them.
     priv charged: u64 = 0,
+    /// This run's child is the patched snapshot (bind_or_reuse sets it).
+    priv live: bool = false,
+    /// What run_bound and dispatch_bound worked out from the snapshot's
+    /// first run without reading an outer value; live runs reuse it.
+    priv checks: Option<RunChecks> = .None,
+}
+
+/// Post-bind work that depends on the child's shape, never on the values
+/// patched into it: the may-fail walks read node kinds and column specs, and
+/// slot demand reads which columns the nodes name.
+priv struct RunChecks {
+    /// The shape they ran on; a live run of another shape works them out again.
+    priv n_exprs: u64,
+    priv n_cols: u64,
+    priv need: u64,
+    /// reject_indexed_between passed, and no `||` is in the child: a
+    /// concatenation's length budget reads literal values.
+    priv between_ok: bool,
+    /// slot_demand's result, for the dispatch state it ran in.
+    priv demand_known: bool = false,
+    priv demand_n_exprs: u64 = 0,
+    priv demand_need_cmp: u64 = 0,
+    priv demand_stream: bool = false,
+    priv resident: Vec<bool> = [],
+    priv blob_len_only: Vec<bool> = [],
+}
+
+/// The runner armed the snapshot for this run at `depth`.
+priv fn reuse_armed(env: Scope, depth: u64) -> bool {
+    match env.bind_reuse {
+        .Some(br) => br.depth == depth && br.armed && !env.no_check_reuse,
+        .None => false,
+    }
+}
+
+/// This live run of the snapshot at `depth` may skip run_bound's checks:
+/// the first run passed them on the same shape.
+priv fn live_checks(env: Scope, depth: u64, q: Query) -> bool {
+    if env.no_check_reuse { return false }
+    let .Some(br) = env.bind_reuse else { return false }
+    if br.depth != depth || !br.live { return false }
+    let .Some(c) = br.checks else { return false }
+    c.between_ok && c.n_exprs == q.exprs.len() && c.n_cols == q.cols.len() && c.need == q.need
+}
+
+priv fn has_concat(q: Query) -> bool {
+    for node in q.exprs {
+        if node.kind is .Bin(x) && x.op == OP_CONCAT { return true }
+    }
+    false
+}
+
+/// Keeps the checks of the run whose bind became the snapshot at `depth`.
+/// Only that run moves `env.bind_reuse`; later runs read the checks by borrow.
+priv fn keep_checks(mut env: Scope, depth: u64, q: Query) {
+    let want: bool = match env.bind_reuse {
+        .Some(br) => br.depth == depth && !br.live && !br.off && br.snapshot.len() == 1 && br.checks is .None,
+        .None => false,
+    }
+    if !want { return }
+    let .Some(st) = std.mem.replace(mut env.bind_reuse, .None) else { return }
+    st.checks = .Some(RunChecks {
+        n_exprs: q.exprs.len(), n_cols: q.cols.len(), need: q.need,
+        between_ok: !has_concat(q),
+    })
+    env.bind_reuse = .Some(move st)
+}
+
+/// The kept slot demand fits this dispatch state.
+priv fn demand_fits(c: RunChecks, q: Query) -> bool {
+    c.demand_known && c.demand_n_exprs == q.exprs.len() &&
+        c.demand_need_cmp == q.need_cmp && c.demand_stream == q.stream
+}
+
+/// apply_slot_demand, kept from the snapshot's first run for its live runs.
+priv fn apply_slot_demand_kept(mut q: Query, t: TableRef, mut env: Scope, depth: u64) {
+    if env.bind_reuse is .None || env.no_check_reuse {
+        apply_slot_demand(mut q, t)
+        return
+    }
+    let (live, record): (bool, bool) = match env.bind_reuse {
+        .Some(br) if br.depth == depth => match br.checks {
+            .Some(c) => (br.live && demand_fits(c, q), !br.live && !c.demand_known),
+            .None => (false, false),
+        },
+        _ => (false, false),
+    }
+    if live {
+        let .Some(br) = env.bind_reuse else { return }
+        let .Some(c) = br.checks else { return }
+        q.resident = c.resident.clone()
+        q.blob_len_only = c.blob_len_only.clone()
+        return
+    }
+    apply_slot_demand(mut q, t)
+    if !record { return }
+    let .Some(st) = std.mem.replace(mut env.bind_reuse, .None) else { return }
+    if std.mem.replace(mut st.checks, .None) is .Some(c) {
+        c.demand_known = true
+        c.demand_n_exprs = q.exprs.len()
+        c.demand_need_cmp = q.need_cmp
+        c.demand_stream = q.stream
+        c.resident = q.resident.clone()
+        c.blob_len_only = q.blob_len_only.clone()
+        st.checks = .Some(move c)
+    }
+    env.bind_reuse = .Some(move st)
 }
 
 /// SQLite storage class of a value: a patch only reuses a bind made for the
@@ -54,7 +163,8 @@ priv fn scope_patch_val(outer: Option<OuterScope>, extra: [OuterScope], slot: Ou
 /// runner's scopes) have the classes it was bound for.
 priv fn reusable_child(br: BindReuse, outer: Option<OuterScope>, extra: [OuterScope]) -> Option<Query> {
     if br.off { return .None }
-    let .Some(snap) = br.snapshot else { return .None }
+    if br.snapshot.len() != 1 { return .None }
+    let snap: Query = br.snapshot[0]
     for pt in br.patches {
         if pt.src != std.u32.MAX { continue }
         let .Some(v) = scope_patch_val(outer, extra, pt.slot, pt.col) else { return .None }
@@ -149,6 +259,7 @@ priv fn bind_or_reuse(mut q: Query, t: TableRef, mut env: Scope, depth: u64) fai
     if st.armed {
         apply_outer_patches(mut q, st.patches.view_of())?
         st.armed = false
+        st.live = true
         env.bind_reused += 1
         env.bind_reuse = .Some(move st)
         return
@@ -158,6 +269,8 @@ priv fn bind_or_reuse(mut q: Query, t: TableRef, mut env: Scope, depth: u64) fai
     let pre: Query = q.clone()
     bind_query(mut q, t)?
     env.bind_fresh += 1
+    st.live = false
+    st.checks = .None
     // Only a child run_query resolved straight to a stored table (root page
     // set) reaches bind unchanged by the outer row. An FTS5 table, view, CTE
     // or derived source goes through prepare_sources or fts_prepare_query
@@ -165,7 +278,7 @@ priv fn bind_or_reuse(mut q: Query, t: TableRef, mut env: Scope, depth: u64) fai
     // against them and replaces it with TRUE), so it never reuses.
     if t.root == 0 && !st.off {
         st.off = true
-        st.snapshot = .None
+        st.snapshot = []
         env.retained -= st.charged
         env.bind_charged -= st.charged
         st.charged = 0
@@ -183,12 +296,13 @@ priv fn bind_or_reuse(mut q: Query, t: TableRef, mut env: Scope, depth: u64) fai
                 charge(mut env.retained, sb)?
                 env.bind_charged += sb
                 st.charged = sb
-                st.snapshot = .Some(move snap)
+                st.snapshot = []
+                st.snapshot.push(move snap)
                 st.patches = move pl
             }
             .None => {
                 st.off = true
-                st.snapshot = .None
+                st.snapshot = []
                 env.retained -= st.charged
                 env.bind_charged -= st.charged
                 st.charged = 0
