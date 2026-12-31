@@ -48,6 +48,16 @@ BLOOD=/path/to/blood node bench/wasm/resolver-probe/run.mjs
 The probe requires all seven cases to return one resolved expression and rejects host imports.
 Each run uses an isolated store under `bench/wasm/out/` with `BLOOD_OBJ_CACHE=0`.
 
+## A JavaScript import that can throw
+
+`js-throw/run.mjs` times a call to a plain import against the same call declared
+`fails { std.js.Thrown }`, and then a call that throws. It needs Node 24.15 and LLVM 23:
+
+```sh
+BLOOD=/path/to/blood node bench/wasm/js-throw/run.mjs
+node --no-wasm-loop-unrolling bench/wasm/js-throw/run.mjs   # the same loops, not unrolled
+```
+
 ## Layout
 
 ```
