@@ -15,7 +15,9 @@ priv fn export_ty_needs_frame(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool 
 }
 
 /// Whether `op` is scope-free: strictly local and never touches `Arena`, heap/copy budgets,
-/// deferred drops, scopes, or any callee that might.
+/// deferred drops, scopes, or any callee that might. A `CCall` never is, and on wasm32 the trap latch
+/// relies on that: [[js_catching_enter]] adds 3 to a latch whose bit 0 the export's frame has set,
+/// and [[js_catching_leave]] takes 3 off to compare.
 priv fn export_op_is_scope_free(op: BirOp) -> bool {
     match op {
         BirOp.Const { .. }
@@ -897,24 +899,102 @@ priv fn export_emit_call_and_ret(cx: ExportEmitCtx, mut e: Emit, mode: ExportCal
                     st.body.push("  %rti64 = load i64, ptr $vp, align 8\n")
                     "%rti64"
                 }
-                let scalar = c_target_int_scalar(target, kind, signed)
-                if bit_width(scalar) == 64 {
-                    Option<str>.Some(move word)
-                } else {
-                    if signed {
-                        st.body.push("  %rtilo = icmp slt i64 $word, -2147483648\n  %rtihi = icmp sgt i64 $word, 2147483647\n  %rtibad = or i1 %rtilo, %rtihi\n")
-                    } else {
-                        st.body.push("  %rtibad = icmp ugt i64 $word, 4294967295\n")
-                    }
-                    tramp_trap_if(mut st.body, t, mut e.traps, "assertion_failed", "%rtibad", "rtiok")
-                    st.body.push("  %rti32 = trunc i64 $word to i32\n")
-                    Option<str>.Some("%rti32")
-                }
+                Option<str>.Some(export_narrow_target_int(mut st.body, t, mut e.traps, target, kind, signed, move word))
             }
             Option.None => Option<str>.None
         }
         .StructVal(def) => match call_val { .Some(vp) => tramp_c_struct_ret(mut st.body, mut t, m, mut e.memo, def, vp)?, .None => .None }
     }
+}
+
+/// The body half of an `@export` that can throw ([[js_throwing_export]]). It runs the function,
+/// answers `Ok`'s value as the C return, and on `Err` leaves the thrown value's slot in
+/// `@__blood_wasm_js_slot`. `c_ret` is the C return type, `"void"` for none.
+priv fn export_emit_throwing_call(cx: ExportEmitCtx, mut e: Emit, c_ret: str, mut t: Tramp, mut st: ExportMarshal) -> Option<str> fails { BodyGap } {
+    let ExportEmitCtx { m, target, f, abi, plan, syms, .. } = cx
+    let result = f.fails.clone() ?? fail BodyGap { reason: "a throwing export needs a fallible body" }
+    let fn_sym = syms.fn_sym
+    let res_sa = tramp_check_ty(m, mut e.memo.abi, f.return_type, "export result")?
+    let res_ty = llvm_ty(m, mut e.memo, f.return_type)
+    tramp_alloca(mut t, "%rres", res_ty, res_sa.size, res_sa.align)?
+    match abi.ret {
+        .Sret { .. } => {
+            push_front(mut st.call_args, render_sret_arg(res_ty, res_sa.align, SretAccess.Blood, "%rres"))
+            st.body.push("  call fastcc void $fn_sym(${c_join(st.call_args)})\n")
+        }
+        .Coerced => st.body.push("  %rv = call fastcc { i64, i64 } $fn_sym(${c_join(st.call_args)})\n  store { i64, i64 } %rv, ptr %rres, align 8\n")
+        .Scalar { value } => {
+            st.body.push("  %rv = call fastcc ${llvm_value_ty(value)} $fn_sym(${c_join(st.call_args)})\n")
+            push_abi_store(mut st.body, plain_frame(), value, "%rv", "%rres", res_sa.size, res_sa.align, "%rv.b")
+        }
+    }
+    for j in st.bool_cbs { st.body.push("  %pbc$j = load i8, ptr %pa$j, align 1, !range !{i8 0, i8 2}\n  store i8 %pbc$j, ptr %p$j, align 1\n") }
+    let answers = c_ret != "void"
+    if answers {
+        let bytes = llvm_scalar_bytes(c_ret, target)
+        tramp_alloca(mut t, "%rout", c_ret, bytes, bytes)?
+        st.body.push("  store $c_ret zeroinitializer, ptr %rout, align $bytes\n")
+    }
+    let payload = push_result_tag(mut st.body, m, mut e.memo, "%rres", result.def)?
+    st.body.push("  %fs_ok = icmp eq ${enum_tag_ty(m, result.def)} %fs_tag, 0\n  br i1 %fs_ok, label %js_answered, label %js_threw${cold_branch_prof(.Else)}\njs_threw:\n")
+    let slot = result_field_ptr(mut st.body, m, mut e.memo.abi, "%rres", 1, payload)?
+    st.body.push("  %js_slot = load i32, ptr $slot, align 4\n  store i32 %js_slot, ptr @__blood_wasm_js_slot, align 4\n  br label %js_out\njs_answered:\n")
+    if !(plan.ret is .Void) {
+        let ok_ty = result.variants[0].fields[0].ty
+        let at = result_field_ptr(mut st.body, m, mut e.memo.abi, "%rres", 0, payload)?
+        let value: Option<str> = match plan.ret {
+            .Void => .None
+            .Bool => {
+                st.body.push("  %rok8 = load i8, ptr $at, align 1, !range !{i8 0, i8 2}\n  %rok = trunc i8 %rok8 to i1\n")
+                .Some("%rok")
+            }
+            .Scalar { scalar } | .EnumTag { scalar } => {
+                st.body.push("  %rok = load ${llvm_scalar(scalar)}, ptr $at, align ${scalar_layout(scalar).align}\n")
+                .Some("%rok")
+            }
+            .Handle { nullable } => .Some(tramp_handle_ret_ty(mut st.body, t, mut e.traps, m, mut e.memo, ok_ty, nullable, at)?)
+            .TargetInt { kind, signed } => {
+                st.body.push("  %rok64 = load i64, ptr $at, align 8\n")
+                .Some(export_narrow_target_int(mut st.body, t, mut e.traps, target, kind, signed, "%rok64"))
+            }
+            .StructVal(def) => tramp_c_struct_ret(mut st.body, mut t, m, mut e.memo, def, at)?
+        }
+        if value is .Some(v) && answers {
+            st.body.push("  store $c_ret $v, ptr %rout, align ${llvm_scalar_bytes(c_ret, target)}\n")
+        }
+    }
+    st.body.push("  br label %js_out\njs_out:\n")
+    if !answers { return .None }
+    st.body.push("  %rans = load $c_ret, ptr %rout, align ${llvm_scalar_bytes(c_ret, target)}\n")
+    .Some("%rans")
+}
+
+/// The bytes, and natural alignment, of a C return of LLVM type `lty` on wasm32, which returns one
+/// scalar, pointer or 128-bit vector.
+priv fn llvm_scalar_bytes(lty: str, target: LlvmTarget) -> u64 {
+    match lty {
+        "i1" | "i8" => 1
+        "i16" | "half" => 2
+        "i32" | "float" => 4
+        "i64" | "double" => 8
+        "ptr" => ptr_bytes(target_ptr_width(target))
+        _ => 16
+    }
+}
+
+/// `word`, a target integer's `i64` cell, as the C integer a 32-bit target returns. A value that
+/// doesn't fit traps.
+priv fn export_narrow_target_int(mut body: str, t: Tramp, mut traps: TrapSiteTable, target: LlvmTarget, kind: CTargetIntKind, signed: bool, move word: str) -> str {
+    let scalar = c_target_int_scalar(target, kind, signed)
+    if bit_width(scalar) == 64 { return word }
+    if signed {
+        body.push("  %rtilo = icmp slt i64 $word, -2147483648\n  %rtihi = icmp sgt i64 $word, 2147483647\n  %rtibad = or i1 %rtilo, %rtihi\n")
+    } else {
+        body.push("  %rtibad = icmp ugt i64 $word, 4294967295\n")
+    }
+    tramp_trap_if(mut body, t, mut traps, "assertion_failed", "%rtibad", "rtiok")
+    body.push("  %rti32 = trunc i64 $word to i32\n")
+    "%rti32"
 }
 
 /// Renders an unframed `@export` wrapper (bare runtime hooks, `signal_safe`, or pure/lean without firewall).
@@ -1222,7 +1302,11 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         st.call_args.push("ptr nonnull $blame_sym"); st.call_args.push("i32 -1")
     }
     let call_mode: ExportCallMode = if eh is ExportEh.None { ExportCallMode.Call } else { ExportCallMode.InvokeEh }
-    let ret_ssa = export_emit_call_and_ret(emit_cx, mut e, call_mode, mut t, mut st)?
+    if plan.throws && !target_is_wasm(target) {
+        fail BodyGap { reason: "@export(\"${syms.c_name}\") can fail with std.js.Thrown, so only a wasm32 build can export it" }
+    }
+    let ret_ssa = if plan.throws { export_emit_throwing_call(emit_cx, mut e, c_ret_raw, mut t, mut st)? }
+        else { export_emit_call_and_ret(emit_cx, mut e, call_mode, mut t, mut st)? }
     let ret_inst: str = match ret_ssa { Option.Some(v) => "ret $c_ret_raw $v", Option.None => "ret void" }
     // Bare runtime hooks stay unframed ([[bare_runtime_export_hook]]); a pool job body gets its
     // own boundary inside `@blood_rt_run_job` ([[write_cdylib_run_job]]).
@@ -1256,7 +1340,14 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         ExportEh.MaskOnly => " personality ptr @__objc_personality_v0"
         ExportEh.None => ""
     }
-    let header: str = "define ${dll}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) ${loop_align(t.looped)}${wasm_attr}#0${pers_suffix}"
+    let outer: str = if plan.throws {
+        js_throwing_export("define ${dll}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) ${wasm_attr}#0", c_ret, syms.c_name, st.c_params, mut e.traps, ctx.rt_mode)
+    } else { "" }
+    let header: str = if plan.throws {
+        "define internal ccc $c_ret ${js_export_body_sym(syms.c_name)}(${c_join(st.c_params)}) noinline ${loop_align(t.looped)}#0"
+    } else {
+        "define ${dll}ccc $c_ret @${syms.c_name}(${c_join(st.c_params)}) ${loop_align(t.looped)}${wasm_attr}#0${pers_suffix}"
+    }
     // An embedded library refuses one call instead of killing its host: every entry the process can
     // reach gets the trap firewall, and an arena the thread opened stays with the thread. Each
     // guarded entry arms its own boundary even under an outer one, so a trap never `_longjmp`s
@@ -1295,7 +1386,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
             export_bare_wrapper(GuardedLeafSpec { header: header, allocas: t.allocas, body: st.body, ret_inst: ret_inst })
         }
         record_export_sym(mut e.memo, syms.c_name, "${syms.unit_name}:${syms.fn_sym}")
-        return out
+        return if plan.throws { "$out$outer" } else { out }
     }
     if firewall { charge_export_firewall_allocas(mut t, pal)? }
     let out = export_framed_wrapper(
@@ -1304,7 +1395,7 @@ priv fn emit_export_wrapper_plan_at(m: BirModule, mut e: Emit, target: LlvmTarge
         move ret_inst, move trap_zero,
     )
     record_export_sym(mut e.memo, syms.c_name, "${syms.unit_name}:${syms.fn_sym}")
-    out
+    if plan.throws { "$out$outer" } else { out }
 }
 
 /// The zero sentinel a refused `--cdylib` call returns: an aggregate result is zeroed through its
