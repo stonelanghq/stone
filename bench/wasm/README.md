@@ -60,6 +60,16 @@ BLOOD=/path/to/blood node bench/wasm/hot-box/run.mjs
 The same claims run natively as the `box_*` and `shared_box_*` rows of
 [the scoreboard](../../docs/vial/performance.md).
 
+## Lists
+
+`lists/run.mjs` times growing a list, pushing to one, writing to one and copying a constant one, for
+the default build and for `--opt s --lto full`. Times jump around on a busy machine. On Linux,
+`--instructions` counts machine instructions instead, which repeat to about 1%:
+
+```sh
+BLOOD=/path/to/blood node bench/wasm/lists/run.mjs --instructions
+```
+
 ## Layout
 
 ```
