@@ -61,8 +61,6 @@ stone --version
 
 It prints a line starting `stone dev`. `stone` and `blood` are the same binary, and [the name you type picks the mode](names-and-modes.md). Add the `export` line to `~/.bashrc` or `~/.zshrc` to keep it in new terminals. It puts this `blood` ahead of any other Blood you have installed.
 
-Installed as `vial` before the rename? Until 2027-01-07 `vial` still works and says it's going. Add the new name beside it with `ln -s blood ~/.local/vial/stone`.
-
 ## Run hello world
 
 Make the project outside the `stone` checkout.
