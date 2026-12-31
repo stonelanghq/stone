@@ -85,10 +85,14 @@ priv fn std.BinaryHeap.max4_idx<T: Ord>(s: [T], c0: u64) -> u64 {
 
 /// How a descent picks the greatest of four siblings: the two finalists loaded again, or every pair
 /// at once ([[std.BinaryHeap.max4_idx_descending]]). `replace_top` often stops at the root, where
-/// the second costs a cycle or two and saves nothing. Floats are picked by [[std.BinaryHeap.descend_floats]]
-/// either way, and by one of these only after a NaN.
+/// the second costs a cycle or two and saves nothing. `Floats` is [[std.BinaryHeap.descend_floats]] for the
+/// types it's for, and every pair after a NaN.
 @derive(Copy)
-priv enum HeapPick { Finalists, EveryPair }
+priv enum HeapPick { Finalists, EveryPair, Floats }
+
+/// The largest heap of floats that `pop` compares through [[std.Ord]]. In one this small, getting to
+/// [[std.BinaryHeap.descend_floats]] costs as much as it saves.
+priv const HEAP_FEW_FLOATS: u64 = 9
 
 /// Whether `T` is an integer, or one in [[std.Reverse]], so that comparing two takes one instruction.
 @inline(always)
@@ -139,9 +143,12 @@ priv impl<F: HeapFloat> HeapFloat for std.Reverse<F> {
 /// values, so each level waits for one load instead of two.
 @inline(always)
 @overflow(wrap)
-priv fn std.BinaryHeap.descend_floats<F: HeapFloat + Copy>(s: [F], start: u64) -> u64 {
+priv fn std.BinaryHeap.descend_floats<F: HeapFloat + Ord + Copy>(s: [F], start: u64) -> u64 {
     let n: u64 = s.len
     let i: u64 = start
+    // NaNs sort last, so a queue gathers them. In one that's full of them, comparing by `Ord` right away is quicker.
+    if n == 0 || !HeapFloat.ordered(s[n - 1], s[n - 1]) { return i }
+    if n > 40 && !HeapFloat.ordered(s[n - (n >> 2)], s[n - (n >> 2)]) { return i }
     loop {
         let c0: u64 = (i << 2) + 1
         if c0 + 3 >= n { return i }
@@ -149,7 +156,7 @@ priv fn std.BinaryHeap.descend_floats<F: HeapFloat + Copy>(s: [F], start: u64) -
         let b: F = s[c0 + 1]
         let c: F = s[c0 + 2]
         let d: F = s[c0 + 3]
-        if !HeapFloat.ordered(a, b) || !HeapFloat.ordered(c, d) { return i }
+        if !HeapFloat.ordered(a, b) || !HeapFloat.ordered(c, d) { i = std.BinaryHeap.max4_idx<F>(s, c0); continue }
         let second: bool = HeapFloat.less(a, b)
         let fourth: bool = HeapFloat.less(c, d)
         let low: u64 = c0 + if second { 1 } else { 0 }
@@ -188,14 +195,14 @@ priv fn std.BinaryHeap.descend_leaf4<T: Ord>(s: [T], start: u64, pick: HeapPick)
     let n: u64 = s.len
     let i: u64 = start
     if n >= 5 {
-        i = std.BinaryHeap.descend_if_floats<T>(s, start)
+        if pick is .Floats { i = std.BinaryHeap.descend_if_floats<T>(s, start) }
         let full: u64 = (n - 1) >> 2
         while i < full {
             let c0: u64 = (i << 2) + 1
             if c0 + 3 >= n { break }
             i = match pick {
                 .Finalists => std.BinaryHeap.max4_idx<T>(s, c0)
-                .EveryPair => std.BinaryHeap.max4_idx_descending<T>(s, c0)
+                .EveryPair | .Floats => std.BinaryHeap.max4_idx_descending<T>(s, c0)
             }
         }
     }
@@ -390,11 +397,49 @@ pub fn std.BinaryHeap.push<T: Ord>(mut h: std.BinaryHeap<T>, move x: T) {
     h.data.items.push(move x)
 }
 
-/// The rest of [[std.BinaryHeap.pop]] for floats that have a level of four below the top. Out of line, or
-/// heaps too small for that would save registers for it.
+/// Puts `x` at the top of `items`, or at `child` if it's no greater than that one, which then goes to the top.
+/// Returns the old top.
+@inline(always)
+priv fn std.BinaryHeap.swap_in<T: Ord>(mut items: buf<T>, child: u64, move x: T) -> T requires child < items.len() {
+    let s: [T] = std.buf.slice_mut<T>(mut items, 0, items.len())
+    if child == 0 || std.BinaryHeap.lt<T>(s[child], x) { return std.BinaryHeap.replace_slot<T>(mut s[0], move x) }
+    s.swap(0, child)
+    std.BinaryHeap.replace_slot<T>(mut s[child], move x)
+}
+
+/// [[std.BinaryHeap.sift_down_floyd4]] for two to four items, so a top and its children. Every compare has a
+/// jump of its own. Without them each pop would wait for the one before, which costs more than a wrong guess.
+@inline(always)
+priv fn std.BinaryHeap.sink_few<T: Ord>(mut items: buf<T>, move x: T) -> T requires items.len() > 1 {
+    let n: u64 = items.len()
+    if n > 2 && std.BinaryHeap.lt<T>(items[1], items[2]) {
+        if n > 3 && std.BinaryHeap.lt<T>(items[2], items[3]) { return std.BinaryHeap.swap_in<T>(mut items, 3, move x) }
+        return std.BinaryHeap.swap_in<T>(mut items, 2, move x)
+    }
+    if n > 3 && std.BinaryHeap.lt<T>(items[1], items[3]) { return std.BinaryHeap.swap_in<T>(mut items, 3, move x) }
+    std.BinaryHeap.swap_in<T>(mut items, 1, move x)
+}
+
+/// [[std.BinaryHeap.pop]] for a heap of three to five floats. Out of line, or `pop` would be too long to copy into
+/// its caller.
 @inline(never)
-priv fn std.BinaryHeap.pop_floats<T: Ord>(mut items: buf<T>, move last: T) -> T requires items.len() > 0 {
+priv fn std.BinaryHeap.pop_few_floats<T: Ord>(mut items: buf<T>) -> T requires items.len() > 2 {
+    let last: T = items.pop()
+    std.BinaryHeap.sink_few<T>(mut items, move last)
+}
+
+/// [[std.BinaryHeap.pop]] for a heap of six floats up to `HEAP_FEW_FLOATS`.
+@inline(never)
+priv fn std.BinaryHeap.pop_some_floats<T: Ord>(mut items: buf<T>) -> T requires items.len() > 5 {
+    let last: T = items.pop()
     std.BinaryHeap.sift_down_floyd4<T>(mut items, 0, .EveryPair, move last)
+}
+
+/// [[std.BinaryHeap.pop]] for a heap of more floats than that.
+@inline(never)
+priv fn std.BinaryHeap.pop_floats<T: Ord>(mut items: buf<T>) -> T requires items.len() > HEAP_FEW_FLOATS {
+    let last: T = items.pop()
+    std.BinaryHeap.sift_down_floyd4<T>(mut items, 0, .Floats, move last)
 }
 
 /// Removes and returns the greatest item in `O(log n)` time, or `None` when empty, with zero
@@ -403,10 +448,19 @@ priv fn std.BinaryHeap.pop_floats<T: Ord>(mut items: buf<T>, move last: T) -> T 
 @overflow(wrap)
 pub fn std.BinaryHeap.pop<T: Ord>(mut h: std.BinaryHeap<T>) -> Option<T> {
     let n: u64 = h.data.items.len()
+    if std.BinaryHeap.is_float<T>() {
+        if n < 3 {
+            if n < 2 { return if n == 0 { .None } else { .Some(h.data.items.pop()) } }
+            let last: T = h.data.items.pop()
+            return .Some(std.BinaryHeap.swap_in<T>(mut h.data.items, 0, move last))
+        }
+        return .Some(if n > HEAP_FEW_FLOATS { std.BinaryHeap.pop_floats<T>(mut h.data.items) }
+            else if n > 5 { std.BinaryHeap.pop_some_floats<T>(mut h.data.items) }
+            else { std.BinaryHeap.pop_few_floats<T>(mut h.data.items) })
+    }
     if n == 0 { return .None }
     let last: T = h.data.items.pop()
     if n == 1 { return .Some(last) }
-    if n > 5 && std.BinaryHeap.is_float<T>() { return .Some(std.BinaryHeap.pop_floats<T>(mut h.data.items, move last)) }
     .Some(std.BinaryHeap.sift_down_floyd4<T>(mut h.data.items, 0, .EveryPair, move last))
 }
 
