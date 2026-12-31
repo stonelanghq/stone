@@ -1,0 +1,265 @@
+/// URL joining, content hashing, default headers, and cross-platform SSG path guards.
+namespace web_build
+
+/// Strips all trailing `/` bytes from `s`.
+pub fn trim_trailing_slash(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+/// Joins a configured `base_path` (e.g. `"/hex"` or `""`) with a root-relative `path`.
+pub fn join_base(base_path: str, path: str) -> str {
+    let b = trim_trailing_slash(base_path.trim())
+    let p = if path.starts_with("/") { path.clone() } else { "/${path}" }
+    if b.is_empty() { return p }
+    let bp = if b.starts_with("/") { b } else { "/${b}" }
+    "${bp}${p}"
+}
+
+/// 12-char lowercase hex BLAKE3 digest for content-hashed static assets.
+pub fn content_hash(bytes: [u8]) -> str {
+    let d = std.hash.blake3(bytes)
+    let prefix: [u8; 6] = [d[0], d[1], d[2], d[3], d[4], d[5]]
+    web.hex_encode(prefix)
+}
+
+/// Default Cloudflare Pages `_headers` rules for static sites built by `web_build`.
+pub fn cloudflare_headers() -> str {
+    "/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  X-Frame-Options: DENY\n\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/*.wasm\n  Content-Type: application/wasm\n"
+}
+
+/// Maps a URL route (e.g. `"/"`, `"/privacy"`, `"/404.html"`) to its output-relative HTML file.
+pub fn route_to_file(route: str) -> str {
+    let r = route.trim()
+    if r.is_empty() || r == "/" { return "index.html" }
+    let start: u64 = if r.starts_with("/") { 1u64 } else { 0u64 }
+    let clean = trim_trailing_slash(r[start..r.len()])
+    if clean.is_empty() { return "index.html" }
+    if clean.ends_with(".html") { return clean }
+    "${clean}/index.html"
+}
+
+priv fn asset_leaf_name(logical: str) -> str {
+    let name_start: u64 = 0u64
+    for i in 0..logical.len() {
+        let b = logical.byte(i)
+        if b == '/' || b == '\\' { name_start = i + 1u64 }
+    }
+    logical[name_start..logical.len()].clone()
+}
+
+/// Returns `<stem>.<hash><ext>` with any leading POSIX or Windows directory stripped so `assets/`
+/// stays flat and deterministic.
+pub fn hashed_filename(logical: str, hash: str) -> str {
+    let name = asset_leaf_name(logical)
+    let dot: u64 = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot > 0u64 && dot < name.len() {
+        let stem = name[0u64..dot].clone()
+        let ext = name[dot..name.len()].clone()
+        "${stem}.${hash}${ext}"
+    } else {
+        "${name}.${hash}"
+    }
+}
+
+priv fn is_any_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+/// Returns `name` inside the same directory as `path`, preserving `path`'s separator.
+priv fn sibling_path(path: str, name: str) -> str {
+    let cut: u64 = 0u64
+    for i in 0..path.len() {
+        if is_any_sep(path.byte(i)) { cut = i + 1u64 }
+    }
+    if cut == 0u64 { return name.clone() }
+    let dir = path[0u64..cut]
+    "${dir}${name}"
+}
+
+priv fn has_unc_or_nt_prefix(p: str) -> bool {
+    let n = p.len()
+    if n >= 2u64 && is_any_sep(p.byte(0u64)) && is_any_sep(p.byte(1u64)) {
+        return true
+    }
+    if n >= 3u64 && is_any_sep(p.byte(0u64)) && p.byte(1u64) == '?' && p.byte(2u64) == '?' {
+        return n == 3u64 || is_any_sep(p.byte(3u64))
+    }
+    false
+}
+
+priv fn has_encoded_backslash(s: str) -> bool {
+    let n = s.len()
+    if n < 3u64 { return false }
+    for i in 0..(n - 2u64) {
+        if s.byte(i) == '%' && s.byte(i + 1u64) == '5' {
+            let c = s.byte(i + 2u64)
+            if c == 'c' || c == 'C' { return true }
+        }
+    }
+    false
+}
+
+priv fn has_bad_win_char(seg: str) -> bool {
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        if b == '/' || b == '\\' || b == ':' || b == '<' || b == '>'
+            || b == '"' || b == '|' || b == '?' || b == '*'
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn matches_ascii3_ci(s: str, a: u8, b: u8, c: u8) -> bool {
+    web.to_lower_ascii(s.byte(0u64)) == a
+        && web.to_lower_ascii(s.byte(1u64)) == b
+        && web.to_lower_ascii(s.byte(2u64)) == c
+}
+
+/// Returns true when `seg` is a reserved Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`-`COM9`, `LPT1`-`LPT9`, or superscript 1/2/3 variants), ignoring case, any extension
+/// after the first `.`, and trailing spaces or dots before that extension (e.g. `CON .txt`).
+pub fn is_dos_device_name(seg: str) -> bool {
+    let end: u64 = seg.len()
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if b == '.' || b == ':' {
+            end = i
+            break
+        }
+    }
+    while end > 0u64 {
+        let b = seg.byte(end - 1u64)
+        if b == ' ' || b == '.' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 3u64 {
+        return matches_ascii3_ci(seg, 'c', 'o', 'n')
+            || matches_ascii3_ci(seg, 'p', 'r', 'n')
+            || matches_ascii3_ci(seg, 'a', 'u', 'x')
+            || matches_ascii3_ci(seg, 'n', 'u', 'l')
+    }
+    if end == 4u64 {
+        let d = seg.byte(3u64)
+        if d >= '1' && d <= '9' {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+        return false
+    }
+    // UTF-8 superscript 1 (C2 B9), 2 (C2 B2), and 3 (C2 B3) are also reserved by Win32.
+    if end == 5u64 && seg.byte(3u64) == 0xc2u8 {
+        let d = seg.byte(4u64)
+        if d == 0xb9u8 || d == 0xb2u8 || d == 0xb3u8 {
+            return matches_ascii3_ci(seg, 'c', 'o', 'm')
+                || matches_ascii3_ci(seg, 'l', 'p', 't')
+        }
+    }
+    false
+}
+
+priv fn is_safe_rel_segment(seg: str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." { return false }
+    if has_bad_win_char(seg) { return false }
+    let last = seg.byte(seg.len() - 1u64)
+    if last == '.' || last == ' ' { return false }
+    !is_dos_device_name(seg)
+}
+
+/// Validates a portable `/`-separated relative output path (for `out_rel` under `Site.out_dir`).
+/// Rejects leading separators, UNC/NT-namespace prefixes, `\`, `%5c`, `..`, `.`, empty segments,
+/// `:` (NTFS ADS / drive letters), Windows-forbidden characters, trailing `.`/` `, and DOS device
+/// names (including `CON .txt`).
+pub fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() { return false }
+    if is_any_sep(rel.byte(0u64)) || has_unc_or_nt_prefix(rel) { return false }
+    if has_encoded_backslash(rel) { return false }
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        if !is_safe_rel_segment(parts[i]) { return false }
+    }
+    true
+}
+
+priv fn is_safe_page_route(route: str) -> bool {
+    let r = route.trim()
+    if has_unc_or_nt_prefix(r) || has_encoded_backslash(r) { return false }
+    for i in 0..r.len() {
+        if r.byte(i) == '\\' || r.byte(i) == 0u8 { return false }
+    }
+    true
+}
+
+/// Validates a host output directory under `flavor`.
+/// On Windows, rejects empty/NUL paths, `DriveRel` (`C:`, `C:foo`), bare `Rooted` (`\`, `/foo`),
+/// UNC/device/NT-namespace prefixes (`\\`, `//`, `/\`, `\/`, `\\.\`, `//./`, `\??\`, `/??/`),
+/// bare drive roots (including `C:\foo\..`), trailing `.`/` ` on non-dot segments, and DOS device
+/// names. On POSIX, rejects empty/NUL paths and `/` (while allowing `.`).
+pub fn is_safe_out_dir_in(flavor: std.path.PathFlavor, dir: str) -> bool {
+    if dir.is_empty() { return false }
+    for i in 0..dir.len() {
+        if dir.byte(i) == 0u8 { return false }
+    }
+    match flavor {
+        .Posix => {
+            // Compare the normalized path against "/" directly so "." stays valid.
+            let norm = std.path.normalize_in(.Posix, dir)
+            !norm.is_empty() && norm != "/"
+        }
+        .Windows => {
+            let b: [u8] = dir
+            let wp = std.path.parse_win_prefix(b)
+            let ok_kind = match wp.kind {
+                .Relative | .DriveAbs => !has_unc_or_nt_prefix(dir),
+                .VerbatimDrive => std.path.win_prefix_is_complete(b, wp),
+                _ => false,
+            }
+            if !ok_kind { return false }
+            let n = dir.len()
+            let i = wp.root_end
+            let verbatim = std.path.win_kind_seps_literal(wp.kind)
+            while i < n {
+                while i < n && (dir.byte(i) == '\\' || (!verbatim && dir.byte(i) == '/')) {
+                    i += 1u64
+                }
+                let start = i
+                while i < n && !(dir.byte(i) == '\\' || (!verbatim && dir.byte(i) == '/')) {
+                    i += 1u64
+                }
+                if i > start {
+                    let seg = dir[start..i]
+                    let is_dot = !verbatim && (seg == "." || seg == "..")
+                    if !is_dot && !is_safe_rel_segment(seg) {
+                        return false
+                    }
+                }
+            }
+            if wp.kind is .DriveAbs || wp.kind is .VerbatimDrive {
+                let norm = std.path.normalize_in(.Windows, dir)
+                if std.path.is_root_in(.Windows, norm) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn join_host_rel(flavor: std.path.PathFlavor, base: str, rel: str) -> str {
+    let cur = base.clone()
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            cur = std.path.join_in(flavor, cur, parts[i])
+        }
+    }
+    cur
+}

@@ -1,0 +1,270 @@
+/// Pure-Blood SQLite persistence (`sql.sqlite` WAL), `@derive(http.Api) service Todos`,
+/// 0-JS progressive form POST handlers (CSRF-checked), and SSE broadcast.
+namespace todo.server
+
+// Demo-edit anchor (toggled only by `web.dev --demo-edits`):
+pub const SERVER_GREETING: str = "SQLite WAL · pure Blood"
+
+pub const SSE_TOPIC: str = "todos"
+
+@derive(sql.Row)
+pub struct TodoRow {
+    pub id: i64
+    pub title: str
+    pub done: i64
+    pub created_at: i64
+}
+
+pub fn TodoRow.into_todo(move r: TodoRow) -> todo.Todo {
+    .{
+        id: todo.TodoId.from_raw(r.id),
+        title: move r.title,
+        done: r.done != 0i64,
+        created_at: r.created_at,
+    }
+}
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [
+        .{
+            version: 1i64,
+            name: "001_init_todos",
+            up: "CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        },
+    ]
+}
+
+/// Runs forward-only migrations and seeds 4 crisp sample tasks once on a brand-new database.
+pub fn init_db(seed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = sql.migrate(migrations())?
+    if !seed { return }
+    let already: Option<str> = sql.scalar_opt<str>("SELECT v FROM meta WHERE k = 'seeded'", [])?
+    if already is .Some(_) { return }
+    let count: i64 = sql.scalar<i64>("SELECT COUNT(*) FROM todos", [])?
+    if count == 0i64 {
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 1, ?)", [sql.text("Render SSR HTML and adopt with zero DOM creates"), sql.int(now)])?
+        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?)", [sql.text("Open a second tab to watch live SSE sync"), sql.int(now.saturating_add(1i64))])?
+        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?)", [sql.text("Type a draft, then trigger a client WASM hot reload"), sql.int(now.saturating_add(2i64))])?
+        let _ = sql.exec("INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?)", [sql.text("Toggle 0-JS mode to test plain HTML form POSTs"), sql.int(now.saturating_add(3i64))])?
+    }
+    let _ = sql.exec("INSERT OR IGNORE INTO meta (k, v) VALUES ('seeded', '1')", [])?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotFound
+    BadTitle
+    DbFailed
+}
+
+impl http.Status for Error {
+    fn status(e: Self) -> u16 {
+        match e {
+            .NotFound => 404u16,
+            .BadTitle => 400u16,
+            .DbFailed => 500u16,
+        }
+    }
+}
+
+/// Monotonic SSE event sequence + immutable server configuration.
+pub shareable service AppCfg {
+    fn root_dir() -> str
+    fn wasm_path() -> str
+    fn release_wasm_path() -> str
+    fn js_dir() -> str
+    fn public_dir() -> str
+    fn contract_hash() -> str
+    fn dev_mode() -> bool
+    fn demo_edits() -> bool
+    fn next_seq() -> u64
+}
+
+pub struct Config {
+    pub root_dir: str
+    pub wasm_path: str
+    pub release_wasm_path: str
+    pub js_dir: str
+    pub public_dir: str
+    pub contract_hash: str
+    pub dev_mode: bool
+    pub demo_edits: bool
+}
+
+pub layer AppCfg.Live(config: Config, move seq: Atomic<u64>): AppCfg {
+    fn root_dir() -> str { config.root_dir.clone() }
+    fn wasm_path() -> str { config.wasm_path.clone() }
+    fn release_wasm_path() -> str { config.release_wasm_path.clone() }
+    fn js_dir() -> str { config.js_dir.clone() }
+    fn public_dir() -> str { config.public_dir.clone() }
+    fn contract_hash() -> str { config.contract_hash.clone() }
+    fn dev_mode() -> bool { config.dev_mode }
+    fn demo_edits() -> bool { config.demo_edits }
+    fn next_seq() -> u64 {
+        seq.fetch_add(1u64, .SeqCst).wrapping_add(1u64)
+    }
+}
+
+pub fn publish_event(ev: todo.Event) needs { http.SseHub, AppCfg } {
+    let id = AppCfg.next_seq()
+    let data = std.json.encode(ev)
+    let _ = http.SseHub.publish(SSE_TOPIC, .{
+        event: "todo",
+        id: "${id}",
+        data,
+    })
+}
+
+pub fn db_list() -> Vec<todo.Todo> needs { sql.Db } fails { Error } {
+    let rows = sql.query_as<TodoRow>("SELECT id, title, done, created_at FROM todos ORDER BY id ASC", []) catch {
+        _ => fail .DbFailed,
+    }
+    let out: Vec<todo.Todo> = []
+    for r in move rows { out.push(r.into_todo()) }
+    out
+}
+
+pub fn db_create(raw_title: str) -> todo.Todo needs { sql.Db, std.sys.Clock } fails { Error } {
+    let title = raw_title.trim()
+    if title.is_empty() || title.len() > 280u64 { fail .BadTitle }
+    let now = std.sys.Clock.wall().ns / 1_000_000i64
+    let row = sql.returning_one<TodoRow>(
+        "INSERT INTO todos (title, done, created_at) VALUES (?, 0, ?) RETURNING id, title, done, created_at",
+        [sql.text(title), sql.int(now)],
+    ) catch {
+        _ => fail .DbFailed,
+    }
+    row.into_todo()
+}
+
+pub fn db_patch(id: todo.TodoId, patch: todo.PatchTodo) -> todo.Todo needs { sql.Db } fails { Error } {
+    let raw = id.raw()
+    let cur = sql.query_opt<TodoRow>("SELECT id, title, done, created_at FROM todos WHERE id = ?", [sql.int(raw)]) catch {
+        _ => fail .DbFailed,
+    }
+    let .Some(existing) = cur else { fail .NotFound }
+    let next_title = match patch.title {
+        .Some(t) => {
+            let trimmed = t.trim()
+            if trimmed.is_empty() || trimmed.len() > 280u64 { fail .BadTitle }
+            trimmed
+        },
+        .None => existing.title.clone(),
+    }
+    let next_done: i64 = match patch.done {
+        .Some(d) => if d { 1i64 } else { 0i64 },
+        .None => existing.done,
+    }
+    let row = sql.returning_opt<TodoRow>(
+        "UPDATE todos SET title = ?, done = ? WHERE id = ? RETURNING id, title, done, created_at",
+        [sql.text(next_title), sql.int(next_done), sql.int(raw)],
+    ) catch {
+        _ => fail .DbFailed,
+    }
+    let .Some(updated) = row else { fail .NotFound }
+    updated.into_todo()
+}
+
+pub fn db_toggle(id: todo.TodoId) -> todo.Todo needs { sql.Db } fails { Error } {
+    let row = sql.returning_opt<TodoRow>(
+        "UPDATE todos SET done = CASE WHEN done = 0 THEN 1 ELSE 0 END WHERE id = ? RETURNING id, title, done, created_at",
+        [sql.int(id.raw())],
+    ) catch {
+        _ => fail .DbFailed,
+    }
+    let .Some(updated) = row else { fail .NotFound }
+    updated.into_todo()
+}
+
+pub fn db_delete(id: todo.TodoId) -> bool needs { sql.Db } fails { Error } {
+    let n = sql.exec("DELETE FROM todos WHERE id = ?", [sql.int(id.raw())]) catch {
+        _ => fail .DbFailed,
+    }
+    n > 0i64
+}
+
+pub fn db_clear_done() -> i64 needs { sql.Db } fails { Error } {
+    sql.exec("DELETE FROM todos WHERE done != 0", []) catch {
+        _ => fail .DbFailed,
+    }
+}
+
+pub fn db_count() -> i64 needs { sql.Db } {
+    sql.scalar<i64>("SELECT COUNT(*) FROM todos", []) ?? 0i64
+}
+
+/// Typed HTTP API derived by `pkg/http` (`@derive(http.Api)`).
+/// Generates `Todos.Http.{Routes, Route, Url, contract, handle, App, Client}`.
+@derive(http.Api)
+@http.Api(prefix: "/api", description: "Full-stack Blood To-Do API")
+pub service Todos {
+    @http.get(path: "/todos", description: "List all tasks", public: true)
+    fn list() -> Vec<todo.Todo> fails { Error }
+
+    @http.post(path: "/todos", status: 201, description: "Create a task")
+    @http.body(input)
+    fn create(input: todo.NewTodo) -> todo.Todo fails { Error }
+
+    // Path `{id}` stays `i64` at the HTTP boundary: `todo` is `caps: []` (no `http` dep)
+    // and `impl http.ParamValue for todo.TodoId` here is rejected by the orphan rule.
+    @http.patch(path: "/todos/{id}", description: "Update a task's title or completion")
+    @http.body(input)
+    fn update(id: i64, input: todo.PatchTodo) -> todo.Todo fails { Error }
+
+    @http.delete(path: "/todos/{id}", description: "Delete a task")
+    fn remove(id: i64) -> todo.DeleteResult fails { Error }
+
+    @http.post(path: "/todos/clear-done", description: "Remove all completed tasks")
+    fn clear_done() -> todo.ClearResult fails { Error }
+
+    @http.get(path: "/meta", description: "Server greeting and build metadata", public: true)
+    fn meta() -> todo.ServerMeta
+}
+
+pub layer SqliteTodos: Todos needs { sql.Db, std.sys.Clock, http.SseHub, AppCfg } {
+    fn list() -> Vec<todo.Todo> fails { Error } {
+        db_list()?
+    }
+    fn create(input: todo.NewTodo) -> todo.Todo fails { Error } {
+        let item = db_create(input.title)?
+        publish_event(.Created(item.clone()))
+        item
+    }
+    fn update(id: i64, input: todo.PatchTodo) -> todo.Todo fails { Error } {
+        let .Some(tid) = todo.TodoId.from_db(id) else { fail .NotFound }
+        let item = db_patch(tid, input)?
+        publish_event(.Updated(item.clone()))
+        item
+    }
+    fn remove(id: i64) -> todo.DeleteResult fails { Error } {
+        let .Some(tid) = todo.TodoId.from_db(id) else { fail .NotFound }
+        if !db_delete(tid)? { fail .NotFound }
+        publish_event(.Deleted(tid))
+        .{ id: tid, deleted: true }
+    }
+    fn clear_done() -> todo.ClearResult fails { Error } {
+        let removed = db_clear_done()?
+        publish_event(.Cleared)
+        .{ removed }
+    }
+    fn meta() -> todo.ServerMeta {
+        .{
+            greeting: SERVER_GREETING,
+            build_tag: "blood 0.0.26",
+            contract_hash: AppCfg.contract_hash(),
+            total: db_count(),
+        }
+    }
+}
+
+/// Computes a short hex fingerprint of `contract/` for `X-Blood-Contract`.
+pub fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
+    let a = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/todos.blood") ?? ""
+    let b = std.sys.Fs.read_text("${root_dir}/examples/fullstack-todo/contract/api.blood") ?? ""
+    let h = web.wire_hash(web.wire_hash(web.FNV_OFFSET, a), b)
+    let out = web.WireOut.new()
+    out.u64(h)
+    let hex = web.hex_encode(out.view_of())
+    if hex.len() >= 12u64 { hex[0u64..12u64].clone() } else { hex }
+}

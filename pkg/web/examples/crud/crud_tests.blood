@@ -1,0 +1,388 @@
+/// Tests for `crud`: routing, auth gate, validation, CSRF, fetch lifecycle, inline edit,
+/// 1,000-row keyed diffing, list queries, wire round-trip, and `bw_call` adoption.
+namespace crud
+
+priv fn skip_var(mut r: web.WireIn) {
+    while (r.u8() ?? 0u8) >= 128u8 {}
+}
+
+priv fn skip_sref(mut r: web.WireIn) {
+    skip_var(mut r)
+    skip_var(mut r)
+}
+
+priv fn count_op(patch: [u8], want: u8) -> u32 {
+    if patch.len() < web.BWOP_HEADER_LEN { return 0u32 }
+    let r = web.WireIn.new(patch)
+    let _magic = r.u32() ?? 0u32
+    let _ver = r.u16() ?? 0u16
+    let _flags = r.u16() ?? 0u16
+    let _epoch = r.u32() ?? 0u32
+    let total = r.u32() ?? 0u32
+    let _ops_len = r.u32() ?? 0u32
+    let _str_len = r.u32() ?? 0u32
+    let hits: u32 = 0u32
+    for _i in 0..total.to_u64() {
+        let op = r.u8() ?? 255u8
+        if op == want { hits += 1u32 }
+        if op == web.OP_CREATE_EL {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u64() ?? 0u64
+        } else if op == web.OP_CREATE_TEXT || op == web.OP_CREATE_HTML || op == web.OP_SET_TEXT || op == web.OP_DEL_ATTR || op == web.OP_DEF_TEMPLATE {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r)
+        } else if op == web.OP_CLONE_SEQ {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64
+        } else if op == web.OP_APPEND {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+        } else if op == web.OP_INSERT_BEFORE {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+        } else if op == web.OP_REMOVE || op == web.OP_CLEAR_CHILDREN {
+            let _ = r.u32() ?? 0u32
+        } else if op == web.OP_SET_ATTR || op == web.OP_SET_PROP_STR || op == web.OP_SET_STYLE {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
+        } else if op == web.OP_SET_PROP_BOOL {
+            let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u8() ?? 0u8
+        } else if op == web.OP_SET_HANDLERS {
+            let _ = r.u32() ?? 0u32
+            let n = (r.u16() ?? 0u16).to_u64()
+            for _j in 0..n { let _ = r.u8() ?? 0u8; let _ = r.u8() ?? 0u8; let _ = r.u64() ?? 0u64 }
+        } else if op == web.OP_ADOPT_EL {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
+            skip_sref(mut r); let _ = r.u64() ?? 0u64
+        } else if op == web.OP_ADOPT_TEXT {
+            let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r)
+        } else if op == web.OP_NEED_FRAME || op == web.OP_CMD_ROUTE_SUB {
+            let _ = r.u8() ?? 0u8
+        } else if op == web.OP_CLEAR_ROOT || op == web.OP_NEED_COMMIT {
+        } else {
+            break
+        }
+    }
+    hits
+}
+
+priv fn send(mut s: State, move msg: Msg) -> web.Cmds<Msg> {
+    let c = web.Cmds.new<Msg>()
+    on(mut s, move msg, mut c)
+    c
+}
+
+priv fn html(s: State) -> str {
+    let v = web.View.from_core<Msg>(web.ViewCore.new_ssr(2048u64))
+    draw(s, mut v)
+    let web.View { core, routed: _ } = v
+    core.into_ssr_html()
+}
+
+priv fn render_tree(s: State) -> web.Tree {
+    let v = web.View.from_core<Msg>(web.ViewCore.new_render(web.Store.new(), false))
+    draw(s, mut v)
+    let web.View { core, routed: _ } = v
+    core.tree
+}
+
+priv fn ok_reply(body: str) -> Result<web.Reply, web.FetchErr> {
+    .Ok(web.Reply { status: 200u16, headers: [], body: std.bytes.of_str(body) })
+}
+
+priv fn repeat_x(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count { out.push_byte('x') }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "routes parse, print back, and reject bad ids" {
+    assert route_of("/") == Route.List
+    assert route_of("/items/42?from=mail") == Route.Detail(42u64)
+    assert route_of("/new") == Route.New
+    assert route_of("/login") == Route.Login
+    assert route_of("/items/abc") == Route.NotFound
+    assert route_of("/items/0") == Route.NotFound
+    assert route_of("/items") == Route.NotFound
+    assert route_of("/items/1/extra") == Route.NotFound
+    assert route_of(route_path(.Detail(7u64))) == Route.Detail(7u64)
+    assert route_of(route_path(.NotFound)) == Route.NotFound
+    assert web.Route.parse<Route>("/items/5") == .Some(Route.Detail(5u64))
+    assert web.Route.href(Route.New) == "/new"
+
+    assert html(State.open("path=/nope&seed=3")).contains("Nothing lives at this address.")
+    assert html(State.open("path=/items/2&seed=3")).contains("<h2>Task 2</h2>")
+    assert html(State.open("path=/items/9&seed=3")).contains("deleted or never existed")
+}
+
+test "navigation and on_route follow history and skip redundant route echoes" {
+    let s = State.open("path=/&seed=3")
+    let c1 = send(mut s, .Go(.Detail(2u64)))
+    assert s.route == Route.Detail(2u64)
+    assert c1.host.len() == 1u64
+    assert c1.host[0u64].kind == 4u8
+    assert c1.host[0u64].url == "/items/2"
+    assert !c1.host[0u64].flag
+
+    // Echoing the current route (e.g. from c.navigate) skips redraw and keeps notices.
+    s.notice = "Keep me"
+    let c2 = send(mut s, .Routed(.Detail(2u64)))
+    assert c2.skip
+    assert s.notice == "Keep me"
+
+    // Route pass via `v.on_route` decodes `/` back into `Msg.Routed(.List)`.
+    let rv = web.View.from_core<Msg>(web.ViewCore.new_route(web.Store.new(), .Route, std.bytes.of_str("/")))
+    draw(s, mut rv)
+    let web.View { core: _, routed } = rv
+    assert routed.len() == 1u64
+    for m in move routed { let _ = send(mut s, move m) }
+    assert s.route == Route.List
+}
+
+test "auth gate covers routes and every mutation" {
+    let s = State.open("path=/new&seed=3")
+    assert s.route == Route.Login
+    assert !html(s).contains("Create task")
+
+    let _ = send(mut s, .SignIn(web.Form.from_urlencoded("user=++")))
+    assert s.route == Route.Login && !s.errors.user.is_empty()
+    let c_in = send(mut s, .SignIn(web.Form.from_urlencoded("user=dax")))
+    assert s.route == Route.New && s.user == "dax"
+    assert c_in.host.len() == 1u64 && c_in.host[0u64].flag
+
+    let _ = send(mut s, .SignOut)
+    assert s.route == Route.Login && s.return_to == Route.New
+    let c_gate = send(mut s, .Routed(.New))
+    assert s.route == Route.Login
+    assert c_gate.host.len() == 1u64 && c_gate.host[0u64].url == "/login" && c_gate.host[0u64].flag
+
+    // Messages for buttons a signed-out page never draws still change nothing.
+    let anon = State.open("path=/&seed=3")
+    assert !html(anon).contains("Delete")
+    let _ = send(mut anon, .Delete(1u64))
+    let _ = send(mut anon, .SetStatus(1u64, .Done))
+    let _ = send(mut anon, .EditStart(1u64))
+    let _ = send(mut anon, .Create(web.Form.from_urlencoded("title=Sneaky&priority=1")))
+    assert anon.items.len() == 3u64
+    assert anon.items[0u64].rev == 1u64
+    assert anon.edit.id == 0u64
+    assert anon.route == Route.Login
+}
+
+test "create form reports errors, keeps input, and opens the new task" {
+    let s = State.open("path=/new&seed=3&user=dax")
+    let _ = send(mut s, .DraftPriority("9"))
+    let _ = send(mut s, .Create(web.Form.from_urlencoded("title=+&priority=9")))
+    assert s.items.len() == 3u64
+    assert !s.errors.title.is_empty() && !s.errors.priority.is_empty()
+    assert s.draft.priority == "9"
+    assert html(s).contains("Pick a priority from 1 to 5.")
+
+    let c = send(mut s, .Create(web.Form.from_urlencoded("title=Write+docs+%26+tests&priority=2")))
+    assert s.route == Route.Detail(4u64)
+    assert s.items[3u64].title == "Write docs & tests"
+    assert s.items[3u64].priority == 2u32
+    assert s.errors.is_empty() && s.draft.title.is_empty()
+    assert s.notice == "Created task 4."
+    assert c.host.len() == 1u64 && c.host[0u64].url == "/items/4"
+}
+
+test "rejected keystrokes keep the old value and record field errors" {
+    let s = State.open("path=/new&seed=1&user=dax")
+    let longest = repeat_x(TITLE_MAX)
+    let _ = send(mut s, .DraftTitle(longest.clone()))
+    assert s.draft.title == longest
+    let _ = send(mut s, .DraftTitle(repeat_x(TITLE_MAX + 1u64)))
+    assert s.draft.title == longest
+    assert !s.errors.title.is_empty()
+
+    let _ = send(mut s, .DraftPriority("3a"))
+    assert s.draft.priority == "3"
+    assert !s.errors.priority.is_empty()
+
+    // The limit counts characters: 80 two-byte letters fit.
+    assert title_error("é").is_empty()
+    assert char_count("héé") == 3u64
+}
+
+test "server post checks csrf, then the user, then the same validation" {
+    let s = State.open("path=/&seed=3")
+    let site = "https://tasks.test"
+    let good = PostReq { origin: "https://tasks.test", sec_fetch_site: "same-origin", user: "dax", body: "title=From+a+form&priority=1" }
+    let cross = PostReq { origin: "https://evil.test", sec_fetch_site: "cross-site", user: "dax", body: "title=x&priority=1" }
+    let bare = PostReq { origin: "", sec_fetch_site: "", user: "dax", body: "title=x&priority=1" }
+    let anon = PostReq { origin: "https://tasks.test", sec_fetch_site: "", user: "", body: "title=x&priority=1" }
+    let empty = PostReq { origin: "https://tasks.test", sec_fetch_site: "same-origin", user: "dax", body: "title=&priority=1" }
+    assert handle_post(mut s, cross, site) == PostOutcome.Forbidden
+    assert handle_post(mut s, bare, site) == PostOutcome.Forbidden
+    assert handle_post(mut s, anon, site) == PostOutcome.SignIn
+    assert handle_post(mut s, empty, site) == PostOutcome.Invalid
+    assert s.items.len() == 3u64
+    assert handle_post(mut s, good, site) == PostOutcome.Created(4u64)
+    assert s.items.len() == 4u64
+}
+
+test "load shows errors, retries, and ignores replies to older attempts" {
+    let s = State.open("path=/&user=dax")
+    let mc = web.Cmds.new<Msg>()
+    on_mount(mut s, web.Env {}, mut mc)
+    assert mc.host.len() == 1u64
+    assert mc.host[0u64].kind == 1u8
+    assert mc.host[0u64].key == "load-1"
+    assert mc.host[0u64].url == "/api/items"
+    assert html(s).contains("Loading tasks...")
+
+    // Creating now would be lost when the reply replaces the list, so it is refused.
+    let _ = send(mut s, .Create(web.Form.from_urlencoded("title=Too+early&priority=1")))
+    assert s.items.is_empty() && !s.notice.is_empty()
+
+    let _ = send(mut s, .Loaded(1u32, .Err(.Offline)))
+    assert s.load is .Failed(_)
+    assert html(s).contains("Could not reach the server: offline")
+
+    let rc = send(mut s, .Retry)
+    assert s.load is .Pending
+    assert rc.host.len() == 1u64 && rc.host[0u64].key == "load-2"
+    let stale = send(mut s, .Loaded(1u32, ok_reply("id=1&title=Stale&priority=1&status=open")))
+    assert stale.skip
+    assert s.load is .Pending && s.items.is_empty()
+
+    let _ = send(mut s, .Loaded(2u32, .Err(.Status(503u16, "busy"))))
+    assert html(s).contains("The server answered 503.")
+
+    let _ = send(mut s, .Retry)
+    let _ = send(mut s, .Loaded(3u32, ok_reply("id=4&title=&priority=1&status=open")))
+    assert s.load is .Failed(_)
+
+    // Deliver the fourth attempt through `v.on_fetch` routing.
+    let _ = send(mut s, .Retry)
+    let body = "id=4&title=Write+docs&priority=2&status=doing\nid=9&title=Ship&priority=1&status=done\n"
+    let fw = web.WireOut.new()
+    fw.u8(1u8)
+    fw.u16(200u16)
+    fw.bytes(std.bytes.of_str(body))
+    let fv = web.View.from_core<Msg>(web.ViewCore.new_route(web.Store.new(), .Fetch { key: "load-4" }, fw.into_vec()))
+    draw(s, mut fv)
+    let web.View { core: _, routed } = fv
+    assert routed.len() == 1u64
+    for m in move routed { let _ = send(mut s, move m) }
+    assert s.load == LoadState.Ready(2u64)
+    assert s.items[0u64].status == Status.Doing
+    assert s.next_id == 10u64
+}
+
+test "inline edit commits on enter and blur, cancels on escape, and refuses blanks" {
+    let s = State.open("path=/&seed=3&user=dax")
+    let _ = send(mut s, .EditStart(2u64))
+    assert html(s).contains("id=\"title-2\"")
+
+    let _ = send(mut s, .EditInput("Renamed"))
+    let ck = send(mut s, .EditKey("d"))
+    assert ck.skip
+    assert s.items[1u64].title == "Task 2"
+    let _ = send(mut s, .EditKey("Enter"))
+    assert s.items[1u64].title == "Renamed" && s.items[1u64].rev == 2u64
+    assert s.edit.id == 0u64
+    // A blur that arrives after the editor closed does nothing.
+    let _ = send(mut s, .EditBlur)
+    assert s.items[1u64].rev == 2u64
+
+    let _ = send(mut s, .EditStart(1u64))
+    let _ = send(mut s, .EditInput("Discarded"))
+    let _ = send(mut s, .EditKey("Escape"))
+    assert s.items[0u64].title == "Task 1" && s.edit.id == 0u64
+
+    let _ = send(mut s, .EditStart(1u64))
+    let _ = send(mut s, .EditInput("  "))
+    let _ = send(mut s, .EditBlur)
+    assert s.edit.id == 1u64 && !s.edit.error.is_empty()
+    let _ = send(mut s, .EditInput("Saved by blur"))
+    let _ = send(mut s, .EditBlur)
+    assert s.items[0u64].title == "Saved by blur" && s.edit.id == 0u64
+}
+
+test "one thousand rows patch only the rows that changed" {
+    let s = State.open("path=/&seed=1000&user=dax")
+    let rec = web.Reconciler.new()
+    let o0 = web.OpBuf.new()
+    rec.commit(render_tree(s), mut o0)
+
+    // Prepend: at most one 7-element row (or one cloned template), placed with a single insert.
+    let _ = send(mut s, .Create(web.Form.from_urlencoded("title=Newest&priority=1")))
+    assert s.items.len() == 1001u64
+    let o1 = web.OpBuf.new()
+    rec.commit(render_tree(s), mut o1)
+    let p1 = o1.encode()
+    let creates = count_op(p1, web.OP_CREATE_EL)
+    let clones = count_op(p1, web.OP_CLONE_SEQ)
+    assert creates <= 7u32 && (creates > 0u32 || clones == 1u32)
+    assert count_op(p1, web.OP_INSERT_BEFORE) == 1u32
+    assert count_op(p1, web.OP_REMOVE) == 0u32
+
+    // Delete the first, a middle, and the last row on screen.
+    let doomed: [u64; 3] = [1001u64, 500u64, 1u64]
+    for k in 0u64..3u64 {
+        let _ = send(mut s, .Delete(doomed[k]))
+        let od = web.OpBuf.new()
+        rec.commit(render_tree(s), mut od)
+        let pd = od.encode()
+        assert count_op(pd, web.OP_REMOVE) == 1u32
+        assert count_op(pd, web.OP_CREATE_EL) == 0u32
+        assert count_op(pd, web.OP_CLONE_SEQ) == 0u32
+        assert count_op(pd, web.OP_INSERT_BEFORE) == 0u32
+    }
+    assert s.items.len() == 998u64
+    assert find_item(s, 500u64).is_none()
+
+    // Task 2 starts in progress; updating its status creates or removes no elements.
+    let _ = send(mut s, .SetStatus(2u64, .Done))
+    let os = web.OpBuf.new()
+    rec.commit(render_tree(s), mut os)
+    let ps = os.encode()
+    assert count_op(ps, web.OP_CREATE_EL) == 0u32
+    assert count_op(ps, web.OP_CLONE_SEQ) == 0u32
+    assert count_op(ps, web.OP_REMOVE) == 0u32
+    assert s.items[0u64].status == Status.Done
+}
+
+test "search, status filter, and sort combine" {
+    let s = State.open("path=/&seed=12")
+    assert s.items[visible(s)[0u64]].id == 12u64
+    s.query = " TASK 1"
+    // Tasks 1, 10, 11, and 12.
+    assert visible(s).len() == 4u64
+    s.filter = .Only(.Done)
+    assert visible(s).len() == 1u64
+    s.query = ""
+    s.filter = .All
+    s.sort = .Oldest
+    assert s.items[visible(s)[0u64]].id == 1u64
+    s.sort = .Priority
+    let ranked = visible(s)
+    assert ranked.len() == 12u64
+    assert s.items[ranked[0u64]].id == 11u64 && s.items[ranked[11u64]].id == 5u64
+    s.query = "nothing like this"
+    assert visible(s).is_empty()
+}
+
+test "wire round-trip and bw_call adopt without creating elements" {
+    let props = Props { path: "/items/2", user: "dax", seed: 3u64 }
+    let prop_bytes = web.encode(props)
+    let s = init(web.decode<Props>(prop_bytes)?)
+    let s_round = web.decode<State>(web.encode(s))?
+    assert s_round == s
+
+    let empty: [u8; 0] = []
+    let scratch: [u8; 8192] = [0u8; 8192]
+    let h = bw_call(web.ABI_INIT, 0u64, 0u32, empty, mut scratch)
+
+    let ow = web.WireOut.new()
+    ow.str("crud")
+    ow.u8(0u8)
+    ow.bytes(prop_bytes)
+    let _ = bw_call(web.ABI_OPEN, h, 1u32, ow.into_vec(), mut scratch)
+
+    let n = bw_call(web.ABI_ADOPT, h, 1u32, empty, mut scratch)
+    assert n <= scratch.len()
+    let adopt = Vec.with_capacity<u8>(n)
+    for i in 0..n { adopt.push(scratch[i]) }
+    assert count_op(adopt, web.OP_CREATE_EL) == 0u32
+    assert count_op(adopt, web.OP_CREATE_TEXT) == 0u32
+    assert count_op(adopt, web.OP_ADOPT_EL) > 0u32
+
+    let _ = bw_call(web.ABI_CLOSE, h, 1u32, empty, mut scratch)
+}

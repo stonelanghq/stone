@@ -1,0 +1,273 @@
+/// Thin seam connecting `pkg/http` to `blood-web` SSR, per-tier CSP, CSRF checks,
+/// gzip HTML compression, static/WASM/JS asset serving, bundle sizing, and SSE streams.
+namespace web.http
+
+@derive(Copy, Eq, Show)
+pub enum Tier {
+    /// Pure HTML/CSS (0 B JS, no WASM).
+    Static
+    /// Tier 1 declarative `blood-tap.js` (no WASM).
+    Tap
+    /// Tier 2 hydrated WASM island (`'wasm-unsafe-eval'`).
+    Island
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AssetSize {
+    pub name: str
+    pub kind: str
+    pub raw: u64
+    pub gzip: u64
+    pub brotli: u64
+}
+
+/// Returns the Content-Security-Policy string for `tier`.
+/// `'wasm-unsafe-eval'` is included only on `Tier.Island`.
+pub fn csp_for(tier: Tier) -> str {
+    match tier {
+        .Static => "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        .Tap => "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        .Island => "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    }
+}
+
+/// Returns true if an `Accept-Encoding` header value allows `enc` (e.g. `"br"` or `"gzip"`),
+/// respecting explicit `;q=0` rejections.
+pub fn accepts_encoding(accept_encoding: str, enc: str) -> bool {
+    if accept_encoding.is_empty() { return false }
+    let parts = accept_encoding.split(",")
+    for i in 0..parts.len() {
+        let item = parts[i].trim()
+        if item.is_empty() { continue }
+        let semi = item.find(";") ?? item.len()
+        let tok = item[0u64..semi].trim()
+        if !web.eq_ci(tok, enc) { continue }
+        if semi < item.len() {
+            let rest = item[(semi + 1u64)..item.len()].clone()
+            let params = rest.split(";")
+            let zero = false
+            for j in 0..params.len() {
+                let p = params[j].trim()
+                if p.len() >= 2u64 && (p.byte(0u64) == 'q' || p.byte(0u64) == 'Q') {
+                    let eq = p.find("=") ?? p.len()
+                    if eq < p.len() && p[0u64..eq].trim().len() == 1u64 {
+                        let qv = p[(eq + 1u64)..p.len()].trim()
+                        let has_nonzero = for k in 0..qv.len() {
+                            let b = qv.byte(k)
+                            if b >= '1' && b <= '9' { break true }
+                        } else { false }
+                        if !has_nonzero { zero = true }
+                    }
+                }
+            }
+            if zero { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Returns true if the request's `Accept-Encoding` header advertises `br`.
+pub fn accepts_br(req: http.Request) -> bool {
+    accepts_encoding(req.header("Accept-Encoding") ?? "", "br")
+}
+
+/// Returns true if the request's `Accept-Encoding` header advertises `gzip`.
+pub fn accepts_gzip(req: http.Request) -> bool {
+    accepts_encoding(req.header("Accept-Encoding") ?? "", "gzip")
+}
+
+/// Wraps UTF-8 SSR HTML bytes into an `http.Response` with security headers, per-tier CSP,
+/// and optional gzip compression (level 4) when `gzip` is true and the body exceeds 1 KiB.
+pub fn html_bytes_response(status: u16, move markup: Vec<u8>, tier: Tier, gzip: bool = false) -> http.Response {
+    let base = if gzip && markup.len() > 1024u64 {
+        let gz = std.compress.gzip.compress_level(markup, 4u8)
+        http.Response.bytes(status, move gz)
+            .with_header("Content-Encoding", "gzip")
+    } else {
+        http.Response.bytes(status, move markup)
+    }
+    base.with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Content-Security-Policy", csp_for(tier))
+}
+
+/// Wraps an SSR HTML string into an `http.Response` with security headers, per-tier CSP,
+/// and optional gzip compression (level 4) when `gzip` is true and the body exceeds 1 KiB.
+pub fn html_response(status: u16, move markup: str, tier: Tier, gzip: bool = false) -> http.Response {
+    let base = if gzip && markup.len() > 1024u64 {
+        let raw = std.bytes.of_str(markup)
+        let gz = std.compress.gzip.compress_level(raw, 4u8)
+        http.Response.bytes(status, move gz)
+            .with_header("Content-Encoding", "gzip")
+    } else {
+        http.Response.text(status, move markup)
+    }
+    base.with_content_type("text/html; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("Cache-Control", "private, no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Content-Security-Policy", csp_for(tier))
+}
+
+/// Renders a `web.page_bytes` directly into an `http.Response` without an extra UTF-8 copy.
+pub fn page(head: web.Head, tier: Tier, body: (mut web.View<web.Empty>) -> ()) -> http.Response {
+    let markup = web.page_bytes(head, body)
+    html_bytes_response(200u16, move markup, tier, false)
+}
+
+/// Renders a `web.page_bytes`, gzip-compressing it when `gzip` is true.
+pub fn page_encoded(head: web.Head, tier: Tier, gzip: bool, body: (mut web.View<web.Empty>) -> ()) -> http.Response {
+    let markup = web.page_bytes(head, body)
+    html_bytes_response(200u16, move markup, tier, gzip)
+}
+
+/// Builds a `303 See Other` redirect to a validated local path.
+pub fn see_other(target: str) -> http.Response {
+    let safe = web.local_path(target, "/")
+    http.Response.empty(303u16)
+        .with_header("Location", safe)
+        .with_header("Cache-Control", "no-store")
+}
+
+/// Checks CSRF on a mutating `http.Request` using `Sec-Fetch-Site` and `Origin`.
+pub fn check_csrf(req: http.Request, allowed_origin: str) -> bool {
+    let origin = req.header("Origin") ?? ""
+    let sfs = req.header("Sec-Fetch-Site") ?? ""
+    if !allowed_origin.is_empty() {
+        return web.check_csrf(origin, sfs, allowed_origin)
+    }
+    if !sfs.is_empty() {
+        let s = sfs.trim()
+        if s != "same-origin" && s != "none" { return false }
+        if origin.is_empty() { return true }
+    }
+    let host = req.header("X-Forwarded-Host") ?? (req.header("Host") ?? "")
+    if origin.is_empty() || host.is_empty() { return false }
+    let h = host.trim()
+    web.check_csrf(origin, sfs, "https://${h}") || web.check_csrf(origin, sfs, "http://${h}")
+}
+
+/// Maps a file path or extension to its HTTP `Content-Type`.
+pub fn mime_for(path: str) -> str {
+    if path.ends_with(".wasm") { return "application/wasm" }
+    if path.ends_with(".js") || path.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if path.ends_with(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with(".html") { return "text/html; charset=utf-8" }
+    if path.ends_with(".json") { return "application/json; charset=utf-8" }
+    if path.ends_with(".svg") { return "image/svg+xml" }
+    if path.ends_with(".png") { return "image/png" }
+    if path.ends_with(".ico") { return "image/x-icon" }
+    if path.ends_with(".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}
+
+/// Rejects traversal segments or control characters in a single asset filename.
+pub fn is_safe_asset_name(name: str) -> bool {
+    if name.is_empty() || name.contains("..") || name.contains("/") || name.contains("\\") {
+        return false
+    }
+    if name.byte(0u64) == '.' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Reads and serves a single file with the right MIME type and cache header.
+/// When `no_store` is false and `accept_encoding` permits `br` or `gzip`, serves a
+/// pre-compressed sibling `<path>.br` (preferred) or `<path>.gz` when present, keeping
+/// the original file's `Content-Type` and adding `Content-Encoding` + `Vary: Accept-Encoding`.
+pub fn serve_file(path: str, no_store: bool, accept_encoding: str = "") -> http.Response needs { std.sys.Fs } {
+    let cc = if no_store { "no-store" } else { "public, max-age=31536000, immutable" }
+    let ct = mime_for(path)
+    if !no_store && !accept_encoding.is_empty() {
+        if accepts_encoding(accept_encoding, "br") {
+            let br_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${path}.br")? }
+            if br_res is .Ok(data) {
+                return http.Response.bytes(200u16, move data)
+                    .with_content_type(ct)
+                    .with_header("Content-Encoding", "br")
+                    .with_header("Vary", "Accept-Encoding")
+                    .with_header("Cache-Control", cc)
+                    .with_header("X-Content-Type-Options", "nosniff")
+            }
+        }
+        if accepts_encoding(accept_encoding, "gzip") {
+            let gz_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read("${path}.gz")? }
+            if gz_res is .Ok(data) {
+                return http.Response.bytes(200u16, move data)
+                    .with_content_type(ct)
+                    .with_header("Content-Encoding", "gzip")
+                    .with_header("Vary", "Accept-Encoding")
+                    .with_header("Cache-Control", cc)
+                    .with_header("X-Content-Type-Options", "nosniff")
+            }
+        }
+    }
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return http.Response.status(404u16),
+    }
+    let resp = http.Response.bytes(200u16, move data)
+        .with_content_type(ct)
+        .with_header("Cache-Control", cc)
+        .with_header("X-Content-Type-Options", "nosniff")
+    if !no_store { resp.with_header("Vary", "Accept-Encoding") } else { resp }
+}
+
+/// Serves `path` using `req`'s `Accept-Encoding` header for pre-compressed `.br`/`.gz` siblings.
+pub fn serve_file_req(req: http.Request, path: str, no_store: bool) -> http.Response needs { std.sys.Fs } {
+    serve_file(path, no_store, req.header("Accept-Encoding") ?? "")
+}
+
+/// Writes pre-compressed `<path>.gz` (level 9) and `<path>.br` siblings when strictly smaller
+/// than the raw file (and raw exceeds 256 bytes). Returns true if `path` was read cleanly.
+pub fn precompress_file(path: str) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if data.len() <= 256u64 { return true }
+    let gz = std.compress.gzip.compress_level(data, 9u8)
+    if gz.len() < data.len() {
+        let _ = try { std.sys.Fs.write("${path}.gz", gz)? }
+    }
+    let br = brotli.compress(data)
+    if br.len() < data.len() {
+        let _ = try { std.sys.Fs.write("${path}.br", br)? }
+    }
+    true
+}
+
+/// Measures raw, gzip (level 6), and brotli (quality 4) byte sizes for `path`.
+pub fn measure_asset(name: str, kind: str, path: str) -> Option<AssetSize> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let raw = data.len()
+    let gz = std.compress.gzip.compress(data).len()
+    let br = brotli.compress(data).len()
+    .Some(AssetSize { name: name.clone(), kind: kind.clone(), raw, gzip: gz, brotli: br })
+}
+
+/// Subscribes `conn` to `topic` on `http.SseHub` and returns a streaming `Outcome.Sse`,
+/// or a `503 Service Unavailable` reply when the hub refuses the subscription.
+pub fn sse_subscribe(conn: http.ConnId, topic: str, heartbeat_ms: u64 = 15_000u64) -> http.Outcome needs { http.SseHub } {
+    if !http.SseHub.subscribe(conn, topic) {
+        return .Reply(http.Response.text(503u16, "SSE subscription unavailable")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Retry-After", "1"))
+    }
+    let head = http.ResponseHead.sse()
+    http.Outcome.Sse {
+        head,
+        config: http.SseConfig { heartbeat_ms },
+        flight: http.FlightId.new(0u64),
+    }
+}

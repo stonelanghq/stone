@@ -100,6 +100,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ui.desktop`: file dialogs, links, dock badges and notifications on macOS; dialogs and links on Windows
 - `ui.terminal`: a terminal pane for `ui`
 - `ui.android`, `ui.web`: the Android and browser hosts
+- `web`, `web.slots`, `web.http`, `web.dev`, `web_build` (early): browser apps, server-rendered with WebAssembly islands
 - `tui`: full-screen and inline terminal apps
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window

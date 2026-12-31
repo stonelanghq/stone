@@ -1,0 +1,614 @@
+/// Full-stack To-Do `blood-web` v4 `Part`.
+/// Runs on the native server for SSR and in a zero-import `wasm32` module after hydration.
+namespace todo.ui
+
+// Demo-edit anchor (toggled only by `web.dev --demo-edits`):
+pub const APP_HEADING: str = "Tasks"
+pub const APP_BADGE: str = "v4 island"
+
+// Critically-damped springs (bounce: 0) — crisp, interruptible, never floaty.
+priv const ROW_MOTION: motion.Token = .{
+    enter: .{ duration: 0.24, bounce: 0.0 },
+    exit: .{ duration: 0.19, bounce: 0.0 },
+}
+// Two-edge filter pill: leading edge moves faster (0.15s), trailing edge follows (0.24s).
+// `enter` drives rightward moves (val >= x); `exit` drives leftward moves (val < x).
+priv const PILL_LEFT: motion.Token = .{
+    enter: .{ duration: 0.24, bounce: 0.0 },
+    exit: .{ duration: 0.15, bounce: 0.0 },
+}
+priv const PILL_RIGHT: motion.Token = .{
+    enter: .{ duration: 0.15, bounce: 0.0 },
+    exit: .{ duration: 0.24, bounce: 0.0 },
+}
+priv const CHECK_MOTION: motion.Token = .{
+    enter: .{ duration: 0.18, bounce: 0.0 },
+    exit: .{ duration: 0.13, bounce: 0.0 },
+}
+
+/// Pairs a task with a stable presence key so an optimistic row keeps its DOM slot
+/// and running enter spring when the server assigns its persisted ID.
+@derive(Eq, Show, web.Wire)
+pub struct Row {
+    pub key: str
+    pub task: todo.Todo
+}
+
+priv fn Row.of(move task: todo.Todo) -> Row {
+    let key = task.id.key()
+    .{ key, task: move task }
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct SavedRow {
+    pub index: u64
+    pub row: Row
+}
+
+/// Per-operation undo record so overlapping optimistic writes roll back independently.
+@derive(Eq, Show, web.Wire)
+pub enum Undo {
+    RemoveCreated { temp_id: todo.TodoId, title: str }
+    RestoreTask(todo.Todo)
+    ReinsertRow(SavedRow)
+    ReinsertCleared(Vec<SavedRow>)
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct PendingOp {
+    pub id: u64
+    pub undo: Undo
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+pub enum ConnState {
+    Connecting
+    Live
+    Reconnecting
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct State {
+    pub rows: Vec<Row>
+    pub filter: todo.Filter
+    pub draft: str
+    pub editing: Option<todo.TodoId>
+    pub next_op: u64
+    pub greeting: str
+    pub sse: ConnState
+    pub error: str
+    pub nojs: bool
+    pub pending: Vec<PendingOp>
+}
+
+pub enum Msg {
+    Draft(str)
+    SubmitNew(web.Form)
+    Toggle(todo.TodoId)
+    Delete(todo.TodoId)
+    ClearDone
+    StartEdit(todo.TodoId)
+    CancelEdit
+    CommitEdit(todo.TodoId, str)
+    SetFilter(todo.Filter)
+    Created(u64, Result<todo.Todo, str>)
+    Updated(u64, Result<todo.Todo, str>)
+    Deleted(u64, Result<todo.DeleteResult, str>)
+    Cleared(u64, Result<todo.ClearResult, str>)
+    Sse(web.net.EventEv)
+    FocusNew
+    DismissErr
+}
+
+pub fn init(move p: todo.InitialProps) -> State {
+    let rows: Vec<Row> = []
+    for t in move p.todos { rows.push(Row.of(move t)) }
+    .{
+        rows: move rows,
+        filter: p.filter,
+        draft: "",
+        editing: .None,
+        next_op: 1u64,
+        greeting: move p.greeting,
+        sse: .Connecting,
+        error: "",
+        nojs: p.nojs,
+        pending: [],
+    }
+}
+
+priv fn op_key(id: u64) -> str { "op-${id}" }
+
+priv fn begin_op(mut s: State, move undo: Undo) -> str {
+    let id = s.next_op
+    s.next_op = s.next_op.wrapping_add(1u64)
+    if s.next_op == 0u64 { s.next_op = 1u64 }
+    s.pending.push(.{ id, undo: move undo })
+    op_key(id)
+}
+
+priv fn take_op(mut pending: Vec<PendingOp>, id: u64) -> Option<Undo> {
+    for i in 0..pending.len() {
+        if pending[i].id == id {
+            let .Ok(op) = try { pending.swap_remove(i)? } else { return .None }
+            return .Some(move op.undo)
+        }
+    }
+    .None
+}
+
+/// Promotes a specific optimistic row (if given), updates an existing persisted ID,
+/// or falls back to matching the first pending row with the same title (SSE-first race).
+priv fn upsert_task(mut rows: Vec<Row>, move item: todo.Todo, temp_id: Option<todo.TodoId> = .None) {
+    for i in 0..rows.len() {
+        if rows[i].task.id == item.id {
+            rows[i].task = move item
+            return
+        }
+    }
+    if temp_id is .Some(tid) {
+        for i in 0..rows.len() {
+            if rows[i].task.id == tid {
+                rows[i].task = move item
+                return
+            }
+        }
+    }
+    for i in 0..rows.len() {
+        if rows[i].task.id.is_pending() && rows[i].task.title == item.title {
+            rows[i].task = move item
+            return
+        }
+    }
+    rows.push(Row.of(move item))
+}
+
+priv fn remove_task(mut rows: Vec<Row>, id: todo.TodoId) -> Option<SavedRow> {
+    for i in 0..rows.len() {
+        if rows[i].task.id == id {
+            let .Ok(row) = try { rows.remove(i)? } else { return .None }
+            return .Some(.{ index: i, row: move row })
+        }
+    }
+    .None
+}
+
+priv fn remove_done(mut rows: Vec<Row>) -> Vec<SavedRow> {
+    let saved: Vec<SavedRow> = []
+    let keep: Vec<Row> = []
+    let old = std.mem.replace(mut rows, [])
+    let idx: u64 = 0u64
+    for r in move old {
+        if r.task.done {
+            saved.push(.{ index: idx, row: move r })
+        } else {
+            keep.push(move r)
+        }
+        idx += 1u64
+    }
+    rows = move keep
+    saved
+}
+
+priv fn insert_saved(mut rows: Vec<Row>, move saved: SavedRow) {
+    for i in 0..rows.len() {
+        if rows[i].task.id == saved.row.task.id { return }
+    }
+    let at = if saved.index <= rows.len() { saved.index } else { rows.len() }
+    let next = Vec.with_capacity<Row>(rows.len() + 1u64)
+    let old = std.mem.replace(mut rows, [])
+    let i: u64 = 0u64
+    let slot: Option<Row> = .Some(move saved.row)
+    for r in move old {
+        if i == at {
+            if std.mem.replace(mut slot, .None) is .Some(sr) { next.push(move sr) }
+        }
+        next.push(move r)
+        i += 1u64
+    }
+    if std.mem.replace(mut slot, .None) is .Some(sr) { next.push(move sr) }
+    rows = move next
+}
+
+priv fn rollback_op(mut s: State, op_id: u64, msg: str) {
+    if take_op(mut s.pending, op_id) is .Some(undo) {
+        match move undo {
+            .RemoveCreated { temp_id, title } => {
+                let _ = remove_task(mut s.rows, temp_id)
+                if s.draft.is_empty() { s.draft = move title }
+            },
+            .RestoreTask(prev) => {
+                for i in 0..s.rows.len() {
+                    if s.rows[i].task.id == prev.id {
+                        s.rows[i].task = move prev
+                        break
+                    }
+                }
+            },
+            .ReinsertRow(saved) => insert_saved(mut s.rows, move saved),
+            .ReinsertCleared(list) => {
+                for saved in move list { insert_saved(mut s.rows, move saved) }
+            },
+        }
+    }
+    s.error = msg.clone()
+}
+
+priv fn row_key_for(rows: [Row], id: todo.TodoId) -> Option<str> {
+    for i in 0..rows.len() {
+        if rows[i].task.id == id { return .Some(rows[i].key.clone()) }
+    }
+    .None
+}
+
+pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
+    match move m {
+        .Draft(text) => { s.draft = move text },
+        .SubmitNew(form) => {
+            let raw = if !s.draft.trim().is_empty() { s.draft.clone() } else { form.get("title") ?? "" }
+            let title = raw.trim()
+            if title.is_empty() { return }
+            let temp_id = todo.TodoId.pending(s.next_op)
+            s.rows.push(Row.of(.{ id: temp_id, title: title.clone(), done: false }))
+            s.draft = ""
+            s.error = ""
+            let key = begin_op(mut s, .RemoveCreated { temp_id, title: title.clone() })
+            c.fetch(key, todo.url_list(), todo.req_create(.{ title }))
+            c.focus(c.child_id("add-form").child("new-title"))
+        },
+        .Toggle(id) if !id.is_pending() => {
+            let prev_opt: Option<todo.Todo> = for i in 0..s.rows.len() {
+                if s.rows[i].task.id == id {
+                    let prev = s.rows[i].task.clone()
+                    s.rows[i].task.done = !prev.done
+                    break .Some(move prev)
+                }
+            } else { .None }
+            let .Some(prev) = prev_opt else { return }
+            let next_done = !prev.done
+            s.error = ""
+            let key = begin_op(mut s, .RestoreTask(move prev))
+            c.fetch(key, todo.url_item(id), todo.req_patch(.{ done: .Some(next_done) }))
+        },
+        .Toggle(_) => (),
+        .Delete(id) if !id.is_pending() => {
+            let .Some(saved) = remove_task(mut s.rows, id) else { return }
+            if s.editing == .Some(id) { s.editing = .None }
+            s.error = ""
+            let key = begin_op(mut s, .ReinsertRow(move saved))
+            c.fetch(key, todo.url_item(id), todo.req_delete())
+        },
+        .Delete(_) => (),
+        .ClearDone => {
+            let saved = remove_done(mut s.rows)
+            if saved.is_empty() { return }
+            s.error = ""
+            let key = begin_op(mut s, .ReinsertCleared(move saved))
+            c.fetch(key, todo.url_clear_done(), todo.req_clear_done())
+        },
+        .StartEdit(id) if !id.is_pending() => {
+            s.editing = .Some(id)
+            if row_key_for(s.rows, id) is .Some(rk) {
+                c.focus(c.child_id(rk).child("edit-input"))
+            }
+        },
+        .StartEdit(_) => (),
+        .CancelEdit => { s.editing = .None },
+        .CommitEdit(id, raw) => {
+            s.editing = .None
+            let title = raw.trim()
+            if title.is_empty() { return }
+            let prev_opt: Option<todo.Todo> = for i in 0..s.rows.len() {
+                if s.rows[i].task.id == id {
+                    if s.rows[i].task.title == title { break .None }
+                    let prev = s.rows[i].task.clone()
+                    s.rows[i].task.title = title.clone()
+                    break .Some(move prev)
+                }
+            } else { .None }
+            let .Some(prev) = prev_opt else { return }
+            s.error = ""
+            let key = begin_op(mut s, .RestoreTask(move prev))
+            c.fetch(key, todo.url_item(id), todo.req_patch(.{ title: .Some(title) }))
+        },
+        .SetFilter(f) => { s.filter = f },
+        .Created(op, .Ok(item)) => {
+            let tid: Option<todo.TodoId> = match take_op(mut s.pending, op) {
+                .Some(.RemoveCreated { temp_id, .. }) => .Some(temp_id),
+                _ => .None,
+            }
+            upsert_task(mut s.rows, move item, tid)
+            c.refresh("meta")
+        },
+        .Created(op, .Err(msg)) => rollback_op(mut s, op, "Could not add task (${msg})"),
+        .Updated(op, .Ok(item)) => {
+            let _ = take_op(mut s.pending, op)
+            upsert_task(mut s.rows, move item)
+        },
+        .Updated(op, .Err(msg)) => rollback_op(mut s, op, "Could not update task (${msg})"),
+        .Deleted(op, .Ok(d)) => {
+            let _ = take_op(mut s.pending, op)
+            let _ = remove_task(mut s.rows, d.id)
+            c.refresh("meta")
+        },
+        .Deleted(op, .Err(msg)) => rollback_op(mut s, op, "Could not delete task (${msg})"),
+        .Cleared(op, .Ok(_)) => {
+            let _ = take_op(mut s.pending, op)
+            let _ = remove_done(mut s.rows)
+            c.refresh("meta")
+        },
+        .Cleared(op, .Err(msg)) => rollback_op(mut s, op, "Could not clear completed (${msg})"),
+        .Sse(.Open) => { s.sse = .Live; c.refresh("meta") },
+        .Sse(.Retrying(_)) | .Sse(.Stopped(_)) => { s.sse = .Reconnecting },
+        .Sse(.Event { data, .. }) => {
+            let dec: Result<todo.Event, std.json.Bad> = try { std.json.decode<todo.Event>(data)? }
+            if dec is .Ok(ev) {
+                match move ev {
+                    .Created(item) | .Updated(item) => upsert_task(mut s.rows, move item),
+                    .Deleted(id) => { let _ = remove_task(mut s.rows, id) },
+                    .Cleared => { let _ = remove_done(mut s.rows) },
+                }
+                c.refresh("meta")
+            }
+        },
+        .FocusNew => { c.focus(c.child_id("add-form").child("new-title")) },
+        .DismissErr => { s.error = "" },
+    }
+}
+
+priv fn matches_filter(t: todo.Todo, f: todo.Filter) -> bool {
+    match f {
+        .All => true,
+        .Active => !t.done,
+        .Done => t.done,
+    }
+}
+
+priv fn filter_href(f: todo.Filter, nojs: bool) -> str {
+    let base = web.Route.href(f)
+    if nojs { "${base}?nojs=1" } else { base }
+}
+
+priv fn form_suffix(f: todo.Filter, nojs: bool) -> str {
+    let base = web.Route.href(f)
+    if nojs { "?next=${base}&nojs=1" } else { "?next=${base}" }
+}
+
+/// Applies the shared enter/exit softness: fade, 4px blur, subtle scale and 4px drift.
+/// Surviving rows stay at progress = 1.0, so they never blur while sliding into place.
+priv fn bind_soft_presence<M>(mut v: web.View<M>, p: web.Presence, blur_px: f32, drift_px: f32) {
+    v.bind(.Opacity, p.progress)
+    v.bind(.Blur, p.progress.lerp(blur_px, 0.0))
+    v.bind(.Scale, p.progress.lerp(0.975, 1.0))
+    v.bind(.Y(.Px), p.signed.lerp(0.0, drift_px))
+}
+
+priv fn draw_row(t: todo.Todo, p: web.Presence, editing: bool, suffix: str, mut v: web.View<Msg>) {
+    let id = t.id
+    v.div(class: "todo-row") { v =>
+        if t.done { v.class("is-done") }
+        if id.is_pending() { v.class("is-pending") }
+        bind_soft_presence(mut v, p, 4.0, 4.0)
+
+        let toggle_action = "/todos/${id.raw()}/toggle${suffix}"
+        v.form("toggle", toggle_action, { move _f => .Toggle(id) }) { v =>
+            v.class("todo-inline-form")
+            let lbl = if t.done { "Mark incomplete" } else { "Mark complete" }
+            let chk = v.spring("chk", if t.done { 1.0 } else { 0.0 }, token: CHECK_MOTION)
+            v.el("button", class: "todo-check", label: lbl, disabled: id.is_pending()) { v =>
+                v.attr("type", "submit")
+                v.aria(.Pressed(t.done))
+                v.span(class: "todo-check-mark", decorative: true) { v =>
+                    v.bind(.Opacity, chk)
+                    v.bind(.Scale, chk.lerp(0.45, 1.0))
+                    v.text("✓")
+                }
+            }
+        }
+
+        if editing {
+            // Widget-local draft in `v.local`: survives WASM HMR snapshot/restore.
+            let edit_draft: web.Local<str> = v.local("edit-draft", t.title.clone())
+            let cur_val = edit_draft.value.clone()
+            v.el("input", key: "edit-input", class: "todo-edit-input", label: "Edit task") { v =>
+                v.attr("type", "text")
+                v.value(cur_val)
+                v.on_local(web.INPUT, edit_draft) { mut d, ev =>
+                    if !ev.composing { d = ev.value.clone() }
+                }
+                v.on(web.KEY_DOWN) { ev =>
+                    if ev.composing { return .None }
+                    match ev.key {
+                        "Enter" => .Some(.CommitEdit(id, cur_val.clone())),
+                        "Escape" => .Some(.CancelEdit),
+                        _ => .None,
+                    }
+                }
+            }
+            v.button("save", "Save", .CommitEdit(id, edit_draft.value.clone()), class: "btn-ghost")
+            v.button("cancel", "Esc", .CancelEdit, class: "btn-ghost")
+        } else {
+            v.span(class: "todo-label", title: "Double-click or press Enter to edit", tab: .Yes) { v =>
+                v.on_double_tap(.StartEdit(id))
+                v.on(web.KEY_DOWN) { ev =>
+                    if ev.key == "Enter" { .Some(.StartEdit(id)) } else { .None }
+                }
+                v.text(t.title)
+            }
+            let del_action = "/todos/${id.raw()}/delete${suffix}"
+            v.form("del", del_action, { move _f => .Delete(id) }) { v =>
+                v.class("todo-inline-form")
+                v.submit("×", class: "todo-del", label: "Delete task", disabled: id.is_pending())
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.on_route<todo.Filter, Msg> { move f => .SetFilter(f) }
+    v.on_shortcut("focus-new", "/") { move _ev => .FocusNew }
+    if s.editing is .Some(_) {
+        v.on_shortcut("cancel-edit", "Escape", ignore_inputs: false, prevent: false) { move _ev => .CancelEdit }
+    }
+    for i in 0..s.pending.len() {
+        let op = s.pending[i]
+        let op_id = op.id
+        let key = op_key(op_id)
+        match op.undo {
+            .RemoveCreated { .. } => v.on_fetch(key) { move r => .Created(op_id, todo.decode_json<todo.Todo>(r)) },
+            .RestoreTask(_) => v.on_fetch(key) { move r => .Updated(op_id, todo.decode_json<todo.Todo>(r)) },
+            .ReinsertRow(_) => v.on_fetch(key) { move r => .Deleted(op_id, todo.decode_json<todo.DeleteResult>(r)) },
+            .ReinsertCleared(_) => v.on_fetch(key) { move r => .Cleared(op_id, todo.decode_json<todo.ClearResult>(r)) },
+        }
+    }
+    web.net.events(mut v, "todos", todo.url_events(), events: ["todo"]) { move ev => .Sse(move ev) }
+
+    let meta: web.Loaded<todo.ServerMeta> = v.load("meta", todo.url_meta(), seeded: true)
+    let greeting = match meta.value {
+        .Some(m) => m.greeting.clone(),
+        .None => s.greeting.clone(),
+    }
+
+    let active_count: u64 = 0u64
+    let done_count: u64 = 0u64
+    let visible: Vec<Row> = []
+    for i in 0..s.rows.len() {
+        let t = s.rows[i].task
+        if t.done { done_count += 1u64 } else { active_count += 1u64 }
+        if matches_filter(t, s.filter) { visible.push(s.rows[i].clone()) }
+    }
+    let suffix = form_suffix(s.filter, s.nojs)
+
+    v.div(class: "todo-card") { v =>
+        v.div(class: "todo-head") { v =>
+            v.div(class: "todo-title-row") { v =>
+                v.h2(class: "todo-title") { v => v.text(APP_HEADING) }
+                v.span(class: "todo-badge") { v => v.text(APP_BADGE) }
+            }
+            v.div(class: "todo-sub") { v =>
+                v.span(class: "todo-greeting") { v => v.text(greeting) }
+                v.span(class: "sse-pill", role: "status") { v =>
+                    if s.nojs { v.class("is-nojs"); v.text("0-JS HTML") }
+                    else {
+                        match s.sse {
+                            .Live => { v.class("is-live"); v.text("SSE live") },
+                            .Reconnecting => { v.class("is-warn"); v.text("Reconnecting…") },
+                            .Connecting => v.text("SSR ready"),
+                        }
+                    }
+                }
+            }
+        }
+
+        v.show("err", !s.error.is_empty(), token: ROW_MOTION, fit_height: true) { move p, v =>
+            v.div(class: "todo-error", role: "alert") { v =>
+                bind_soft_presence(mut v, p, 3.0, 3.0)
+                v.span { v => v.text(s.error) }
+                v.button("dismiss-err", "Dismiss", .DismissErr, class: "btn-ghost")
+            }
+        }
+
+        // Progressive-enhancement add form: real POST with 0 JS, `Msg.SubmitNew` when hydrated.
+        v.form("add-form", "/todos${suffix}", { move f => .SubmitNew(move f) }) { v =>
+            v.class("todo-add")
+            v.field("new-title", "New task", s.draft,
+                name: "title",
+                class: "todo-input",
+                placeholder: "Add a task…",
+                autocomplete: "off",
+                required: true,
+                bare: true,
+            ) { move text => .Draft(move text) }
+            v.submit("Add", class: "btn-primary")
+        }
+
+        // Filter rail with a two-edge `v.follow` pill: leading edge leads, trailing follows (bounce: 0).
+        let rail_id = v.child_id("filter-rail")
+        let active_key = match s.filter { .All => "f-all", .Active => "f-active", .Done => "f-done" }
+        let active_tab = rail_id.child(active_key)
+        let ind_l = v.follow("ind-l", active_tab.edge(.Left).within(rail_id), token: PILL_LEFT)
+        let ind_r = v.follow("ind-r", active_tab.edge(.Right).within(rail_id), token: PILL_RIGHT)
+
+        v.nav(key: "filter-rail", class: "filter-rail", label: "Filter tasks") { v =>
+            v.span(class: "filter-indicator", decorative: true) { v =>
+                v.bind(.X(.Px), ind_l)
+                v.bind(.Width(.Px), ind_r.sub(ind_l))
+            }
+            let filters: [todo.Filter; 3] = [.All, .Active, .Done]
+            for i in 0..3u64 {
+                let f = filters[i]
+                let fk = match f { .All => "f-all", .Active => "f-active", .Done => "f-done" }
+                v.link(filter_href(f, s.nojs), key: fk, class: "filter-tab") { v =>
+                    if s.filter == f { v.class("is-active"); v.aria(.Current("page")) }
+                    v.text(f.label())
+                }
+            }
+        }
+
+        // Animated task list + footer grouped with zero flex gap so the last row
+        // sits flush against its divider above the footer.
+        v.div(class: "todo-body") { v =>
+            v.ul(class: "todo-list") { v =>
+                v.presence("rows", visible, { r => r.key.clone() },
+                    token: ROW_MOTION,
+                    tag: "li",
+                    class: "todo-slot",
+                    fit_height: true,
+                    stagger: std.time.millis(18i64),
+                ) { move r, move p, v =>
+                    let is_ed = !p.leaving && (s.editing == .Some(r.task.id))
+                    draw_row(r.task, p, is_ed, suffix, mut v)
+                }
+            }
+
+            v.show("empty", visible.is_empty(), token: ROW_MOTION, fit_height: true) { move p, v =>
+                v.p(class: "todo-empty") { v =>
+                    bind_soft_presence(mut v, p, 3.0, 4.0)
+                    let msg = match s.filter {
+                        .All => "No tasks yet. Add one above.",
+                        .Active => "Nothing left to do.",
+                        .Done => "No completed tasks yet.",
+                    }
+                    v.text(msg)
+                }
+            }
+
+            // Footer: cross-fading remaining count + animated `Clear done` button.
+            v.div(class: "todo-foot") { v =>
+                let count_items: [u64; 1] = [active_count]
+                v.span(class: "count-stack") { v =>
+                    v.attr("aria-live", "polite")
+                    v.presence("count", count_items, { n => "c-${n}" },
+                        token: motion.SWIFT,
+                        tag: "span",
+                        class: "count-item",
+                    ) { move n, move p, v =>
+                        v.bind(.Opacity, p.progress)
+                        v.bind(.Blur, p.progress.lerp(2.5, 0.0))
+                        v.bind(.Y(.Px), p.signed.lerp(0.0, 3.0))
+                        let u = if n == 1u64 { "item left" } else { "items left" }
+                        v.text("${n} ${u}")
+                    }
+                }
+                v.show("clear-btn", done_count > 0u64, token: motion.SWIFT, tag: "span", class: "clear-slot") { move p, v =>
+                    v.bind(.Opacity, p.progress)
+                    v.bind(.Blur, p.progress.lerp(2.5, 0.0))
+                    v.bind(.Scale, p.progress.lerp(0.95, 1.0))
+                    v.form("clear-form", "/todos/clear-done${suffix}", { move _f => .ClearDone }) { v =>
+                        v.class("todo-inline-form")
+                        let label = if done_count > 0u64 { "Clear done (${done_count})" } else { "Clear done" }
+                        v.submit(label, class: "btn-ghost")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn part() -> web.Part<State, Msg, todo.InitialProps> {
+    web.Part.from("todo-app", init, draw, on)
+}
+
+pub fn islands(mut b: web.Bundle) {
+    b.add(part())
+}
