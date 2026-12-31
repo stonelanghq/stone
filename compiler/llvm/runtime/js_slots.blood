@@ -23,19 +23,22 @@ priv const JS_FIRST_CAP: u32 = 64
 /// refuses. Past it, doubling again would wrap.
 priv const JS_LAST_CAP: u32 = 268435456
 
-/// Whether a program's runtime unit defines the slot functions.
+/// Which slot functions a program's runtime unit defines: none, the ones `std.js` needs, or those
+/// and the pair that moves a thrown value between a slot and an `externref`.
 @derive(Eq, bind.Pack, Copy)
-pub enum JsSlots { Absent, Used }
+pub enum JsSlots { Absent, Used, Thrown }
 
 /// The runtime functions compiled code calls on slots.
 @derive(Copy)
-pub enum JsSlotFn { Alloc, Clone, Drop }
+pub enum JsSlotFn { Alloc, Clone, Drop, New, Take }
 
 pub fn JsSlotFn.symbol(f: JsSlotFn) -> str {
     match f {
         .Alloc => "@__stone_js_slot_alloc"
         .Clone => "@__stone_js_slot_clone"
         .Drop => "@__stone_js_slot_drop"
+        .New => "@__stone_js_slot_new"
+        .Take => "@__stone_js_slot_take"
     }
 }
 
@@ -59,14 +62,58 @@ priv fn push_js_slot_decl(mut traps: TrapSiteTable, rt_mode: RtMode, f: JsSlotFn
         .Alloc => "declare ${link}i32 ${sym}() nounwind"
         .Clone => "declare ${link}i32 ${sym}(i32) nounwind"
         .Drop => "declare ${link}void ${sym}(i32) nounwind"
+        .New => "declare ${link}i32 ${sym}(target(\"wasm.externref\")) nounwind"
+        .Take => "declare ${link}target(\"wasm.externref\") ${sym}(i32) nounwind"
     }
     trap_push_site(mut traps, decl_row(sym, move line))
 }
 
 /// Defines the slot functions in the runtime unit of a wasm32 program that uses `std.js.Value`.
 priv fn push_js_runtime(mut out: str, link: str, slots: JsSlots) {
-    if slots is .Used { push_js_slots(mut out, link) }
+    match slots {
+        .Absent => ()
+        .Used => push_js_slots(mut out, link)
+        .Thrown => { push_js_slots(mut out, link); push_js_thrown(mut out, link) }
+    }
 }
+
+/// `@__stone_js_slot_new` puts a caught value in a slot of its own; `@__stone_js_slot_take` empties a
+/// slot into the value to throw. Only inline assembly calls them, so `js_used_syms` pins them. These
+/// are the only functions that handle an `externref`, a type LLVM spells this way from version 23.
+priv fn push_js_thrown(mut out: str, link: str) {
+    out.push("declare void @__stone_js_put(target(\"wasm.externref\"), i32) nounwind ${js_import("put")}\n")
+    out.push("declare target(\"wasm.externref\") @__stone_js_get(i32) nounwind ${js_import("get")}\n\n")
+    push_ir_fn(mut out, "define ${link}i32 @__stone_js_slot_new(target(\"wasm.externref\") %value) ${JS_REF_ATTRS}", [
+        ("entry", [
+            "%slot = call i32 @__stone_js_slot_alloc()",
+            "call void @__stone_js_put(target(\"wasm.externref\") %value, i32 %slot)",
+            "ret i32 %slot",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}target(\"wasm.externref\") @__stone_js_slot_take(i32 %slot) ${JS_REF_ATTRS}", [
+        ("entry", [
+            "%value = call target(\"wasm.externref\") @__stone_js_get(i32 %slot)",
+            "call void @__stone_js_slot_drop(i32 %slot)",
+            "ret target(\"wasm.externref\") %value",
+        ]),
+    ])
+}
+
+/// The slot functions nothing in LLVM's sight calls.
+priv fn js_used_syms(slots: JsSlots) -> Vec<str> {
+    if slots is .Thrown { [JsSlotFn.New.symbol(), JsSlotFn.Take.symbol()] } else { [] }
+}
+
+/// The runtime unit's one `@llvm.used`, or a blank line when it pins nothing.
+priv fn push_rt_used(mut out: str, syms: Vec<str>) {
+    if syms.len() > 0 {
+        let items = std.text.join(["ptr $s" for s in syms], ", ")
+        out.push("@llvm.used = appending global [${syms.len()} x ptr] [$items], section \"llvm.metadata\"\n")
+    }
+    out.push("\n")
+}
+
+priv const JS_REF_ATTRS: str = "nounwind \"no-builtins\" \"target-features\"=\"+reference-types\""
 
 /// The functions on slot numbers.
 ///
