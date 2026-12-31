@@ -627,6 +627,53 @@ priv fn exact_rowid_bound(q: Query, t: TableRef, e: ExprId) -> bool {
     }
 }
 
+/// An edge `narrow_bound` turns into an exact limit: exactly the two edges
+/// its BETWEEN branch narrows on, edge_bound's (exact_edge) and fold_int's.
+/// Anything else, such as an outer value with an affinity and a COLLATE or
+/// a scalar subquery's result, doesn't narrow the range, so the BETWEEN
+/// must stay in the filter.
+priv fn int_edge(q: Query, e: ExprId) -> bool {
+    exact_edge(q, e) || fold_int(q, e, 0) is .Some
+}
+
+/// A conjunct the range `narrow_bound` derives enforces exactly, so a scan
+/// that reads only that range may skip it: exact_rowid_bound, plus rowid
+/// against integer arithmetic, as `x.a BETWEEN d.a - 3 AND d.a + 3` in a
+/// per-row subquery once bind has the outer value. Each case mirrors the
+/// branch of narrow_bound that restricts for it.
+priv fn range_covers(q: Query, t: TableRef, e: ExprId) -> bool {
+    if exact_rowid_bound(q, t, e) { return true }
+    if t.without_rowid { return false }
+    match q.exprs[e.raw].kind {
+        .Between(b) => !b.negated && is_rowid_expr(q, t, b.operand) && int_edge(q, b.lo) && int_edge(q, b.hi),
+        .Bin(b) => rowid_op(b.op) && (
+            (is_rowid_expr(q, t, b.lhs) && fold_int(q, b.rhs, 0) is .Some) ||
+            (is_rowid_expr(q, t, b.rhs) && fold_int(q, b.lhs, 0) is .Some)),
+        _ => false,
+    }
+}
+
+/// A conjunct hidden from a range scan's filter, and its own kind.
+@derive(Copy)
+priv struct HiddenConj { priv at: u32, priv kind: ExprKind }
+
+/// Replaces each conjunct of `e` that `range_covers` with TRUE, noting it in
+/// `hidden` so restore_conjuncts can put it back.
+priv fn hide_covered(mut q: Query, t: TableRef, e: ExprId, mut hidden: Vec<HiddenConj>) {
+    let kind: ExprKind = q.exprs[e.raw].kind
+    if kind is .And(a, b) {
+        hide_covered(mut q, t, a, mut hidden)
+        hide_covered(mut q, t, b, mut hidden)
+    } else if !(kind is .Truth(_)) && range_covers(q, t, e) {
+        hidden.push(HiddenConj { at: e.raw, kind })
+        q.exprs[e.raw].kind = ExprKind.Truth(true)
+    }
+}
+
+priv fn restore_conjuncts(mut q: Query, hidden: [HiddenConj]) {
+    for h in hidden { q.exprs[h.at].kind = h.kind }
+}
+
 /// Derive a necessary range only from conjuncts. The original predicate is
 /// always evaluated, even at a point seek. Disjunction stays residual.
 priv fn narrow_rows(q: Query, t: TableRef, e: ExprId, mut range: RowRange) {
