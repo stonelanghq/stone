@@ -66,6 +66,15 @@ priv fn madd_wire(width: u32, target: str, sym_id: u64) -> BirWire {
     ], [0u32, 0u32], 1u32, target, sym_id)
 }
 
+/// `madd_wire` with `u8` and `i8` operands and a `width`-lane `i16` result.
+priv fn sat_madd_wire(width: u32, target: str, sym_id: u64) -> BirWire {
+    simd_lane_leaf_wire(LaneOpKind.Madd, [
+        BirTypeNode.Simd { lane: .U8, width: width * 2 },
+        BirTypeNode.Simd { lane: .I8, width: width * 2 },
+        BirTypeNode.Simd { lane: .I16, width },
+    ], [0, 1], 2, target, sym_id)
+}
+
 priv fn widen_wire(signed: bool, target: str, sym_id: u64) -> BirWire {
     let lane: BirScalar = if signed { BirScalar.I8 } else { BirScalar.U8 }
     let kind: LaneOpKind = if signed { LaneOpKind.WidenI8 } else { LaneOpKind.WidenU8 }
@@ -256,6 +265,37 @@ test "madd lowers to portable IR on Generic and pmadd.wd on x86, and widen uses 
     let ir_wi = emit_fn_unit(u_wi)?
     assert ir_wi.contains("%lwiden_") && ir_wi.contains(" = sext <16 x i8>") && ir_wi.contains(" to <16 x i16>")
     assert !ir_wi.contains("shufflevector") && !ir_wi.contains("extractelement") && !ir_wi.contains("insertelement")
+}
+
+test "sat_madd is pmaddubsw on x86 with SSSE3, and one clamping add elsewhere" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        for (width, isa, march, times) in [
+            (8u32, SimdIsa.X86Ssse3, "-mssse3", 1u64), (16, .X86Ssse3, "-mssse3", 2), (8, .X86Avx2, "-march=x86-64-v3", 1),
+            (16, .X86Avx2, "-march=x86-64-v3", 1), (16, .X86Avx512Bw, "-march=x86-64-v4", 1),
+        ] {
+            let u = ir_probe_unit(sat_madd_wire(width, "x86_64-unknown-linux-gnu", 0x8d01), [])?
+            u.simd_isa = isa
+            let asm = dot_compile_asm(cc, "sat_madd_x64", "x86_64-unknown-linux-gnu", ["-O3", march.clone()], emit_fn_unit(u)?)?
+            assert std.text.count(asm, "pmaddubsw") == times && !asm.contains("pmullw")
+        }
+        for (isa, target, flags) in [
+            (SimdIsa.Generic, "x86_64-unknown-linux-gnu", "-O3"), (.Neon, "aarch64-unknown-linux-gnu", "-O3"),
+            (.WasmSimd128, "wasm32-unknown-unknown", "-msimd128"),
+        ] {
+            for width in [8u32, 16] {
+                let u = ir_probe_unit(sat_madd_wire(width, target, 0x8d02), [])?
+                u.simd_isa = isa
+                let ir = emit_fn_unit(u)?
+                assert std.text.count(ir, "call <$width x i16> @llvm.sadd.sat.v${width}i16(") == 1 && !ir.contains("pmadd")
+                let asm = dot_compile_asm(cc, "sat_madd_portable", target, [flags.clone()], ir)?
+                // Widen both, multiply, split even from odd, add: nine instructions for eight lanes.
+                if isa is .Neon && width == 8 {
+                    for (op, times) in [("ushll", 2u64), ("sshll", 2), ("\tmul\t", 2), ("uzp", 2), ("sqadd", 1)] { assert std.text.count(asm, op) == times }
+                }
+            }
+        }
+    }
 }
 
 test "clang-23 x86-64-v3, arm64 dotprod/portable, and wasm32 codegen for dot/madd/widen is tight and spill-free" {
