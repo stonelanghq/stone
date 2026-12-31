@@ -683,3 +683,104 @@ test "flow_solve_origins matches reference oracle on superset chains, loops, and
     let final_refs = origin_row_pool(got.slabs, w).refs
     for count in final_refs { assert count >= 1u32 }
 }
+
+/// `structs` structs of `fields` views, each tested field by field, as one option struct per call
+/// leaves in a body its callee is spliced into.
+priv fn origin_cow_wide_source(fields: u64, structs: u64) -> str {
+    let source = "namespace p;\nstruct Opts {\n"
+    for i in 0..fields { source.push("    f${i}: view str\n") }
+    source.push("}\nfn keep(mut n: u64, s: str) { n = n + s.len }\nfn wide(mut n: u64, a: str, b: str) {\n")
+    for k in 0..structs {
+        source.push("    let o${k} = Opts { ")
+        for i in 0..fields { source.push("f${i}: ${if i == 1 { "a" } else if i == fields / 2 { "b" } else { "\"\"" }}, ") }
+        source.push("}\n")
+        for i in 0..fields { source.push("    if o${k}.f${i}.len != 0u64 { keep(mut n, o${k}.f${i}) }\n") }
+    }
+    source.push("}\n")
+    source
+}
+
+/// Runs every op of `want` in `source` on two cursors, one that shares the stored rows and one that
+/// copies them, and checks they never differ. Returns the most rows one block loads.
+priv fn origin_cow_compare_cursors(source: str, want: str) -> u64 fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let p = compile_probe_closed(source, want)?
+    let d = build_body_domains_with(p.cfg, p.env, p.callees)?
+    let m = build_mode(p.cfg, p.env, d)?
+    let o = build_callee_oracle(p.cfg, p.env, mut d, p.callees, .None, [])?
+    ft_assert_flow_parity(p.cfg, p.env, d, m, o)?
+    let flow = solve_flow(p.cfg, p.env, d, m, o)?
+    let w = flow.slabs.loan_words_stride.to_u64()
+    let pool = flow.slabs.origin_word_pool.len()
+    assert w > 1
+    let shared = flow_cursor(p.cfg, d, flow.slabs, p.cfg.entry)
+    let copied = flow_cursor(p.cfg, d, flow.slabs, p.cfg.entry)
+    copied.origins = origin_scratch_new(flow.slabs.num_view_slots, flow.slabs.loan_words_stride)
+    let most_loaded: u64 = 0
+    for bid in m.rpo.order {
+        flow_load_cursor(mut shared, flow.slabs, bid)
+        flow_load_cursor(mut copied, flow.slabs, bid)
+        assert shared.origins.words.len() == pool
+        assert copied.origins.words.len() == copied.origins.touched.len() * w
+        if copied.origins.touched.len() > most_loaded { most_loaded = copied.origins.touched.len() }
+        for id in p.cfg.blocks.rows[blood.Ordinal.index(bid)].ops {
+            flow_step(p.cfg, d, m, o, flow.loans, mut shared, id)
+            flow_step(p.cfg, d, m, o, flow.loans, mut copied, id)
+            assert shared.origins.touched == copied.origins.touched
+            for slot in copied.origins.touched {
+                let (got, expected) = (Vec.filled(w, 0u64), Vec.filled(w, 0u64))
+                flow_slot_words(shared.origins, slot, mut got)
+                flow_slot_words(copied.origins, slot, mut expected)
+                assert got == expected
+            }
+        }
+        for li in 0..p.cfg.locals.rows.len() {
+            let .Some(root) = flow_root(d, .Local { local: blood.Ordinal.of(li) }) else { continue }
+            assert flow_touched_under(d, shared.origins, root) == flow_touched_under(d, copied.origins, root)
+        }
+    }
+    // No op wrote to a row other blocks read.
+    assert shared.origins.words[0..pool] == flow.slabs.origin_word_pool[0..pool]
+    most_loaded
+}
+
+test "a block's origin rows are read in place, and writing one copies only that row" {
+    // Every struct's fields are still carried at the end, so the last blocks load a lot of rows.
+    assert origin_cow_compare_cursors(origin_cow_wide_source(24, 4), ".wide")? > 24 * 3
+    // Branches and a loop that rebind one view while another keeps the row it had.
+    let _ = origin_cow_compare_cursors("${STRICT_STD}${origin_cow_loop_source()}", ".swap")?
+}
+
+/// Two views that trade places around a loop and its branches, beside enough others for two words.
+priv fn origin_cow_loop_source() -> str {
+    let source = "fn swap(a: str, b: str, c: bool, n: u64) -> u64 {\n    let x: view str = a\n    let y: view str = b\n    let was: view str = x\n    let t = 0u64\n"
+    for i in 0u64..70u64 { source.push("    if c { let v${i}: view str = a[0..1]; t = t + v${i}.len } else { () }\n") }
+    source.push("    let i = 0u64\n    while i < n {\n        let kept: view str = x\n        if c { x = y } else { was = x }\n        if i == 2u64 { y = kept } else { x = was }\n        t = t + kept.len + was.len\n        i = i + 1u64\n    }\n    t + x.len + y.len\n}\n")
+    source
+}
+
+test "a written origin row leaves the shared one alone, and keeps its slot's place in touch order" {
+    let slabs = origin_cow_slabs(4, 2, [
+        [origin_cow_slot(0, 0), origin_cow_slot(1, 0), origin_cow_slot(3, 2)],
+        [origin_cow_slot(1, 0)],
+    ], [1, 2, 4, 8])
+    let sc = origin_scratch_new(4, 2)
+    origin_scratch_mirror(mut sc, slabs)
+    origin_scratch_load_block(mut sc, slabs, blood.Ordinal.of(0))
+    assert sc.words.len() == 4
+    flow_slot_add(mut sc, blood.Ordinal.of(2), [16, 0])
+    flow_slot_add_bit(mut sc, blood.Ordinal.of(0), 70)
+    flow_slot_clear(mut sc, blood.Ordinal.of(3))
+    let rows: Vec<Vec<u64>> = []
+    let keys: Vec<u64> = []
+    for slot in sc.touched {
+        let row: Vec<u64> = [0, 0]
+        flow_slot_words(sc, slot, mut row)
+        rows.push(row)
+        keys.push(origin_touch_key(sc, slot, sc.slot_off[blood.Ordinal.index(slot)]))
+    }
+    assert rows == [[1, 66], [1, 2], [0, 0], [16, 0]]
+    for i in 1..keys.len() { assert keys[i - 1] < keys[i] }
+    assert sc.words[0..4] == [1, 2, 4, 8]
+    origin_scratch_load_block(mut sc, slabs, blood.Ordinal.of(1))
+    assert sc.words.len() == 4 && sc.touched.len() == 1
+}
