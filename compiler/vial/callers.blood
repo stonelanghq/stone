@@ -1,0 +1,97 @@
+/// Finds the functions that code nobody has seen can call. What a function's callers provide proves
+/// nothing if one of them is missing.
+namespace blood.drive
+
+/// A definition next to the named ones, and what it refers to.
+priv struct Referrer {
+    /// Its bodies, or `None` if it has forms that nobody has seen.
+    bodies: Option<Vec<BodyId>>
+    targets: Vec<blood_core.DefId>
+}
+
+/// Everything that may call the functions the person named.
+pub struct Callers {
+    /// The definitions the person named.
+    priv ids: Map<blood_core.DefName, blood_core.DefId> = Map.new()
+    /// The ones anybody can call: all but private functions.
+    priv public: Set<blood_core.DefId> = Set.new()
+    /// What shares a namespace with them, and so can call the private ones.
+    priv referrers: Vec<Referrer> = []
+    /// Units that C, code generation or a function with no name can start.
+    priv started: Set<blood.Hash> = Set.new()
+    /// `@export` and `@c_fn` functions. C knows them by name, whether they're private or not.
+    priv exported: Set<blood_core.DefName> = Set.new()
+    /// Whether something may call any function, without saying which.
+    priv any: bool = false
+}
+
+/// Every body of a definition, or `None` if a type, a service or a layer's parameters are left to fill in.
+priv fn all_bodies(id: blood_core.DefId, kind: blood.DefKind) -> Option<Vec<BodyId>> {
+    let def = blood.query.close_identity(id)
+    match kind {
+        .Fn { func } => if func.type_params.is_empty() { .Some([BodyId { def }]) } else { .None }
+        .Impl { type_params, ops, .. } => {
+            if !type_params.is_empty() || ops.any({ op => !op.func.type_params.is_empty() }) { return .None }
+            .Some([BodyId { def, op: .Some(k.to_u32()) } for k in 0..ops.len()])
+        }
+        _ => .None
+    }
+}
+
+/// Reads every definition in the namespaces of `named`. Test files don't ship, so their calls don't matter.
+pub fn Callers.of(named: Set<blood_core.DefName>, mut owner: blood.store_v2.Session, source: ProofSource) -> Callers needs { std.sys.Fs } {
+    let out = Callers {}
+    let homes: Set<(str, str)> = Set.new()
+    for name in named.items_view() { let _ = homes.insert((name.pkg.clone(), name.ns.clone())) }
+    for name in source.ids.keys_view() {
+        if !homes.contains((name.pkg.clone(), name.ns.clone())) { continue }
+        let .Some(id) = source.ids.lookup(name) else { continue }
+        let .Some(of) = read_definition(mut owner, id, source) else { out.any = true; continue }
+        if of.member.batch is .Test { continue }
+        if named.contains(name) {
+            out.ids.insert(name.clone(), id)
+            if !(of.def.kind is .Fn) || of.member.visibility is .Public { let _ = out.public.insert(id) }
+        }
+        let targets: Vec<blood_core.DefId> = []
+        for t in of.member.targets { if t is .Follow { lineage } { targets.push(blood.query.as_id(lineage)) } }
+        out.referrers.push(Referrer { bodies: all_bodies(id, of.def.kind), targets })
+    }
+    out
+}
+
+/// Notes what something outside `program`'s own code can start in it.
+pub fn Callers.note_program(mut c: Callers, program: blood.query.ClosedBundle, unit_names: Map<blood.link.UnitId, blood_core.DefName>) {
+    // A constant can hold a function, and doesn't say which.
+    if program.consts.any({ k => k.baked.nodes.any({ node => node is .FnSummary }) }) { c.any = true }
+    let roots: Vec<blood.link.UnitId> = [r.id for r in program.runtime]
+    for id in program.rt_by_name.values_view() { roots.push(id) }
+    for id in program.native_roots { roots.push(id) }
+    for id in roots {
+        if program.unit_by_id.lookup(id) is .Some(at) { let _ = c.started.insert(program.units[at].unit.id) }
+    }
+    // A function with no name isn't listed, so nothing checks what it calls.
+    for unit in program.units {
+        if unit_names.contains(unit.id) { continue }
+        for id in unit.unit.refs { if id is .Some(at) { let _ = c.started.insert(at) } }
+    }
+}
+
+/// Notes that C can call `name`.
+pub fn Callers.note_exported(mut c: Callers, name: blood_core.DefName) { let _ = c.exported.insert(name.clone()) }
+
+/// The named definitions that code nobody has seen can call, once `found` says which bodies were compiled.
+pub fn Callers.open(c: Callers, found: Map<BodyId, u64>) -> Set<blood_core.DefId> {
+    let open = c.public.clone()
+    for r in c.referrers {
+        let seen = r.bodies is .Some(bodies) && bodies.all({ b => found.contains(b) })
+        if !seen { for id in r.targets { let _ = open.insert(id) } }
+    }
+    open
+}
+
+/// Whether code nobody has seen can call `unit`, a body of definition `name`. Code the person didn't name
+/// only has to hold for the calls made here.
+pub fn Callers.reach(c: Callers, unit: blood.Hash, name: blood_core.DefName, named: bool, open: Set<blood_core.DefId>) -> bool {
+    if c.any || c.started.contains(unit) || c.exported.contains(name) { return true }
+    named && match c.ids.lookup(name) { .Some(id) => open.contains(id), .None => true }
+}

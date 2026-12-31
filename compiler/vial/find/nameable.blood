@@ -1,0 +1,100 @@
+/// What a function's claims can speak of: its parameters, its result, and the registers and slots that
+/// matter where ways meet.
+namespace blood.vial
+
+/// Adds a name for every number and length under `root`, going into tuples.
+priv fn add_names(mut out: Vec<Name>, root: Root, path: Vec<u64>, types: Vec<compiler.BirTypeNode>, ty: u32) {
+    let (held, length) = held_by(types, ty)
+    if !(held is .Other) { if length is .None { out.push(Name { root, path: path.clone() }) }; return }
+    if ty.to_u64() >= types.len() || path.len() > 2 { return }
+    if types[ty.to_u64()] is .Tuple { items } {
+        for i in 0..items.len() {
+            let inner = path.clone()
+            inner.push(i)
+            add_names(mut out, root, inner, types, items[i])
+        }
+    }
+}
+
+priv fn param_names(m: Member) -> Vec<Name> {
+    let out: Vec<Name> = []
+    let params = m.function.params
+    for i in 0..params.len() { add_names(mut out, .Param { at: i.to_u32() }, [], m.around.types, params[i].ty) }
+    out
+}
+
+priv fn after_names(m: Member) -> Vec<Name> {
+    let out = param_names(m)
+    let params = m.function.params
+    for i in 0..params.len() {
+        if params[i].convention is .Inout { add_names(mut out, .Exit { at: i.to_u32() }, [], m.around.types, params[i].ty) }
+    }
+    add_names(mut out, .Result, [], m.around.types, m.function.return_type)
+    out
+}
+
+/// Registers that a block uses without setting them, so their value came from another block.
+priv fn shared_regs(f: compiler.BirFunction) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for block in f.blocks {
+        let own: Set<u32> = Set.new()
+        for inst in block.insts {
+            let ids = compiler.local_operands(inst.op)
+            for reg in ids.reads { if !own.contains(reg) { let _ = out.insert(reg) } }
+            for reg in ids.defs { let _ = own.insert(reg) }
+        }
+        let last: Option<u32> = match block.term {
+            .Branch { cond: reg, .. } | .Switch { discr: reg, .. } | .Return { value: reg, .. } => .Some(reg)
+            .Jump | .Trap | .Interrupt => .None
+        }
+        if last is .Some(reg) && !own.contains(reg) { let _ = out.insert(reg) }
+    }
+    out
+}
+
+/// Everything a block's claims can speak of, when the slots in `live` are.
+priv fn entry_names(m: Member, regs: Set<u32>, live: Set<u32>) -> Vec<Name> {
+    let f = m.function
+    let out = param_names(m)
+    for slot in f.slots { if live.contains(slot.id) { add_names(mut out, .Slot { id: slot.id }, [], m.around.types, slot.ty) } }
+    for i in 0..f.reg_types.len() {
+        let reg = i.to_u32()
+        if regs.contains(reg) { add_names(mut out, .Reg { id: reg }, [], m.around.types, f.reg_types[i]) }
+    }
+    out
+}
+
+/// Takes one instruction, read backwards, into account in the slots that something later reads.
+priv fn read_back(mut live: Set<u32>, inst: compiler.BirInst) {
+    match inst.op {
+        .StorePlace { place, .. } => if place.projections.is_empty() { let _ = live.remove(place.root) } else { let _ = live.insert(place.root) }
+        .TakeSlot { slot, .. } => { let _ = live.insert(slot) }
+        .DropSlot { slot } => { let _ = live.remove(slot) }
+        _ => compiler.for_each_op_place(inst.op, { place, _ => { let _ = live.insert(place.root) } })
+    }
+}
+
+/// The slots whose contents each block, or one after it, may read before writing them.
+priv fn live_slots(f: compiler.BirFunction) -> Vec<Set<u32>> {
+    let out: Vec<Set<u32>> = [Set.new() for _ in f.blocks]
+    // What an `inout` parameter's slot holds at the end is read by the caller.
+    let lent = [p.slot for p in f.params if p.convention is .Inout]
+    loop {
+        let changed = false
+        for back in 0..f.blocks.len() {
+            let b = f.blocks.len() - 1 - back
+            let live: Set<u32> = Set.new()
+            for to in compiler.successors(f.blocks[b].term) { for slot in out[to.to_u64()].items_view() { let _ = live.insert(slot) } }
+            if f.blocks[b].term is .Return { for slot in lent { let _ = live.insert(slot) } }
+            let insts = f.blocks[b].insts
+            for i in 0..insts.len() { read_back(mut live, insts[insts.len() - 1 - i]) }
+            if live.len() != out[b].len() { out[b] = move live; changed = true }
+        }
+        if !changed { return out }
+    }
+}
+
+priv fn position(name: Name, names: Vec<Name>) -> Option<u32> {
+    for i in 0..names.len() { if names[i] == name { return .Some(i.to_u32()) } }
+    .None
+}

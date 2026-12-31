@@ -1,0 +1,255 @@
+/// Where a function's values are while the checker walks it, and how to go back to an earlier moment.
+namespace blood.vial
+
+/// What a function is checked against, apart from its own code.
+pub struct Around {
+    pub types: Vec<compiler.BirTypeNode>
+    /// The number or length of each constant that has one, by the `def` that names it.
+    pub consts: Map<u32, i64> = Map.new()
+    /// The types that can change while someone only has a view of them.
+    pub cells: Set<u32> = Set.new()
+}
+
+/// A function's values, and the ones its registers and slots hold on the branch being walked.
+pub struct State {
+    pub function: view compiler.BirFunction
+    pub around: view Around
+    pub values: Values = Values {}
+    /// What each register holds, or `None` if nothing has set it on the way here.
+    regs: Vec<Option<u32>> = []
+    /// The registers given a value, in order, so that leaving a branch can take it back.
+    set: Vec<u32> = []
+    slots: Vec<Option<u32>> = []
+    /// When each slot was last written, by `clock`.
+    written: Vec<u64> = []
+    clock: u64 = 0
+    /// What each slot held, and when it was written, before it was given something else.
+    before: Vec<(u32, Option<u32>, u64)> = []
+    /// Slots that can change without an operation naming them, so nothing about them is kept.
+    shared: Vec<bool> = []
+}
+
+/// Slots whose contents can change later on, with no operation naming them.
+priv fn shared_slots(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> Vec<bool> {
+    let shared = [slot.ty.to_u64() >= types.len() || types[slot.ty.to_u64()] is .RuntimeCell for slot in f.slots]
+    for block in f.blocks {
+        for inst in block.insts {
+            compiler.for_each_op_place(inst.op, { place, access =>
+                if access is .StackCapture | .AtomicAddr | .AtomicWrite && place.root.to_u64() < shared.len() { shared[place.root.to_u64()] = true }
+            })
+        }
+    }
+    shared
+}
+
+/// Whether something of type `ty` can write what no operation names, or be written that way.
+priv fn Around.can_stray(around: Around, ty: u32) -> bool {
+    ty.to_u64() >= around.types.len() || around.types[ty.to_u64()] is .Mut || around.cells.contains(ty)
+}
+
+/// Whether each register is set by one instruction at most.
+priv fn sets_once(f: compiler.BirFunction) -> bool {
+    let set: Set<u32> = Set.new()
+    for block in f.blocks {
+        for inst in block.insts {
+            let (first, second) = compiler.op_defs(inst.op)
+            for def in [first, second] { if def is .Some(reg) && !set.insert(reg) { return false } }
+        }
+    }
+    true
+}
+
+/// Whether the checker can follow `f` at all. It can't follow a pointer that's kept in a register
+/// or slot and written through later, something that changes behind a view, or a function that goes back to an
+/// earlier point on a trap. What's wired to a call can write slots that no operation names, and nothing here
+/// reads the wiring.
+///
+/// Where ways meet, a register is taken to hold what it did before, so nothing may set one twice. Blood's
+/// verifier refuses that too, but the core doesn't count on it.
+pub fn is_readable(f: compiler.BirFunction, around: Around) -> bool {
+    if !f.wired.is_empty() || !f.needs.is_empty() || !f.call_caps.is_empty() { return false }
+    if f.reg_types.any({ ty => around.can_stray(ty) }) || f.slots.any({ slot => around.can_stray(slot.ty) }) { return false }
+    sets_once(f) && f.blocks.all({ block => block.insts.all({ inst => !(inst.op is .UnwindBegin) }) })
+}
+
+pub fn State.start(f: compiler.BirFunction, around: Around) -> State {
+    State {
+        function: f, around, regs: Vec.filled(f.reg_types.len(), .None), slots: Vec.filled(f.slots.len(), .None),
+        written: Vec.filled(f.slots.len(), 0), shared: shared_slots(f, around.types),
+    }
+}
+
+pub fn State.reg_type(s: State, reg: u32) -> u32 {
+    if reg.to_u64() < s.function.reg_types.len() { s.function.reg_types[reg.to_u64()] } else { std.u32.MAX }
+}
+
+/// The value in register `reg`, if something has set it on the way here.
+pub fn State.held_in(s: State, reg: u32) -> Option<u32> { if reg.to_u64() < s.regs.len() { s.regs[reg.to_u64()] } else { .None } }
+
+/// The value in register `reg`. One that nothing on the way here has set could hold anything, and something else
+/// each time it's read. Blood's verifier refuses such a read, but the core doesn't count on that.
+pub fn State.reg(mut s: State, reg: u32) -> u32 { s.held_in(reg) ?? s.values.unknown(.Other) }
+
+/// Gives register `reg` a new value, about which nothing is known but its type.
+pub fn State.renew_reg(mut s: State, reg: u32) {
+    if reg.to_u64() >= s.regs.len() { return }
+    let value = s.values.of_type(s.around.types, s.reg_type(reg))
+    s.put(reg, value)
+}
+
+priv fn State.put(mut s: State, reg: u32, value: u32) {
+    s.regs[reg.to_u64()] = .Some(value)
+    s.set.push(reg)
+}
+
+pub fn State.set_reg(mut s: State, reg: u32, value: u32) {
+    if reg.to_u64() >= s.regs.len() { return }
+    let seen = s.seen_as(value, s.reg_type(reg))
+    s.put(reg, seen)
+}
+
+/// `value` where something of type `ty` is expected: a new value if that type can't hold it. Blood's verifier
+/// refuses a value that changes its type on the way, but the core doesn't count on that.
+priv fn State.seen_as(mut s: State, value: u32, ty: u32) -> u32 {
+    if !s.values.can_be(s.around.types, value, ty) { return s.values.of_type(s.around.types, ty) }
+    s.values.seen_as(s.around.types, value, ty)
+    value
+}
+
+/// A new value of size `size` in register `reg`.
+pub fn State.set_size(mut s: State, reg: u32, size: Sum) {
+    if reg.to_u64() >= s.regs.len() { return }
+    let (held, _) = held_by(s.around.types, s.reg_type(reg))
+    let value = s.values.sized(held, size)
+    s.put(reg, value)
+}
+
+pub fn State.number(mut s: State, reg: u32) -> Option<Sum> { let value = s.reg(reg); s.values.number(value) }
+pub fn State.length(mut s: State, reg: u32) -> Option<Sum> { let value = s.reg(reg); s.values.length(value) }
+
+/// The value in slot `slot`. One that can change by itself has a new value each time.
+pub fn State.slot(mut s: State, slot: u32) -> u32 {
+    let at = slot.to_u64()
+    if at >= s.slots.len() { return s.values.unknown(.Other) }
+    if s.slots[at] is .Some(value) && !s.shared[at] { return value }
+    let value = s.values.of_type(s.around.types, s.function.slots[at].ty)
+    s.before.push((slot, s.slots[at], s.written[at]))
+    s.slots[at] = .Some(value)
+    value
+}
+
+/// Gives `slot` something else to hold, or something nobody knows.
+priv fn State.put_slot(mut s: State, slot: u32, value: Option<u32>) {
+    let at = slot.to_u64()
+    if at >= s.slots.len() { return }
+    s.before.push((slot, s.slots[at], s.written[at]))
+    s.clock += 1
+    s.slots[at] = value
+    s.written[at] = s.clock
+}
+
+/// Where a place's projections lead.
+@derive(Copy)
+priv enum Target {
+    /// The place itself, which is tracked.
+    Here
+    /// An element, whose value isn't tracked. The sequence around it is, and keeps its length.
+    Element
+    /// Something this checker doesn't follow, inside the last field.
+    Inside
+    /// Behind a mutable pointer, so any slot could be meant.
+    Behind
+}
+
+priv struct Path { fields: Vec<u64> = [], target: Target = .Here }
+
+priv fn State.path(s: State, projections: Vec<compiler.BirProj>) -> Path {
+    let path = Path {}
+    for p in projections {
+        match p {
+            .Field { field_idx, field_ty } => {
+                if s.is_cell(field_ty) { path.target = .Inside; break }
+                path.fields.push(field_idx)
+            }
+            .Variant { variant_idx, field_idx, .. } => {
+                let .Some(field) = payload_field(variant_idx, field_idx) else { path.target = .Inside; break }
+                path.fields.push(field)
+            }
+            // A view is as good as what it views, which can't change while the view lives.
+            .Deref { mutable, .. } => if mutable { path.target = .Behind; break }
+            .Index => { path.target = .Element; break }
+            .UnionField => { path.target = .Inside; break }
+        }
+    }
+    path
+}
+
+priv fn State.is_cell(s: State, ty: u32) -> bool {
+    ty.to_u64() >= s.around.types.len() || s.around.types[ty.to_u64()] is .RuntimeCell
+}
+
+/// The value at `place`, or a new one when the place isn't tracked.
+pub fn State.read(mut s: State, place: compiler.BirPlace) -> u32 {
+    let path = s.path(place.projections)
+    if place.root.to_u64() >= s.slots.len() { return s.values.unknown(.Other) }
+    let ty = compiler.place_ty(s.function, place)
+    if !(path.target is .Here) { return s.values.of_type(s.around.types, ty) }
+    let value = s.slot(place.root)
+    for field in path.fields { value = s.values.field(value, field) }
+    s.seen_as(value, ty)
+}
+
+/// Puts `value` at `place`.
+pub fn State.write(mut s: State, place: compiler.BirPlace, value: u32) {
+    if place.root.to_u64() >= s.slots.len() { return }
+    let path = s.path(place.projections)
+    let to = match path.target {
+        .Here => value
+        .Element => return
+        .Inside => s.values.unknown(.Other)
+        .Behind => return s.forget_all()
+    }
+    let root = s.slot(place.root)
+    let whole = s.values.with(root, path.fields, to)
+    s.put_slot(place.root, .Some(whole))
+}
+
+/// Forgets what `place` holds.
+pub fn State.forget(mut s: State, place: compiler.BirPlace) {
+    let value = s.values.unknown(.Other)
+    s.write(place, value)
+}
+
+pub fn State.set_slot(mut s: State, slot: u32, value: u32) { s.put_slot(slot, .Some(value)) }
+pub fn State.forget_slot(mut s: State, slot: u32) { s.put_slot(slot, .None) }
+
+/// Forgets what every slot holds.
+pub fn State.forget_all(mut s: State) {
+    // A slot nobody has asked about has no value yet, so there's nothing to forget. If a pointer can reach
+    // it, it's one of the shared ones, which never keep a value anyway.
+    for i in 0..s.slots.len() { if s.slots[i] is .Some(_) { s.put_slot(i.to_u32(), .None) } }
+}
+
+/// The slots that may hold something else than they did at `then`.
+pub fn State.written_since(s: State, then: Moment) -> Vec<u32> {
+    [i.to_u32() for i in 0..s.slots.len() if !s.shared[i] && s.written[i] > then.clock]
+}
+
+/// How much has happened so far. Going back to a moment leaves nothing behind of what came after it,
+/// or what one branch learned would pass for known on the next.
+@derive(Copy)
+pub struct Moment { set: u64, before: u64, notes: u64, clock: u64 }
+
+pub fn State.now(s: State) -> Moment {
+    Moment { set: s.set.len(), before: s.before.len(), notes: s.values.notes(), clock: s.clock }
+}
+
+pub fn State.go_back(mut s: State, to: Moment) {
+    while s.set.len() > to.set { let reg = s.set.pop() ?? break; s.regs[reg.to_u64()] = .None }
+    while s.before.len() > to.before {
+        let (slot, held, written) = s.before.pop() ?? break
+        s.slots[slot.to_u64()] = held
+        s.written[slot.to_u64()] = written
+    }
+    s.values.forget_notes(to.notes)
+}

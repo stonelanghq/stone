@@ -1,0 +1,109 @@
+/// Claims worth trying before anything asks for them. Most turn out not to hold, and are dropped.
+namespace blood.vial
+
+/// How far `f`'s loops step: the numbers, 2 or more, that it adds to a slot and stores back there.
+priv fn strides(f: compiler.BirFunction) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for block in f.blocks {
+        let numbers: Map<u32, i64> = Map.new()
+        let loads: Map<u32, u32> = Map.new()
+        let sums: Map<u32, (u32, i64)> = Map.new()
+        for inst in block.insts {
+            match inst.op {
+                .Const { dst, value: .Scalar { scalar, bits } } => if number_of(scalar, bits) is .Some(n) { numbers.insert(dst, n) }
+                .LoadPlace { dst, place, .. } => if place.projections.is_empty() { loads.insert(dst, place.root) }
+                .Binary { dst, op: .IntAddChecked | .IntAddNoWrap, lhs, rhs, .. } =>
+                    if loads.lookup(lhs) is .Some(slot) && numbers.lookup(rhs) is .Some(n) { sums.insert(dst, (slot, n)) }
+                .StorePlace { place, src } =>
+                    if sums.lookup(src) is .Some((slot, n)) && slot == place.root && n >= 2 && n <= STRIDE_LIMIT && !out.contains(n) { out.push(n) }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+/// Steps past this aren't a loop over a sequence.
+priv const STRIDE_LIMIT: i64 = 64
+
+/// Proposes that slots stay multiples of the steps.
+pub fn propose_strides(mut d: Draft, m: Member) {
+    for by in strides(m.function) {
+        for k in 0..d.places.len() {
+            for n in 0..d.places[k].claims.names.len() {
+                let .Slot { id } = d.places[k].claims.names[n].root else { continue }
+                if !d.places[k].changed.contains(id) || !(held_by(m.around.types, m.function.slots[id.to_u64()].ty).0 is .Number { bits: 64, .. }) { continue }
+                let _ = d.propose(k, Claimed { fact: Fact { sum: Sum.of(n.to_u32()), claim: .Divides { by } } })
+            }
+        }
+    }
+}
+
+/// Proposes that a sequence lent for writing still has its first length wherever ways meet.
+pub fn propose_lengths(mut d: Draft, m: Member) {
+    for i in 0..m.function.params.len() {
+        let p = m.function.params[i]
+        if !(p.convention is .Inout) || !(held_by(m.around.types, p.ty).0 is .Sequence) { continue }
+        for k in 0..d.places.len() {
+            if !d.places[k].changed.contains(p.slot) { continue }
+            let now = position(Name { root: .Slot { id: p.slot } }, d.places[k].claims.names) ?? continue
+            let first = position(Name { root: .Param { at: i.to_u32() } }, d.places[k].claims.names) ?? continue
+            for (a, b) in [(now, first), (first, now)] {
+                if sum_of(Sum.of(a), -1, Sum.of(b)) is .Some(sum) { let _ = d.propose(k, Claimed { fact: Fact { sum } }) }
+            }
+        }
+    }
+}
+
+/// The known numbers that `m` returns as fields of a tuple, such as a status code: the field and the
+/// number.
+priv fn returned_numbers(m: Member) -> Vec<(u64, i64)> {
+    let out: Vec<(u64, i64)> = []
+    for block in m.function.blocks {
+        let .Return { value, .. } = block.term else { continue }
+        let numbers: Map<u32, i64> = Map.new()
+        for inst in block.insts {
+            match inst.op {
+                .Const { dst, value: .Scalar { scalar, bits } } => if number_of(scalar, bits) is .Some(n) { numbers.insert(dst, n) }
+                .Const { dst, value: .Bool { value: yes } } => numbers.insert(dst, if yes { 1 } else { 0 })
+                .LoadConstDef { dst, def_hash, .. } => if m.around.consts.lookup(def_hash) is .Some(n) { numbers.insert(dst, n) }
+                .MakeTuple { dst, elems, .. } => if dst == value {
+                    for i in 0..elems.len() {
+                        if numbers.lookup(elems[i]) is .Some(n) && !out.contains((i, n)) && out.len() < STATUS_LIMIT { out.push((i, n)) }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+/// A function with more of these is returning data, not a status.
+priv const STATUS_LIMIT: u64 = 6
+
+/// The most guesses about what one function gives back. Each has to be shown at every `return`, and taken in at
+/// every call, until it falls.
+priv const RESULTS_LIMIT: u64 = 500
+
+/// Proposes how what a function gives back compares with what it was given: always, and for each status it may
+/// give. Its callers can't ask for this when they compare the result with something else.
+pub fn propose_results(mut d: Draft, m: Member) {
+    let names = d.places[AFTER].claims.names.clone()
+    let statuses: Vec<Option<(u32, i64)>> = [.None]
+    for (field, n) in returned_numbers(m) {
+        if position(Name { root: .Result, path: [field] }, names) is .Some(at) { statuses.push(.Some((at, n))) }
+    }
+    let given = [i.to_u32() for i in 0..names.len() if names[i].root is .Param]
+    let back = [i.to_u32() for i in 0..names.len() if !(names[i].root is .Param)]
+    for when in statuses {
+        for a in given {
+            for b in back {
+                for (low, high) in [(b, a), (a, b)] {
+                    if d.places[AFTER].claims.list.len() == RESULTS_LIMIT { return }
+                    if sum_of(Sum.of(high), -1, Sum.of(low)) is .Some(sum) { d.places[AFTER].claims.list.push(Claimed { fact: Fact { sum }, when }) }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,270 @@
+/// Looks for the derivation of one goal. Nothing here is trusted: the checker checks what it finds,
+/// so a mistake can only leave a promise open.
+namespace blood.vial
+
+pub struct Search {
+    facts: view Vec<Fact>
+    values: view Values
+    known: view Known
+    used: Vec<(Premise, i64)> = []
+    /// How many times over the goal had to be taken, once it's shown.
+    scale: i64 = 1
+    /// Steps left before giving up.
+    fuel: u64
+    /// Whether to leave out facts that rest on the function's callers. A claim shown without them
+    /// is worth more: it holds whoever calls.
+    sure: bool
+    /// What was tried to reach, and how much further each could go. Facts that say the same thing two
+    /// ways round would otherwise be followed in circles.
+    tried: Vec<(Sum, u64)> = []
+}
+
+/// Steps for each length of proof tried.
+priv const SEARCH_FUEL: u64 = 60
+/// How many facts a proof may add up. Short ones are tried first, because most are, and a long wrong
+/// turn would use up the steps.
+priv const SHORT: [u64; 2] = [2, 3]
+priv const LONG: [u64; 2] = [5, 8]
+priv const LEFT_LIMIT: u64 = 40
+
+/// One way on: a premise, how often to use it, how often to take the goal for that to come out even,
+/// and what's left of the goal.
+priv struct Way { premise: Premise, times: i64, scale: i64, left: Sum }
+
+/// Goals aren't scaled past this, so the numbers stay small.
+priv const SCALE_LIMIT: i64 = 1 << 20
+
+/// How to cancel `rest` times `value` in `goal` with `sum`, if the signs allow it.
+priv fn way_with(goal: Sum, value: u32, rest: i64, sum: Sum, premise: Premise) -> Option<Way> {
+    let n: i64 = for (at, n) in sum.parts { if at == value { break n } } else { return .None }
+    if (rest < 0) != (n < 0) || rest == std.i64.MIN || n == std.i64.MIN { return .None }
+    let common = common_divisor(rest.abs(), n.abs())
+    let (scale, times) = (n.abs() / common, rest.abs() / common)
+    if scale > SCALE_LIMIT || times > SCALE_LIMIT { return .None }
+    let left = sum_of(sum_of(Sum.number(0), scale, Sum { parts: goal.parts.clone() })?, -times, Sum { parts: sum.parts.clone() })?
+    // The constant is the room that's left. Having more of it than fits a number does no harm.
+    let (room, taken) = (goal.constant.saturating_mul(scale), sum.constant.saturating_mul(times))
+    if room == std.i64.MIN || taken == std.i64.MAX { return .None }
+    left.constant = room.saturating_sub(taken)
+    .Some(Way { premise, times, scale, left })
+}
+
+/// Whether `premise` rests on what the function's callers provide.
+pub fn Search.rests(s: Search, premise: Premise) -> bool {
+    match premise {
+        .Fact { at } => s.facts[at.to_u64()].relied
+        .Raised { at } => {
+            let raised = s.known.raised[at.to_u64()]
+            s.facts[raised.low.to_u64()].relied || raised.parts.any({ part => s.facts[part.0.to_u64()].relied })
+        }
+        .End => false
+    }
+}
+
+pub fn Search.sum_at(s: Search, premise: Premise) -> view Sum {
+    match premise { .Raised { at } => s.known.raised[at.to_u64()].sum, .Fact { at } | .End { value: at, .. } => s.facts[at.to_u64()].sum }
+}
+
+/// Every premise that can cancel `rest` times `value`.
+priv fn Search.ways(s: Search, goal: Sum, value: u32, rest: i64) -> Vec<Way> {
+    let out: Vec<Way> = []
+    for premise in s.known.about.under((value, rest < 0)) {
+        if s.sure && s.rests(premise) { continue }
+        if way_with(goal, value, rest, s.sum_at(premise), premise) is .Some(way) { out.push(way) }
+    }
+    s.add_ends(mut out, goal, value, rest)
+    out
+}
+
+/// Adds the ends of `value`'s type that can cancel `rest` times `value`.
+priv fn Search.add_ends(s: Search, mut out: Vec<Way>, goal: Sum, value: u32, rest: i64) {
+    let ends = s.values.ends(value)
+    for i in 0..ends.len() {
+        if ends[i] is .Some(end) && way_with(goal, value, rest, end.sum, .End { value, high: i == 1 }) is .Some(way) { out.push(way) }
+    }
+}
+
+/// Uses the one premise that leaves nothing of `goal`, if there is one. `scale` is as in `reach`.
+priv fn Search.finish(mut s: Search, goal: Sum, scale: i64) -> bool {
+    let (value, rest) = goal.parts[0]
+    let ways: Vec<Way> = []
+    for premise in s.known.alike.under(plain_parts(goal)) {
+        if !(s.sure && s.rests(premise)) && way_with(goal, value, rest, s.sum_at(premise), premise) is .Some(way) { ways.push(way) }
+    }
+    if goal.parts.len() == 1 { s.add_ends(mut ways, goal, value, rest) }
+    for way in ways {
+        if way.scale > SCALE_LIMIT / scale || !way.left.parts.is_empty() || way.left.constant <= -(scale * way.scale) { continue }
+        s.used = [(premise, times * way.scale) for (premise, times) in s.used]
+        s.used.push((way.premise, way.times))
+        s.scale = scale * way.scale
+        return true
+    }
+    false
+}
+
+/// The part of `goal` whose value the fewest premises speak of.
+priv fn Search.rarest(s: Search, goal: Sum) -> (u32, i64) {
+    let best = goal.parts[0]
+    let fewest = std.u64.MAX
+    for (value, rest) in goal.parts {
+        let count = s.known.about.count((value, rest < 0))
+        if count < fewest { fewest = count; best = (value, rest) }
+    }
+    best
+}
+
+/// Whether `goal` is a sum of premises plus zero or more. Works on the value that the fewest
+/// premises speak of, since one of them has to be used. `scale` is how many times over `goal` has
+/// been taken: falling short by less than that still shows a whole number to be zero or more.
+priv fn Search.reach(mut s: Search, goal: Sum, scale: i64, depth: u64) -> bool {
+    if goal.parts.is_empty() { s.scale = scale; return goal.constant > -scale }
+    if s.finish(goal, scale) { return true }
+    if depth <= 1 || s.fuel == 0 { return false }
+    s.fuel -= 1
+    if s.tried.any({ old => old.1 >= depth && old.0 == goal }) { return false }
+    s.tried.push((goal.clone(), depth))
+    let (value, rest) = s.rarest(goal)
+    let ways = s.ways(goal, value, rest)
+    ways.sort_by_key({ way => way.left.parts.len() })
+    let before = s.used.clone()
+    for way in ways {
+        s.used = [(premise, times * way.scale) for (premise, times) in before]
+        s.used.push((way.premise, way.times))
+        if way.scale <= SCALE_LIMIT / scale && s.reach(way.left, scale * way.scale, depth - 1) { return true }
+    }
+    s.used = move before
+    false
+}
+
+/// Sums that would be enough for `goal` if they were zero or more: `goal` itself, and what's left of
+/// it after using facts, nearest first.
+priv fn Search.enough_for(s: Search, goal: Sum) -> Vec<Sum> {
+    let out: Vec<Sum> = [goal.clone()]
+    let next: u64 = 0
+    while next < out.len() && out.len() < LEFT_LIMIT {
+        let from = out[next].clone()
+        next += 1
+        for (value, rest) in from.parts {
+            for way in s.ways(from, value, rest) {
+                // The end of a type is no fact about this place, so using one only asks for more.
+                if !(way.premise is .End) && out.len() < LEFT_LIMIT && !out.contains(way.left) { out.push(way.left.clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// The derivation of what `s` found, given how many facts there are before it.
+pub fn Search.derivation(s: Search, facts: u64) -> Derivation {
+    let steps: Vec<Step> = []
+    let shown_by = s.add_steps(s.used, facts, mut steps)
+    Derivation { steps: move steps, shown_by }
+}
+
+/// Adds the steps that make `raised`: the divided facts added up, and then the rounding.
+priv fn add_raised_steps(raised: Raised, facts: u64, mut steps: Vec<Step>) {
+    let (divided, sign) = raised.parts[0]
+    for i in 1..raised.parts.len() {
+        let (next, times) = raised.parts[i]
+        steps.push(.AddDivided { a: divided, times: times * sign, b: next })
+        divided = (facts + steps.len() - 1).to_u32()
+    }
+    steps.push(.RoundUp { low: raised.low, times: sign, divided })
+}
+
+/// Adds the steps that add up `used`, and returns the position of the result.
+priv fn Search.add_steps(s: Search, used: Vec<(Premise, i64)>, facts: u64, mut steps: Vec<Step>) -> u32 {
+    let parts: Vec<(u32, i64)> = []
+    for (premise, times) in used {
+        match premise {
+            .Fact { at } => parts.push((at, times))
+            .End { value, high } => {
+                parts.push(((facts + steps.len()).to_u32(), times))
+                steps.push(.Typed { value, high })
+            }
+            .Raised { at } => {
+                add_raised_steps(s.known.raised[at.to_u64()], facts, mut steps)
+                parts.push(((facts + steps.len() - 1).to_u32(), times))
+            }
+        }
+    }
+    steps.push(.AddUp { parts: move parts, slack: 0 })
+    (facts + steps.len() - 1).to_u32()
+}
+
+/// What has to be zero or more to show `goal`, if that's a way to show it.
+priv fn wanted_for(goal: Fact) -> Option<Sum> {
+    match goal.claim {
+        .AtLeastZero => .Some(goal.sum.clone())
+        .NotZero => sum_of(goal.sum, 1, Sum.number(-1))
+        .Divides => .None
+    }
+}
+
+/// Sums that would be enough for `goal` if they were zero or more, for facts that `known` covers.
+pub fn nearest(goal: Fact, facts: Vec<Fact>, values: Values, known: Known) -> Vec<Sum> {
+    let .Some(sum) = wanted_for(goal) else { return [] }
+    if !sum.parts.is_empty() { return Search { facts, values, known, fuel: 0, sure: false }.enough_for(sum) }
+    // Only a way here that can't be taken shows this, so ask for the opposite of what led here.
+    let out: Vec<Sum> = []
+    for back in 0..std.num.min(facts.len(), NEWEST) {
+        let fact = facts[facts.len() - 1 - back]
+        if fact.claim is .AtLeastZero && sum_of(Sum.number(-1), -1, fact.sum) is .Some(opposite) { out.push(opposite) }
+    }
+    out
+}
+
+/// How many of the last facts may be why a way is taken. A branch adds one or two.
+priv const NEWEST: u64 = 2
+
+/// Looks for facts that show `goal`: one alone, the ones that did last time, or any that add up to it.
+priv fn Known.show(k: Known, goal: Fact, facts: Vec<Fact>, values: Values, mut memory: Memory, sure: bool, depths: [u64; 2]) -> Option<Derivation> {
+    if k.direct(goal, facts, sure) is .Some(shown_by) { return .Some(Derivation { steps: [], shown_by }) }
+    let sum = wanted_for(goal)?
+    let s = Search { facts, values, known: k, fuel: 0, sure }
+    if s.recall(memory, sum) is .Some(by) { return .Some(by) }
+    for depth in depths {
+        s.fuel = SEARCH_FUEL
+        s.tried.clear()
+        if s.reach(sum, 1, depth) { memory.keep(sum, s); return .Some(s.derivation(facts.len())) }
+    }
+    .None
+}
+
+/// Looks for a derivation of `goal`, first without the facts that rest on the function's callers.
+pub fn find_derivation(goal: Fact, facts: Vec<Fact>, values: Values, mut known: Known, mut memory: Memory) -> Option<Derivation> {
+    known.catch_up(facts)
+    let rests = known.first_relied is .Some(_)
+    // A claim that says it rests on the callers gains nothing from a proof that doesn't.
+    let any_will_do = rests && (goal.relied || memory.is_unsure(goal))
+    for depths in [SHORT, LONG] {
+        if !any_will_do && known.show(goal, facts, values, mut memory, true, depths) is .Some(by) { return .Some(by) }
+        if rests && known.show(goal, facts, values, mut memory, false, depths) is .Some(by) { memory.note_unsure(goal); return .Some(by) }
+    }
+    find_contradiction(facts, values, mut known)
+}
+
+/// Shows that the way here can't be taken. The newest facts say why, if so, and only those that came since the
+/// last look can have changed the answer.
+priv fn find_contradiction(facts: Vec<Fact>, values: Values, mut known: Known) -> Option<Derivation> {
+    if known.ruled_out is .Some((at, _)) { return known.contradict(at, facts, values) }
+    let first = std.num.max(known.agree, facts.len().saturating_sub(CONTRADICTION_REACH))
+    for back in 0..facts.len() - first {
+        let at = (facts.len() - 1 - back).to_u32()
+        if known.contradict(at, facts, values) is .Some(by) { known.ruled_out = .Some((at, facts.len())); return .Some(by) }
+    }
+    known.agree = facts.len()
+    .None
+}
+
+/// Shows that fact `at` can't hold beside the others.
+priv fn Known.contradict(k: Known, at: u32, facts: Vec<Fact>, values: Values) -> Option<Derivation> {
+    let fact = facts[at.to_u64()]
+    if !(fact.claim is .AtLeastZero) { return .None }
+    let s = Search { facts, values, known: k, used: [(.Fact { at }, 1)], fuel: CONTRADICTION_FUEL, sure: false }
+    if s.reach(sum_of(Sum.number(-1), -1, fact.sum)?, 1, CONTRADICTION_DEPTH) { .Some(s.derivation(facts.len())) } else { .None }
+}
+
+priv const CONTRADICTION_REACH: u64 = 12
+priv const CONTRADICTION_FUEL: u64 = 24
+priv const CONTRADICTION_DEPTH: u64 = 4

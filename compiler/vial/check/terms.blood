@@ -1,0 +1,190 @@
+/// Facts about whole numbers, and the only ways to make a new fact from old ones. Numbers are 64
+/// bits wide here, and a step that would overflow them is refused. `docs/vial/proofs.md` explains
+/// how certificates use these.
+namespace blood.vial
+
+/// Why the checker turned a proof down.
+@derive(Copy, Eq, std.Show)
+pub enum Refused {
+    /// A number left the 64 bits the checker works with.
+    Overflow
+    /// The step names something that isn't there.
+    Missing
+    /// The step's inputs aren't of the kind it needs.
+    Shape
+    /// What was shown isn't what had to be shown.
+    Unproven
+}
+
+/// A sum of values times whole numbers, plus a constant. A value stands for its number, or for its
+/// length when it's a sequence. Parts are in order of value, once each, never times 0.
+@derive(Eq, std.Hash, bind.Pack)
+pub struct Sum {
+    pub parts: Vec<(u32, i64)> = []
+    pub constant: i64 = 0
+}
+
+priv fn whole_add(a: i64, b: i64) -> i64 fails { Refused } { a.checked_add(b) ?? fail .Overflow }
+priv fn whole_mul(a: i64, b: i64) -> i64 fails { Refused } { a.checked_mul(b) ?? fail .Overflow }
+
+pub fn Sum.of(value: u32) -> Sum { Sum { parts: [(value, 1)] } }
+pub fn Sum.number(n: i64) -> Sum { Sum { constant: n } }
+
+/// `a + times * b`.
+pub fn Sum.plus(a: Sum, times: i64, b: Sum) -> Sum fails { Refused } {
+    let out = Sum { constant: whole_add(a.constant, whole_mul(times, b.constant)?)? }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.parts.len() || j < b.parts.len() {
+        let from_a = j == b.parts.len() || (i < a.parts.len() && a.parts[i].0 <= b.parts[j].0)
+        let from_b = i == a.parts.len() || (j < b.parts.len() && b.parts[j].0 <= a.parts[i].0)
+        let t = if from_a { a.parts[i].0 } else { b.parts[j].0 }
+        let n: i64 = 0
+        if from_a { n = a.parts[i].1; i += 1 }
+        if from_b { n = whole_add(n, whole_mul(times, b.parts[j].1)?)?; j += 1 }
+        if n != 0 { out.parts.push((t, n)) }
+    }
+    out
+}
+
+pub fn Sum.minus(a: Sum, b: Sum) -> Sum fails { Refused } { a.plus(-1, b)? }
+
+/// What a fact says about its sum.
+@derive(Copy, Eq, std.Hash, bind.Pack)
+pub enum Claim {
+    /// The sum is zero or more.
+    AtLeastZero
+    /// The sum is anything but zero.
+    NotZero
+    /// `by` divides the sum. `by` is at least 2.
+    Divides { by: i64 }
+}
+
+/// One true statement. `relied` says that it rests on what the function's callers must provide.
+@derive(Eq, std.Hash, bind.Pack)
+pub struct Fact {
+    pub sum: Sum
+    pub claim: Claim = .AtLeastZero
+    pub relied: bool = false
+}
+
+/// The largest number that divides both `a` and `b`, which are 0 or more. Every number divides 0.
+pub fn common_divisor(a: i64, b: i64) -> i64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// The largest number that divides every part of `parts`, or 0 for none.
+priv fn parts_divisor(parts: Vec<(u32, i64)>) -> i64 fails { Refused } {
+    let common: i64 = 0
+    for (_, n) in parts { common = common_divisor(common, if n < 0 { whole_mul(n, -1)? } else { n }) }
+    common
+}
+
+/// Divides an inequality by its parts' common divisor. Rounding the constant down keeps it true,
+/// because the parts add up to a whole number.
+pub fn tightened(move sum: Sum) -> Sum fails { Refused } {
+    let by = parts_divisor(sum.parts)?
+    if by <= 1 { return sum }
+    Sum { parts: [(t, n / by) for (t, n) in sum.parts], constant: sum.constant.div_floor(by) }
+}
+
+/// Adds up inequalities, each times a number above 0, plus a `slack` of 0 or more.
+pub fn add_up(facts: Vec<(view Fact, i64)>, slack: i64) -> Fact fails { Refused } {
+    if slack < 0 { fail .Shape }
+    let out = Fact { sum: Sum.number(slack) }
+    for (fact, times) in facts {
+        if times < 1 || !(fact.claim is .AtLeastZero) { fail .Shape }
+        out.sum = out.sum.plus(times, fact.sum)?
+        out.relied = out.relied || fact.relied
+    }
+    out.sum = tightened(move out.sum)?
+    out
+}
+
+/// Whether `a` and `b` say that a sum is both at least and at most zero.
+priv fn is_equality(a: Fact, b: Fact) -> bool fails { Refused } {
+    a.claim is .AtLeastZero && b.claim is .AtLeastZero && a.sum.plus(1, b.sum)? == Sum.number(0)
+}
+
+/// From an equality, `by` divides the sum even after dropping every multiple of `by`.
+pub fn divides_from(a: Fact, b: Fact, by: i64) -> Fact fails { Refused } {
+    if by < 2 || !is_equality(a, b)? { fail .Shape }
+    let sum = Sum { parts: [(t, n) for (t, n) in a.sum.parts if n % by != 0], constant: a.sum.constant }
+    Fact { sum: move sum, claim: .Divides { by }, relied: a.relied || b.relied }
+}
+
+/// `a + times * b`, for two sums the same number divides.
+pub fn add_divided(a: Fact, times: i64, b: Fact) -> Fact fails { Refused } {
+    let .Divides { by } = a.claim else { fail .Shape }
+    if a.claim != b.claim { fail .Shape }
+    let sum = a.sum.plus(times, b.sum)?
+    let kept = Sum { parts: [(t, n) for (t, n) in sum.parts if n % by != 0], constant: sum.constant }
+    Fact { sum: move kept, claim: a.claim, relied: a.relied || b.relied }
+}
+
+/// Whether `by` divides every part of `sum`, whatever the values are. The constant isn't looked at.
+priv fn all_divided(sum: Sum, by: i64) -> bool { sum.parts.all({ part => part.1 % by == 0 }) }
+
+/// Raises an inequality to the next value its divisor allows: a multiple of 4 that is at least 1 is
+/// at least 4. `low` and `times * divided` may differ by a multiple of the divisor.
+pub fn round_up(low: Fact, times: i64, divided: Fact) -> Fact fails { Refused } {
+    let .Divides { by } = divided.claim else { fail .Shape }
+    if !(low.claim is .AtLeastZero) || !all_divided(low.sum.plus(whole_mul(times, -1)?, divided.sum)?, by) { fail .Shape }
+    // With the parts of `low` adding up to `e`: `by` divides `e + d`, and `e + c >= 0`. So
+    // `e + d >= d - c`, and the least multiple of `by` from there up is `-(((c - d) / by) * by)`,
+    // rounding down.
+    let d = whole_mul(times, divided.sum.constant)?
+    let gap = whole_add(low.sum.constant, whole_mul(d, -1)?)?.div_floor(by)
+    let constant = whole_add(d, whole_mul(gap, by)?)?
+    Fact { sum: Sum { parts: low.sum.parts.clone(), constant }, relied: low.relied || divided.relied }
+}
+
+/// A sum that's zero or more, and isn't zero, is at least one.
+pub fn above_zero(low: Fact, other: Fact) -> Fact fails { Refused } {
+    if !(low.claim is .AtLeastZero) || !(other.claim is .NotZero) || low.sum != other.sum { fail .Shape }
+    Fact { sum: low.sum.plus(1, Sum.number(-1))?, relied: low.relied || other.relied }
+}
+
+/// Whether `sum >= 0` gives `goal >= 0` with nothing left to show. Both are divided by what their
+/// parts have in common first, which changes neither.
+priv fn implies(sum: Sum, goal: Sum) -> bool {
+    if sum.parts == goal.parts && sum.constant <= goal.constant { return true }
+    if sum.parts.len() != goal.parts.len() || sum.parts.is_empty() || sum.parts[0].0 != goal.parts[0].0 { return false }
+    let .Ok(known) = try tightened(sum.clone()) else { return false }
+    let .Ok(wanted) = try tightened(goal.clone()) else { return false }
+    known.parts == wanted.parts && known.constant <= wanted.constant
+}
+
+/// Whether `a` and `b` always differ by a multiple of `by`.
+priv fn differ_by_multiple(a: Sum, b: Sum, by: i64) -> bool {
+    match try a.minus(b) { .Ok(gap) => all_divided(gap, by) && gap.constant % by == 0, .Err(_) => false }
+}
+
+/// Whether `goal` holds whatever the values are.
+pub fn holds_alone(goal: Fact) -> bool {
+    let none = goal.sum.parts.is_empty()
+    match goal.claim {
+        .AtLeastZero => none && goal.sum.constant >= 0
+        .NotZero => none && goal.sum.constant != 0
+        .Divides { by } => differ_by_multiple(goal.sum, Sum.number(0), by)
+    }
+}
+
+/// Whether `fact` shows `goal`. What they rely on isn't compared.
+pub fn Fact.shows(fact: Fact, goal: Fact) -> bool {
+    // Something impossible shows anything: nothing gets here.
+    if fact.claim is .AtLeastZero && fact.sum.parts.is_empty() && fact.sum.constant < 0 { return true }
+    match goal.claim {
+        .AtLeastZero => fact.claim is .AtLeastZero && implies(fact.sum, goal.sum)
+        // At least one is one way not to be zero.
+        .NotZero => (fact.claim is .NotZero && fact.sum == goal.sum)
+            || (fact.claim is .AtLeastZero && fact.sum.parts == goal.sum.parts && fact.sum.constant < goal.sum.constant)
+        .Divides { by } => fact.claim == goal.claim && differ_by_multiple(fact.sum, goal.sum, by)
+    }
+}

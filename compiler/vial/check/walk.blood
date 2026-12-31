@@ -1,0 +1,475 @@
+/// Walks a function once and checks everything its certificate says. A block with one way in goes on
+/// from the block before it, with all that's known there. Any other block names an earlier one that
+/// every way in has come through, and goes on from there: a value never changes, so what was known
+/// about it still is. What the slots written since then hold is up to the block's claims, and every
+/// way in has to show those.
+namespace blood.vial
+
+/// What a goal is for, so that whoever looks for proofs knows what failed.
+@derive(Copy, Eq, std.Hash)
+pub enum Asked {
+    Promise
+    /// Claim `nth` of block `block`, on one way in.
+    Entry { block: u32, nth: u32 }
+    /// That `slot` still holds what it did at the end of the block that `block` goes on from.
+    Unchanged { block: u32, slot: u32 }
+    /// Claim `nth` of what the callee needs.
+    Before { callee: u32, nth: u32 }
+    /// Claim `nth` of what the function gives back.
+    After { nth: u32 }
+}
+
+/// Where claims are taken as true.
+@derive(Copy, Eq, std.Hash)
+pub enum Assumed {
+    /// What callers provide, as the function starts.
+    Start
+    Entry { block: u32 }
+    /// What `callee` gave back.
+    Call { callee: u32 }
+}
+
+/// Answers goals with derivations, or gives up. It isn't trusted: every answer is checked.
+pub trait Guide {
+    fn answer(mut guide: Self, goal: Fact, facts: Vec<Fact>, values: Values, asked: Asked) -> Option<Derivation>
+    /// Says which values the names of some claims stand for, now that the claims are taken as true.
+    fn named(mut guide: Self, at: Assumed, names: Vec<Name>, values: Vec<Option<u32>>, known: Values)
+    /// Says that the walk went back to where only the first `facts` were known, and the names of only
+    /// the first `named` claims.
+    fn went_back(mut guide: Self, facts: u64, named: u64)
+}
+
+/// A promise the walk proved.
+@derive(Copy, Eq)
+pub struct Proven {
+    pub block: u32
+    pub inst: u32
+    pub part: u32
+    /// Whether the proof rests on the function's own `before`.
+    pub relied: bool
+    /// The callee whose `requires` this keeps, if that's what it is.
+    pub rule_of: Option<u32> = .None
+}
+
+/// One call, and whether it was shown to provide what the callee needs.
+@derive(Copy, Eq)
+pub struct CallCheck { pub callee: u32, pub good: bool, pub relied: bool }
+
+pub struct Checked {
+    /// Whether every claim the function makes held. If one didn't, nothing else here counts.
+    pub sound: bool = true
+    /// Claims that couldn't be shown, the callees' needs among them.
+    pub failed: Vec<Asked> = []
+    /// Claims that rest on the function's callers and don't say so.
+    pub unmarked: Vec<Asked> = []
+    /// Whether the function's own `requires` follow from its `before`.
+    pub keeps_requires: bool = true
+    pub proven: Vec<Proven> = []
+    pub calls: Vec<CallCheck> = []
+}
+
+/// The values that a claim's names stand for at one point.
+priv struct Roots {
+    params: Vec<Option<u32>> = []
+    exits: Vec<Option<u32>> = []
+    result: Option<u32> = .None
+    /// Whether registers and slots mean anything here.
+    local: bool = false
+}
+
+/// What must be so for a branch to be taken.
+priv enum Taken {
+    Always
+    Is { value: u32, number: i64 }
+    IsNone { value: u32, numbers: Vec<i64> }
+}
+
+/// What was known at some point, and how many blocks led there.
+@derive(Copy)
+priv struct Point { facts: u64, named: u64, depth: u64, state: Moment }
+
+/// A block to walk next, and what was known where the way to it began. One with several ways in goes
+/// by its claims, and has nothing in `taken`.
+priv struct Todo { block: u32, from: Point, taken: Option<Taken> }
+
+/// What a function calls: its signature, and how many `requires` clauses it has.
+pub struct Callee { pub signature: Signature, pub clauses: u64 }
+
+/// What a walk checks, and what it's allowed to take as given.
+@derive(Copy)
+pub struct Given {
+    pub function: view compiler.BirFunction
+    pub around: view Around
+    pub signature: view Signature
+    /// What holds at the start of blocks with more than one way in, all of them.
+    pub entries: view Map<u32, Entry>
+    /// By the `def` that names it. A call to anything else tells nothing.
+    pub callees: view Map<u32, Callee>
+}
+
+pub struct Walk<G: Guide> {
+    guide: G
+    state: State
+    facts: Vec<Fact> = []
+    /// How many ways lead into each block.
+    ways: Vec<u32> = []
+    params: Vec<Option<u32>> = []
+    /// How many times the guide was given names.
+    named: u64 = 0
+    /// The blocks that lead to the one being walked, itself included.
+    path: Vec<u32> = []
+    /// For each block, how things stood at its end, while it's in `path`.
+    ends: Vec<Option<Point>> = []
+    /// For each block, the ones with several ways in that go on from its end.
+    joins: Vec<Vec<u32>> = []
+    todo: Vec<Todo> = []
+    /// Whether the function returned on some way.
+    returned: bool = false
+    found: Checked = Checked {}
+}
+
+priv fn value_in(values: Vec<Option<u32>>, at: u32) -> Option<u32> {
+    if at.to_u64() < values.len() { values[at.to_u64()] } else { .None }
+}
+
+priv fn Walk.value_of<G: Guide>(mut w: Walk<G>, name: Name, roots: Roots) -> Option<u32> {
+    let value = match name.root {
+        .Reg { id } => { if !roots.local { return .None }; w.state.held_in(id)? }
+        .Slot { id } => { if !roots.local { return .None }; w.state.slot(id) }
+        .Param { at } => value_in(roots.params, at)?
+        .Exit { at } => value_in(roots.exits, at)?
+        .Result => roots.result?
+    }
+    for field in name.path { value = w.state.values.field(value, field) }
+    .Some(value)
+}
+
+priv fn Walk.point<G: Guide>(w: Walk<G>) -> Point {
+    Point { facts: w.facts.len(), named: w.named, depth: w.path.len(), state: w.state.now() }
+}
+
+/// Forgets all that was learned since `to`.
+priv fn Walk.go_back<G: Guide>(mut w: Walk<G>, to: Point) {
+    w.facts.truncate(to.facts)
+    w.named = to.named
+    w.state.go_back(to.state)
+    while w.path.len() > to.depth { let left = w.path.pop() ?? break; w.ends[left.to_u64()] = .None }
+    w.guide.went_back(to.facts, to.named)
+}
+
+/// What makes claims true where they're taken as true.
+@derive(Copy)
+priv enum Basis {
+    /// The function's callers, all of them.
+    Callers
+    /// Every way into the block has shown them, resting on what they say.
+    Shown
+    /// The callee, for the claims that rest on nothing. The others also need the call to have
+    /// provided what the callee needs, which may have relied on this function's own callers.
+    Callee { provided: bool, relied: bool }
+}
+
+/// Takes `claims` as true.
+priv fn Walk.assume<G: Guide>(mut w: Walk<G>, claims: Claims, roots: Roots, at: Assumed, basis: Basis) {
+    let values = [w.value_of(name, roots) for name in claims.names]
+    let sizes = w.state.values.sizes(values)
+    for claim in claims.list {
+        let .Some(fact) = (try renamed(claim.fact, sizes)).ok() else { continue }
+        match basis {
+            .Callers => fact.relied = true
+            .Shown => ()
+            .Callee { provided, relied } => {
+                if fact.relied && !provided { continue }
+                fact.relied = fact.relied && relied
+            }
+        }
+        match claim.when {
+            .None => w.facts.push(fact)
+            .Some((name, number)) => if name.to_u64() < values.len() && values[name.to_u64()] is .Some(id) {
+                w.state.values.note(id, number, fact)
+            }
+        }
+    }
+    w.named += 1
+    w.guide.named(at, claims.names, values, w.state.values)
+}
+
+/// Adds what follows from the value `id` being `number`.
+priv fn Walk.assume_is<G: Guide>(mut w: Walk<G>, id: u32, number: i64) {
+    let size = w.state.values.list[id.to_u64()].size.clone()
+    keep(mut w.facts, [at_least(size, Sum.number(number)), at_least(Sum.number(number), size)])
+    w.facts.append_move([fact.clone() for (n, fact) in w.state.values.list[id.to_u64()].when if n == number])
+}
+
+priv fn Walk.assume_taken<G: Guide>(mut w: Walk<G>, taken: Taken) {
+    match taken {
+        .Always => ()
+        .Is { value, number } => w.assume_is(value, number)
+        .IsNone { value, numbers } => {
+            let size = w.state.values.list[value.to_u64()].size.clone()
+            for n in numbers { keep(mut w.facts, [other_than(size, Sum.number(n))]) }
+        }
+    }
+}
+
+/// Shows `goal`, and says whether that relied on the function's `before`.
+priv fn Walk.show<G: Guide>(mut w: Walk<G>, goal: Fact, asked: Asked) -> bool fails { Refused } {
+    if holds_alone(goal) { return false }
+    let .Some(by) = w.guide.answer(goal, w.facts, w.state.values, asked) else { fail .Unproven }
+    check_derivation(goal, by, mut w.facts, w.state.values)?
+}
+
+/// Shows one claim about the given values.
+priv fn Walk.show_claim<G: Guide>(mut w: Walk<G>, claim: Claimed, values: Vec<Option<u32>>, sizes: Vec<Option<Sum>>, asked: Asked) -> bool fails { Refused } {
+    let goal = renamed(claim.fact, sizes)?
+    let .Some((name, number)) = claim.when else { return w.show(goal, asked)? }
+    if name.to_u64() >= values.len() { fail .Missing }
+    let .Some(id) = values[name.to_u64()] else { fail .Missing }
+    let size = w.state.values.list[id.to_u64()].size.clone()
+    // The claim says nothing about any other number.
+    if size.parts.is_empty() && size.constant != number { return false }
+    let before = w.point()
+    defer { w.go_back(before) }
+    w.assume_is(id, number)
+    w.show(goal, asked)?
+}
+
+/// Shows every claim, and says whether any relied on the function's `before`. With `marked`, the ones
+/// that do have to say so.
+priv fn Walk.show_all<G: Guide>(mut w: Walk<G>, claims: Claims, roots: Roots, marked: bool, asked: u32 -> Asked) -> bool fails { Refused } {
+    let values = [w.value_of(name, roots) for name in claims.names]
+    let sizes = w.state.values.sizes(values)
+    let relied = false
+    let missed = false
+    for nth in 0..claims.list.len() {
+        match try w.show_claim(claims.list[nth], values, sizes, asked(nth.to_u32())) {
+            .Ok(rests) => {
+                relied = relied || rests
+                if marked && rests && !claims.list[nth].fact.relied {
+                    w.found.unmarked.push(asked(nth.to_u32()))
+                    missed = true
+                }
+            }
+            .Err(_) => { w.found.failed.push(asked(nth.to_u32())); missed = true }
+        }
+    }
+    if missed { fail .Unproven }
+    relied
+}
+
+/// Shows what `block` says about its start, from one way into it.
+priv fn Walk.show_entry<G: Guide>(mut w: Walk<G>, given: Given, block: u32) {
+    let .Some(entry) = given.entries.get_view(block) else { w.found.sound = false; return }
+    // This way has to have come through the block that `block` goes on from.
+    if entry.after.to_u64() >= w.ends.len() { w.found.sound = false; return }
+    let .Some(then) = w.ends[entry.after.to_u64()] else { w.found.sound = false; return }
+    for slot in w.state.written_since(then.state) {
+        if !entry.changed.contains(slot) { w.found.failed.push(.Unchanged { block, slot }); w.found.sound = false }
+    }
+    // An unmarked claim would be taken as sure by everything after the block.
+    let shown = try w.show_all(entry.claims, Roots { params: w.params.clone(), local: true }, true, { nth => .Entry { block, nth } })
+    if shown is .Err(_) { w.found.sound = false }
+}
+
+/// Goes on to `block`, or shows its claims if there's another way in.
+priv fn Walk.go_to<G: Guide>(mut w: Walk<G>, given: Given, block: u32, move taken: Taken) {
+    if block.to_u64() >= w.ways.len() { w.found.sound = false; return }
+    if w.ways[block.to_u64()] == 1 {
+        w.todo.push(Todo { block, from: w.point(), taken: .Some(taken) })
+        return
+    }
+    let before = w.point()
+    w.assume_taken(taken)
+    w.show_entry(given, block)
+    w.go_back(before)
+}
+
+/// Checks a promise whose goals are known, then takes them as true if they were shown, or if they're
+/// what the check itself makes sure of: it has passed here. Returns whether the proof relied on the
+/// function's `before`.
+priv fn Walk.show_promise<G: Guide>(mut w: Walk<G>, needs: Needs, proof: Proof) -> bool fails { Refused } {
+    let relied = false
+    let shown = !(proof is .Blood) && (for goal in needs.goals {
+        match try w.show(goal, .Promise) { .Ok(rests) => relied = relied || rests, .Err(_) => break false }
+    } else { true })
+    if shown || needs.exact {
+        for goal in needs.goals { w.facts.push(Fact { sum: goal.sum.clone(), claim: goal.claim, relied: shown && relied }) }
+    }
+    if !shown { fail .Unproven }
+    relied
+}
+
+priv fn Walk.site_goals<G: Guide>(mut w: Walk<G>, site: Site, op: compiler.BirOp) -> Option<Needs> {
+    match site.kind {
+        .Overflow | .Bounds | .Division | .Shift | .Unreachable => match site.about {
+            .Itself => w.state.op_goals(op)
+            .Index { base, index } => w.state.index_goals(base, index)
+            .Lent | .Rule => .None
+        }
+        .Text | .Stated | .Call | .CBoundary | .Budget => .None
+    }
+}
+
+/// The arguments of a call, as the callee's parameters.
+priv fn Walk.arguments<G: Guide>(mut w: Walk<G>, args: Vec<compiler.BirCallArg>) -> Vec<Option<u32>> {
+    [match arg { .ByValue { reg, .. } => .Some(w.state.reg(reg)), .ByPlace { place, .. } => .Some(w.state.read(place)) } for arg in args]
+}
+
+/// What the callee left in the places lent to it for writing.
+priv fn Walk.left_in<G: Guide>(mut w: Walk<G>, args: Vec<compiler.BirCallArg>) -> Vec<Option<u32>> {
+    [match arg { .ByPlace { place, convention: .Inout } => .Some(w.state.read(place)), _ => .None } for arg in args]
+}
+
+/// Runs a call to `callee`: shows what it needs, then takes what it gives as true.
+priv fn Walk.run_call<G: Guide>(
+    mut w: Walk<G>, inst: compiler.BirInst, dst: u32, callee: u32, args: Vec<compiler.BirCallArg>, known: Signature,
+) -> CallCheck {
+    let params = w.arguments(args)
+    let shown = try w.show_all(known.before, Roots { params: params.clone() }, false, { nth => .Before { callee, nth } })
+    let call = CallCheck { callee, good: shown is .Ok(_), relied: shown is .Ok(true) }
+    w.found.calls.push(call)
+    w.state.run(inst, mut w.facts)
+    let exits = w.left_in(args)
+    let roots = Roots { params, exits, result: .Some(w.state.reg(dst)) }
+    w.assume(known.after, roots, .Call { callee }, .Callee { provided: call.good, relied: call.relied })
+    call
+}
+
+/// Checks an instruction's promises, then does what it does.
+priv fn Walk.run_inst<G: Guide>(mut w: Walk<G>, given: Given, block: u32, at: u32, inst: compiler.BirInst) {
+    let sites = inst_sites(inst, wraps(given.function), { def => clauses_of(given, def) })
+    for part in 0..sites.len() {
+        let .Some(needs) = w.site_goals(sites[part], inst.op) else { continue }
+        let open = sites[part].proof is .Open
+        if (try w.show_promise(needs, sites[part].proof)) is .Ok(relied) && open {
+            w.found.proven.push(Proven { block, inst: at, part: part.to_u32(), relied })
+        }
+    }
+    let .Call { dst, callee, args } = inst.op else { return w.state.run(inst, mut w.facts) }
+    let .Some(known) = given.callees.get_view(callee) else { return w.state.run(inst, mut w.facts) }
+    let call = w.run_call(inst, dst, callee, args, known.signature)
+    if !call.good { return }
+    for part in 0..sites.len() {
+        if sites[part].about is .Rule {
+            w.found.proven.push(Proven { block, inst: at, part: part.to_u32(), relied: call.relied, rule_of: .Some(callee) })
+        }
+    }
+}
+
+/// What a function hands back when it returns `value`.
+priv fn Walk.show_after<G: Guide>(mut w: Walk<G>, given: Given, value: u32) {
+    let exits: Vec<Option<u32>> = [if p.convention is .Inout { .Some(w.state.slot(p.slot)) } else { .None } for p in given.function.params]
+    let roots = Roots { params: w.params.clone(), exits, result: .Some(w.state.reg(value)) }
+    if (try w.show_all(given.signature.after, roots, true, { nth => .After { nth } })) is .Err(_) { w.found.sound = false }
+}
+
+priv fn Walk.run_end<G: Guide>(mut w: Walk<G>, given: Given, block: u32, at: u32, term: compiler.BirTerminator) {
+    match term {
+        .Jump { target } => w.go_to(given, target, .Always)
+        .Branch { cond, then_bb, else_bb, .. } => {
+            let value = w.state.reg(cond)
+            w.go_to(given, then_bb, .Is { value, number: 1 })
+            w.go_to(given, else_bb, .Is { value, number: 0 })
+        }
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            let value = w.state.reg(discr)
+            let numbers: Vec<i64> = []
+            for case in cases {
+                let .Some(number) = number_of(discr_ty, case.case) else { w.go_to(given, case.block, .Always); continue }
+                numbers.push(number)
+                w.go_to(given, case.block, .Is { value, number })
+            }
+            w.go_to(given, default_bb, .IsNone { value, numbers })
+        }
+        .Return { value, .. } => { w.returned = true; w.show_after(given, value) }
+        // The caller goes on without a result, so nothing can be promised to it.
+        .Interrupt => if !given.signature.after.list.is_empty() { w.found.sound = false }
+        .Trap { kind, .. } => match try w.show(never(), .Promise) {
+            .Ok(relied) => if !(kind is .RequiresViolation) { w.found.proven.push(Proven { block, inst: at, part: 0, relied }) }
+            .Err(_) => if kind is .RequiresViolation { w.found.keeps_requires = false }
+        }
+    }
+}
+
+priv fn Walk.run_block<G: Guide>(mut w: Walk<G>, given: Given, block: u32) {
+    let code = given.function.blocks[block.to_u64()]
+    for at in 0..code.insts.len() { w.run_inst(given, block, at.to_u32(), code.insts[at]) }
+    w.path.push(block)
+    let end = w.point()
+    w.ends[block.to_u64()] = .Some(end)
+    for join in w.joins[block.to_u64()].clone() { w.todo.push(Todo { block: join, from: end, taken: .None }) }
+    w.run_end(given, block, code.insts.len().to_u32(), code.term)
+}
+
+/// Starts `block` from what it says about its start.
+priv fn Walk.enter<G: Guide>(mut w: Walk<G>, given: Given, block: u32) {
+    let .Some(entry) = given.entries.get_view(block) else { return }
+    for slot in entry.changed { w.state.forget_slot(slot) }
+    w.assume(entry.claims, Roots { params: w.params.clone(), local: true }, .Entry { block }, .Shown)
+}
+
+/// How many ways lead into each block. The first block has one more: the call itself.
+priv fn ways_into(f: compiler.BirFunction) -> Vec<u32> {
+    let ways: Vec<u32> = Vec.filled(f.blocks.len(), 0)
+    if ways.len() > 0 { ways[0] = 1 }
+    for block in f.blocks { for to in compiler.successors(block.term) { if to.to_u64() < ways.len() { ways[to.to_u64()] += 1 } } }
+    ways
+}
+
+/// For each block, the ones with several ways in that go on from its end. One that goes on from nowhere
+/// is never walked, and `show_entry` refuses every way into it.
+priv fn joins_after(given: Given, ways: Vec<u32>) -> Vec<Vec<u32>> {
+    let joins: Vec<Vec<u32>> = [[] for _ in ways]
+    for b in 1..ways.len() {
+        if ways[b] != 1 && given.entries.get_view(b.to_u32()) is .Some(entry) && entry.after.to_u64() < joins.len() {
+            joins[entry.after.to_u64()].push(b.to_u32())
+        }
+    }
+    joins
+}
+
+/// How many `requires` clauses a call to `def` owes, as `promises_of` counts them.
+priv fn clauses_of(given: Given, def: u32) -> u64 {
+    match given.callees.get_view(def) { .Some(known) => known.clauses, .None => 1 }
+}
+
+/// Puts the arguments in their slots, and takes what the callers provide as true.
+priv fn Walk.start<G: Guide>(mut w: Walk<G>, given: Given) {
+    for p in given.function.params {
+        let value = w.state.values.of_type(given.around.types, p.ty)
+        w.params.push(.Some(value))
+        w.state.set_slot(p.slot, value)
+    }
+    w.assume(given.signature.before, Roots { params: w.params.clone() }, .Start, .Callers)
+}
+
+/// Drops every claim about what comes back from a function that never returns. Any would hold here. But the linker
+/// sometimes puts a body that only traps where another one runs in the end, and callers would go on with it.
+priv fn Walk.finish<G: Guide>(mut w: Walk<G>, given: Given) {
+    if w.returned { return }
+    for nth in 0..given.signature.after.list.len() { w.found.failed.push(.After { nth: nth.to_u32() }); w.found.sound = false }
+}
+
+/// Checks a function against its signature and its blocks' claims, taking the callees' signatures as
+/// given. Hands `guide` back.
+pub fn check_function<G: Guide>(given: Given, move guide: G) -> (Checked, G) {
+    let f = given.function
+    let ways = ways_into(f)
+    // Coming back to the first block would need claims about a call that has already started.
+    if ways.is_empty() || ways[0] != 1 || !is_readable(f, given.around) { return (Checked { sound: false }, move guide) }
+    let joins = joins_after(given, ways)
+    let w = Walk { guide: move guide, state: State.start(f, given.around), ways: move ways, joins: move joins, ends: Vec.filled(f.blocks.len(), .None) }
+    w.start(given)
+    w.run_block(given, 0)
+    loop {
+        let next = w.todo.pop() ?? break
+        w.go_back(next.from)
+        match next.taken {
+            .Some(taken) => w.assume_taken(taken)
+            .None => w.enter(given, next.block)
+        }
+        w.run_block(given, next.block)
+    }
+    w.finish(given)
+    (move w.found, move w.guide)
+}

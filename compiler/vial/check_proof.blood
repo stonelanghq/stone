@@ -33,11 +33,12 @@ priv struct Gathered {
     subject: blood.vial.Subject
     /// The definition it's written in.
     name: blood_core.DefName
+    /// The unit it was compiled to. Code outside a function has none.
+    unit: Option<blood.Hash> = .None
     /// For a closure, the unit it's written in.
     parent: Option<blood.Hash> = .None
     /// The function, constant or type that each `def` names.
     refs: Vec<Option<blood.Hash>> = []
-    types: Vec<compiler.BirTypeNode> = []
 }
 
 /// The functions gathered from closed programs, each once.
@@ -45,11 +46,13 @@ pub struct ProofInput {
     priv bodies: Vec<Gathered> = []
     /// Where in `bodies` each unit is.
     priv at: Map<blood.Hash, u64> = Map.new()
-    /// The number behind each constant that is one.
-    priv numbers: Map<blood.Hash, u64> = Map.new()
+    /// The number or length of each constant that has one.
+    priv numbers: Map<blood.Hash, i64> = Map.new()
     priv sizes: blood.vial.TypeSizes = blood.vial.TypeSizes.new()
     /// The definitions the person named, without the ones in test files, which don't ship.
     priv named: Set<blood_core.DefName> = Set.new()
+    /// The ones in test files. What they pass to a function says nothing about how shipped code uses it.
+    priv in_tests: Set<blood_core.DefName> = Set.new()
     /// Every body in those definitions: what it's called, and any way to recognize its code.
     priv wanted: Vec<(str, Vec<BodyId>)> = []
     /// The ways in `wanted`, to look one up.
@@ -64,6 +67,8 @@ pub struct ProofInput {
     priv outside: Vec<OutsideCode> = []
     /// What the source of each definition says.
     priv written: Map<blood_core.DefName, blood.vial.Written> = Map.new()
+    /// Everything that may call the named definitions.
+    priv callers: Callers = Callers {}
 }
 
 /// Notes a body in the code the person named, so that it's reported if no code is found for it.
@@ -88,7 +93,7 @@ pub fn ProofInput.expect(
         let .Some(id) = source.ids.lookup(name) else { input.wanted.push((label, [])); continue }
         let .Some(of) = read_definition(mut owner, id, source) else { input.wanted.push((label, [])); continue }
         if of.def.kind is .Test { input.tests += 1; continue }
-        if of.member.batch is .Test { continue }
+        if of.member.batch is .Test { let _ = input.in_tests.insert(name.clone()); continue }
         let _ = input.named.insert(name.clone())
         ids.push(id)
         if of.def.kind is .Fn { input.want(label, [BodyId { def: blood.query.close_identity(id) }]) }
@@ -99,6 +104,7 @@ pub fn ProofInput.expect(
     for code in input.outside {
         for call in code.calls { if call is .Function { id, alone: true } { let _ = input.callees.insert(id) } }
     }
+    input.callers = Callers.of(input.named, mut owner, source)
     try { input.expect_methods(owner, move request, records, owners, source)? } catch { fault => .Some(qv2_b2b_qfault(fault, source.format)) }
 }
 
@@ -196,15 +202,27 @@ priv fn method_unit(
     } catch { fault => fail .Read(fault) }
 }
 
-/// The functions to compile: `named`, and what methods and outside code call. The runtime is trusted, so it
-/// stays out.
+/// The functions to compile: `named` without the ones in test files, and what methods and outside code
+/// call. The runtime is trusted, so it stays out.
 pub fn ProofInput.roots(input: ProofInput, named: Vec<blood_core.DefName>, decls: [V2Decl], source: ProofSource) -> Vec<blood_core.DefName> {
-    let out = named.clone()
+    let out = [name.clone() for name in named if !input.in_tests.contains(name)]
     for d in decls {
         let .Some(id) = source.ids.lookup(d.name) else { continue }
         if input.callees.contains(id) && !blood.vial.is_runtime(blood.declared_join(d.name.ns, d.name.label)) { out.push(d.name.clone()) }
     }
     out
+}
+
+/// The number or length that a constant stands for.
+priv fn constant_size(baked: blood.Baked) -> Option<i64> {
+    if baked.root.to_u64() >= baked.nodes.len() { return .None }
+    match baked.nodes[baked.root.to_u64()] {
+        .Bool { value } => .Some(if value { 1 } else { 0 })
+        .Scalar { scalar, bits } => blood.vial.number_of(scalar, bits)
+        .SliceSummary { len } | .BufSummary { len } => blood.vial.whole(len)
+        .Str { value } => blood.vial.whole(value.len())
+        .Unit | .Struct | .Enum | .Tuple | .Array | .FnSummary | .VariantSummary => .None
+    }
 }
 
 /// Adds every function `program` holds. Returns what to print when a body can't be read.
@@ -214,8 +232,9 @@ pub fn ProofInput.add(
 ) -> Option<blood.diag.Rendered> {
     for layout in program.nominals.values_view() { input.add_type(layout) }
     for c in program.consts {
-        if c.baked.nodes[c.baked.root.to_u64()] is .Scalar { bits, .. } { input.numbers.insert(c.baked.def, bits) }
+        if constant_size(c.baked) is .Some(n) { input.numbers.insert(c.baked.def, n) }
     }
+    input.callers.note_program(program, unit_names)
     for unit in program.units {
         let .Some(name) = unit_names.get_view(unit.id) else { continue }
         if input.add_unit(name, unit.unit, format) is .Some(refused) { return .Some(refused) }
@@ -248,15 +267,16 @@ priv fn ProofInput.add_unit(
     input.at.insert(unit.id, input.bodies.len())
     for layout in results { input.add_type(layout) }
     if result_of(function, unit) is .Some((id, result)) { input.sizes.add(id, result) }
+    let member = blood.vial.Member { function, around: blood.vial.Around { types: unit.unit.types.clone() } }
     input.bodies.push(Gathered {
-        subject: blood.vial.Subject { name: label, function, written, named }
-        name: name.clone(), parent: parent_of(unit), refs: unit.refs.clone(), types: unit.unit.types.clone()
+        subject: blood.vial.Subject { name: label, member, written, named }
+        name: name.clone(), unit: .Some(unit.id), parent: parent_of(unit), refs: unit.refs.clone()
     })
     .None
 }
 
-/// Reads what the source of `name` says, unless that's done. Without a source to read, fewer proven
-/// promises count.
+/// Reads what the source of `name` says, and whether C can call it, unless that's done. Without a source to read,
+/// fewer proven promises count.
 pub fn ProofInput.read_source(mut input: ProofInput, mut cs: blood.query.QuerySession, name: blood_core.DefName, source: ProofSource) needs { std.sys.Fs } {
     if input.written.contains(name) { return }
     let .Some(id) = source.ids.lookup(name) else { return }
@@ -264,6 +284,7 @@ pub fn ProofInput.read_source(mut input: ProofInput, mut cs: blood.query.QuerySe
     let .Some(found) = member else { return }
     let def: Option<blood.Def> = try blood.ingest.hydrate_slot_def(found.form, found.targets)
     let .Some(d) = def else { return }
+    if d.kind is .Fn { func } && func.export_name is .Some { input.callers.note_exported(name) }
     // Reached code gets its methods' names here. `want` already named the rest.
     for m in methods_of(mut cs, id, d.kind) ?? [] {
         for b in m.bodies { if !input.labels.contains(b) { input.labels.insert(b.clone(), "${blood.declared_join(name.ns, name.label)}.${m.name}") } }
@@ -272,8 +293,9 @@ pub fn ProofInput.read_source(mut input: ProofInput, mut cs: blood.query.QuerySe
     input.written.insert(name.clone(), written_in(d.exprs, spans))
 }
 
-/// Adds a body for each definition's outside code. It's part of the function whose parameters it's for. What it
-/// keeps on the stack isn't known, so it counts as nothing.
+/// Adds a body for each definition's outside code. It's part of the function whose parameters it's for. It has no
+/// types, so the checker can't read it, and what it calls can't rely on it. What it keeps on the stack isn't
+/// known either, so that counts as nothing.
 priv fn ProofInput.add_outside(mut input: ProofInput) {
     let first = input.bodies.len()
     let places: Map<blood_core.DefId, u64> = Map.new()
@@ -287,8 +309,9 @@ priv fn ProofInput.add_outside(mut input: ProofInput) {
             }
             if runs is .Some(at) { callees.insert(k.to_u32(), at) }
         }
+        let member = blood.vial.Member { function: outside_body(code), around: blood.vial.Around { types: [] }, callees }
         let subject = blood.vial.Subject {
-            name: blood.declared_join(code.name.ns, code.name.label), function: outside_body(code), callees, rooms: [blood.vial.Room { bytes: 0, align: 1 }],
+            name: blood.declared_join(code.name.ns, code.name.label), member, rooms: [blood.vial.Room { bytes: 0, align: 1 }],
             named: input.named.contains(code.name), part_of: input.found.lookup(BodyId { def: blood.query.close_identity(code.id) }),
         }
         input.bodies.push(Gathered { subject, name: code.name.clone() })
@@ -296,15 +319,19 @@ priv fn ProofInput.add_outside(mut input: ProofInput) {
 }
 
 /// Resolves every `def` to the function or number it stands for, every type to its size, and every closure to the
-/// function it's in, now that all of them are known.
-priv fn ProofInput.link(mut input: ProofInput) {
+/// function it's in, now that all of them are known. Marks the functions that something nobody has seen can call.
+pub fn ProofInput.link(mut input: ProofInput) {
+    let open = input.callers.open(input.found)
+    input.sizes.find_cells()
     for body in mut input.bodies {
         for def in 0..body.refs.len() {
             let .Some(id) = body.refs[def] else { continue }
-            if input.at.lookup(id) is .Some(callee) { body.subject.callees.insert(def.to_u32(), callee) }
-            if input.numbers.lookup(id) is .Some(n) { body.subject.numbers.insert(def.to_u32(), n) }
+            if input.at.lookup(id) is .Some(callee) { body.subject.member.callees.insert(def.to_u32(), callee) }
+            if input.numbers.lookup(id) is .Some(n) { body.subject.member.around.consts.insert(def.to_u32(), n) }
         }
-        body.subject.rooms = input.sizes.rooms(body.types, body.refs)
+        body.subject.rooms = input.sizes.rooms(body.subject.member.around.types, body.refs)
+        body.subject.member.around.cells = input.sizes.cells_in(body.subject.member.around.types, body.refs)
+        if body.unit is .Some(id) { body.subject.member.outside = input.callers.reach(id, body.name, body.subject.named, open) }
         if body.parent is .Some(id) { body.subject.part_of = input.at.lookup(id) }
     }
     input.add_outside()

@@ -1,6 +1,7 @@
 /// How much room the values of each type take, for the limits on stack and memory. The compiler only lays types out
 /// while it writes code for a unit, so this adds them up again. Fields count in the order they're written, and the
-/// compiler may find a tighter one, so an answer can be too high but never too low.
+/// compiler may find a tighter one, so an answer can be too high but never too low. Also which types can change behind
+/// a view, for the checker.
 namespace blood.vial
 
 /// A struct, an enum or the result of a function that can fail.
@@ -13,6 +14,8 @@ pub struct NamedType {
     pub align: u32 = 0
     /// Whether it can hold more of its own type, which it then keeps in memory of its own.
     pub nests: bool = false
+    /// Whether its fields can change while someone only has a view of it, as std's `@interior_mut` structs do.
+    pub shifts: bool = false
     pub types: Vec<compiler.BirTypeNode>
     /// The named type behind each `def` in `types`.
     pub defs: Vec<Option<blood.Hash>>
@@ -25,6 +28,8 @@ priv const TAG_BYTES: u64 = 8
 pub struct TypeSizes {
     priv named: Map<blood.Hash, NamedType> = Map.new()
     priv known: Map<blood.Hash, Option<Room>> = Map.new()
+    /// The named types that can change behind a view, or hold something that can.
+    priv cells: Set<blood.Hash> = Set.new()
 }
 
 pub fn TypeSizes.new() -> TypeSizes { TypeSizes {} }
@@ -86,4 +91,39 @@ priv fn TypeSizes.biggest_variant(mut sizes: TypeSizes, named: NamedType) -> Opt
         all = Room { bytes: std.num.max(all.bytes, own.bytes), align: std.num.max(all.align, own.align), owns: all.owns || own.owns }
     }
     .Some(Room { bytes: compiler.align_up(all.bytes, all.align)?, ..all })
+}
+
+/// Works out which named types can change behind a view, once all of them have been added.
+pub fn TypeSizes.find_cells(mut sizes: TypeSizes) {
+    loop {
+        let more: Vec<blood.Hash> = []
+        for id in sizes.named.keys_view() {
+            let .Some(named) = sizes.named.get_view(id) else { continue }
+            let inside = named.variants.any({ fields => fields.any({ f => sizes.holds_cell(named.types, named.defs, f.ty) }) })
+            if !sizes.cells.contains(id) && (named.shifts || inside) { more.push(id) }
+        }
+        if more.is_empty() { return }
+        for id in more { let _ = sizes.cells.insert(id) }
+    }
+}
+
+/// Whether something of type `ty` can change behind a view. A named type that nobody knows could.
+priv fn TypeSizes.holds_cell(sizes: TypeSizes, types: Vec<compiler.BirTypeNode>, defs: Vec<Option<blood.Hash>>, ty: u32) -> bool {
+    match types[ty.to_u64()] {
+        .Struct { def } | .Enum { def } => match defs[def.to_u64()] {
+            .Some(id) => !sizes.named.contains(id) || sizes.cells.contains(id)
+            .None => true
+        }
+        .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } => sizes.holds_cell(types, defs, elem)
+        .Tuple { items } => items.any({ item => sizes.holds_cell(types, defs, item) })
+        // The checker knows a runtime cell by its type.
+        .Unit | .Bool | .Scalar | .Str | .Fn | .Closure | .Simd | .RuntimeCell => false
+    }
+}
+
+/// The ones of `types` that can change behind a view.
+pub fn TypeSizes.cells_in(sizes: TypeSizes, types: Vec<compiler.BirTypeNode>, defs: Vec<Option<blood.Hash>>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for ty in 0..types.len() { if sizes.holds_cell(types, defs, ty.to_u32()) { let _ = out.insert(ty.to_u32()) } }
+    out
 }

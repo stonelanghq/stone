@@ -1,0 +1,810 @@
+/// Whole functions, found and checked: what's provable is proven, and what isn't stays open.
+namespace blood.vial
+
+// Types the test functions use, by position in `pt_types`.
+priv const PT_UNIT: u32 = 0
+priv const PT_BOOL: u32 = 1
+priv const PT_U64: u32 = 2
+priv const PT_BYTES: u32 = 3
+priv const PT_U8: u32 = 4
+priv const PT_TABLE: u32 = 5
+priv const PT_PAIR: u32 = 6
+priv const PT_LANES: u32 = 7
+priv const PT_I64: u32 = 8
+priv const PT_HALVES: u32 = 9
+priv const PT_RECORD: u32 = 10
+priv const PT_NUMBERS: u32 = 11
+priv const PT_I8: u32 = 12
+priv const PT_ENUM: u32 = 13
+priv const PT_TEXT: u32 = 14
+priv const PT_WORDS: u32 = 15
+priv const PT_TWO: u32 = 16
+
+priv fn pt_types() -> Vec<compiler.BirTypeNode> {
+    [.Unit, .Bool, .Scalar { scalar: .U64 }, .Slice { elem: PT_U8 }, .Scalar { scalar: .U8 }, .Array { elem: PT_U8, len: 64 }, .Tuple { items: [PT_U64, PT_U64] }, .Simd { lane: .U32, width: 4 }, .Scalar { scalar: .I64 },
+        .Array { elem: PT_U8, len: 2 }, .Struct { def: 3 }, .Buf { elem: PT_U64 }, .Scalar { scalar: .I8 },
+        .Enum { def: 4 }, .Str, .Slice { elem: PT_U64 }, .Simd { lane: .U64, width: 2 }]
+}
+
+/// A function whose first slots are its parameters. Blocks are its operations and how each ends.
+priv fn pt_function(
+    params: Vec<(u32, compiler.ParamConvention)>, slots: Vec<u32>, regs: Vec<u32>, ret: u32,
+    blocks: Vec<(Vec<compiler.BirOp>, compiler.BirTerminator)>,
+) -> compiler.BirFunction {
+    let f = sites_body([], .Return { value: 0, origin: .None })
+    let all: Vec<u32> = [ty for (ty, _) in params]
+    for ty in slots { all.push(ty) }
+    f.params = [compiler.BirParam { name: "p", slot: i.to_u32(), ty: params[i].0, convention: params[i].1 } for i in 0..params.len()]
+    f.slots = [compiler.BirSlot { id: i.to_u32(), name: "s", ty: all[i], kind: .Local } for i in 0..all.len()]
+    f.reg_types = regs.clone()
+    f.return_type = ret
+    f.blocks = []
+    for b in 0..blocks.len() {
+        let insts = [compiler.BirInst { origin: .None, op: op.clone(), body_start: 0, body_len: 0 } for op in blocks[b].0]
+        f.blocks.push(compiler.BirBlock { id: b.to_u32(), label: "b", insts, term: blocks[b].1.clone(), loop_origin: .None })
+    }
+    f
+}
+
+priv fn pt_member(f: compiler.BirFunction, callees: Vec<(u32, u64)>) -> Member {
+    let table: Map<u32, u64> = Map.new()
+    for (def, at) in callees { table.insert(def, at) }
+    Member { function: f.clone(), around: Around { types: pt_types() }, callees: table }
+}
+
+/// Where proofs were found and accepted: block, instruction and part.
+priv fn pt_proven(program: Vec<Member>, member: u64) -> Vec<(u32, u32, u32)> {
+    [(p.block, p.inst, p.part) for p in check_program(program, find_certificates(program))[member].proven]
+}
+
+priv fn pt_slot(id: u32) -> compiler.BirPlace { compiler.BirPlace { root: id, projections: [] } }
+priv fn pt_load(dst: u32, slot: u32) -> compiler.BirOp { .LoadPlace { dst, place: pt_slot(slot) } }
+priv fn pt_store(slot: u32, src: u32) -> compiler.BirOp { .StorePlace { place: pt_slot(slot), src } }
+priv fn pt_length(dst: u32, slot: u32) -> compiler.BirOp { .SliceLen { dst, place: pt_slot(slot) } }
+priv fn pt_number(dst: u32, bits: u64) -> compiler.BirOp { .Const { dst, value: .Scalar { scalar: .U64, bits } } }
+priv fn pt_binary(dst: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32) -> compiler.BirOp { .Binary { dst, operand_ty: PT_U64, op, lhs, rhs } }
+priv fn pt_index(dst: u32, slot: u32, index: u32) -> compiler.BirOp { .LoadPlace { dst, place: sites_index(slot, index, .Checked) } }
+priv fn pt_branch(cond: u32, then_bb: u32, else_bb: u32) -> compiler.BirTerminator { .Branch { cond, then_bb, else_bb, weights: .None } }
+priv fn pt_return(value: u32) -> compiler.BirTerminator { .Return { value, origin: .None } }
+
+/// `fn f(v: [u8], i: u64) { if i <op> v.len() { v[i] } }`
+priv fn pt_guarded(op: compiler.BirBinOp) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, op, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_load(3, 1), pt_index(4, 0, 3)], pt_return(5)),
+        ([], pt_return(5)),
+    ])
+}
+
+test "an index is proven inside a branch that checked it, and not inside one that checked too little" {
+    assert pt_proven([pt_member(pt_guarded(.Lt), [])], 0) == [(1u32, 1u32, 0u32)]
+    assert pt_proven([pt_member(pt_guarded(.Le), [])], 0) == []
+}
+
+/// `fn f(table: [u8; 64], i: u64) { let past = !(i < 64); if past { table[i] } else { table[i] } }`
+priv fn pt_not_inside() -> compiler.BirFunction {
+    pt_function([(PT_TABLE, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_BOOL, PT_U8, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_number(1, 64), pt_binary(2, .Lt, 0, 1), compiler.BirOp.Unary { dst: 3, ty: PT_BOOL, op: .BoolNot, src: 2 }], pt_branch(3, 1, 2)),
+        ([pt_index(4, 0, 0)], pt_return(6)),
+        ([pt_index(5, 0, 0)], pt_return(6)),
+    ])
+}
+
+test "`not` swaps what's known on the two branches" {
+    assert pt_proven([pt_member(pt_not_inside(), [])], 0) == [(2u32, 0u32, 0u32)]
+}
+
+/// `let i = 0; while i < v.len() { v[i]; i += 1 }`
+priv fn pt_loop() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read)], [PT_U64], [PT_U64, PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U8, PT_U64, PT_U64, PT_U64, PT_UNIT], PT_UNIT, [
+        ([pt_number(0, 0), pt_store(1, 0)], .Jump { target: 1 }),
+        ([pt_load(1, 1), pt_length(2, 0), pt_binary(3, .Lt, 1, 2)], pt_branch(3, 2, 3)),
+        ([pt_load(4, 1), pt_index(5, 0, 4), pt_load(6, 1), pt_number(7, 1), pt_binary(8, .IntAddChecked, 6, 7), pt_store(1, 8)], .Jump { target: 1 }),
+        ([], pt_return(9)),
+    ])
+}
+
+test "a loop's index and counter are proven" {
+    assert pt_proven([pt_member(pt_loop(), [])], 0) == [(2u32, 1u32, 0u32), (2u32, 4u32, 0u32)]
+}
+
+priv fn pt_call(dst: u32, callee: u32, args: Vec<u32>) -> compiler.BirOp {
+    .Call { dst, callee, args: [.ByValue { reg, convention: .Read } for reg in args] }
+}
+
+/// `fn low_bits(x: u64) -> u64 { x & mask }`
+priv fn pt_mask(mask: u64) -> compiler.BirFunction {
+    pt_function([(PT_U64, .Read)], [], [PT_U64, PT_U64, PT_U64], PT_U64, [
+        ([pt_load(0, 0), pt_number(1, mask), pt_binary(2, .BitAnd, 0, 1)], pt_return(2)),
+    ])
+}
+
+/// `fn f(table: [u8; 64], x: u64) { table[low_bits(x)] }`
+priv fn pt_lookup() -> compiler.BirFunction {
+    pt_function([(PT_TABLE, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_call(1, 7, [0]), pt_index(2, 0, 1)], pt_return(3)),
+    ])
+}
+
+test "a caller can use the range of what its callee returns, and only that range" {
+    assert pt_proven([pt_member(pt_lookup(), [(7, 1)]), pt_member(pt_mask(63), [])], 0) == [(0u32, 2u32, 0u32)]
+    assert pt_proven([pt_member(pt_lookup(), [(7, 1)]), pt_member(pt_mask(64), [])], 0) == []
+}
+
+/// `fn get(v: [u8], i: u64) { v[i] }`
+priv fn pt_get() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_index(1, 0, 0)], pt_return(2)),
+    ])
+}
+
+/// `fn f(v: [u8], i: u64) { if i <op> v.len() { get(v, i) } }`
+priv fn pt_guarded_call(op: compiler.BirBinOp) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_BYTES, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, op, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_load(3, 0), pt_call(4, 7, [3, 0])], pt_return(4)),
+        ([], pt_return(4)),
+    ])
+}
+
+test "a helper's check is proven when every call provides what it needs" {
+    let good = pt_member(pt_guarded_call(.Lt), [(7, 1)])
+    let bad = pt_member(pt_guarded_call(.Le), [(7, 1)])
+    let get = pt_member(pt_get(), [])
+    assert pt_proven([good.clone(), get.clone()], 1) == [(0u32, 1u32, 0u32)]
+    assert pt_proven([good.clone(), get.clone(), bad], 1) == []
+}
+
+/// The proofs of `get`, when `f` has guarded it, and `get` lists itself as Blood's own tables do.
+/// `need` is a certificate's word that callers provide `i < v.len()`.
+priv fn pt_get_proven(f: compiler.BirFunction, outside: bool) -> Vec<(u32, u32, u32)> {
+    let get = pt_member(pt_get(), [(0, 1)])
+    get.outside = outside
+    let program: Vec<Member> = [pt_member(f, [(7, 1)]), move get]
+    let inside = Claimed { fact: Fact { sum: Sum { parts: [(0, 1), (1, -1)], constant: -1 } } }
+    let need = Claims { names: [Name { root: .Param { at: 0 } }, Name { root: .Param { at: 1 } }], list: [inside] }
+    pt_with_signature(program, Signature { before: need }, 1)
+}
+
+test "a check that callers answer for goes only if every way to start the function is a call that does" {
+    assert pt_get_proven(pt_guarded_call(.Lt), false) == [(0u32, 1u32, 0u32)]
+    // One call lets `i` reach the length.
+    assert pt_get_proven(pt_guarded_call(.Le), false) == []
+    // Something outside the program can start it.
+    assert pt_get_proven(pt_guarded_call(.Lt), true) == []
+    // Nothing calls it, so something unseen must.
+    assert pt_get_proven(pt_guarded(.Lt), false) == []
+    // It's also handed on as a value, so an unseen call can start it.
+    let passed = pt_guarded_call(.Lt)
+    passed.blocks[2].insts.push(compiler.BirInst { origin: .None, op: .MakeFn { dst: 4, code: 7, captures: [] }, body_start: 0, body_len: 0 })
+    assert pt_get_proven(passed, false) == []
+}
+
+/// `fn first(v: [u8], i: u64, read: u64) -> u64 { if read == 1 { v[i] }; i }`: gives back `i`, in
+/// range if its caller kept to what it needs.
+priv fn pt_first() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U8, PT_U64], PT_U64, [
+        ([pt_load(0, 2), pt_number(1, 1), pt_binary(2, .Eq, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_load(3, 1), pt_index(4, 0, 3)], .Jump { target: 2 }),
+        ([pt_load(5, 1)], pt_return(5)),
+    ])
+}
+
+/// `fn f(v: [u8]) { v[first(v, i, 0)] }`, with `i` guarded or not.
+priv fn pt_after(op: compiler.BirBinOp) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_BYTES, PT_U64, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, op, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_load(3, 0), pt_number(4, 0), pt_call(5, 7, [3, 0, 4]), pt_index(6, 0, 5)], pt_return(7)),
+        ([], pt_return(7)),
+    ])
+}
+
+test "what a callee gives back counts only after a call that gave it what it needs" {
+    // The certificate says that `first` needs `i < v.len()` and gives back a number below it.
+    let inside = Claimed { fact: Fact { sum: Sum { parts: [(0, 1), (1, -1)], constant: -1 } } }
+    let params: Vec<Name> = [Name { root: .Param { at: 0 } }, Name { root: .Param { at: 1 } }]
+    let result: Vec<Name> = [Name { root: .Param { at: 0 } }, Name { root: .Result }]
+    let given = Claimed { fact: Fact { relied: true, ..inside.fact.clone() } }
+    let signature = Signature { before: Claims { names: params, list: [inside] }, after: Claims { names: result, list: [given] } }
+    let good: Vec<Member> = [pt_member(pt_after(.Lt), [(7, 1)]), pt_member(pt_first(), [])]
+    let bad: Vec<Member> = [pt_member(pt_after(.Le), [(7, 1)]), pt_member(pt_first(), [])]
+    assert pt_with_signature(good, signature, 0) == [(1u32, 3u32, 0u32)]
+    assert pt_with_signature(bad, signature, 0) == []
+}
+
+test "a result that rests on what callers provide has to say so" {
+    let inside = Claimed { fact: Fact { sum: Sum { parts: [(0, 1), (1, -1)], constant: -1 } } }
+    let params: Vec<Name> = [Name { root: .Param { at: 0 } }, Name { root: .Param { at: 1 } }]
+    let result: Vec<Name> = [Name { root: .Param { at: 0 } }, Name { root: .Result }]
+    let unmarked = Signature { before: Claims { names: params, list: [inside.clone()] }, after: Claims { names: result, list: [inside] } }
+    let program: Vec<Member> = [pt_member(pt_after(.Lt), [(7, 1)]), pt_member(pt_first(), [])]
+    assert pt_with_signature(program, unmarked, 0) == []
+}
+
+/// The proofs of `member`, when member 1 has `signature` and everything else is searched for.
+priv fn pt_with_signature(program: Vec<Member>, signature: Signature, member: u64) -> Vec<(u32, u32, u32)> {
+    let claimed = [draft_of(m).certificate([]) for m in program]
+    claimed[1].signature = signature.clone()
+    [(p.block, p.inst, p.part) for p in check_program(program, pt_argue(program, claimed))[member].proven]
+}
+
+/// Certificates that claim what `claimed` does, with the best answers the finder has from there.
+priv fn pt_argue(program: Vec<Member>, claimed: Vec<Certificate>) -> Vec<Certificate> {
+    let signatures = [by.signature.clone() for by in claimed]
+    let argued: Vec<Certificate> = []
+    for i in 0..program.len() {
+        let entries: Map<u32, Entry> = Map.new()
+        for (block, entry) in claimed[i].entries { entries.insert(block, entry.clone()) }
+        let callees = callees_of(program[i], { at => signatures[at].clone() }, clauses_in(program))
+        let given = Given { function: program[i].function, around: program[i].around, signature: claimed[i].signature, entries, callees }
+        let (_, finder) = check_function(given, Finder { given, asks: false, memory: Memory {} })
+        argued.push(Certificate { answers: finder.found.answers.clone(), ..claimed[i].clone() })
+    }
+    argued
+}
+
+/// `fn step(p: u64, end: u64) -> (u64, u64) { if p < end { (0, p) } else { (3, p) } }`
+priv fn pt_step() -> compiler.BirFunction {
+    pt_function([(PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_PAIR, PT_U64, PT_PAIR], PT_PAIR, [
+        ([pt_load(0, 0), pt_load(1, 1), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_number(3, 0), .MakeTuple { dst: 4, ty: PT_PAIR, elems: [3, 0] }], pt_return(4)),
+        ([pt_number(5, 3), .MakeTuple { dst: 6, ty: PT_PAIR, elems: [5, 0] }], pt_return(6)),
+    ])
+}
+
+/// `fn f(v: [u8], p: u64) { let (status, at) = step(p, v.len()); if status == wanted { v[at] } }`
+priv fn pt_status(wanted: u64) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_PAIR, PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([
+            pt_load(0, 1), pt_length(1, 0), pt_call(2, 7, [0, 1]), .ExtractField { dst: 3, base_ty: PT_PAIR, base: 2, field_idx: 0 },
+            pt_number(4, wanted), pt_binary(5, .Eq, 3, 4),
+        ], pt_branch(5, 1, 2)),
+        ([.ExtractField { dst: 6, base_ty: PT_PAIR, base: 2, field_idx: 1 }, pt_index(7, 0, 6)], pt_return(8)),
+        ([], pt_return(8)),
+    ])
+}
+
+test "a status code tells a caller what else holds, for that status and no other" {
+    assert pt_proven([pt_member(pt_status(0), [(7, 1)]), pt_member(pt_step(), [])], 0) == [(1u32, 1u32, 0u32)]
+    assert pt_proven([pt_member(pt_status(3), [(7, 1)]), pt_member(pt_step(), [])], 0) == []
+}
+
+/// `fn fill(mut dst: [u8])`, which keeps `dst` or replaces it with a cut of itself.
+priv fn pt_fill(cuts: bool) -> compiler.BirFunction {
+    let ops: Vec<compiler.BirOp> = if cuts {
+        [
+            pt_load(0, 0), pt_number(1, 0),
+            .SliceSub { dst: 2, src: 0, start: 1, end: 1, elem_ty: PT_U8, bounds: .Proved }, pt_store(0, 2),
+        ]
+    } else { [] }
+    pt_function([(PT_BYTES, .Inout)], [], [PT_BYTES, PT_U64, PT_BYTES, PT_UNIT], PT_UNIT, [(ops, pt_return(3))])
+}
+
+/// `fn f(mut dst: [u8], i: u64) { if i < dst.len() { fill(mut dst); dst[i] } }`
+priv fn pt_lend() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Inout), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_UNIT, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        ([
+            .Call { dst: 3, callee: 7, args: [.ByPlace { place: pt_slot(0), convention: .Inout }] },
+            pt_load(4, 1), pt_index(5, 0, 4),
+        ], pt_return(6)),
+        ([], pt_return(6)),
+    ])
+}
+
+test "a slice lent for writing keeps its length only if the callee keeps it" {
+    assert pt_proven([pt_member(pt_lend(), [(7, 1)]), pt_member(pt_fill(false), [])], 0) == [(1u32, 2u32, 0u32)]
+    assert pt_proven([pt_member(pt_lend(), [(7, 1)]), pt_member(pt_fill(true), [])], 0) == []
+}
+
+/// `if i < v.len() { <ops>; v[i] }`, where `v` and `i` are in slots 0 and 1. The operations can set registers 8
+/// and 9.
+priv fn pt_between(ops: Vec<compiler.BirOp>, row: Option<compiler.OwnershipOp>) -> compiler.BirFunction {
+    let inside = [op.clone() for op in ops]
+    inside.push(pt_load(3, 1))
+    inside.push(pt_index(4, 0, 3))
+    let f = pt_function([(PT_BYTES, .Move), (PT_U64, .Move)], [PT_BYTES], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U8, PT_UNIT, PT_U64, PT_BYTES, PT_BYTES, PT_UNIT], PT_UNIT, [
+        ([pt_load(6, 1), pt_load(7, 2), pt_load(0, 1), pt_length(1, 0), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        (inside, pt_return(5)),
+        ([], pt_return(5)),
+    ])
+    f.blocks[1].insts[0].ownership = row.clone()
+    f
+}
+
+priv fn pt_indexes_proven(f: compiler.BirFunction) -> bool { !pt_proven([pt_member(f, [])], 0).is_empty() }
+
+test "writing the slice or the index after the check ends the proof" {
+    assert pt_indexes_proven(pt_between([], .None))
+    assert pt_indexes_proven(pt_between([pt_store(2, 7)], .None))
+    let bytes = sites_index(0, 3, .Proved)
+    assert pt_indexes_proven(pt_between([.StorePlace { place: bytes, src: 4 }], .None))
+    let writes: Vec<compiler.BirOp> = [
+        pt_store(0, 7), pt_store(1, 1), .TakeSlot { dst: 8, slot: 0 }, .DropSlot { slot: 0 },
+        .SwapPlaces { a: pt_slot(2), b: pt_slot(0) }, .StrPush { place: pt_slot(0), src: 6 }, .VolatileZero { place: pt_slot(0) },
+        .CallFn { dst: 9, callee: 6, args: [] }, .RtMemcpy { dst: 6, doff: 6, src: 6, soff: 6, len: 6 },
+        .StorePlace { place: compiler.BirPlace { root: 2, projections: [.Deref { elem_ty: PT_BYTES, mutable: true }] }, src: 7 },
+        .AtomicStore { target: .Addr { addr: 6 }, val: 6, width: .U64, order: 6 },
+    ]
+    let programs = [pt_between([op.clone()], .None) for op in writes]
+    assert programs.all({ f => is_readable(f, Around { types: pt_types() }) })
+    assert [i for i in 0..programs.len() if pt_indexes_proven(programs[i])] == []
+}
+
+test "an ownership row that ends or fills the slice's slot ends the proof, and one about a loan doesn't" {
+    let access: compiler.BirMem = .Root { at: pt_slot(0) }
+    let src: compiler.BirValueUse = .Consume { reg: 7 }
+    let ends: Vec<compiler.OwnershipOp> = [
+        .Take { dst: 7, access: access.clone() }, .Fill { access: access.clone(), src }, .Replace { access: access.clone(), src },
+        .Drop { access: access.clone(), flag: .None, reuse: .None }, .ScopeEnd { slots: [0] },
+        .BeginEdit { dst: 7, access: access.clone(), pair: 0 }, .CommitEdit { pair: 0, access: access.clone(), src },
+    ]
+    assert [i for i in 0..ends.len() if pt_indexes_proven(pt_between([.ContractBegin], .Some(ends[i].clone())))] == []
+    assert pt_indexes_proven(pt_between([.ContractBegin], .Some(.End { loan: 0 })))
+}
+
+/// `let i = 0; let end = 4 * n; if end <= v.len() { while i < end { v[i + 3]; i += step } }`
+priv fn pt_strides(step: u64) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [PT_U64, PT_U64], [
+        PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_U64, PT_U8, PT_U64, PT_U64, PT_UNIT,
+    ], PT_UNIT, [
+        ([
+            pt_number(0, 0), pt_store(2, 0), pt_load(1, 1), pt_number(2, 4), pt_binary(3, .IntMulChecked, 1, 2), pt_store(3, 3),
+            pt_length(4, 0), pt_binary(5, .Le, 3, 4),
+        ], pt_branch(5, 1, 3)),
+        ([pt_load(6, 2), pt_load(7, 3), pt_binary(8, .Lt, 6, 7)], pt_branch(8, 2, 3)),
+        ([
+            pt_load(9, 2), pt_number(10, 3), pt_binary(11, .IntAddChecked, 9, 10), pt_index(12, 0, 11),
+            pt_number(13, step), pt_binary(14, .IntAddChecked, 9, 13), pt_store(2, 14),
+        ], .Jump { target: 1 }),
+        ([], pt_return(15)),
+    ])
+}
+
+test "a loop in steps of 4 up to a multiple of 4 always has 4 left, and one in steps of 2 doesn't" {
+    let proven = pt_proven([pt_member(pt_strides(4), [])], 0)
+    assert proven.contains((2u32, 3u32, 0u32))
+    assert !pt_proven([pt_member(pt_strides(2), [])], 0).contains((2u32, 3u32, 0u32))
+}
+
+/// `if at + room <= v.len() { <a vector of four u32 loaded or stored at v[at..]> }`
+priv fn pt_vector(room: u64, kind: compiler.LaneOpKind) -> compiler.BirFunction {
+    let writes = kind.stores_place()
+    let op: compiler.BirOp = .LaneOp {
+        dst: if writes { .None } else { .Some(6) }, ty: PT_LANES, kind, args: if writes { [6, 0] } else { [5, 0] },
+        place: if writes { .Some(pt_slot(0)) } else { .None }, bounds: .Checked,
+    }
+    pt_function([(PT_BYTES, .Inout), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_U64, PT_U64, PT_BOOL, PT_BYTES, PT_LANES, PT_UNIT], PT_UNIT, [
+        ([
+            pt_load(0, 1), pt_length(1, 0), pt_number(2, room), .Binary { dst: 3, operand_ty: PT_U64, op: .IntAddNoWrap, lhs: 0, rhs: 2 },
+            pt_binary(4, .Le, 3, 1),
+        ], pt_branch(4, 1, 2)),
+        ([pt_load(5, 0), op], pt_return(7)),
+        ([], pt_return(7)),
+    ])
+}
+
+test "a vector of four u32 needs 16 bytes, or 4 elements of a slice of u32" {
+    for (kind, needs) in [(compiler.LaneOpKind.Load, 16u64), (.Store, 16), (.LoadSlice, 4), (.StoreSlice, 4)] {
+        assert pt_proven([pt_member(pt_vector(needs, kind), [])], 0) == [(1u32, 1u32, 0u32)]
+        assert pt_proven([pt_member(pt_vector(needs - 1, kind), [])], 0) == []
+    }
+}
+
+/// `fn f(table: [u8; 64], x: u64) { if x < limit { table[x >> 2] } }`
+priv fn pt_shifted(limit: u64) -> compiler.BirFunction {
+    pt_function([(PT_TABLE, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_number(1, limit), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_number(3, 2), pt_binary(4, .ShrInRange, 0, 3), pt_index(5, 0, 4)], pt_return(6)),
+        ([], pt_return(6)),
+    ])
+}
+
+test "a shift right divides, up to the last value that fits" {
+    assert pt_proven([pt_member(pt_shifted(256), [])], 0) == [(1u32, 2u32, 0u32)]
+    assert pt_proven([pt_member(pt_shifted(257), [])], 0) == []
+}
+
+/// `fn touch(mut dst: [u8], i: u64) { dst[i] }`, which needs `i` in range and keeps the length.
+priv fn pt_touch() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Inout), (PT_U64, .Read)], [], [PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_index(1, 0, 0)], pt_return(2)),
+    ])
+}
+
+/// `fn f(mut dst: [u8], i: u64, j: u64) { if i < dst.len() { touch(mut dst, j); dst[i] } }`
+priv fn pt_touched() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Inout), (PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_UNIT, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        ([
+            pt_load(3, 2),
+            .Call { dst: 4, callee: 7, args: [.ByPlace { place: pt_slot(0), convention: .Inout }, .ByValue { reg: 3, convention: .Read }] },
+            pt_load(5, 1), pt_index(6, 0, 5),
+        ], pt_return(7)),
+        ([], pt_return(7)),
+    ])
+}
+
+test "a length that a callee always keeps is kept even by a call that breaks its needs" {
+    let program: Vec<Member> = [pt_member(pt_touched(), [(7, 1)]), pt_member(pt_touch(), [])]
+    assert pt_proven(program, 0) == [(1u32, 3u32, 0u32)]
+    assert pt_proven(program, 1) == []
+}
+
+/// `fn f(a: u64, b: u64) { if a < limit { if b < limit { a * b } } }`
+priv fn pt_product(limit: u64) -> compiler.BirFunction {
+    pt_function([(PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_BOOL, PT_U64, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 0), pt_number(1, limit), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 3)),
+        ([pt_load(3, 1), pt_binary(4, .Lt, 3, 1)], pt_branch(4, 2, 3)),
+        ([pt_binary(5, .IntMulChecked, 0, 3)], pt_return(6)),
+        ([], pt_return(6)),
+    ])
+}
+
+test "a product fits when both numbers fit in half the width" {
+    assert pt_proven([pt_member(pt_product(1 << 32), [])], 0) == [(2u32, 0u32, 0u32)]
+    assert pt_proven([pt_member(pt_product((1 << 32) + 1), [])], 0) == []
+}
+
+/// `fn f(v: [u8], i: u64, j: u64) { if i < v.len() { <inside> }; v[i] }`, where both branches meet
+/// again before the index.
+priv fn pt_meeting(move inside: Vec<compiler.BirOp>) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        (inside, .Jump { target: 3 }),
+        ([], .Jump { target: 3 }),
+        ([pt_load(4, 1), pt_index(5, 0, 4)], pt_return(6)),
+    ])
+}
+
+test "what one branch checked is forgotten where it meets the other" {
+    assert pt_proven([pt_member(pt_meeting([]), [])], 0) == []
+}
+
+test "what was checked before two branches still holds where they meet" {
+    assert pt_proven([pt_member(pt_replaced(false), [])], 0) == [(4u32, 1u32, 0u32)]
+}
+
+/// `fn f(v: [u8], i: u64, j: u64) { if i < v.len() { if i < v.len() { i = j }; v[i] } }`, with or
+/// without the assignment.
+priv fn pt_replaced(stores: bool) -> compiler.BirFunction {
+    let store: Vec<compiler.BirOp> = if stores { [pt_load(3, 2), pt_store(1, 3)] } else { [] }
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 5)),
+        ([], pt_branch(2, 2, 3)),
+        (store, .Jump { target: 4 }),
+        ([], .Jump { target: 4 }),
+        ([pt_load(4, 1), pt_index(5, 0, 4)], pt_return(6)),
+        ([], pt_return(6)),
+    ])
+}
+
+test "a certificate can leave a slot out of what changed only when nothing wrote it" {
+    let accepted: Vec<u64> = []
+    for stores in [false, true] {
+        let program: Vec<Member> = [pt_member(pt_replaced(stores), [])]
+        let by = pt_argue(program, [Certificate { entries: [(4, Entry { after: 1 })] }])
+        accepted.push(check_program(program, by)[0].proven.len())
+    }
+    assert accepted == [1, 0]
+}
+
+test "a block can go on only from one that every way in has come through" {
+    // `i < v.len()` is known in one of the blocks that lead to block 3, and not in the other.
+    for (op, sure) in [(compiler.BirBinOp.Lt, 1u32), (.Ge, 2)] {
+        let f = pt_meeting([])
+        f.blocks[0].insts[2].op = pt_binary(2, op, 0, 1)
+        let program: Vec<Member> = [pt_member(f, [])]
+        assert check_program(program, pt_argue(program, [Certificate { entries: [(3, Entry { after: sure })] }]))[0].proven.is_empty()
+    }
+}
+
+/// `fn f(v: [u8], i: u64) { if i < v.len() { get(v, i) }; get(v, i) }`
+priv fn pt_calls_twice() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_BYTES, PT_U8, PT_BYTES, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_load(3, 0), pt_call(4, 7, [3, 0])], .Jump { target: 3 }),
+        ([], .Jump { target: 3 }),
+        ([pt_load(5, 0), pt_load(6, 1), pt_call(7, 7, [5, 6])], pt_return(8)),
+    ])
+}
+
+test "a certificate that leaves out a block where ways meet answers for none of the calls after it" {
+    // The first call is good and the second isn't, but the certificate says nothing about block 3.
+    let program: Vec<Member> = [pt_member(pt_calls_twice(), [(7, 1)]), pt_member(pt_get(), [])]
+    let need = Claims { names: [Name { root: .Param { at: 0 } }, Name { root: .Param { at: 1 } }], list: [Claimed { fact: Fact { sum: Sum { parts: [(0, 1), (1, -1)], constant: -1 } } }] }
+    let claimed: Vec<Certificate> = [Certificate {}, Certificate { signature: Signature { before: need } }]
+    assert check_program(program, pt_argue(program, claimed))[1].proven.is_empty()
+}
+
+/// `fn f(x: u64) { if x >= least { (x >> 2) - 2 } }`
+priv fn pt_quotient(least: u64) -> compiler.BirFunction {
+    pt_function([(PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_U64, PT_U64, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 0), pt_number(1, least), pt_binary(2, .Ge, 0, 1)], pt_branch(2, 1, 2)),
+        ([pt_number(3, 2), pt_binary(4, .ShrInRange, 0, 3), pt_number(5, 2), pt_binary(6, .IntSubChecked, 4, 5)], pt_return(7)),
+        ([], pt_return(7)),
+    ])
+}
+
+test "a quotient is at least what the smallest value gives" {
+    assert pt_proven([pt_member(pt_quotient(8), [])], 0) == [(1u32, 3u32, 0u32)]
+    assert pt_proven([pt_member(pt_quotient(7), [])], 0) == []
+}
+
+test "the same program gets the same certificates every time, whatever was looked at before" {
+    let program: Vec<Member> = [pt_member(pt_status(0), [(7, 1)]), pt_member(pt_step(), []), pt_member(pt_strides(4), [])]
+    let first = find_certificates(program)
+    let _ = find_certificates([pt_member(pt_loop(), [])])
+    assert find_certificates(program) == first
+    assert first.any({ by => !by.answers.is_empty() })
+}
+
+// A check that passed says only what it checked. These pass a check with a large or negative number
+// first, and then need more than that.
+
+/// `fn f(t: [u8; 2], a: u64, b: u64) { t[(a + b) >> 62] }`: 2 when the sum is `1 << 63`.
+priv fn pt_after_sum() -> compiler.BirFunction {
+    pt_function([(PT_HALVES, .Read), (PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([
+            pt_load(0, 1), pt_load(1, 2), pt_binary(2, .IntAddChecked, 0, 1), pt_number(3, 62), pt_binary(4, .ShrInRange, 2, 3), pt_index(5, 0, 4),
+        ], pt_return(6)),
+    ])
+}
+
+/// `fn f(a: u64, b: u64, c: u64) { a * b; if c < 1 << 32 { a * c } }`: too large for `a = 1 << 40`.
+priv fn pt_after_product() -> compiler.BirFunction {
+    pt_function([(PT_U64, .Read), (PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_BOOL, PT_U64, PT_UNIT], PT_UNIT, [
+        ([
+            pt_load(0, 0), pt_load(1, 1), pt_binary(2, .IntMulChecked, 0, 1), pt_load(3, 2), pt_number(4, 1 << 32), pt_binary(5, .Lt, 3, 4),
+        ], pt_branch(5, 1, 2)),
+        ([pt_binary(6, .IntMulChecked, 0, 3)], pt_return(7)),
+        ([], pt_return(7)),
+    ])
+}
+
+priv fn pt_signed(dst: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32) -> compiler.BirOp { .Binary { dst, operand_ty: PT_I64, op, lhs, rhs } }
+
+/// `fn f(x: i64, d: i64) { x / d; if d < 10 { x >> d } }`: traps for `d = -2`.
+priv fn pt_after_division() -> compiler.BirFunction {
+    pt_function([(PT_I64, .Read), (PT_I64, .Read)], [], [PT_I64, PT_I64, PT_I64, PT_I64, PT_BOOL, PT_I64, PT_UNIT], PT_UNIT, [
+        ([
+            pt_load(0, 0), pt_load(1, 1), pt_signed(2, .IntDivChecked, 0, 1),
+            .Const { dst: 3, value: .Scalar { scalar: .I64, bits: 10 } }, pt_signed(4, .Lt, 1, 3),
+        ], pt_branch(4, 1, 2)),
+        ([pt_signed(5, .ShrChecked, 0, 1)], pt_return(6)),
+        ([], pt_return(6)),
+    ])
+}
+
+test "a check that passed says no more than what it checked" {
+    assert !pt_proven([pt_member(pt_after_sum(), [])], 0).contains((0u32, 5u32, 0u32))
+    assert !pt_proven([pt_member(pt_after_product(), [])], 0).contains((1u32, 0u32, 0u32))
+    assert !pt_proven([pt_member(pt_after_division(), [])], 0).contains((1u32, 0u32, 0u32))
+}
+
+/// `fn f(v: [u8], i: u64) { if i < v.len() { v[Record { <fields> }.0] } }`
+priv fn pt_record(fields: Vec<u32>) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_RECORD, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_length(1, 0), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        ([
+            .MakeStruct { dst: 3, struct_hash: 3, fields: fields.clone() },
+            .ExtractField { dst: 4, base_ty: PT_RECORD, base: 3, field_idx: 0 }, pt_index(5, 0, 4),
+        ], pt_return(6)),
+        ([], pt_return(6)),
+    ])
+}
+
+test "a record's field is what it was made from, unless it could be a C union read as another member" {
+    assert pt_proven([pt_member(pt_record([0, 1]), [])], 0) == [(1u32, 2u32, 0u32)]
+    assert pt_proven([pt_member(pt_record([0]), [])], 0) == []
+}
+
+/// `fn f(x: u64, y: u64) { if x < 8 { (y - x * 2^62) * 2 - 1; x >> (0 - 2) } }`
+priv fn pt_edges() -> compiler.BirFunction {
+    pt_function([(PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_U64, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 0), pt_number(1, 8), pt_binary(2, .Lt, 0, 1)], pt_branch(2, 1, 2)),
+        ([
+            pt_load(3, 1), pt_number(4, 1 << 62), pt_binary(5, .IntMulChecked, 0, 4), pt_binary(6, .IntSubChecked, 3, 5),
+            pt_number(7, 2), pt_binary(8, .IntMulChecked, 6, 7), pt_number(9, 1), pt_binary(10, .IntSubChecked, 8, 9),
+            pt_number(11, 0), pt_binary(12, .IntSubChecked, 11, 7), pt_binary(13, .ShrChecked, 0, 12),
+        ], pt_return(14)),
+        ([], pt_return(14)),
+    ])
+}
+
+test "numbers at the edge of what the checker can hold stop neither it nor the finder" {
+    // Nothing gets past `0 - 2`, so the shift after it can't fail.
+    assert pt_proven([pt_member(pt_edges(), [])], 0) == [(1u32, 10u32, 0u32)]
+}
+
+/// `pub fn share(b: u64) -> u64 requires b > 0 { b }`
+priv fn pt_strict() -> compiler.BirFunction {
+    pt_function([(PT_U64, .Read)], [], [PT_U64, PT_U64, PT_BOOL], PT_U64, [
+        ([pt_load(0, 0), pt_number(1, 0), pt_binary(2, .Gt, 0, 1)], pt_branch(2, 1, 2)),
+        ([], pt_return(0)),
+        ([], .Trap { kind: .RequiresViolation, origin: .None }),
+    ])
+}
+
+/// `fn f() { share(given) }`
+priv fn pt_shares(given: u64) -> compiler.BirFunction {
+    pt_function([], [], [PT_U64, PT_U64, PT_UNIT], PT_UNIT, [([pt_number(0, given), pt_call(1, 7, [0])], pt_return(2))])
+}
+
+test "a call keeps a public function's requires when it's shown to, though anyone could call it" {
+    let strict = pt_member(pt_strict(), [])
+    strict.outside = true
+    assert pt_proven([pt_member(pt_shares(2), [(7, 1)]), strict.clone()], 0) == [(0u32, 1u32, 0u32)]
+    assert pt_proven([pt_member(pt_shares(0), [(7, 1)]), strict], 0) == []
+}
+
+/// `fn f(v: [u8], p: u64, step: u64) { if p + 9 <= v.len() { if step <= 2^50 { p + step } } }`
+priv fn pt_advance() -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_U64, PT_U64, PT_BOOL, PT_U64, PT_U64, PT_BOOL, PT_U64, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_number(1, 9), pt_binary(2, .IntAddChecked, 0, 1), pt_length(3, 0), pt_binary(4, .Le, 2, 3)], pt_branch(4, 1, 3)),
+        ([pt_load(5, 2), pt_number(6, 1 << 50), pt_binary(7, .Le, 5, 6)], pt_branch(7, 2, 3)),
+        ([pt_binary(8, .IntAddChecked, 0, 5)], pt_return(9)),
+        ([], pt_return(9)),
+    ])
+}
+
+test "a position inside a sequence plus a bounded step can't overflow" {
+    assert pt_proven([pt_member(pt_advance(), [])], 0) == [(2u32, 0u32, 0u32)]
+}
+
+/// `fn f(table: [u8; 64], i: u64, tick: fn()) { table[i & 63]; let n = 0; while n < 9 { tick() } }`
+priv fn pt_ticks() -> compiler.BirFunction {
+    pt_function([(PT_TABLE, .Read), (PT_U64, .Read)], [PT_U64], [PT_U64, PT_U64, PT_U64, PT_U8, PT_U64, PT_U64, PT_U64, PT_BOOL, PT_UNIT, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1), pt_number(1, 63), pt_binary(2, .BitAnd, 0, 1), pt_index(3, 0, 2), pt_number(4, 0), pt_store(2, 4)], .Jump { target: 1 }),
+        ([pt_load(5, 2), pt_number(6, 9), pt_binary(7, .Lt, 5, 6)], pt_branch(7, 2, 3)),
+        ([.CallFn { dst: 8, callee: 9, args: [] }], .Jump { target: 1 }),
+        ([], pt_return(8)),
+    ])
+}
+
+test "a call that may change anything, inside a loop, doesn't cost the proofs outside it" {
+    assert pt_proven([pt_member(pt_ticks(), [])], 0) == [(0u32, 3u32, 0u32)]
+}
+
+/// `switch n { 5 => table[n], _ => table[n] }`, for a table of 64.
+priv fn pt_switch() -> compiler.BirFunction {
+    pt_function([(PT_TABLE, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U8, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 1)], .Switch { discr: 0, discr_ty: .U64, cases: [compiler.BirSwitchCase { case: 5, block: 1 }], default_bb: 2 }),
+        ([pt_index(1, 0, 0)], pt_return(3)),
+        ([pt_index(2, 0, 0)], pt_return(3)),
+    ])
+}
+
+test "a switch says what the number is in a case, and only what it isn't in the rest" {
+    assert pt_proven([pt_member(pt_switch(), [])], 0) == [(1u32, 0u32, 0u32)]
+}
+
+/// `let part = v[2..10]; if i < limit { part[i] }`, for `v` of any length.
+priv fn pt_part(limit: u64) -> compiler.BirFunction {
+    pt_function([(PT_BYTES, .Read), (PT_U64, .Read)], [PT_BYTES], [PT_BYTES, PT_U64, PT_U64, PT_BYTES, PT_U64, PT_U64, PT_BOOL, PT_U8, PT_UNIT], PT_UNIT, [
+        ([
+            pt_load(0, 0), pt_number(1, 2), pt_number(2, 10), .SliceSub { dst: 3, elem_ty: PT_U8, src: 0, start: 1, end: 2, bounds: .Checked }, pt_store(2, 3)
+            pt_load(4, 1), pt_number(5, limit), pt_binary(6, .Lt, 4, 5)
+        ], pt_branch(6, 1, 2)),
+        ([pt_index(7, 2, 4)], pt_return(8)),
+        ([], pt_return(8)),
+    ])
+}
+
+test "a slice is as long as its end less its start" {
+    assert pt_proven([pt_member(pt_part(8), [])], 0) == [(1u32, 0u32, 0u32)]
+    assert pt_proven([pt_member(pt_part(9), [])], 0) == []
+}
+
+/// `if i <op> t.len() { t.byte(i) }`
+priv fn pt_byte(op: compiler.BirBinOp) -> compiler.BirFunction {
+    pt_function([(PT_TEXT, .Read), (PT_U64, .Read)], [], [PT_TEXT, PT_U64, PT_U64, PT_BOOL, PT_U8, PT_UNIT], PT_UNIT, [
+        ([pt_load(0, 0), .StrLen { dst: 1, src: 0 }, pt_load(2, 1), pt_binary(3, op, 2, 1)], pt_branch(3, 1, 2)),
+        ([.StrByte { dst: 4, src: 0, index: 2, bounds: .Checked }], pt_return(5)),
+        ([], pt_return(5)),
+    ])
+}
+
+test "a text has no byte at its length" {
+    assert pt_proven([pt_member(pt_byte(.Lt), [])], 0) == [(1u32, 0u32, 0u32)]
+    assert pt_proven([pt_member(pt_byte(.Le), [])], 0) == []
+}
+
+/// `let e = Two(3, 90); table[e.field]`, for a table of 64.
+priv fn pt_two(field: u64) -> compiler.BirFunction {
+    pt_function([(PT_TABLE, .Read)], [], [PT_U64, PT_U64, PT_ENUM, PT_U64, PT_U8, PT_UNIT], PT_UNIT, [
+        ([
+            pt_number(0, 3), pt_number(1, 90), .MakeEnum { dst: 2, enum_hash: 4, variant_idx: 2, fields: [0, 1] }
+            .ExtractEnumField { dst: 3, enum_hash: 4, variant_idx: 2, field_idx: field, src: 2 }, pt_index(4, 0, 3)
+        ], pt_return(5)),
+    ])
+}
+
+test "an enum's fields are in the order they were given" {
+    assert pt_proven([pt_member(pt_two(0), [])], 0) == [(0u32, 4u32, 0u32)]
+    assert pt_proven([pt_member(pt_two(1), [])], 0) == []
+}
+
+/// `match Two(3, 90) { One => table[n], Two => table[n], _ => table[n] }`, for a table of 64.
+priv fn pt_match() -> compiler.BirFunction {
+    let cases: Vec<compiler.BirSwitchCase> = [compiler.BirSwitchCase { case: 1, block: 1 }, compiler.BirSwitchCase { case: 2, block: 2 }]
+    pt_function([(PT_TABLE, .Read), (PT_U64, .Read)], [], [PT_U64, PT_U64, PT_ENUM, PT_U64, PT_U64, PT_U8, PT_U8, PT_U8, PT_UNIT], PT_UNIT, [
+        ([
+            pt_number(0, 3), pt_number(1, 90), .MakeEnum { dst: 2, enum_hash: 4, variant_idx: 2, fields: [0, 1] }
+            .ExtractEnumTag { dst: 3, enum_hash: 4, src: 2 }, pt_load(4, 1)
+        ], .Switch { discr: 3, discr_ty: .U64, cases, default_bb: 3 }),
+        ([pt_index(5, 0, 4)], pt_return(8)),
+        ([pt_index(6, 0, 4)], pt_return(8)),
+        ([pt_index(7, 0, 4)], pt_return(8)),
+    ])
+}
+
+test "only the case of the variant an enum was made with can run" {
+    assert pt_proven([pt_member(pt_match(), [])], 0) == [(3u32, 0u32, 0u32), (1u32, 0u32, 0u32)]
+}
+
+test "a join counts every slot that the checker forgets on the way, not only the ones an operation names" {
+    // The loop only calls something unknown, which could change any of the three.
+    assert [join.changed.clone() for join in joins_of(pt_member(pt_ticks(), []))] == [[0u32, 1u32, 2u32]]
+}
+
+/// `n` claims, each about parameter 0 and a number of its own.
+priv fn pt_needs(n: i64) -> Vec<Claimed> { [Claimed { fact: Fact { sum: Sum { parts: [(0, 1)], constant: -k } } } for k in 0..n] }
+
+test "a claim that didn't hold gets a second try and no third" {
+    let m = pt_member(pt_mask(63), [])
+    let d = draft_of(m)
+    let claim = pt_needs(2)[1].clone()
+    for _ in 0..2 {
+        d.try_again(m)
+        assert d.propose(BEFORE, claim)
+        assert d.drop_missed([.Before { callee: 0, nth: 0 }]) == 1
+    }
+    d.try_again(m)
+    assert !d.propose(BEFORE, claim)
+}
+
+test "a member loses the claims that weren't met once, though two names lead to it" {
+    let program: Vec<Member> = [pt_member(pt_lookup(), [(7, 1), (8, 1)]), pt_member(pt_mask(63), [])]
+    let n = inference_over(program)
+    for claim in pt_needs(3) { assert n.drafts[1].propose(BEFORE, claim) }
+    // Both calls missed the second one.
+    assert n.drop_missed(0, [.Before { callee: 7, nth: 1 }, .Before { callee: 8, nth: 1 }]) == [1]
+    let all = pt_needs(3)
+    assert n.drafts[1].places[BEFORE].claims.list == [all[0].clone(), all[2].clone()]
+}
+
+/// `fn f(a, b, ... : (u64, u64), n: u64) -> (u64, u64) { match n { 0 => (0, 0), 1 => (1, 1), ... } }`
+priv fn pt_statuses(pairs: u64, ways: u64) -> compiler.BirFunction {
+    let params: Vec<(u32, compiler.ParamConvention)> = [(PT_PAIR, .Read) for _ in 0..pairs]
+    params.push((PT_U64, .Read))
+    let regs: Vec<u32> = [PT_U64]
+    let blocks: Vec<(Vec<compiler.BirOp>, compiler.BirTerminator)> = []
+    let cases = [compiler.BirSwitchCase { case: k, block: (k + 1).to_u32() } for k in 1..ways]
+    blocks.push(([pt_load(0, pairs.to_u32())], .Switch { discr: 0, discr_ty: .U64, cases, default_bb: 1 }))
+    for k in 0..ways {
+        let number = regs.len().to_u32()
+        regs.push(PT_U64)
+        regs.push(PT_PAIR)
+        blocks.push(([pt_number(number, k), .MakeTuple { dst: number + 1, ty: PT_PAIR, elems: [number, number] }], pt_return(number + 1)))
+    }
+    pt_function(params, [], regs, PT_PAIR, blocks)
+}
+
+test "guesses about what a function gives back come to an end, the plainest first" {
+    // 11 numbers and a pair of them, compared both ways, make 44 guesses, and as many again for each of 6 statuses.
+    for (pairs, made) in [(5u64, 308u64), (20, 500)] {
+        let m = pt_member(pt_statuses(pairs, 4), [])
+        let d = draft_of(m)
+        propose_results(mut d, m)
+        let list = d.places[AFTER].claims.list
+        assert list.len() == made
+        assert list.count({ claim => claim.when is .None }) == pairs * 8 + 4
+    }
+}
+
+test "the search ends though something that's never walked calls a function whose claims fall" {
+    // The guess that `x & 100` is `x` doesn't hold, so everyone who calls it is looked at again.
+    let unwalked = Member { trusted: true, ..pt_member(pt_lookup(), [(7, 1)]) }
+    assert pt_proven([pt_member(pt_lookup(), [(7, 1)]), pt_member(pt_mask(100), []), unwalked], 0) == []
+}

@@ -1,0 +1,180 @@
+/// What each operation does to a function's values, and what it makes true. `State.run` names every
+/// `compiler.BirOp` and `State.run_row` every ownership row, so a new one doesn't compile until
+/// someone says what it writes. Saying nothing about a register is always safe, because `State.run`
+/// gives it a new value first. Leaving out a write to memory is not.
+namespace blood.vial
+
+/// Keeps the facts whose numbers fit the checker.
+pub fn keep(mut facts: Vec<Fact>, move found: Vec<Option<Fact>>) {
+    for f in found { if f is .Some(fact) { facts.push(fact.clone()) } }
+}
+
+pub fn State.is_unsigned(s: State, reg: u32) -> bool {
+    held_by(s.around.types, s.reg_type(reg)).0 is .Number { signed: false, .. }
+}
+
+/// Runs one instruction: gives its registers and slots their new values, and adds what became true.
+pub fn State.run(mut s: State, inst: compiler.BirInst, mut facts: Vec<Fact>) {
+    let (first, second) = compiler.op_defs(inst.op)
+    for def in [first, second] { if def is .Some(reg) { s.renew_reg(reg) } }
+    s.run_op(inst.op, mut facts)
+    if inst.ownership is .Some(row) { s.run_row(inst.op, row) }
+}
+
+priv fn State.run_op(mut s: State, op: compiler.BirOp, mut facts: Vec<Fact>) {
+    match op {
+        .Const { dst, value } => match value {
+            .Scalar { scalar, bits } => s.set_exact(dst, number_of(scalar, bits))
+            .Bool { value: yes } => s.set_size(dst, Sum.number(if yes { 1 } else { 0 }))
+            .Unit => ()
+        }
+        .LoadConstDef { dst, def_hash, .. } => if s.around.consts.lookup(def_hash) is .Some(n) { s.set_size(dst, Sum.number(n)) }
+        .Copy { dst, src, .. } => { let value = s.reg(src); s.set_reg(dst, value) }
+        .Binary { dst, op: bin, lhs, rhs, .. } => s.run_binary(bin, dst, lhs, rhs, mut facts)
+        .Unary { dst, op: un, src, .. } => s.run_unary(un, dst, src, mut facts)
+        .Cast { dst, kind, src, .. } => s.run_cast(kind, dst, src, mut facts)
+
+        .MakeTuple { dst, elems, .. } => s.make_fields(dst, elems)
+        // A C union is made from one field too, and can be read back as any of its members.
+        .MakeStruct { dst, fields, .. } => if fields.len() > 1 { s.make_fields(dst, fields) }
+        .MakeEnum { dst, variant_idx, fields, .. } => s.make_enum(dst, variant_idx, fields)
+        .ExtractField { dst, base, field_idx, .. } => s.take_field(dst, base, .Some(field_idx))
+        .ExtractEnumTag { dst, src, .. } => s.take_field(dst, src, .Some(TAG_FIELD))
+        .ExtractEnumField { dst, src, variant_idx, field_idx, .. } => s.take_field(dst, src, payload_field(variant_idx, field_idx))
+
+        .LoadPlace { dst, place, .. } | .LendPlace { dst, place, .. } => { let value = s.read(place); s.set_reg(dst, value) }
+        .StorePlace { place, src } => { let value = s.reg(src); s.write(place, value) }
+        .TakeSlot { dst, slot, .. } => { let value = s.slot(slot); s.set_reg(dst, value); s.forget_slot(slot) }
+        .DropSlot { slot } | .TakeRec { owner: slot, .. } => s.forget_slot(slot)
+        .SwapPlaces { a, b } => { let old = s.read(a); let new = s.read(b); s.write(a, new); s.write(b, old) }
+
+        .StrConst { dst, value } => s.set_exact(dst, whole(value.len()))
+        .StrLen { dst, src } => if s.length(src) is .Some(n) { s.set_size(dst, n) }
+        .SliceLen { dst, place } | .BufLen { dst, source: .Place { place } } => {
+            let value = s.read(place)
+            if s.values.length(value) is .Some(n) { s.set_size(dst, n) }
+        }
+        .SliceSub { dst, start, end, .. } | .StrSlice { dst, start, end, .. } | .BufSlice { dst, start, end, .. }
+        | .BufStrView { dst, from: start, to: end, .. } => {
+            if s.number(end) is .Some(to) && s.number(start) is .Some(from) && sum_of(to, -1, from) is .Some(n) { s.set_size(dst, n) }
+        }
+        .BufFilled { dst, count: n, .. } | .ArenaAllocSlice { dst, len: n, .. } | .BufIntoStr { dst, len: n, .. } =>
+            if s.number(n) is .Some(size) { s.set_size(dst, size) }
+        .BufNew { dst, .. } | .ArenaEmptySlice { dst, .. } => s.set_size(dst, Sum.number(0))
+        .BufPush { place, .. } => s.push_to(place)
+
+        // These change elements, or something the checker has no number for.
+        .BufSet { place, .. } | .StoreLe { place, .. } | .LaneOp { place: .Some(place), .. } => s.write_elements(place)
+        .CryptoSha256Blocks { state: place, .. } | .CryptoSha512Blocks { state: place, .. }
+        | .CryptoSha1Blocks { state: place, .. } | .CryptoAesCtrXor { dst: place, .. }
+        | .CryptoGhashBlocks { tag: place, .. } => s.write_elements(place)
+
+        .StrPush { place, .. } | .BufPop { place, .. } | .BufTruncate { place, .. } | .BufDropFrom { place, .. }
+        | .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } | .BufPushWithinCap { place, .. }
+        | .VolatileZero { place } => s.forget(place)
+        .AtomicStore { target, .. } | .AtomicRmw { target, .. } | .AtomicCmpXchg { target, .. } => match target {
+            .Place { place } => s.forget(place)
+            .Addr => s.forget_all()
+        }
+
+        .Call { args, .. } => s.forget_lent(args)
+
+        // Code or memory the checker can't see behind.
+        .CallFn | .CCall | .MakeStackFn | .Fork | .Park | .CellLoad | .CellStore | .VolatileLoad | .VolatileStore
+        | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtFree | .RtFreeGuarded | .RtAtomicStoreU64
+        | .RtAtomicAddI64 | .RtStateSet | .UnwindBegin | .UnwindEnd | .HostIo => s.forget_all()
+
+        // These write only their register, and nothing is known about it but its type. `BufGet` can also
+        // move its element out, which leaves the length alone.
+        .QuoteDef | .MathUnary | .BlackBox | .LaneBinary | .LaneSplat | .LaneGet | .LaneOp | .ContractBegin
+        | .ContractEnd | .TraceFail | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux
+        | .SiteHere | .MakeArrayRepeat | .ConstructRec | .ReadRecTag | .CheckBounds | .StrEq | .StrByte
+        | .StrConcat | .StrFromChar | .StrFromUtf8Unchecked | .LoadLe | .BufGet | .BufLen | .ArenaSave
+        | .ArenaRestore | .MakeFn | .RtLoadU8 | .RtLoadU64 | .RtMemcmp | .RtAlloc | .RtAtomicLoadU64
+        | .RtStateGet | .RtTrap | .RtStrParts | .RtStrFromParts | .AtomicLoad | .AtomicFence | .AtomicAddr
+        | .RtSliceFromParts | .RtJobParts | .RtBufFromParts | .TypeSize | .RtCellAddr | .CurrentTid
+        | .TargetOs | .RtSlicePtr | .Crc32Ieee | .RtBindBorrow | .CarryArith | .InterruptTake | .CpuHas => ()
+    }
+}
+
+/// `n` as the checker's numbers, or `None` when it doesn't fit.
+pub fn whole(n: u64) -> Option<i64> { if n <= std.i64.MAX.to_u64() { .Some(n.to_i64()) } else { .None } }
+
+/// The number an integer constant's bits stand for.
+pub fn number_of(scalar: compiler.BirScalar, bits: u64) -> Option<i64> {
+    if compiler.is_float(scalar) { return .None }
+    let canonical = compiler.canonical_scalar_bits(scalar, bits)
+    if compiler.is_signed_int(scalar) { .Some(canonical.to_i64()) } else { whole(canonical) }
+}
+
+/// Gives `dst` a value of a size known now, if it is.
+priv fn State.set_exact(mut s: State, dst: u32, n: Option<i64>) {
+    if n is .Some(size) { s.set_size(dst, Sum.number(size)) }
+}
+
+priv fn State.make_fields(mut s: State, dst: u32, regs: Vec<u32>) {
+    let fields = [(i, s.reg(regs[i])) for i in 0..regs.len()]
+    let value = s.values.made_of(move fields)
+    s.set_reg(dst, value)
+}
+
+priv fn State.make_enum(mut s: State, dst: u32, variant: u32, regs: Vec<u32>) {
+    let fields: Vec<(u64, u32)> = [(TAG_FIELD, s.values.sized(.Other, Sum.number(variant.to_i64())))]
+    for i in 0..regs.len() {
+        if payload_field(variant, i) is .Some(at) { fields.push((at, s.reg(regs[i]))) }
+    }
+    let value = s.values.made_of(move fields)
+    s.set_reg(dst, value)
+}
+
+priv fn State.take_field(mut s: State, dst: u32, base: u32, field: Option<u64>) {
+    let .Some(at) = field else { return }
+    let whole = s.reg(base)
+    let value = s.values.field(whole, at)
+    s.set_reg(dst, value)
+}
+
+/// A push makes the sequence one longer.
+priv fn State.push_to(mut s: State, place: compiler.BirPlace) {
+    let old = s.read(place)
+    let longer = s.values.length(old)
+    s.forget(place)
+    let .Some(before) = longer else { return }
+    if sum_of(before, 1, Sum.number(1)) is .Some(n) {
+        let value = s.values.sized(.Sequence, n)
+        s.write(place, value)
+    }
+}
+
+/// Writes inside the sequence at `place`, which keeps its length. Anything else there is forgotten.
+priv fn State.write_elements(mut s: State, place: compiler.BirPlace) {
+    let value = s.read(place)
+    if s.values.length(value) is .None { s.forget(place) }
+}
+
+/// Forgets what a call could have changed.
+priv fn State.forget_lent(mut s: State, args: Vec<compiler.BirCallArg>) {
+    for arg in args {
+        match arg {
+            .ByPlace { place, convention } => if !(convention is .Read) { s.forget(place) }
+            .ByValue => ()
+        }
+    }
+}
+
+/// Runs the ownership half of an instruction. What a row says about its operation's own place, the
+/// operation has already done.
+priv fn State.run_row(mut s: State, op: compiler.BirOp, row: compiler.OwnershipOp) {
+    match row {
+        .Fill { access, .. } | .Replace { access, .. } => if !names_place(op, memory_place(access)) { s.forget(memory_place(access)) }
+        .Take { access, .. } | .Drop { access, .. } | .BeginEdit { access, .. } | .CommitEdit { access, .. } => s.forget(memory_place(access))
+        .ScopeEnd { slots } => for slot in slots { s.forget_slot(slot) }
+        // A mutable loan lets the operation write, and the operation says what it wrote.
+        .Lend | .Read | .Copy | .CopyReg | .LendValue | .End | .DropValue => ()
+    }
+}
+
+/// The place an access starts from. Going through a loan stays inside it.
+priv fn memory_place(access: compiler.BirMem) -> view compiler.BirPlace {
+    match access { .Root { at } | .Through { at, .. } => at }
+}

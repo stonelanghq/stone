@@ -1,0 +1,317 @@
+/// Finds certificates for a program: what each function needs and gives back, what holds at the
+/// start of its blocks, and a derivation per goal. It proposes what would have helped, then drops
+/// every claim that turns out not to hold. Nothing here is trusted.
+namespace blood.vial
+
+/// How often claims are grown before the wrong ones are dropped, and how often that repeats.
+priv const ROUNDS: u64 = 10
+priv const PASSES: u64 = 8
+/// Passes in a row that may prove nothing new.
+priv const STALE_PASSES: u64 = 2
+
+/// One claim: whose it is, at which place in the draft, and where in the list there.
+@derive(Copy, Eq, std.Hash)
+priv struct ClaimId { member: u64, place: u64, nth: u32 }
+
+/// A search over a whole program.
+struct Inference {
+    program: view Vec<Member>
+    clauses: Vec<u64>
+    callers: Vec<Vec<u64>>
+    /// Whether a member's callers can be asked for anything.
+    can_ask_callers: Vec<bool>
+    drafts: Vec<Draft>
+    /// What each member's last walk left: its answers, the claims its proofs used, and how many of its
+    /// own promises stayed open.
+    answers: Vec<Vec<Option<Derivation>>>
+    uses: Vec<Vec<Use>>
+    open: Vec<u64>
+    memory: Vec<Memory>
+}
+
+/// Finds a certificate for every member.
+pub fn find_certificates(program: Vec<Member>) -> Vec<Certificate> {
+    let n = inference_over(program)
+    for group in linked_groups(program) { n.search(group) }
+    [n.drafts[i].certificate(n.answers[i]) for i in 0..program.len()]
+}
+
+/// Searches one group. How long that goes on and what's kept of it depends on the whole group, so a function outside
+/// it can't change what's found.
+priv fn Inference.search(mut n: Inference, group: Vec<u64>) {
+    n.start_claims(group)
+    n.improve_claims(group)
+    n.drop_unused(group, true)
+    n.settle_claims(group)
+}
+
+/// A search over `program` that hasn't started.
+priv fn inference_over(program: view Vec<Member>) -> Inference {
+    let called = only_called(program)
+    let clauses = clauses_in(program)
+    Inference {
+        program
+        // Callers nobody has seen can't be held to anything but a `requires`, which every caller owes.
+        can_ask_callers: [called[i] && (!program[i].outside || clauses[i] > 0) for i in 0..program.len()]
+        clauses
+        callers: callers_of(program)
+        drafts: [draft_of(m) for m in program]
+        answers: [[] for _ in program]
+        uses: [[] for _ in program]
+        open: [0 for _ in program]
+        memory: [Memory {} for _ in program]
+    }
+}
+
+/// Settles the claims worth trying before anything asks for them.
+priv fn Inference.start_claims(mut n: Inference, group: Vec<u64>) {
+    // Which numbers stay multiples depends on nothing else, so that comes first.
+    for i in group { propose_strides(mut n.drafts[i], n.program[i]) }
+    n.settle_claims(group)
+    for i in group {
+        propose_results(mut n.drafts[i], n.program[i])
+        propose_lengths(mut n.drafts[i], n.program[i])
+        n.drafts[i].stand()
+    }
+    n.settle_claims(group)
+}
+
+/// Asks for what would show more, in passes, and keeps the claims of the best one.
+priv fn Inference.improve_claims(mut n: Inference, group: Vec<u64>) {
+    let best = [n.drafts[i].clone() for i in group]
+    let fewest = n.open_count(group)
+    let stale: u64 = 0
+    for _ in 0..PASSES {
+        if fewest == 0 || stale == STALE_PASSES { break }
+        // Claims can hold each other up in a circle, so one that fell alone may stand with others.
+        for i in group { n.drafts[i].try_again(n.program[i]) }
+        n.grow_claims(group)
+        n.settle_claims(group)
+        if n.open_count(group) < fewest { fewest = n.open_count(group); best = [n.drafts[i].clone() for i in group]; stale = 0 } else { stale += 1 }
+        n.drop_unused(group, false)
+    }
+    for k in 0..group.len() { n.drafts[group[k]] = best[k].clone() }
+    n.settle_claims(group)
+}
+
+/// Proposes what would help until nothing is new. What helps a callee can ask something of its callers,
+/// and of theirs, so that takes a few rounds.
+priv fn Inference.grow_claims(mut n: Inference, group: Vec<u64>) {
+    let due: Set<u64> = Set.new()
+    for i in group { if n.open[i] > 0 { let _ = due.insert(i) } }
+    for _ in 0..ROUNDS {
+        if due.is_empty() { return }
+        let next: Set<u64> = Set.new()
+        for i in group {
+            if !due.contains(i) { continue }
+            let (_, found) = n.walk(i, true)
+            for at in n.propose(i, found.wants) { n.walk_again(at, mut next) }
+        }
+        due = move next
+    }
+}
+
+/// Drops claims until every one that's left holds.
+priv fn Inference.settle_claims(mut n: Inference, group: Vec<u64>) {
+    for i in group { n.memory[i].has_grown() }
+    let due: Set<u64> = Set.new()
+    for i in group { let _ = due.insert(i) }
+    while !due.is_empty() {
+        for i in group {
+            if !due.remove(i) { continue }
+            let (checked, found) = n.walk(i, false)
+            n.answers[i] = move found.answers
+            n.uses[i] = move found.uses
+            n.open[i] = found.open
+            if n.drafts[i].mark_relied(checked.unmarked) { n.walk_again(i, mut due) }
+            for at in n.drop_missed(i, checked.failed) { n.walk_again(at, mut due) }
+        }
+    }
+}
+
+/// Member `at`'s claims changed, which matters to itself and its callers.
+priv fn Inference.walk_again(n: Inference, at: u64, mut due: Set<u64>) {
+    let _ = due.insert(at)
+    for caller in n.callers[at] { let _ = due.insert(caller) }
+}
+
+/// Walks member `i` with the current claims. With `asks`, it also works out what would have helped.
+priv fn Inference.walk(mut n: Inference, i: u64, asks: bool) -> (Checked, Findings) {
+    let memory = std.mem.replace(mut n.memory[i], Memory {})
+    let m = n.program[i]
+    let entries: Map<u32, Entry> = Map.new()
+    for (block, entry) in n.drafts[i].entries() { entries.insert(block, entry.clone()) }
+    let given = Given {
+        function: m.function, around: m.around, signature: n.drafts[i].signature(), entries,
+        callees: callees_of(m, { at => n.drafts[at].signature() }, n.clauses),
+    }
+    let (checked, finder) = check_function(given, Finder { given, asks, memory: move memory })
+    n.memory[i] = move finder.memory
+    (checked, move finder.found)
+}
+
+/// How odd a claim is: more names and a larger constant are less likely to be what's needed.
+priv fn oddness(claim: Claimed) -> u64 {
+    let n = claim.fact.sum.constant
+    let size: u64 = if n >= -1 && n <= 1 { 0 } else if n > -64 && n < 64 { 1 } else if n > -NEAR && n < NEAR { 2 } else { 3 }
+    claim.fact.sum.parts.len() * 8 + size * 2 + (if claim.when is .None { 0 } else { 1 })
+}
+
+priv const NEAR: i64 = 1 << 20
+
+/// Proposes what would have helped member `i`, the plainest first. Returns the members whose claims
+/// changed.
+priv fn Inference.propose(mut n: Inference, i: u64, wanted: Set<Want>) -> Vec<u64> {
+    let changed: Vec<u64> = []
+    let wants = [want.clone() for want in wanted.items_view()]
+    wants.sort_by_key({ want => oddness(want.claim) })
+    for want in wants {
+        let .Some(at) = n.claim_used(i, Use { by: .Promise, at: want.at, nth: 0 }) else { continue }
+        if at.place == BEFORE && !n.can_ask_callers[at.member] { continue }
+        if n.drafts[at.member].propose(at.place, want.claim) && !changed.contains(at.member) { changed.push(at.member) }
+    }
+    changed
+}
+
+/// How many promises in `group` nothing shows yet.
+priv fn Inference.open_count(n: Inference, group: Vec<u64>) -> u64 {
+    let out: u64 = 0
+    for i in group { out += n.open[i] }
+    out
+}
+
+/// The claim that `u`, in member `i`, uses.
+priv fn Inference.claim_used(n: Inference, i: u64, u: Use) -> Option<ClaimId> {
+    match u.at {
+        .Start => .Some(ClaimId { member: i, place: BEFORE, nth: u.nth })
+        .Entry { block } => .Some(ClaimId { member: i, place: n.drafts[i].index_of(.Entry { block })?, nth: u.nth })
+        .Call { callee } => .Some(ClaimId { member: n.program[i].callees.lookup(callee)?, place: AFTER, nth: u.nth })
+    }
+}
+
+/// The claim that goal `by`, in member `i`, is there to show.
+priv fn Inference.claim_shown(n: Inference, i: u64, by: Asked) -> Option<ClaimId> {
+    match by {
+        .Promise | .Unchanged => .None
+        .Entry { block, nth } => .Some(ClaimId { member: i, place: n.drafts[i].index_of(.Entry { block })?, nth })
+        .After { nth } => .Some(ClaimId { member: i, place: AFTER, nth })
+        .Before { callee, nth } => .Some(ClaimId { member: n.program[i].callees.lookup(callee)?, place: BEFORE, nth })
+    }
+}
+
+/// Every claim that the proof of some promise in `group` needs. A claim needs what its own proofs use, and so on.
+priv fn Inference.needed(n: Inference, group: Vec<u64>) -> Set<ClaimId> {
+    let out: Set<ClaimId> = Set.new()
+    let todo: Vec<ClaimId> = []
+    for i in group {
+        for u in n.uses[i] { if u.by is .Promise && n.claim_used(i, u) is .Some(claim) { todo.push(claim) } }
+    }
+    loop {
+        let claim = todo.pop() ?? return out
+        if !out.insert(claim) { continue }
+        // A member shows its own claims, except that its callers show what it needs.
+        let shown_by: Vec<u64> = if claim.place == BEFORE { n.callers[claim.member].clone() } else { [claim.member] }
+        for i in shown_by {
+            for u in n.uses[i] {
+                if n.claim_shown(i, u.by) == .Some(claim) && n.claim_used(i, u) is .Some(used) { todo.push(used) }
+            }
+        }
+    }
+}
+
+/// Drops claims that no proof needs, which would crowd out useful ones and fill certificates. Without
+/// `all`, the ones that stand stay.
+priv fn Inference.drop_unused(mut n: Inference, group: Vec<u64>, all: bool) {
+    let needed = n.needed(group)
+    for i in group {
+        n.drafts[i].keep_only({ place, nth => needed.contains(ClaimId { member: i, place, nth }) }, all)
+    }
+}
+
+/// Drops the claims that member `i` couldn't show: its own, and its callees' needs. Returns the
+/// members that lost one.
+fn Inference.drop_missed(mut n: Inference, i: u64, missed: Vec<Asked>) -> Vec<u64> {
+    let changed: Vec<u64> = []
+    if n.drafts[i].drop_missed([asked for asked in missed if !(asked is .Before)]) > 0 { changed.push(i) }
+    // Several `def`s can name one member. Its claims are numbered, so it has to lose them all at once.
+    let losses: Map<u64, Vec<Asked>> = Map.new()
+    for asked in missed {
+        if asked is .Before { callee, .. } && n.program[i].callees.lookup(callee) is .Some(at) { losses.push_entry(at, asked) }
+    }
+    for at in losses.keys_view() { if n.drafts[at].drop_missed(losses.get_cloned(at) ?? []) > 0 { changed.push(at) } }
+    changed
+}
+
+/// A hash of each member's code and of the code it calls. Two that are the same only cost the order its meaning.
+priv fn hashes_of(program: Vec<Member>) -> Vec<u64> {
+    let code: Vec<u64> = []
+    for m in program {
+        let hash = std.hash.xxh64(blood.codec.pack(m.function).view_of(), if m.outside { 1 } else { 0 })
+        hash = std.hash.xxh64(blood.codec.pack(m.around.types).view_of(), hash)
+        for def in m.around.consts.keys_view() { hash = std.hash.xxh64(blood.codec.pack((def, m.around.consts.lookup(def))).view_of(), hash) }
+        code.push(hash)
+    }
+    let out: Vec<u64> = []
+    for i in 0..program.len() {
+        let hash = code[i]
+        for at in program[i].callees.values_view() { hash = std.hash.xxh64(blood.codec.pack(code[at]).view_of(), hash) }
+        out.push(hash)
+    }
+    out
+}
+
+/// The members that are walked, in an order that has callees before callers, as far as recursion allows. The claims
+/// that are tried first can keep others out, so the order goes by what the functions say. By their place in
+/// `program`, code that has nothing to do with a function could change what's proven in it.
+priv fn callees_first(program: Vec<Member>) -> Vec<u64> {
+    let hashes = hashes_of(program)
+    let roots = [i for i in 0..program.len() if is_walked(program[i])]
+    roots.sort_by_key({ i => hashes[i] })
+    let out: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(program.len(), false)
+    for root in roots {
+        let stack: Vec<(u64, bool)> = [(root, false)]
+        loop {
+            let (at, done) = stack.pop() ?? break
+            if done { out.push(at); continue }
+            if seen[at] { continue }
+            seen[at] = true
+            stack.push((at, true))
+            for callee in program[at].callees.values_view() { if !seen[callee] && is_walked(program[callee]) { stack.push((callee, false)) } }
+        }
+    }
+    out
+}
+
+/// The members that are walked, in groups that no call leads out of, each in the order of `callees_first`.
+priv fn linked_groups(program: Vec<Member>) -> Vec<Vec<u64>> {
+    let order = callees_first(program)
+    let callers = callers_of(program)
+    let out: Vec<Vec<u64>> = []
+    let done: Set<u64> = Set.new()
+    for first in order {
+        if done.contains(first) { continue }
+        let linked: Set<u64> = Set.new()
+        let todo: Vec<u64> = [first]
+        loop {
+            let i = todo.pop() ?? break
+            if !linked.insert(i) { continue }
+            for at in callers[i] { todo.push(at) }
+            for at in program[i].callees.values_view() { if is_walked(program[at]) { todo.push(at) } }
+        }
+        out.push([i for i in order if linked.contains(i)])
+        for i in linked.items_view() { let _ = done.insert(i) }
+    }
+    out
+}
+
+/// The callers of each member, as far as they're walked. The rest have no claims, and would wait for a walk that
+/// never comes.
+priv fn callers_of(program: Vec<Member>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in program]
+    for i in 0..program.len() {
+        if !is_walked(program[i]) { continue }
+        for at in program[i].callees.values_view() { if !out[at].contains(i) { out[at].push(i) } }
+    }
+    out
+}

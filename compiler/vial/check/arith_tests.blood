@@ -1,0 +1,300 @@
+/// Every arithmetic rule against what the operation really does: all pairs of 8-bit numbers, and at 16, 32 and 64 bits
+/// the numbers around each end and each power of two, where results wrap around. Blood's interpreter says what's
+/// real. It's too slow for all the pairs, so there a formula does, and the interpreter checks the formula.
+namespace blood.vial
+
+priv const AR_SCALARS: [compiler.BirScalar; 8] = [.U8, .I8, .U16, .I16, .U32, .I32, .U64, .I64]
+priv const AR_BOOL: u32 = 8
+
+/// Every scalar by its position in `AR_SCALARS`, then `bool`.
+priv fn ar_types() -> Vec<compiler.BirTypeNode> {
+    let out: Vec<compiler.BirTypeNode> = [.Scalar { scalar } for scalar in AR_SCALARS]
+    out.push(.Bool)
+    out
+}
+
+priv const AR_COMPARISONS: [compiler.BirBinOp; 6] = [.Eq, .Ne, .Lt, .Le, .Gt, .Ge]
+
+/// The integer operations. The proven form of one does the same as the checked form, where it's allowed.
+priv const AR_OPS: [compiler.BirBinOp; 16] = [
+    .IntAddChecked, .IntSubChecked, .IntMulChecked, .IntDivChecked, .IntRemChecked, .IntAddWrap, .IntSubWrap, .IntMulWrap, .IntMulHigh
+    .BitAnd, .BitOr, .BitXor, .ShlChecked, .ShrChecked, .ShlWrap, .ShrWrap
+]
+
+priv fn ar_low(signed: bool) -> i64 { if signed { -128 } else { 0 } }
+priv fn ar_wrapped(signed: bool, n: i64) -> i64 { (n - ar_low(signed)).rem_floor(256) + ar_low(signed) }
+priv fn ar_fits(signed: bool, n: i64) -> Option<i64> { if ar_wrapped(signed, n) == n { .Some(n) } else { .None } }
+priv fn ar_yes(is: bool) -> Option<i64> { .Some(if is { 1 } else { 0 }) }
+
+/// `a op b` for 8-bit numbers, or `None` where it traps.
+priv fn ar_small(op: compiler.BirBinOp, signed: bool, a: i64, b: i64) -> Option<i64> {
+    match op {
+        .IntAddChecked => ar_fits(signed, a + b)
+        .IntSubChecked => ar_fits(signed, a - b)
+        .IntMulChecked => ar_fits(signed, a * b)
+        .IntDivChecked => if b == 0 { .None } else { ar_fits(signed, a / b) }
+        .IntRemChecked => if b == 0 || ar_fits(signed, a / b) is .None { .None } else { .Some(a % b) }
+        .IntAddWrap => .Some(ar_wrapped(signed, a + b))
+        .IntSubWrap => .Some(ar_wrapped(signed, a - b))
+        .IntMulWrap => .Some(ar_wrapped(signed, a * b))
+        // Only for numbers that can't be below zero.
+        .IntMulHigh => if signed { .None } else { .Some((a * b) >> 8) }
+        .BitAnd => .Some(a & b)
+        .BitOr => .Some(a | b)
+        .BitXor => .Some(a ^ b)
+        .ShlChecked => if b < 0 || b > 7 { .None } else { .Some(ar_wrapped(signed, a << b)) }
+        .ShrChecked => if b < 0 || b > 7 { .None } else { .Some(a >> b) }
+        .ShlWrap => .Some(ar_wrapped(signed, a << (b & 7)))
+        .ShrWrap => .Some(a >> (b & 7))
+        .Eq => ar_yes(a == b)
+        .Ne => ar_yes(a != b)
+        .Lt => ar_yes(a < b)
+        .Le => ar_yes(a <= b)
+        .Gt => ar_yes(a > b)
+        .Ge => ar_yes(a >= b)
+        _ => .None
+    }
+}
+
+/// A number and whether it's below zero, since 64 bits can't hold both `i64` and `u64`.
+@derive(Copy, Eq, std.Show)
+priv struct Real { below: bool, size: u64 }
+
+priv fn ar_real(scalar: compiler.BirScalar, bits: u64) -> Real {
+    let whole = compiler.canonical_scalar_bits(scalar, bits)
+    let below = compiler.is_signed_int(scalar) && whole >> 63 == 1
+    Real { below, size: if below { 0u64.wrapping_sub(whole) } else { whole } }
+}
+
+priv fn ar_whole(n: i64) -> Real { Real { below: n < 0, size: if n < 0 { 0u64.wrapping_sub(n.to_u64()) } else { n.to_u64() } } }
+
+/// A total of 128 bits.
+@derive(Copy, Eq)
+priv struct Total { high: u64 = 0, low: u64 = 0 }
+
+priv fn Total.add_product(mut t: Total, a: u64, b: u64) {
+    let low = t.low.wrapping_add(a.wrapping_mul(b))
+    t.high += a.mul_hi(b) + (if low < t.low { 1 } else { 0 })
+    t.low = low
+}
+
+/// Something the checker claims about the numbers in registers 0 to 2: a sum of them, and what's said about it.
+/// With `turned`, it's about zero less that sum. With `when`, it only holds if that register is that number.
+priv struct Line { times: [i64; 3], constant: i64, claim: Claim, turned: bool = false, when: Option<(u64, i64)> = .None }
+
+priv fn Line.holds(line: Line, numbers: [Real; 3]) -> bool {
+    if line.when is .Some((reg, n)) && numbers[reg] != ar_whole(n) { return true }
+    let (up, down) = (Total {}, Total {})
+    let constant = ar_whole(line.constant)
+    if constant.below { down.add_product(constant.size, 1) } else { up.add_product(constant.size, 1) }
+    for i in 0u64..3 {
+        let (n, times) = (numbers[i], ar_whole(line.times[i]))
+        if n.below == times.below { up.add_product(n.size, times.size) } else { down.add_product(n.size, times.size) }
+    }
+    if line.turned { std.mem.swap(mut up, mut down) }
+    match line.claim {
+        .AtLeastZero => up.high > down.high || (up.high == down.high && up.low >= down.low)
+        .NotZero => up != down
+        // Nothing here is further apart than 64 bits.
+        .Divides { by } => up.low.wrapping_sub(down.low) % by.to_u64() == 0
+    }
+}
+
+/// The same for numbers so small that nothing can overflow.
+priv fn Line.holds_small(line: Line, numbers: [i64; 3]) -> bool {
+    if line.when is .Some((reg, n)) && numbers[reg] != n { return true }
+    let sum = line.constant + line.times[0] * numbers[0] + line.times[1] * numbers[1] + line.times[2] * numbers[2]
+    if line.turned { sum = -sum }
+    match line.claim { .AtLeastZero => sum >= 0, .NotZero => sum != 0, .Divides { by } => sum % by == 0 }
+}
+
+/// `fact` as a line, if it's about the values in `ids`, one per register.
+priv fn ar_line(fact: Fact, ids: [u32; 3], when: Option<(u64, i64)>) -> Line {
+    let times: [i64; 3] = [0; 3]
+    for (value, n) in fact.sum.parts {
+        // Two registers can hold one value.
+        for reg in 0u64..3 { if ids[reg] == value { times[reg] += n; break } } else { assert false }
+    }
+    Line { times, constant: fact.sum.constant, claim: fact.claim, when }
+}
+
+/// Everything the checker claims once `facts` are known: those, what a register being some number would mean, the ends
+/// of each type, and how big each value is.
+priv fn ar_lines(s: State, facts: Vec<Fact>) -> Vec<Line> {
+    let ids: [u32; 3] = [s.held_in(0) ?? 0, s.held_in(1) ?? 0, s.held_in(2) ?? 0]
+    let out = [ar_line(fact, ids, .None) for fact in facts]
+    for reg in 0u64..3 {
+        let value = s.values.list[ids[reg].to_u64()]
+        for (n, fact) in value.when { out.push(ar_line(fact, ids, .Some((reg, n)))) }
+        for end in s.values.ends(ids[reg]) { if end is .Some(fact) { out.push(ar_line(fact, ids, .None)) } }
+        // The size is the register's number: no less, and no more.
+        let size = ar_line(Fact { sum: value.size.clone() }, ids, .None)
+        size.times[reg] -= 1
+        out.push(Line { turned: true, ..size.clone() })
+        out.push(size)
+    }
+    out
+}
+
+/// An operation on registers 0 and 1 of the types `from`, with its result in register 2 of type `to`.
+priv struct ArCase { op: compiler.BirOp, from: Vec<u32>, to: u32 }
+
+priv fn ar_pair(op: compiler.BirBinOp, ty: u32, to: u32) -> ArCase { ArCase { op: .Binary { dst: 2, operand_ty: ty, op, lhs: 0, rhs: 1 }, from: [ty, ty], to } }
+
+/// What the checker claims after `c`. `exact` is the second number, if the checker gets to know it.
+priv fn ar_learned(c: ArCase, exact: Option<u64>) -> Vec<Line> {
+    let f = pt_function([], [], [c.from[0], c.from[c.from.len() - 1], c.to], c.to, [])
+    let around = Around { types: ar_types() }
+    let s = State.start(f, around)
+    let facts: Vec<Fact> = []
+    s.renew_reg(0)
+    s.renew_reg(1)
+    if exact is .Some(bits) { s.run(ar_inst(.Const { dst: 1, value: .Scalar { scalar: AR_SCALARS[c.from[1].to_u64()], bits } }), mut facts) }
+    s.run(ar_inst(c.op), mut facts)
+    ar_lines(s, facts)
+}
+
+priv fn ar_inst(op: compiler.BirOp) -> compiler.BirInst { compiler.BirInst { origin: .None, op: op.clone(), body_start: 0, body_len: 0 } }
+
+/// Whether `lines` have something wrong for some 8-bit `a` beside one of `seconds`.
+priv fn ar_wrong_for(op: compiler.BirBinOp, signed: bool, lines: Vec<Line>, seconds: Vec<i64>) -> bool {
+    for a in ar_low(signed)..ar_low(signed) + 256 {
+        for b in seconds {
+            let .Some(r) = ar_small(op, signed, a, b) else { continue }
+            for line in lines { if !line.holds_small([a, b, r]) { return true } }
+        }
+    }
+    false
+}
+
+test "no rule is wrong about any pair of 8-bit numbers, whether or not the second is known" {
+    let wrong: Vec<(u32, u64)> = []
+    for ty in 0u32..2 {
+        let signed = ty == 1
+        let all = [n for n in ar_low(signed)..ar_low(signed) + 256]
+        for at in 0..AR_OPS.len() + AR_COMPARISONS.len() {
+            let (op, to) = if at < AR_OPS.len() { (AR_OPS[at], ty) } else { (AR_COMPARISONS[at - AR_OPS.len()], AR_BOOL) }
+            let c = ar_pair(op, ty, to)
+            let blind = ar_wrong_for(op, signed, ar_learned(c, .None), all)
+            if blind || all.any({ b => ar_wrong_for(op, signed, ar_learned(c, .Some(b.to_u64())), [b]) }) { wrong.push((ty, at)) }
+        }
+    }
+    assert wrong == []
+}
+
+/// The numbers of type `ty` worth trying: the ones around each end, and around each power of two where a narrower type
+/// ends.
+priv fn ar_numbers(ty: u32) -> Vec<u64> {
+    if ty == AR_BOOL { return [0, 1] }
+    let bits = compiler.bit_width(AR_SCALARS[ty.to_u64()])
+    let mask = std.u64.MAX >> (64 - bits)
+    let out: Vec<u64> = []
+    for n in [0u64, 1, 2, 7, mask, mask - 1, mask >> 1, (mask >> 1) + 1, (mask >> 1) + 2] { if !out.contains(n) { out.push(n) } }
+    for power in [8u64, 16, 32] { if power < bits { for n in [(1 << power) - 1, 1 << power] { out.push(n) } } }
+    out
+}
+
+/// What the interpreter makes of `c` on these numbers. `None` where it traps, or where the verifier wouldn't let
+/// such an operation through.
+priv fn ar_run(c: ArCase, args: Vec<u64>) -> Option<u64> {
+    let loads = [pt_load(i.to_u32(), i.to_u32()) for i in 0..c.from.len()]
+    loads.push(c.op.clone())
+    let f = pt_function([(ty, .Read) for ty in c.from], [], [c.from[0], c.from[c.from.len() - 1], c.to], c.to, [(loads, pt_return(2))])
+    let module = compiler.BirModule {
+        entry: 0, uses_arena: false, uses_process: false, structs: [], struct_order: [], enums: [], enum_order: [], consts: [],
+        const_order: [], functions: [compiler.BirFunctionEntry { def: 0, function: f }], services: [], names: [], runtime: [], strings: [], refs: [],
+        types: ar_types(), baked: [], bytes: std.buf.new<u8>(),
+    }
+    let heap = blood.eval.heap_new()
+    let given: Vec<blood.eval.Val> = [if c.from[i] == AR_BOOL { .Bool { b: args[i] == 1 } } else { .Bits { bits: args[i] } } for i in 0..args.len()]
+    try {
+        match blood.eval.eval_run(module, 0, given, mut heap, blood.eval.EvalRun { budget: blood.eval.Budget { max_steps: 20 } })?.value {
+            .Bits { bits } => .Some(bits)
+            .Bool { b } => .Some(if b { 1 } else { 0 })
+            _ => .None
+        }
+    } catch { blood.eval.Trap | blood.eval.Gap => .None }
+}
+
+priv fn ar_as_real(ty: u32, bits: u64) -> Real { if ty == AR_BOOL { Real { below: false, size: bits } } else { ar_real(AR_SCALARS[ty.to_u64()], bits) } }
+
+test "no rule is wrong about the ends and the powers of two at any width, by what the interpreter says" {
+    let wrong: Vec<(u32, u64)> = []
+    let ran: u64 = 0
+    for ty in 0u32..8 {
+        for at in 0..AR_OPS.len() + AR_COMPARISONS.len() {
+            let (op, to) = if at < AR_OPS.len() { (AR_OPS[at], ty) } else { (AR_COMPARISONS[at - AR_OPS.len()], AR_BOOL) }
+            let c = ar_pair(op, ty, to)
+            for b in ar_numbers(ty) {
+                for a in ar_numbers(ty) {
+                    let (x, y) = (ar_as_real(ty, a), ar_as_real(ty, b))
+                    let real: Option<Real> = match ar_run(c, [a, b]) { .Some(bits) => .Some(ar_as_real(to, bits)), .None => .None }
+                    // The formula for 8 bits has to say the same.
+                    if ty < 2 {
+                        let scalar = AR_SCALARS[ty.to_u64()]
+                        let said = ar_small(op, ty == 1, compiler.canonical_scalar_bits(scalar, a).to_i64(), compiler.canonical_scalar_bits(scalar, b).to_i64())
+                        let formula: Option<Real> = match said { .Some(n) => .Some(ar_whole(n)), .None => .None }
+                        assert formula == real
+                    }
+                    let .Some(r) = real else { continue }
+                    ran += 1
+                    for exact in [Option<u64>.None, .Some(b)] { if ar_learned(c, exact).any({ line => !line.holds([x, y, r]) }) { wrong.push((ty, at)) } }
+                }
+            }
+        }
+    }
+    assert wrong == []
+    assert ran > 15000
+}
+
+/// What turning `bits` of type `from` into type `to` gives.
+priv fn ar_cast(kind: compiler.BirCastKind, from: u32, to: u32, bits: u64) -> u64 {
+    let (narrow, wide) = (AR_SCALARS[from.to_u64()], AR_SCALARS[to.to_u64()])
+    let filled = bits | (std.u64.MAX << (compiler.bit_width(narrow) - 1))
+    let is_below = bits >> (compiler.bit_width(narrow) - 1) == 1
+    let out = if kind is .IntExtendSigned && is_below { filled } else { bits }
+    out & (std.u64.MAX >> (64 - compiler.bit_width(wide)))
+}
+
+test "no rule is wrong about an operation on one number, or about turning it into another type" {
+    let cases: Vec<ArCase> = [ArCase { op: .Unary { dst: 2, ty: AR_BOOL, op: .BoolNot, src: 0 }, from: [AR_BOOL], to: AR_BOOL }]
+    for ty in 0u32..8 {
+        for op in [compiler.BirUnaryOp.IntNegChecked, .IntNegWrap, .BitNot, .TrailingZeros, .LeadingZeros, .PopCount, .SwapBytes] {
+            cases.push(ArCase { op: .Unary { dst: 2, ty, op, src: 0 }, from: [ty], to: ty })
+        }
+        for to in 0u32..8 {
+            let (narrow, wide) = (compiler.bit_width(AR_SCALARS[ty.to_u64()]), compiler.bit_width(AR_SCALARS[to.to_u64()]))
+            let kinds: Vec<compiler.BirCastKind> = if narrow < wide { [.IntExtendSigned, .IntExtendUnsigned] } else if narrow > wide { [.IntTrunc] } else { [] }
+            for kind in kinds { cases.push(ArCase { op: .Cast { dst: 2, src_ty: ty, dst_ty: to, kind, src: 0 }, from: [ty], to }) }
+        }
+    }
+    let wrong: Vec<u64> = []
+    let ran: u64 = 0
+    for at in 0..cases.len() {
+        let c = cases[at]
+        for a in ar_numbers(c.from[0]) {
+            let ran_to = ar_run(c, [a])
+            // The interpreter turns down some of the ways to widen a signed number, and the checker could meet them.
+            if c.op is .Cast { kind, src_ty, dst_ty, .. } {
+                let said = ar_cast(kind, src_ty, dst_ty, a)
+                if ran_to is .Some(bits) { assert ar_as_real(c.to, bits) == ar_as_real(c.to, said) }
+                ran_to = .Some(said)
+            }
+            let .Some(r) = ran_to else { continue }
+            ran += 1
+            let x = ar_as_real(c.from[0], a)
+            let lines = ar_learned(c, .None)
+            if lines.any({ line => !line.holds([x, x, ar_as_real(c.to, r)]) }) { wrong.push(at) }
+        }
+    }
+    assert wrong == []
+    assert ran > 1000
+}
+
+test "a size fits an 8-bit type exactly when the number does" {
+    for (signed, low) in [(false, 0i64), (true, -128i64)] {
+        let ends = fits(.Number { signed, bits: 8 }, Sum.of(0))
+        let fit = [n for n in -300i64..600 if ends.all({ end => end is .Some(fact) && ar_line(fact, [0, 1, 2], .None).holds_small([n, 0, 0]) })]
+        assert fit == [n for n in low..low + 256]
+    }
+}

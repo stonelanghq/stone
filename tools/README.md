@@ -19,6 +19,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
 | [`ui-preview/`](ui-preview/) | Stages a single-file `ui.App` preview in the browser |
+| [`vial-plants/`](vial-plants/) | Bugs to plant in Vial's proof checker, to see that a test notices each |
 | [`verify/windows-abi/`](verify/windows-abi/) | Native Windows x64 zero-shim EXE and CDylib ABI verification harness |
 | [`wycheproof/`](wycheproof/) | Pure-Blood verifier for pinned C2SP `wycheproof` vectors |
 

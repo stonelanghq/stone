@@ -1,0 +1,197 @@
+/// One function's certificate in the making: the claims it could make, and which to keep. Nothing here
+/// is trusted.
+namespace blood.vial
+
+/// Where a function makes claims.
+@derive(Copy, Eq)
+priv enum Spot { Before, After, Entry { block: u32 } }
+
+/// The claims at one spot. For an entry, also the block it goes on from, and the slots that may have
+/// changed since.
+priv struct Place { spot: Spot, claims: Claims, after: u32 = 0, changed: Vec<u32> = [] }
+
+/// Where the two parts of a signature are in `Draft.places`. The entries come after them.
+priv const BEFORE: u64 = 0
+priv const AFTER: u64 = 1
+
+/// One function's certificate in the making. One that's never walked has no places.
+pub struct Draft {
+    places: Vec<Place> = []
+    /// Claims proposed so far, kept or dropped, so that none is tried twice.
+    tried: Tries = Tries {}
+    /// Claims that didn't hold, and the ones that didn't twice, which are given up.
+    fell: Tries = Tries {}
+    given_up: Tries = Tries {}
+    /// Claims that nothing asks for by name, so they're kept until the end even when unused.
+    standing: Tries = Tries {}
+}
+
+/// Everything about a claim but its constant, and where it's made.
+@derive(Eq, std.Hash)
+priv struct Shape { place: u64, parts: Vec<(u32, i64)>, divided_by: i64, when: Option<(u32, i64)> }
+
+priv fn shape_of(place: u64, claim: Claimed) -> Shape {
+    let divided_by: i64 = match claim.fact.claim { .AtLeastZero => 0, .NotZero => 1, .Divides { by } => by }
+    Shape { place, parts: claim.fact.sum.parts.clone(), divided_by, when: claim.when }
+}
+
+/// A set of claims, by shape and then constant.
+priv struct Tries { by_shape: Map<Shape, Vec<i64>> = Map.new() }
+
+priv fn Tries.add(mut t: Tries, place: u64, claim: Claimed) {
+    t.by_shape.push_entry(shape_of(place, claim), claim.fact.sum.constant)
+}
+
+priv fn Tries.constants(t: Tries, place: u64, claim: Claimed) -> Vec<i64> { t.by_shape.get_cloned(shape_of(place, claim)) ?? [] }
+
+priv fn Tries.has(t: Tries, place: u64, claim: Claimed) -> bool { t.constants(place, claim).contains(claim.fact.sum.constant) }
+
+priv fn Tries.remove(mut t: Tries, place: u64, claim: Claimed) {
+    let rest = [n for n in t.constants(place, claim) if n != claim.fact.sum.constant]
+    t.by_shape.insert(shape_of(place, claim), rest)
+}
+
+/// Claims at one place, past which nothing more is proposed there.
+priv const CLAIMS_LIMIT: u64 = 120
+/// Versions of one claim that differ only in its constant.
+priv const VERSIONS_LIMIT: u64 = 4
+
+/// Whether there's anything to find proofs for in `m`.
+pub fn is_walked(m: Member) -> bool { !m.trusted && !m.function.blocks.is_empty() }
+
+/// A draft for `m` with no claims yet.
+pub fn draft_of(m: Member) -> Draft {
+    if !is_walked(m) { return Draft {} }
+    let places: Vec<Place> = [
+        Place { spot: .Before, claims: Claims { names: param_names(m) } },
+        Place { spot: .After, claims: Claims { names: after_names(m) } },
+    ]
+    let regs = shared_regs(m.function)
+    let live = live_slots(m.function)
+    for join in joins_of(m) {
+        let names = entry_names(m, regs, live[join.block.to_u64()])
+        places.push(Place { spot: .Entry { block: join.block }, claims: Claims { names }, after: join.after, changed: join.changed.clone() })
+    }
+    Draft { places: move places }
+}
+
+pub fn Draft.signature(d: Draft) -> Signature {
+    if d.places.is_empty() { return Signature {} }
+    Signature { before: d.places[BEFORE].claims.clone(), after: d.places[AFTER].claims.clone() }
+}
+
+pub fn Draft.entries(d: Draft) -> Vec<(u32, Entry)> {
+    let out: Vec<(u32, Entry)> = []
+    for place in d.places {
+        let .Entry { block } = place.spot else { continue }
+        out.push((block, Entry { after: place.after, changed: place.changed.clone(), claims: place.claims.clone() }))
+    }
+    out
+}
+
+pub fn Draft.certificate(d: Draft, answers: Vec<Option<Derivation>>) -> Certificate {
+    Certificate { signature: d.signature(), entries: d.entries(), answers: answers.clone() }
+}
+
+/// Adds `claim` at place `k`, unless it was tried before or there are too many. Returns whether it did.
+pub fn Draft.propose(mut d: Draft, k: u64, claim: Claimed) -> bool {
+    // A claim about no value is either always true or never.
+    if claim.fact.sum.parts.is_empty() || d.places[k].claims.list.len() >= CLAIMS_LIMIT { return false }
+    let versions = d.tried.constants(k, claim)
+    let constant = claim.fact.sum.constant
+    if versions.contains(constant) { return false }
+    // Plain comparisons, such as `a <= b` and `a < b`, and the one limit that serves every overflow
+    // check are never crowded out by odd ones.
+    let plain = (constant >= -1 && constant <= 1) || constant == ROOMY
+    if versions.len() >= VERSIONS_LIMIT && !plain { return false }
+    d.tried.add(k, claim)
+    d.places[k].claims.list.push(claim.clone())
+    true
+}
+
+/// Marks the claims that rest on the function's callers. Returns whether any is new.
+pub fn Draft.mark_relied(mut d: Draft, relied: Vec<Asked>) -> bool {
+    let changed = false
+    for asked in relied {
+        let (spot, nth) = match asked {
+            .Entry { block, nth } => (Spot.Entry { block }, nth.to_u64())
+            .After { nth } => (Spot.After, nth.to_u64())
+            .Promise | .Before | .Unchanged => continue
+        }
+        let k = d.index_of(spot) ?? continue
+        if d.places[k].claims.list[nth].fact.relied { continue }
+        d.places[k].claims.list[nth].fact.relied = true
+        changed = true
+    }
+    changed
+}
+
+/// Which claim at `spot` goal `asked` was there to show.
+priv fn claim_shown(spot: Spot, asked: Asked) -> Option<u32> {
+    match (spot, asked) {
+        (.Before, .Before { nth, .. }) | (.After, .After { nth }) => .Some(nth)
+        (.Entry { block }, .Entry { block: at, nth }) => if at == block { .Some(nth) } else { .None }
+        _ => .None
+    }
+}
+
+/// Drops the claims that `missed` says didn't hold, and returns how many. A slot that changed after
+/// all counts too.
+pub fn Draft.drop_missed(mut d: Draft, missed: Vec<Asked>) -> u64 {
+    let dropped: u64 = 0
+    for k in 0..d.places.len() {
+        let spot = d.places[k].spot
+        for asked in missed {
+            let .Unchanged { block, slot } = asked else { continue }
+            if spot == (Spot.Entry { block }) && !d.places[k].changed.contains(slot) { d.places[k].changed.push(slot); dropped += 1 }
+        }
+        let bad: Set<u32> = Set.new()
+        for asked in missed { if claim_shown(spot, asked) is .Some(nth) { let _ = bad.insert(nth) } }
+        if bad.is_empty() { continue }
+        dropped += bad.len()
+        let old = d.places[k].claims.list.clone()
+        d.places[k].claims.list = []
+        for nth in 0..old.len() {
+            if bad.contains(nth.to_u32()) { d.note_fall(k, old[nth]) } else { d.places[k].claims.list.push(old[nth].clone()) }
+        }
+    }
+    dropped
+}
+
+/// Notes that `claim` didn't hold. It gets a second try, because claims can hold each other up in a circle. After
+/// that it does harm: until it falls again, whoever asked for it takes it as true and doesn't ask for what would
+/// really help.
+priv fn Draft.note_fall(mut d: Draft, k: u64, claim: Claimed) {
+    if d.fell.has(k, claim) { d.given_up.add(k, claim) } else { d.fell.add(k, claim) }
+}
+
+/// Keeps the claims made so far until the end, even when nothing uses them yet.
+pub fn Draft.stand(mut d: Draft) {
+    d.standing = Tries {}
+    for k in 0..d.places.len() { for claim in d.places[k].claims.list { d.standing.add(k, claim) } }
+}
+
+/// Lets the claims that fell be proposed once more, except the ones that are given up.
+pub fn Draft.try_again(mut d: Draft, m: Member) {
+    d.tried = d.given_up.clone()
+    for k in 0..d.places.len() { for claim in d.places[k].claims.list { d.tried.add(k, claim) } }
+    propose_lengths(mut d, m)
+}
+
+/// Keeps the claims that `is_needed` says a proof uses, by place and position, and unless `all` may go,
+/// the ones that stand. One that's wanted later can be proposed again.
+pub fn Draft.keep_only(mut d: Draft, is_needed: (u64, u32) -> bool, all: bool) {
+    for k in 0..d.places.len() {
+        let kept: Vec<Claimed> = []
+        for nth in 0..d.places[k].claims.list.len() {
+            let claim = d.places[k].claims.list[nth].clone()
+            if is_needed(k, nth.to_u32()) || (!all && d.standing.has(k, claim)) { kept.push(claim) } else { d.tried.remove(k, claim) }
+        }
+        d.places[k].claims.list = move kept
+    }
+}
+
+pub fn Draft.index_of(d: Draft, spot: Spot) -> Option<u64> {
+    for i in 0..d.places.len() { if d.places[i].spot == spot { return .Some(i) } }
+    .None
+}

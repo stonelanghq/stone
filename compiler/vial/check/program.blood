@@ -1,0 +1,147 @@
+/// Checks every function of a program against its certificate, then decides which proofs count.
+namespace blood.vial
+
+/// What a function's proof consists of. Nothing in it is trusted.
+@derive(Eq, bind.Pack)
+pub struct Certificate {
+    pub signature: Signature = Signature {}
+    /// What holds at the start of each block that has more than one way in.
+    pub entries: Vec<(u32, Entry)> = []
+    /// The answer to each goal, in the order the walk asks.
+    pub answers: Vec<Option<Derivation>> = []
+}
+
+/// Reads a certificate's answers in order.
+@derive(Copy)
+priv struct Tape { answers: view Vec<Option<Derivation>>, next: u64 = 0 }
+
+impl Guide for Tape {
+    fn answer(mut guide: Tape, _goal: Fact, _facts: Vec<Fact>, _values: Values, _asked: Asked) -> Option<Derivation> {
+        let at = guide.next
+        guide.next += 1
+        if at < guide.answers.len() && guide.answers[at] is .Some(by) { .Some(by.clone()) } else { .None }
+    }
+    fn named(mut guide: Tape, _at: Assumed, _names: Vec<Name>, _values: Vec<Option<u32>>, _known: Values) {}
+    fn went_back(mut guide: Tape, _facts: u64, _named: u64) {}
+}
+
+/// One function of a program.
+pub struct Member {
+    pub function: compiler.BirFunction
+    pub around: Around
+    /// The member each called `def` names. A `def` with no entry is code nobody has seen.
+    pub callees: Map<u32, u64> = Map.new()
+    /// Whether something other than the program's own code can run it: the system, C, the linker,
+    /// code generation, a constant that holds it, or code nobody has seen.
+    pub outside: bool = false
+    /// Whether it's taken on trust, like `std/rt`, and so never walked.
+    pub trusted: bool = false
+}
+
+/// What `member` calls, given every member's signature and how many `requires` clauses it has.
+pub fn callees_of(member: Member, signature_of: u64 -> Signature, clauses: Vec<u64>) -> Map<u32, Callee> {
+    let out: Map<u32, Callee> = Map.new()
+    for def in member.callees.keys_view() {
+        if member.callees.lookup(def) is .Some(at) { out.insert(def, Callee { signature: signature_of(at), clauses: clauses[at] }) }
+    }
+    out
+}
+
+/// How many `requires` clauses each member has.
+pub fn clauses_in(program: Vec<Member>) -> Vec<u64> {
+    [promises_of(m.function, { _ => 0 }).entry_rules for m in program]
+}
+
+/// Members that some instruction calls, and that no instruction names in any other way. The table
+/// of what a function refers to doesn't say which it is, and lists the function itself.
+pub fn only_called(program: Vec<Member>) -> Vec<bool> {
+    let called: Vec<bool> = Vec.filled(program.len(), false)
+    let named: Vec<bool> = Vec.filled(program.len(), false)
+    for m in program {
+        for block in m.function.blocks {
+            for inst in block.insts {
+                let operands: Vec<compiler.OpOperand> = []
+                compiler.bir_op_operands(inst.op, mut operands)
+                for operand in operands {
+                    let .Callee { id } = operand else { continue }
+                    let .Some(at) = m.callees.lookup(id) else { continue }
+                    if inst.op is .Call { callee, .. } && callee == id { called[at] = true } else { named[at] = true }
+                }
+            }
+        }
+    }
+    [called[i] && !named[i] for i in 0..program.len()]
+}
+
+/// Members that only good calls can start: something calls them, nothing unseen does, and every
+/// call provides what they need, relying on nothing but other settled members.
+priv fn settled(program: Vec<Member>, checked: Vec<Checked>) -> Vec<bool> {
+    let called = only_called(program)
+    let settled = [called[i] && !program[i].outside for i in 0..program.len()]
+    for i in 0..program.len() {
+        // Nobody knows what a function that failed its check passes on.
+        if !checked[i].sound { for at in program[i].callees.values_view() { settled[at] = false } }
+    }
+    loop {
+        let changed = false
+        for i in 0..program.len() {
+            for call in checked[i].calls {
+                let .Some(at) = program[i].callees.lookup(call.callee) else { continue }
+                if settled[at] && !(call.good && (!call.relied || settled[i])) { settled[at] = false; changed = true }
+            }
+        }
+        if !changed { return settled }
+    }
+}
+
+/// Checks `program[i]` against its certificate.
+priv fn check_member(program: Vec<Member>, i: u64, by: Certificate, signatures: Vec<Signature>, clauses: Vec<u64>) -> Checked {
+    let m = program[i]
+    if m.trusted { return Checked { sound: false } }
+    let entries: Map<u32, Entry> = Map.new()
+    for (block, entry) in by.entries { entries.insert(block, entry.clone()) }
+    let callees = callees_of(m, { at => signatures[at].clone() }, clauses)
+    let given = Given { function: m.function, around: m.around, signature: by.signature, entries, callees }
+    check_function(given, Tape { answers: by.answers }).0
+}
+
+/// What a program's certificates prove about one member.
+pub struct Outcome {
+    /// The proofs that hold however the program runs.
+    pub proven: Vec<Proven>
+    /// Whether the certificate held. If not, nothing in it counts.
+    pub sound: bool
+    /// Whether every call to it provides what it needs.
+    pub settled: bool
+}
+
+/// Checks each member against its certificate. A member whose certificate fails gives its callers
+/// nothing, so they're checked again without it.
+pub fn check_program(program: Vec<Member>, certificates: Vec<Certificate>) -> Vec<Outcome> {
+    let clauses = clauses_in(program)
+    let signatures = [by.signature.clone() for by in certificates]
+    let checked: Vec<Checked> = []
+    loop {
+        checked = [check_member(program, i, certificates[i], signatures, clauses) for i in 0..program.len()]
+        let failed = false
+        for i in 0..program.len() {
+            if !checked[i].sound && signatures[i] != (Signature {}) { signatures[i] = Signature {}; failed = true }
+        }
+        if !failed { break }
+    }
+    let safe = settled(program, checked)
+    [Outcome { proven: counted(program[i], checked, i, safe), sound: checked[i].sound, settled: safe[i] } for i in 0..program.len()]
+}
+
+/// The proofs of member `i` that hold however the program runs.
+priv fn counted(m: Member, checked: Vec<Checked>, i: u64, safe: Vec<bool>) -> Vec<Proven> {
+    if !checked[i].sound { return [] }
+    let out: Vec<Proven> = []
+    for p in checked[i].proven {
+        if p.relied && !safe[i] { continue }
+        // Providing what the callee needs keeps its `requires` only if one follows from the other.
+        if p.rule_of is .Some(def) && m.callees.lookup(def) is .Some(at) && !(checked[at].sound && checked[at].keeps_requires) { continue }
+        out.push(p)
+    }
+    out
+}
