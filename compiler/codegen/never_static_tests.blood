@@ -1,5 +1,5 @@
-/// Unit tests for `MakeEnum`, `ExtractField`, `ExtractEnumField`, and enum `BirProj.Variant`
-/// handling in `compiler/codegen/never_static.blood`.
+/// Unit tests for `MakeEnum`, `ExtractField`, `ExtractEnumField`, enum `BirProj.Variant`, and
+/// `Call` handling in `compiler/codegen/never_static.blood`.
 namespace compiler;
 
 // Shared type indices for [[nst_module]]:
@@ -722,5 +722,88 @@ test "never_static keeps View LendPlace inside Buf and rejects inline, array, an
     for fb in bad {
         assert (buf_clean_seed(fb) & 1u64) == 1u64
         assert (buf_clean_param_mask(fb, tv, nbv, clean) & 1u64) == 0u64
+    }
+}
+
+/// `f(mut s: slot_ty)` whose only call hands callee 77 `args`.
+priv fn nst_call_fn(slot_ty: u32, move args: Vec<BirCallArg>) -> BirFunction {
+    let f = nst_fn(
+        [nst_slot(0u32, slot_ty, .ParamInout)],
+        [1u32, 1u32],
+        1u32,
+        [
+            nst_inst(.Const { dst: 0u32, value: .Scalar { scalar: .U64, bits: 0u64 } }),
+            nst_inst(.Call { dst: 1u32, callee: 77u32, args: move args }),
+        ],
+        1u32,
+    )
+    f.params = [BirParam { name: "s", slot: 0u32, ty: slot_ty, convention: .Inout }]
+    f
+}
+
+/// Callee 77 is in no clean map here, so it may leave a static block in anything it is handed.
+test "never_static keeps a root whose element an unmarked callee takes, and drops one it can reach" {
+    let (m, _) = nst_module()
+    // 14: [buf<u8>; 4], 15: [buf<u8>], 16: buf<Pair>, 17: view buf<buf<u8>>
+    m.types.push(.Array { elem: 3u32, len: 4u32 })
+    m.types.push(.Slice { elem: 3u32 })
+    m.types.push(.Buf { elem: 5u32 })
+    m.types.push(.View { elem: 11u32 })
+    let nb = buf_module_no_buf(m.types.view_of(), m.structs.view_of(), m.enums.view_of())
+    let tv = m.types.view_of()
+    let nbv = nb.view_of()
+    let clean = nst_empty_clean()
+    let elem: BirProj = .Index { index: 0u32, elem_ty: 3u32, bounds: .Checked }
+    let cells: BirProj = .Field { field_idx: 0u64, field_ty: 3u32 }
+    let row: BirProj = .Index { index: 0u32, elem_ty: 5u32, bounds: .Checked }
+    let first = BirPlace { root: 0u32, projections: [elem] }
+
+    // `g(mut s[0])`, `g(s[0])` and `g(mut s[0].a)` reach only the block `s` owns.
+    let kept: Vec<(u32, BirCallArg)> = [
+        (11u32, .ByPlace { place: first.clone(), convention: .Inout }),
+        (11u32, .ByPlace { place: first.clone(), convention: .Read }),
+        (16u32, .ByPlace { place: BirPlace { root: 0u32, projections: [row, cells] }, convention: .Inout }),
+    ]
+    for (ty, arg) in kept {
+        let f = nst_call_fn(ty, [arg.clone()])
+        assert buf_never_static_roots(f, tv, nbv, 1u64, clean) == [0u32]
+        assert (buf_clean_param_mask(f, tv, nbv, clean) & 1u64) == 1u64
+        // Without a type table the walk cannot tell a `Buf` index from any other.
+        assert buf_never_static_roots(f, [], [], 1u64, clean).is_empty()
+    }
+
+    // The element itself stays unproved: neither a write through it, a copy of it, nor another
+    // callee may count on what the first callee left there.
+    let f_elem = nst_call_fn(11u32, [.ByPlace { place: first.clone(), convention: .Inout }])
+    f_elem.slots.push(nst_slot(1u32, 3u32, .Local))
+    f_elem.reg_types.push(3u32)
+    f_elem.blocks[0].insts.push(nst_inst(.LoadPlace { dst: 2u32, place: first.clone() }))
+    f_elem.blocks[0].insts.push(nst_inst(.StorePlace { place: nst_root(1u32), src: 2u32 }))
+    let roots = buf_never_static_roots(f_elem, tv, nbv, 1u64, clean)
+    assert roots == [0u32]
+    assert !buf_roots_never_static(roots.view_of(), first)
+    assert buf_never_static_args([.ByPlace { place: first.clone(), convention: .Inout }], roots) == 0u64
+
+    // The handle itself, one held inline, an array or slice element, a borrowed one, a moved
+    // element, and an element passed beside its own list.
+    let dropped: Vec<(u32, Vec<BirCallArg>)> = [
+        (11u32, [.ByPlace { place: nst_root(0u32), convention: .Inout }]),
+        (5u32, [.ByPlace { place: BirPlace { root: 0u32, projections: [cells] }, convention: .Inout }]),
+        (14u32, [.ByPlace { place: first.clone(), convention: .Inout }]),
+        (15u32, [.ByPlace { place: first.clone(), convention: .Inout }]),
+        (17u32, [.ByPlace {
+            place: BirPlace { root: 0u32, projections: [.Deref { elem_ty: 11u32, mutable: false }, elem] },
+            convention: .Read,
+        }]),
+        (11u32, [.ByPlace { place: first.clone(), convention: .Move }]),
+        (11u32, [
+            .ByPlace { place: first.clone(), convention: .Inout },
+            .ByPlace { place: nst_root(0u32), convention: .Read },
+        ]),
+    ]
+    for (ty, args) in dropped {
+        let f = nst_call_fn(ty, args.clone())
+        assert buf_never_static_roots(f, tv, nbv, 1u64, clean).is_empty()
+        assert (buf_clean_param_mask(f, tv, nbv, clean) & 1u64) == 0u64
     }
 }
