@@ -95,7 +95,7 @@ Blood's parser decides which column a command is in, so `vial run app -- --help`
 blood: package.blood pins Blood 0.0.25; running Vial, built on Blood 0.0.25 plus unreleased changes
 ```
 
-The line goes to stderr, so help, `lsp` and `--json` output stay clean. It's skipped only when the match is exact, which it isn't today even for a 0.0.25 pin. `main` still calls itself 0.0.25, but it's 1,665 commits past that release: 1,647 of Anomaly's and 18 of ours. A constant in `pins.blood` says whether the Blood underneath is a release. CI asks Git, and fails if the constant is wrong: it's a release only when the tag `v0.0.25` is in our history and none of Anomaly's commits we've merged came after it.
+The line goes to stderr, so help, `lsp` and `--json` output stay clean. It's skipped only when the match is exact, which it isn't today even for a 0.0.25 pin. `main` still calls itself 0.0.25, but it's 1,665 commits past that release: 1,647 of Anomaly's and 18 of ours. A constant in `pins.blood` says whether the Blood underneath is a release. When a pull request brings Anomaly's commits or edits the constant or the version, CI asks Git, and fails if the constant is wrong: it's a release only when the tag `v0.0.25` is in our history and none of Anomaly's commits we've merged came after it.
 
 Plain `blood` hands over exactly as Blood does. The one pin it doesn't hand over is its own version, 0.0.25, and there it prints the same line.
 

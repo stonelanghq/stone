@@ -66,6 +66,15 @@ priv fn madd_wire(width: u32, target: str, sym_id: u64) -> BirWire {
     ], [0u32, 0u32], 1u32, target, sym_id)
 }
 
+/// `madd_wire` with `u8` and `i8` operands and a `width`-lane `i16` result.
+priv fn sat_madd_wire(width: u32, target: str, sym_id: u64) -> BirWire {
+    simd_lane_leaf_wire(LaneOpKind.Madd, [
+        BirTypeNode.Simd { lane: .U8, width: width * 2 },
+        BirTypeNode.Simd { lane: .I8, width: width * 2 },
+        BirTypeNode.Simd { lane: .I16, width },
+    ], [0, 1], 2, target, sym_id)
+}
+
 priv fn widen_wire(signed: bool, target: str, sym_id: u64) -> BirWire {
     let lane: BirScalar = if signed { BirScalar.I8 } else { BirScalar.U8 }
     let kind: LaneOpKind = if signed { LaneOpKind.WidenI8 } else { LaneOpKind.WidenU8 }
@@ -708,6 +717,61 @@ test "madd lowers to portable IR on Generic and pmadd.wd on x86, and widen uses 
     assert !ir_wi.contains("shufflevector") && !ir_wi.contains("extractelement") && !ir_wi.contains("insertelement")
 }
 
+test "madd is pmaddwd on x86-64 without SSSE3, unless SSE2 is off, unknown, or floats are soft" {
+    for (cpu, features, target, has) in [
+        ("generic", "", "x86_64-unknown-linux-gnu", true), ("x86-64", "+sse3", "x86_64-apple-macosx15.0", true),
+        ("generic", "+soft-float", "x86_64-unknown-linux-gnu", false), ("generic", "-sse2", "x86_64-unknown-linux-gnu", false),
+        ("", "", "x86_64-unknown-linux-gnu", false), ("generic", "", "aarch64-unknown-linux-gnu", false),
+    ] {
+        for (width, times) in [(4u32, 1u64), (8, 2)] {
+            let u = ir_probe_unit(madd_wire(width, target, 0x8b31), [])?
+            u.simd_isa = .Generic
+            u.target_attrs = TargetCpuAttrs { cpu: cpu.clone(), features: features.clone() }
+            let ir = emit_fn_unit(u)?
+            assert std.text.count(ir, "call <4 x i32> @llvm.x86.sse2.pmadd.wd(") == (if has { times } else { 0 })
+            assert ir.contains("declare <4 x i32> @llvm.x86.sse2.pmadd.wd(") == has
+        }
+    }
+}
+
+test "sat_madd is pmaddubsw on x86 with SSSE3, and one clamping add elsewhere" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        for (width, isa, march, times) in [
+            (8u32, SimdIsa.X86Ssse3, "-mssse3", 1u64), (16, .X86Ssse3, "-mssse3", 2), (8, .X86Avx2, "-march=x86-64-v3", 1),
+            (16, .X86Avx2, "-march=x86-64-v3", 1), (16, .X86Avx512Bw, "-march=x86-64-v4", 1),
+        ] {
+            let u = ir_probe_unit(sat_madd_wire(width, "x86_64-unknown-linux-gnu", 0x8d01), [])?
+            u.simd_isa = isa
+            let asm = dot_compile_asm(cc, "sat_madd_x64", "x86_64-unknown-linux-gnu", ["-O3", march.clone()], emit_fn_unit(u)?)?
+            assert std.text.count(asm, "pmaddubsw") == times && !asm.contains("pmullw")
+        }
+        for (isa, target, flags) in [
+            (SimdIsa.Generic, "x86_64-unknown-linux-gnu", "-O3"), (.Neon, "aarch64-unknown-linux-gnu", "-O3"),
+            (.WasmSimd128, "wasm32-unknown-unknown", "-msimd128"),
+        ] {
+            for width in [8u32, 16] {
+                let u = ir_probe_unit(sat_madd_wire(width, target, 0x8d02), [])?
+                u.simd_isa = isa
+                let ir = emit_fn_unit(u)?
+                assert std.text.count(ir, "call <$width x i16> @llvm.sadd.sat.v${width}i16(") == 1 && !ir.contains("pmadd")
+                let asm = dot_compile_asm(cc, "sat_madd_portable", target, [flags.clone()], ir)?
+                // Split both into even and odd bytes, multiply, add: eight instructions for eight lanes,
+                // beside the loads, the store and the return.
+                if isa is .Neon && width == 8 {
+                    for (op, times) in [("\tmul\t", 2u64), ("ushr", 1), ("sshr", 2), ("sqadd", 1), ("shll", 0), ("uzp", 0)] { assert std.text.count(asm, op) == times }
+                    let work: u64 = 0
+                    for line in asm.split("\n") {
+                        let other = ["\t.", "\tld", "\tst", "\tret", "\t//"].any({ p => line.starts_with(p) })
+                        if line.starts_with("\t") && !other { work += 1 }
+                    }
+                    assert work == 8
+                }
+            }
+        }
+    }
+}
+
 test "clang-23 x86-64-v3, arm64 dotprod/portable, and wasm32 codegen for dot/madd/widen is tight and spill-free" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
@@ -797,7 +861,7 @@ test "clang-23 x86-64-v3, arm64 dotprod/portable, and wasm32 codegen for dot/mad
     }
 }
 
-test "host llvm and clang execution agrees with scalar references for udot, sdot, madd, and widen in portable and dotprod modes" {
+test "host llvm and clang execution agrees with scalar references for udot, sdot, madd, sat_madd, and widen in portable and dotprod modes" {
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
         if std.os.windows() { return }
@@ -818,6 +882,12 @@ test "host llvm and clang execution agrees with scalar references for udot, sdot
         harness.push("static int check_madd(madd_fn fn, int pairs) { _Alignas(16) int16_t a[16], b[16]; _Alignas(16) int32_t out[8]; for (int s = 0; s < 64; s++) { uint32_t seed = (uint32_t)s; for (int i = 0; i < pairs * 2; i++) { a[i] = (int16_t)(uint16_t)(seed * 257u + (uint32_t)i * 1237u + 3u); b[i] = (int16_t)(uint16_t)(seed * 509u + (uint32_t)i * 3571u + 11u); } if (s == 0) { for (int i = 0; i < pairs * 2; i++) { a[i] = -32768; b[i] = -32768; } } if (s == 1) { for (int i = 0; i < pairs * 2; i++) { a[i] = 32767; b[i] = 32767; } } fn(out, a, b); for (int k = 0; k < pairs; k++) { int64_t want = (int64_t)a[2 * k] * (int64_t)b[2 * k] + (int64_t)a[2 * k + 1] * (int64_t)b[2 * k + 1]; if ((uint32_t)out[k] != (uint32_t)want) return 1 + k; } } return 0; }\n")
         harness.push("static int check_widen_u8(void) { _Alignas(16) uint8_t a[16]; _Alignas(16) int16_t out[16]; for (int s = 0; s < 64; s++) { for (int i = 0; i < 16; i++) a[i] = (uint8_t)((uint32_t)s * 31u + (uint32_t)i * 17u + 5u); run_widen_u8(out, a); for (int i = 0; i < 16; i++) if (out[i] != (int16_t)a[i]) return 1 + i; } return 0; }\n")
         harness.push("static int check_widen_i8(void) { _Alignas(16) int8_t a[16]; _Alignas(16) int16_t out[16]; for (int s = 0; s < 64; s++) { for (int i = 0; i < 16; i++) a[i] = (int8_t)(uint8_t)((uint32_t)s * 31u + (uint32_t)i * 17u + 5u); run_widen_i8(out, a); for (int i = 0; i < 16; i++) if (out[i] != (int16_t)a[i]) return 1 + i; } return 0; }\n")
+        // Every `u8` with every `i8`, in both places of a pair, beside neighbours that push the sum past
+        // either end of `i16`.
+        harness.push("extern void run_sat8(int16_t *, const uint8_t *, const int8_t *);\nextern void run_sat16(int16_t *, const uint8_t *, const int8_t *);\n")
+        harness.push("static int check_sat(void (*fn)(int16_t *, const uint8_t *, const int8_t *), int w) { _Alignas(16) uint8_t a[32]; _Alignas(16) int8_t b[32]; _Alignas(16) int16_t out[16]; static const uint8_t na[] = {0, 255, 255, 1, 128}; static const int8_t nb[] = {0, 127, -128, -1, 77};\n")
+        harness.push("  for (int n = 0; n < 10; n++) for (int p = 0; p < 65536; p += w) { int at = n & 1; for (int i = 0; i < w; i++) { a[2 * i + at] = (uint8_t)(p + i); b[2 * i + at] = (int8_t)(uint8_t)((p + i) >> 8); a[2 * i + 1 - at] = na[n / 2]; b[2 * i + 1 - at] = nb[n / 2]; }\n")
+        harness.push("    fn(out, a, b); for (int i = 0; i < w; i++) { int want = a[2 * i] * b[2 * i] + a[2 * i + 1] * b[2 * i + 1]; want = want > 32767 ? 32767 : want < -32768 ? -32768 : want; if (out[i] != want) return 1 + i; } } return 0; }\n")
         harness.push("int main(void) {\n")
         harness.push("#if defined(REQUIRE_AVX2) && defined(__x86_64__)\n")
         harness.push("  __builtin_cpu_init();\n")
@@ -826,7 +896,7 @@ test "host llvm and clang execution agrees with scalar references for udot, sdot
         harness.push("  __builtin_cpu_init();\n")
         harness.push("  if (!(__builtin_cpu_supports(\"ssse3\") && __builtin_cpu_supports(\"sse4.2\") && __builtin_cpu_supports(\"popcnt\"))) return 0;\n")
         harness.push("#endif\n")
-        harness.push("  int e; if ((e = check_udot())) return 10 + e; if ((e = check_sdot())) return 30 + e; if ((e = check_madd(run_madd8, 4))) return 50 + e; if ((e = check_madd(run_madd16, 8))) return 70 + e; if ((e = check_widen_u8())) return 90 + e; if ((e = check_widen_i8())) return 110 + e; return 0;\n}\n")
+        harness.push("  int e; if ((e = check_udot())) return 10 + e; if ((e = check_sdot())) return 30 + e; if ((e = check_madd(run_madd8, 4))) return 50 + e; if ((e = check_madd(run_madd16, 8))) return 70 + e; if ((e = check_widen_u8())) return 90 + e; if ((e = check_widen_i8())) return 110 + e; if ((e = check_sat(run_sat8, 8))) return 130 + e; if ((e = check_sat(run_sat16, 16))) return 150 + e; return 0;\n}\n")
         shard_test_write("$dir/main.c", harness)?
         let sw_isa: SimdIsa = if host == "aarch64-apple-darwin" { .NeonCrypto } else { .Generic }
         let modes: Vec<(str, SimdIsa, TargetCpuAttrs, str)> = [
@@ -837,6 +907,7 @@ test "host llvm and clang execution agrees with scalar references for udot, sdot
         // `FEAT_DotProd`; non-Apple AArch64 (e.g. Linux) skips `"hw"` because stdlib exposes no
         // runtime `HWCAP_ASIMDDP` detection, avoiding `SIGILL` on pre-v8.2 cores.
         if std.os.host_cpu() is .X86_64 {
+            modes.push(("generic", .Generic, TargetCpuAttrs { cpu: "generic", features: "" }, ""))
             modes.push(("v2", .X86Ssse3, TargetCpuAttrs { cpu: "x86-64-v2", features: "" }, "-DREQUIRE_V2"))
             modes.push(("v3", .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3", features: "" }, "-DREQUIRE_AVX2"))
         } else if host == "aarch64-apple-darwin" && (std.os.host_cpu() is .Aarch64) {
@@ -851,12 +922,14 @@ test "host llvm and clang execution agrees with scalar references for udot, sdot
                 ("madd16", "madd16", .I32, 8u32, "ptr readonly align 16 %a, ptr readonly align 16 %b"),
                 ("widen_u8", "wu", .I16, 16u32, "ptr readonly align 16 %a"),
                 ("widen_i8", "wi", .I16, 16u32, "ptr readonly align 16 %a"),
+                ("sat8", "sat8", .I16, 8, "ptr readonly align 16 %a, ptr readonly align 16 %b"),
+                ("sat16", "sat16", .I16, 16, "ptr readonly align 16 %a, ptr readonly align 16 %b"),
             ]
             let ll_files: Vec<str> = Vec.new()
             for pi in 0..pairs.len() {
                 let (wrap, tag, ret_lane, ret_w, rest) = pairs[pi]
                 let sid = 0x8d01u64 + pi
-                let wire: BirWire = if tag == "udot" { udot_wire(host, sid) } else if tag == "sdot" { sdot_wire(host, sid) } else if tag == "madd8" { madd_wire(4u32, host, sid) } else if tag == "madd16" { madd_wire(8u32, host, sid) } else if tag == "wu" { widen_wire(false, host, sid) } else { widen_wire(true, host, sid) }
+                let wire: BirWire = if tag == "udot" { udot_wire(host, sid) } else if tag == "sdot" { sdot_wire(host, sid) } else if tag == "madd8" { madd_wire(4u32, host, sid) } else if tag == "madd16" { madd_wire(8u32, host, sid) } else if tag == "sat8" { sat_madd_wire(8, host, sid) } else if tag == "sat16" { sat_madd_wire(16, host, sid) } else if tag == "wu" { widen_wire(false, host, sid) } else { widen_wire(true, host, sid) }
                 let u = ir_probe_unit(wire, [])?
                 u.target_attrs = attrs.clone()
                 u.simd_isa = isa
