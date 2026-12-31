@@ -97,7 +97,7 @@ The next sync then brings the rewritten commits again under new IDs. Expect conf
 
 Vial is built with the Blood release in [`seed.json`](../../.github/release/seed.json). Anomaly moves it to each new release on `dev`, two hours after 0.0.26 came out, and that commit [stops the sync](#stops) until somebody has read it. If a release still isn't ours after 12 hours, an issue labelled `blood-release` opens.
 
-Sometimes `main` needs a feature that only our own compiler has. Then the seed is a [seed release](releases.md) of ours, and `seed.json` has `"repo": "vial-lang/vial"`. Without a `repo`, it's Anomaly's. When Anomaly releases again:
+Sometimes `main` needs a feature that only our own compiler has. Then the seed is a [seed release](releases.md) of ours, and `seed.json` has `"repo": "stonelanghq/stone"`. Without a `repo`, it's Anomaly's. When Anomaly releases again:
 
 - If their release has everything `main` uses, take their `seed.json`.
 - If it doesn't, merge the sync with our `seed.json` kept, then make a new seed release from `main` and move the seed to that. The issue closes once the seed is built on their release.

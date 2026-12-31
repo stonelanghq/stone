@@ -81,7 +81,7 @@ seed_tag_version() {
 }
 
 # validate_seed_manifest [path]: verify seed.json has a vX.Y.Z tag and 64-hex SHA-256 digests.
-# With "repo": "vial-lang/vial" it names a compiler of Vial's, tagged seed-vX.Y.Z-N.
+# With "repo": "stonelanghq/stone" it names a compiler of Vial's, tagged seed-vX.Y.Z-N.
 validate_seed_manifest() {
   local path="${1:-$(seed_manifest_path)}"
   command -v jq > /dev/null 2>&1 || die "jq is required to read $path."
@@ -93,7 +93,7 @@ validate_seed_manifest() {
     type == "object" and
     (keys - ["repo"] == ["sha256", "tag"]) and
     (if has("repo") then .repo else "anomalyco/blood" end) as $repo |
-    ({"anomalyco/blood": ["v", ""], "vial-lang/vial": ["seed-v", "-[1-9][0-9]*"]}[$repo | tostring]) as $around |
+    ({"anomalyco/blood": ["v", ""], "stonelanghq/stone": ["seed-v", "-[1-9][0-9]*"]}[$repo | tostring]) as $around |
     ($around != null) and
     (.tag | type == "string" and test("\\A" + $around[0] + "(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)" + $around[1] + "\\z")) and
     (.sha256 | type == "object") and
