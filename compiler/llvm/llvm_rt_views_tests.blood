@@ -210,6 +210,27 @@ test "a one-byte push is small enough for LLVM to inline push_byte into push_sca
     }
 }
 
+/// The code that pushes a literal of `len` bytes.
+priv fn push_literal_ir(len: u64, ptr_width: PtrWidth = .B64) -> str fails { BodyGap } {
+    let (c, fe, memo, m) = str_push_ctx()
+    fe.ptr_width = ptr_width
+    fe.frame.str_lits.insert(1, StrLit { sym: "@.lit", len })
+    let out = ""
+    push_rt_view(mut out, mut fe, c, m, mut memo, .StrPush { place: root_bir_place(0), src: 1 })?
+    out
+}
+
+test "a one-byte literal reaches a short string in registers, and a longer one goes through memory" {
+    let (_, _, memo, m) = str_push_ctx()
+    let in_registers = "${rt_symbol_in(m, memo, "std.rt.str_push_ascii")?}("
+    let through_memory = "${rt_symbol_in(m, memo, "std.rt.str_push_slow_place")?}("
+    // A string that has to grow still goes through memory: that's its fastest way.
+    assert push_literal_ir(1)?.contains(in_registers) && push_literal_ir(1)?.contains(through_memory)
+    assert push_literal_ir(2)?.contains(through_memory) && !push_literal_ir(2)?.contains(in_registers)
+    // A 32-bit `str` keeps its bytes in other words.
+    assert push_literal_ir(1, .B32)?.contains(through_memory) && !push_literal_ir(1, .B32)?.contains(in_registers)
+}
+
 /// The code `text[lo..hi]` becomes, with `text` a literal in a register.
 priv fn cut_literal_ir(text: str) -> str fails { BodyGap } {
     let m = empty_module()
@@ -1107,4 +1128,62 @@ test "value_frame records str_lits first-wins by register and skips uninterned o
     push_rt_view(mut out, mut fe, c, m, mut memo, .StrEq { dst: dst_reg, lhs: view_reg, rhs: last_idx.to_u32() })?
     assert out.contains("call i32 @memcmp(ptr %tvp_0, ptr ${syms[last_idx]}, i64 6)")
     assert !out.contains("%veqz_")
+}
+
+test "push_utf8_boundary skips constant offset 0 and keeps non-zero checks" {
+    let m = empty_module()
+    m.types = [.Str, .View { elem: 0 }, .Scalar { scalar: .U64 }]
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 1, slots: [],
+        reg_types: [0, 1, 2, 2, 2, 2],
+        blocks: [BirBlock { id: 0, label: "entry", insts: Vec.new(), term: .Return { value: 1, origin: .None }, loop_origin: .None }],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    let memo = emit_memo(m)
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    let c = FnCtx {
+        f: f.clone(), target: .X86_64Linux, abi: for_function(m, mut memo.abi, f),
+        ownership: FnOwnership { slots: [], regs: Vec.filled(6, fl), blocks: [] },
+        strings: static_strings(),
+    }
+    let regs: Vec<str> = ["%r_0", "%r_1", "%r_2", "%r_3", "%r_4", "%r_5"]
+    let at = Option.Some(InstPosition { block: 0, index: 0, origin: .Some(11) })
+
+    // Direct call with constant "0" emits nothing and leaves the trap table untouched.
+    let fe_dir = str_slice_test_emitter(regs, at)
+    let out_dir = ""
+    push_utf8_boundary(mut out_dir, mut fe_dir, "%p", "%n", "0")
+    assert out_dir == ""
+    assert fe_dir.traps.sites.len() == 0
+
+    // s[0..hi] (via bind_frame_const): skips lo=0, keeps hi=%r_3 check.
+    let fe_pre = str_slice_test_emitter(regs, at)
+    bind_frame_const(mut fe_pre.frame, 2, .Scalar { scalar: .U64, bits: 0 })
+    let out_pre = ""
+    push_rt_view(mut out_pre, mut fe_pre, c, m, mut memo, .StrSlice { dst: 1, src: 0, start: 2, end: 3, bounds: .Checked })?
+    assert out_pre.split("__blood_trap_utf8_boundary").len() == 2
+    assert !out_pre.contains("icmp eq i64 0,")
+    assert out_pre.contains("icmp eq i64 %r_3,")
+
+    // s[0..0]: skips both boundary checks.
+    let fe_zz = str_slice_test_emitter(regs, at)
+    bind_frame_const(mut fe_zz.frame, 2, .Scalar { scalar: .U64, bits: 0 })
+    bind_frame_const(mut fe_zz.frame, 3, .Scalar { scalar: .U64, bits: 0 })
+    let out_zz = ""
+    push_rt_view(mut out_zz, mut fe_zz, c, m, mut memo, .StrSlice { dst: 1, src: 0, start: 2, end: 3, bounds: .Proved })?
+    assert !out_zz.contains("__blood_trap_utf8_boundary")
+
+    // s[1..2] and dynamic s[lo..hi]: keep both boundary checks.
+    let fe_nz = str_slice_test_emitter(regs, at)
+    bind_frame_const(mut fe_nz.frame, 4, .Scalar { scalar: .U64, bits: 1 })
+    bind_frame_const(mut fe_nz.frame, 5, .Scalar { scalar: .U64, bits: 2 })
+    let out_nz = ""
+    push_rt_view(mut out_nz, mut fe_nz, c, m, mut memo, .StrSlice { dst: 1, src: 0, start: 4, end: 5, bounds: .Proved })?
+    assert out_nz.split("__blood_trap_utf8_boundary").len() == 3
+
+    let fe_dyn = str_slice_test_emitter(regs, at)
+    let out_dyn = ""
+    push_rt_view(mut out_dyn, mut fe_dyn, c, m, mut memo, .StrSlice { dst: 1, src: 0, start: 2, end: 3, bounds: .Proved })?
+    assert out_dyn.split("__blood_trap_utf8_boundary").len() == 3
 }

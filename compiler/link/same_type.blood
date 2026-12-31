@@ -1,0 +1,154 @@
+/// Settles `std.mem.same_type<A, B>()` in a generic copy, where both types are known, and drops the
+/// code only the other answer leads to. This runs before anything asks for the functions a copy
+/// calls, so `sort<str>` never compiles the integer sorts behind `if same_type<T, u64>()`.
+///
+/// Costs one pass over the ops of each generic copy, and a rewrite of the few that call `same_type`.
+namespace blood.link;
+
+/// What one round of [[learn]] has worked out about a graph. Temps and slots go by index.
+priv struct TypeTests {
+    /// The row of `std.mem.same_type`.
+    priv same_type: u32
+    /// The `bool` temps whose value can only be one thing.
+    priv known: Map<u64, bool> = Map.new()
+    /// The blocks that can still run.
+    priv live: Vec<bool> = []
+    /// What the live blocks store in each join slot, where `&&`, `||` and `if` leave their value.
+    /// `None` once two of them disagree or one isn't known.
+    priv joined: Map<u64, Option<bool>> = Map.new()
+}
+
+priv fn TypeTests.value_of(t: TypeTests, temp: blood.cfg.TempId) -> Option<bool> {
+    t.known.get_cloned(blood.Ordinal.index(temp))
+}
+
+/// Where a branch goes when its condition is known.
+priv fn TypeTests.only_target(t: TypeTests, term: blood.cfg.Term) -> Option<blood.cfg.BlockId> {
+    let .Branch { cond, yes, no } = term else { return .None }
+    .Some(if t.value_of(cond) ?? return .None { yes } else { no })
+}
+
+/// The row a call with two type arguments and no others names: the shape of `std.mem.same_type`.
+pub fn type_test_row(env: blood.Sigs, op: blood.cfg.Op) -> Option<u32> {
+    let .Call { callee: .Slot { slot }, args, type_args, .. } = op else { return .None }
+    if args.len() == 0 && type_args.len() == 2 { .Some(env.slot[slot.to_u64()]) } else { .None }
+}
+
+/// The answer `op` gives, if it calls `same_type` on two types whose identity is known.
+priv fn type_test_answer(g: blood.cfg.Cfg, env: blood.Sigs, same_type: u32, op: blood.cfg.Op) -> Option<bool> {
+    if type_test_row(env, op) != .Some(same_type) { return .None }
+    let .Call { type_args, .. } = op else { return .None }
+    let a = blood.cfg.type_id_of(env, g.types, type_args[0]) ?? return .None
+    let b = blood.cfg.type_id_of(env, g.types, type_args[1]) ?? return .None
+    .Some(a.lo == b.lo && a.hi == b.hi)
+}
+
+/// The join slot `place` is, if it's a whole temp.
+priv fn join_slot(g: blood.cfg.Cfg, place: blood.cfg.PlaceId) -> Option<u64> {
+    let p = g.place_view(place)
+    if p.root is .Temp { temp } && p.steps.len() == 0 { .Some(blood.Ordinal.index(temp)) } else { .None }
+}
+
+priv fn mark_live(g: blood.cfg.Cfg, mut t: TypeTests) {
+    t.live = Vec.filled(g.blocks.rows.len(), false)
+    let work: Vec<blood.cfg.BlockId> = [g.entry]
+    loop {
+        let i = blood.Ordinal.index(work.pop() ?? break)
+        if t.live[i] { continue }
+        t.live[i] = true
+        let term = g.blocks.rows[i].term
+        match t.only_target(term) {
+            .Some(to) => work.push(to)
+            .None => work.append_move(blood.cfg.term_targets(term))
+        }
+    }
+}
+
+/// Fills are all that matters here. A program can't name a join slot, so it can't read one again
+/// after lending it as `mut`, and splicing a call only lets a `mut` parameter stand for a local.
+priv fn gather_joins(g: blood.cfg.Cfg, mut t: TypeTests) {
+    t.joined = Map.new()
+    for i in 0..t.live.len() {
+        if !t.live[i] { continue }
+        for id in g.blocks.rows[i].ops {
+            let .Fill { dst, src } = g.op_view(id) else { continue }
+            let slot = join_slot(g, dst) ?? continue
+            let value = t.value_of(src)
+            if t.joined.get_cloned(slot) is .Some(before) && before != value { value = .None }
+            t.joined.insert(slot, value)
+        }
+    }
+}
+
+/// The `bool` temp `op` defines and its value, when that can only be one thing.
+priv fn known_result(g: blood.cfg.Cfg, env: blood.Sigs, t: TypeTests, op: blood.cfg.Op) -> Option<(blood.cfg.TempId, bool)> {
+    match op {
+        .Call { dst, .. } => .Some((dst, type_test_answer(g, env, t.same_type, op) ?? return .None))
+        .Pure { dst, scalar: .Lit { bits }, .. } if bits <= 1 => .Some((dst, bits == 1))
+        .Pure { dst, scalar: .Unary { op: .Not }, args, .. } => {
+            let .Temp { temp } = args[0] else { return .None }
+            .Some((dst, !(t.value_of(temp) ?? return .None)))
+        }
+        .Read { dst, site } => {
+            let slot = join_slot(g, blood.at(g.uses, site).place) ?? return .None
+            let value = t.joined.get_cloned(slot) ?? return .None
+            .Some((dst, value ?? return .None))
+        }
+        _ => .None
+    }
+}
+
+/// Works out every temp and branch that `same_type` settles. Knowing a branch takes blocks away,
+/// which can settle a join after it, so this repeats until a round learns nothing. Losing a block
+/// never makes a known value wrong, so nothing has to be taken back.
+priv fn learn(g: blood.cfg.Cfg, env: blood.Sigs, same_type: u32) -> TypeTests {
+    let t = TypeTests { same_type }
+    loop {
+        mark_live(g, mut t)
+        gather_joins(g, mut t)
+        let before = t.known.len()
+        for i in 0..t.live.len() {
+            if !t.live[i] { continue }
+            for id in g.blocks.rows[i].ops {
+                if known_result(g, env, t, g.op_view(id)) is .Some((dst, value)) {
+                    t.known.insert(blood.Ordinal.index(dst), value)
+                }
+            }
+        }
+        if t.known.len() == before { return t }
+    }
+}
+
+/// `g`'s ops with each answered `same_type` call replaced by its answer.
+priv fn answered_ops(g: blood.cfg.Cfg, env: blood.Sigs, same_type: u32) -> blood.Column<blood.cfg.OpId, blood.cfg.Op> {
+    let ops = blood.Column.new<blood.cfg.OpId, blood.cfg.Op>()
+    for op in g.ops.rows {
+        let answer = type_test_answer(g, env, same_type, op)
+        blood.Column.append(mut ops, if op is .Call { dst, .. } && answer is .Some(yes) {
+            .Pure { dst, scalar: .Lit { bits: if yes { 1 } else { 0 } }, args: [], traps: false }
+        } else { op.clone() })
+    }
+    ops
+}
+
+/// Answers each call of `std.mem.same_type`, which is row `same_type`, and removes the blocks
+/// nothing reaches once the branches on those answers are plain jumps.
+pub fn fold_type_tests(mut input: InstanceInput, key: CanonInstKey, same_type: u32) fails { blood.Unsupported } {
+    let t = learn(input.cfg, input.env, same_type)
+    let g = input.cfg.clone()
+    g.ops = answered_ops(input.cfg, input.env, same_type)
+    let blocks = g.blocks.rows.clone()
+    for i in 0..blocks.len() {
+        if t.only_target(blocks[i].term) is .Some(to) { blocks[i].term = .Goto { to } }
+    }
+    let uses = g.uses.rows.clone()
+    let closures = g.closures.clone()
+    let _ = blood.cfg.compact(mut g, mut blocks, mut uses, Set.new<blood.cfg.OpId>(), [], mut closures)?
+    g.closures = move closures
+    blood.cfg.seal(mut g, move blocks, move uses)
+    g.prune_closures()?
+    g.validate()?
+    g.header.hash = blood.zero_hash()
+    g.header.hash = instance_hash(g.compute_hash(), blood.DefSubject.id(key.def))
+    input.cfg = move g
+}

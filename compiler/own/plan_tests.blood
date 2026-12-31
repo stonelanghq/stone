@@ -1318,13 +1318,31 @@ priv fn pt_call_passes_by_place_no_alloc(g: blood.cfg.Cfg, env: blood.cfg.WriteE
 }
 
 @budget(max_heap_allocs: 0)
-priv fn pt_op_reads_temp_no_alloc(g: blood.cfg.Cfg, oi: u64, want: blood.cfg.TempId) -> bool {
-    plan_op_reads_temp(g, oi, want)
+priv fn pt_sv_reads_temp_no_alloc(sv: PlanStrViewIndex, oi: u64, want: blood.cfg.TempId) -> bool {
+    let ti = blood.Ordinal.index(want)
+    if ti + 1 >= sv.temp_read_off.len() { return false }
+    let lo = sv.temp_read_off[ti].to_u64()
+    let hi = sv.temp_read_off[ti + 1].to_u64()
+    for k in lo..hi {
+        if sv.temp_read_ops[k].to_u64() == oi { break true }
+    } else { false }
 }
 
 @budget(max_heap_allocs: 0)
 priv fn pt_op_names_slot_no_alloc(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, oi: u64, slot: u64) -> bool {
     plan_op_names_slot(g, env, oi, slot)
+}
+
+/// Whether `plan_op_named_slots` lists exactly the slots `plan_op_names_slot` finds, op by op.
+priv fn pt_named_slots_agree(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv) -> bool {
+    for oi in 0..g.ops.rows.len() {
+        let named: Vec<u64> = []
+        plan_op_named_slots(g, env, oi, mut named)
+        for slot in 0..140u64 {
+            if pt_op_names_slot_no_alloc(g, env, oi, slot) != named.contains(slot) { return false }
+        }
+    }
+    true
 }
 
 priv fn pt_dummy_block(value: blood.cfg.TempId) -> blood.cfg.Block {
@@ -1573,7 +1591,7 @@ test "plan_call_passes_by_place excludes only non-Mut by-value Call args and nev
     assert !pt_call_passes_by_place_no_alloc(g, env, non_call, r0)
 }
 
-test "plan_op_scan keeps plan_used_temps, plan_op_reads_temp, and plan_op_names_slot aligned across all Op variants" {
+test "plan_op_scan keeps plan_used_temps, PlanStrViewIndex, and plan_op_names_slot aligned across all Op variants" {
     let g = blood.cfg.Cfg { entry: blood.Ordinal.of(0u64), header: blood.cfg.FnHeader { param_count: 0, ret: blood.TY_ZERO } }
     let l0: blood.LocalId = blood.Ordinal.of(0u64)
     let l1: blood.LocalId = blood.Ordinal.of(1u64)
@@ -1610,7 +1628,7 @@ test "plan_op_scan keeps plan_used_temps, plan_op_reads_temp, and plan_op_names_
     let _ = blood.push_id(mut g.ops, blood.cfg.Op.Call {
         dst: ts[9], callee: blood.Callee.Slot { slot: 0u16 },
         args: [blood.cfg.Arg.Temp { temp: ts[10] }, blood.cfg.Arg.Site { site: u_call }],
-        type_args: [], evidence: [], conventions: [],
+        type_args: [], evidence: [], conventions: [blood.Binder.View, blood.Binder.View],
     })                                                                                                                      // 4
     let _ = blood.push_id(mut g.ops, blood.cfg.Op.Intrinsic {
         dst: ts[13], row: blood.intrinsics.IntrinsicId.BufGet,
@@ -1625,10 +1643,15 @@ test "plan_op_scan keeps plan_used_temps, plan_op_reads_temp, and plan_op_names_
     let _ = blood.push_id(mut g.ops, blood.cfg.Op.Leave { arena: blood.Ordinal.of(0u64) })                                  // 10
     let _ = blood.push_id(mut g.ops, blood.cfg.Op.ScopeEnd { locals: [l0, l1] })                                            // 11
     let _ = blood.push_id(mut g.ops, blood.cfg.Op.SpliceMut { site: u_spl })                                                // 12
+    let _ = blood.push_id(mut g.ops, blood.cfg.Op.Call {
+        dst: ts[26], callee: blood.Callee.Local { local: 1u32 }, args: [], type_args: [], evidence: [], conventions: [],
+    })                                                                                                                      // 13
     // ts[24] is read only by Return terminator; ts[25] is unread.
     let _ = blood.push_id(mut g.blocks, pt_dummy_block(ts[24]))
 
     let used = plan_used_temps(g)
+    let sv = PlanStrViewIndex {}
+    str_view_index_ensure_cfg(mut sv, g)
     // Def-only temps (0, 7, 9, 13, 16, 18) and unused temps (25, 26) are false; all others true.
     let want_used = [
         false, true, true, true, true, true, true, false, true,
@@ -1638,7 +1661,7 @@ test "plan_op_scan keeps plan_used_temps, plan_op_reads_temp, and plan_op_names_
     assert used.len() == want_used.len()
     for ti in 0..ts.len() {
         let any_op = for oi in 0..g.ops.rows.len() {
-            if pt_op_reads_temp_no_alloc(g, oi, ts[ti]) { break true }
+            if pt_sv_reads_temp_no_alloc(sv, oi, ts[ti]) { break true }
         } else { false }
         let expected_used = any_op || ti == 24
         assert used[ti] == expected_used
@@ -1655,6 +1678,8 @@ test "plan_op_scan keeps plan_used_temps, plan_op_reads_temp, and plan_op_names_
     assert !pt_op_names_slot_no_alloc(g, env_empty, 10, 0)
     assert !pt_op_names_slot_no_alloc(g, env_empty, 11, 0)
     assert !pt_op_names_slot_no_alloc(g, env_empty, 11, 1)
+    assert pt_op_names_slot_no_alloc(g, env_empty, 13, 1)
+    assert pt_named_slots_agree(g, env_empty)
 
     // Map each temp ti -> slot (100 + ti). Defs and place roots match; Step.Element indices do NOT.
     let env = pt_borrow_env(g, 0)
@@ -1686,6 +1711,8 @@ test "plan_op_scan keeps plan_used_temps, plan_op_reads_temp, and plan_op_names_
     assert !pt_op_names_slot_no_alloc(g, env, 5, 115)
     assert !pt_op_names_slot_no_alloc(g, env, 7, 120)
     assert !pt_op_names_slot_no_alloc(g, env, 12, 123)
+    assert pt_op_names_slot_no_alloc(g, env, 13, 126)
+    assert pt_named_slots_agree(g, env)
 }
 
 test "plan_unwind_order matches sparse and dense grouping, tie-breaking, cycles, and edge-set promotion" {

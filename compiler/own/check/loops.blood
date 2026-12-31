@@ -165,11 +165,11 @@ priv fn check_reaches_any(g: blood.cfg.Cfg, rpo: RpoCfg, from: blood.cfg.OpId, r
 priv fn check_call_authority(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, flow: FlowResult, cur: StateCursor, id: blood.cfg.OpId, arg: blood.cfg.Arg, path: OwnPathId, mut memo: Option<TypeMemo>, mut out: CheckResult) {
     let ix = blood.Ordinal.index(path)
     if d.tree.paths[ix].root is .Local(local) && d.local_root_cap[blood.Ordinal.index(local)] is .ReadOnly {
-        check_note(g, mut out, id, .CannotMutateImmutableBorrow, .Some(path), d)
+        check_note_ro_write(g, mut out, id, path, d)
     } else {
         check_in_place_authority(g, d, mode, flow, cur, path, .Write, id, mut out)
     }
-    if !check_handles_writable_in(g, env, d, flow, cur, path, mut memo) { check_note(g, mut out, id, .CannotMutateImmutableBorrow, .Some(path), d) }
+    check_note_handle_write(g, env, d, flow, cur, id, path, mut memo, mut out)
 }
 
 /// Whether `dst` names the whole local `target` with no projections.
@@ -362,6 +362,55 @@ priv fn OpReach.is_reachable(r: OpReach) -> bool {
     r is .Reachable || r is .Shared
 }
 
+/// An `Op.Read` that takes the linear value at `path` out of temp `from` into temp `taken`.
+@derive(Copy)
+priv struct TempTake { from: blood.cfg.TempId, taken: blood.cfg.TempId, path: OwnPathId }
+
+/// Marks a temp consumed once a take that is consumed itself leaves nothing linear in it. A nested
+/// `match move` reads its inner switched temp out of the outer one, so this climbs from the innermost.
+priv fn check_consume_field_takes(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, takes: Vec<TempTake>, mut consumed: Vec<bool>) {
+    let grants = type_grants(g.header.hash, g.types, env, g.evidence, g.header.linear_params)
+    let memo = type_memo_new()
+    let changed = true
+    while changed {
+        changed = false
+        for take in takes {
+            let fi = blood.Ordinal.index(take.from)
+            if consumed[fi] || !consumed[blood.Ordinal.index(take.taken)] { continue }
+            if check_take_leaves_linear(grants, g, env, d, mut memo, g.temp_ty(take.from), take.path) { continue }
+            consumed[fi] = true
+            changed = true
+        }
+    }
+}
+
+/// Whether a value of `ty` still holds something linear once `path` is moved out of it: a linear field
+/// beside one of its steps. A step whose siblings cannot be listed (an element) counts as leaving some.
+priv fn check_take_leaves_linear(grants: TypeGrants, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut memo: TypeMemo, ty: blood.TyId, path: OwnPathId) -> bool {
+    let stack: Vec<StackFrame> = []
+    let prefix: Vec<blood.PathStep> = []
+    for step in d.tree.paths[blood.Ordinal.index(path)].steps {
+        let parent = own_project_key(g.header.hash, g.types, env, mut memo, ty, prefix) ?? return true
+        let index: u32 = 0
+        loop {
+            let (sibling, taken): (blood.PathStep, u32) = match step {
+                .Field { index: at } => (.Field { index }, at)
+                .VariantField { variant, index: at } => (.VariantField { variant, index }, at)
+                _ => return true
+            }
+            let .Some(key) = own_project_step(g.header.hash, g.types, env, mut memo, parent, sibling) else {
+                // Past the last field, unless the lookup failed before the one that was taken.
+                if index <= taken { return true }
+                break
+            }
+            if index != taken && tm_is_or(grants, g.types, env, mut memo, TypeQ.Linear, mut stack, key.home, key.ty, 1, true) { return true }
+            index += 1
+        }
+        prefix.push(step)
+    }
+    false
+}
+
 /// Every linear value is consumed: a temp an op defines, and a join slot (a temp filled as a
 /// place) that some use must take out whole.
 priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, mut out: CheckResult) {
@@ -406,7 +455,7 @@ priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mo
     // discharge a non-reaching bind.
     let nl = g.locals.rows.len()
     let bound_local: Vec<bool> = []
-    let temp_parent: Vec<Option<blood.cfg.TempId>> = Vec.filled(g.temps.rows.len(), Option<blood.cfg.TempId>.None)
+    let field_takes: Vec<TempTake> = []
     let grants: Option<TypeGrants> = Option.None
     let memo: Option<TypeMemo> = Option.None
     for oi in 0..g.ops.rows.len() {
@@ -430,8 +479,11 @@ priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mo
                 }
             }
             blood.cfg.Op.Read { dst, site } => {
-                if g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(site)].place)].root is blood.cfg.Root.Temp { temp } {
-                    temp_parent[blood.Ordinal.index(dst)] = Option.Some(temp)
+                let place = g.uses.rows[blood.Ordinal.index(site)].place
+                if g.places.rows[blood.Ordinal.index(place)].root is blood.cfg.Root.Temp { temp }
+                    && d.type_own[blood.Ordinal.index(g.temp_ty(temp))].linear
+                    && d.type_own[blood.Ordinal.index(g.temp_ty(dst))].linear {
+                    field_takes.push(TempTake { from: temp, taken: dst, path: flow_path(g, d, place) })
                 }
             }
             _ => ()
@@ -468,22 +520,10 @@ priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mo
             }
         }
     }
-    // Nested `match move` reads an inner switched temp out of an outer switched temp: consuming
-    // the inner payload discharges every enclosing switched temp along that chain.
-    let prop = true
-    while prop {
-        prop = false
-        for ti in 0..consumed.len() {
-            if consumed[ti] && temp_parent[ti] is Option.Some(parent) {
-                let pi = blood.Ordinal.index(parent)
-                if !consumed[pi] { consumed[pi] = true; prop = true }
-            }
-        }
-    }
-    // A reached return or raise uses up its value after propagation: a returned linear temp
-    // discharges itself (and a direct join-slot fill), while returning a projected/moved field
-    // (`return p.n`, `return Two { a: Fd, b: Fd }.a`) never discharges the temp holding siblings.
-    // `return p.n` forms a `temp_parent` edge when `p` is a temp.
+    // A reached return or raise uses up its value: a returned linear temp discharges itself (and a
+    // direct join-slot fill). A returned field discharges the temp it came out of only if that
+    // leaves nothing linear there (`return conn().fd`, never `return pair().a`), so field takes
+    // are judged after this.
     for bi in 0..g.blocks.rows.len() {
         if bi >= mode.rpo.reached.len() || !mode.rpo.reached[bi] { continue }
         match g.blocks.rows[bi].term {
@@ -494,6 +534,7 @@ priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mo
             _ => ()
         }
     }
+    if field_takes.len() != 0 { check_consume_field_takes(g, env, d, field_takes, mut consumed) }
     let slot_noted = Vec.filled(g.temps.rows.len(), false)
     for oi in 0..g.ops.rows.len() {
         let blood.cfg.Op.Fill { dst } = g.ops.rows[oi] else { continue }

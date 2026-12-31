@@ -1,0 +1,321 @@
+/// Brings Anomaly's `dev` into Vial's `main` through one pull request at a time. See `docs/vial/sync.md`.
+namespace vial_ci;
+
+/// The label of the pull request, and what finds it again an hour later.
+priv const SYNC_LABEL: str = "sync"
+/// The label of the issue that names a commit which needs a person.
+priv const STOP_LABEL: str = "sync-stop"
+/// The label of an issue whose title ends with a commit that must stay out, with everything after it.
+priv const HOLD_LABEL: str = "sync-hold"
+
+/// Anomaly's files that run with access to our repository, or decide what does. A person reads each
+/// change to them before it reaches any branch of ours.
+priv const GUARDED_PATHS: [str; 4] = [".github/actions/", ".github/release/", ".github/workflows/", "tools/vial/"]
+
+/// How many of Anomaly's commits a comment lists. GitHub refuses one over 65,536 characters.
+priv const LISTED_COMMITS: u64 = 200
+
+/// How long a pull request may wait for its speed to be measured, in seconds.
+priv const SPEED_GRACE: i64 = 3 * 3600
+
+/// The two branches that a sync brings together.
+priv struct SyncRefs {
+    priv main: str,
+    /// Anomaly's. Only the commits on its first-parent line count, for syncs and holds alike: they squash
+    /// every pull request, so today that's all of them.
+    priv upstream: str,
+}
+
+/// What the hourly run finds the open pull request doing. New commits only join one that can't land as
+/// it is: a push starts every check over, and with one an hour nothing would ever land.
+@derive(Copy, std.Eq, std.Show)
+priv enum PullState {
+    /// In the merge queue.
+    Queued
+    /// Its checks failed, or the queue dropped it.
+    Failed
+    /// The speed gate found a slower row.
+    Slow
+    /// Nobody has measured its head yet.
+    Unmeasured
+    /// Fast enough, so it may join the queue once its checks pass.
+    Cleared
+}
+
+priv fn pull_state(pull: SyncPull) -> PullState {
+    if pull.queued { return .Queued }
+    let running = pull.checks == "PENDING" || pull.checks == "EXPECTED"
+    if !running && (pull.checks == "FAILURE" || pull.checks == "ERROR" || pull.removed_at > pull.committed_at) { return .Failed }
+    match speed_of(pull.head, pull.notes) {
+        .None => .Unmeasured
+        .Some(.Level) => .Cleared
+        .Some(.Slower) => .Slow
+    }
+}
+
+/// Runs `gh` in `repo` and returns what it printed.
+priv fn gh(repo: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.command("gh")
+    std.sys.in_dir(mut cmd, repo)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => fail Error { message: "gh ${args[0]} ${args[1]} failed: ${output.stderr.trim()}" },
+        _ => ?,
+    }
+    out.stdout
+}
+
+/// An issue, as `gh issue list --json number,title` prints it.
+@derive(std.Json)
+priv struct Issue {
+    priv number: u64,
+    priv title: str,
+}
+
+priv fn open_issues(repo: str, label: str) -> Vec<Issue> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let text = gh(repo, ["issue", "list", "--label", label.clone(), "--state", "open", "--limit", "100", "--json", "number,title"])?
+    std.json.decode<Vec<Issue>>(text) ?? fail Error { message: "GitHub listed the issues in an unexpected shape" }
+}
+
+/// The commits that `issues` hold back: the last word of each title, in full.
+priv fn held_commits(repo: str, issues: Vec<Issue>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let held: Vec<str> = []
+    for issue in issues {
+        let words = std.text.split_whitespace(issue.title)
+        if words.is_empty() { fail Error { message: "issue #${issue.number} should end with the commit to hold back" } }
+        held.push(git(repo, ["rev-parse", "--verify", "--end-of-options", "${words[words.len() - 1]}^{commit}"])?.trim())
+    }
+    held
+}
+
+/// Anomaly's commits that `HEAD` lacks, oldest first, up to the first one in `held`.
+priv fn commits_to_sync(repo: str, upstream: str, held: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let commits = git(repo, ["rev-list", "--first-parent", "--reverse", "--end-of-options", "HEAD..$upstream"])?.lines()
+    let end = commits.len()
+    for commit in held {
+        if (try commits.index_of(commit)) is .Ok(at) { end = std.num.min(end, at) }
+        else if !is_ancestor(repo, commit, "HEAD")? { fail Error { message: "$commit is held back, but it isn't on the first-parent line of $upstream" } }
+    }
+    commits.slice(0, end)
+}
+
+/// How many of `commits`, from the first, leave [[GUARDED_PATHS]] alone.
+priv fn unguarded_count(repo: str, upstream: str, commits: Vec<str>) -> u64 needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let args: Vec<str> = ["rev-list", "--first-parent", "HEAD..$upstream", "--"]
+    for path in GUARDED_PATHS { args.push(":(top)$path") }
+    let guarded = git(repo, args)?.lines()
+    for i in 0..commits.len() { if guarded.contains(commits[i]) { return i } }
+    commits.len()
+}
+
+/// The files that would conflict if `commit` were merged into `HEAD`. Nothing is checked out.
+priv fn conflicts_with(repo: str, commit: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let cmd = std.sys.command("git")
+    std.sys.in_dir(mut cmd, repo)
+    for a in ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "HEAD", commit.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    match out.status {
+        .Code(0) => [],
+        .Code(1) => {
+            // The merged tree's ID comes first.
+            let entries = split_nul(out.stdout)
+            entries.slice(1, entries.len())
+        },
+        _ => fail Error { message: "git merge-tree failed: ${out.stderr.trim()}" },
+    }
+}
+
+/// How many of `commits`, from the first, to merge into `HEAD`: all of them when the last one merges
+/// cleanly, even if one before it wouldn't have. Otherwise a merge that conflicts is taken to conflict
+/// for every later commit too, so a day of commits takes about ten tries.
+priv fn clean_count(repo: str, commits: Vec<str>) -> u64 needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if commits.is_empty() || conflicts_with(repo, commits[commits.len() - 1])?.is_empty() { return commits.len() }
+    let clean: u64 = 0
+    let conflicting = commits.len()
+    while conflicting - clean > 1 {
+        let middle = clean + (conflicting - clean) / 2
+        if conflicts_with(repo, commits[middle - 1])?.is_empty() { clean = middle } else { conflicting = middle }
+    }
+    clean
+}
+
+/// A commit of Anomaly's that needs a person, and why.
+priv struct Stop {
+    priv commit: str,
+    priv why: str,
+    priv files: Vec<str>,
+}
+
+/// The first of `commits` that can't go in by itself. The `clean` before it can.
+priv fn first_stop(repo: str, commits: Vec<str>, unguarded: u64, clean: u64) -> Option<Stop> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if clean < unguarded {
+        let commit = commits[clean].clone()
+        return .Some(Stop { why: "conflicts with ours", files: conflicts_with(repo, commit)?, commit })
+    }
+    let .Some(commit) = commits.get_cloned(unguarded) else { return .None }
+    let args: Vec<str> = ["diff-tree", "-r", "-m", "--first-parent", "--no-commit-id", "--name-only", "-z", commit.clone(), "--"]
+    for path in GUARDED_PATHS { args.push(":(top)$path") }
+    .Some(Stop { why: "changes files that need reading first", files: split_nul(git(repo, args)?), commit })
+}
+
+/// `commit` as an abbreviated ID and its subject. Anomaly's `#123` and `@name` would link to our issues
+/// and notify people, so the subject is always code.
+priv fn commit_line(repo: str, commit: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    code_span(git(repo, ["log", "-1", "--format=%h %s", commit.clone()])?)
+}
+
+/// Keeps one open issue for `stop`, and closes those for commits that no longer stop anything.
+priv fn report_stop(repo: str, stop: Option<Stop>) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let title = if stop is .Some(s) { "Sync stops at ${git(repo, ["rev-parse", "--short=12", s.commit.clone()])?.trim()}" } else { "" }
+    let known = false
+    for issue in open_issues(repo, STOP_LABEL)? {
+        if issue.title == title { known = true } else { let _ = gh(repo, ["issue", "close", "${issue.number}"])? }
+    }
+    let .Some(s) = stop else { return }
+    if known { return }
+    let files = ["- ${code_span(file)}" for file in s.files]
+    let body = "${commit_line(repo, s.commit)?} ${s.why}:\n\n${std.text.join(files, "\n")}\n\nEverything before it still syncs. To get past it, follow \"Stops\" in `docs/vial/sync.md`.\n"
+    let _ = gh(repo, ["issue", "create", "--title", title, "--label", STOP_LABEL, "--body", body])?
+}
+
+/// `lines` as a Markdown list, cut short before GitHub would refuse it.
+priv fn render_commits(lines: Vec<str>) -> str {
+    let listed = ["- ${code_span(lines[i])}\n" for i in 0..std.num.min(lines.len(), LISTED_COMMITS)]
+    if lines.len() > LISTED_COMMITS { listed.push("- and ${lines.len() - LISTED_COMMITS} older\n") }
+    "${lines.len()} of Anomaly's commits:\n\n${std.text.join(listed, "")}"
+}
+
+/// The commits of Anomaly's that `head` has and `main` lacks, newest first.
+priv fn render_range(repo: str, refs: SyncRefs, head: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let tip = git(repo, ["merge-base", head.clone(), refs.upstream.clone()])?.trim()
+    let lines = git(repo, ["log", "--first-parent", "--format=%h %s", "${refs.main}..$tip"])?.lines()
+    render_commits(lines)
+}
+
+/// A CI run, as `gh run list --json databaseId,url` prints it.
+@derive(std.Json)
+priv struct CiRun {
+    @std.Json(rename: "databaseId")
+    priv id: u64,
+    priv url: str,
+}
+
+/// The last failed run of `vial-ci` on `commit`.
+priv fn failed_run(repo: str, commit: str) -> Option<CiRun> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if commit == "" { return .None }
+    let listed = gh(repo, ["run", "list", "--workflow", "vial-ci.yml", "--commit", commit.clone(), "--status", "failure", "--limit", "1", "--json", "databaseId,url"])?
+    let runs = std.json.decode<Vec<CiRun>>(listed) ?? fail Error { message: "GitHub listed the runs in an unexpected shape" }
+    runs.get_cloned(0)
+}
+
+/// Says on `pull` which checks failed and which commits could be to blame, once for each head.
+priv fn report_failure(repo: str, refs: SyncRefs, pull: SyncPull) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let mark = "At ${pull.head}, with"
+    if pull.notes.any({ body => body.contains(mark) }) { return }
+    let dropped = pull.removed_at > pull.committed_at
+    let what = "The merge queue dropped this, and no failed run of `vial-ci` was found for it."
+    if failed_run(repo, if dropped { pull.removed_commit } else { pull.head })? is .Some(run) {
+        let jobs = gh(repo, ["run", "view", "${run.id}", "--json", "jobs", "--jq", ".jobs[] | select(.conclusion == \"failure\") | .name"])?
+        let names = ["- ${code_span(job)}" for job in jobs.lines()]
+        what = "[This run](${run.url}) failed:\n\n${std.text.join(names, "\n")}"
+    }
+    let body = "$what\n\n$mark ${render_range(repo, refs, pull.head)?}\nTo find the one to blame, follow \"Failed checks\" in `docs/vial/sync.md`.\n"
+    let _ = gh(repo, ["pr", "comment", "${pull.number}", "--body", body])?
+}
+
+/// Checks out the branch to add commits to: `pull`'s, brought up to date with `main`, or else `main`.
+priv fn check_out_base(repo: str, refs: SyncRefs, pull: Option<SyncPull>) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let .Some(open) = pull else {
+        let _ = git(repo, ["checkout", "--quiet", "--detach", refs.main.clone()])?
+        return
+    }
+    let _ = git(repo, ["checkout", "--quiet", "--detach", open.head.clone()])?
+    let files = conflicts_with(repo, refs.main)?
+    if !files.is_empty() { fail Error { message: "main conflicts with #${open.number} in ${std.text.join(files, ", ")}" } }
+    let _ = git(repo, ["merge", "--quiet", "--message=Merge main into the sync", refs.main.clone()])?
+}
+
+/// Merges `commit` into `HEAD` and pushes it to `pull`, or to a new pull request from `new_branch`.
+priv fn propose(repo: str, refs: SyncRefs, pull: Option<SyncPull>, new_branch: str, commit: str) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let title = "Sync with Anomaly's dev at ${git(repo, ["rev-parse", "--short=12", commit.clone()])?.trim()}"
+    let _ = git(repo, ["merge", "--quiet", "--message=$title", commit.clone()])?
+    let branch = if pull is .Some(open) { open.branch.clone() } else { new_branch.clone() }
+    let _ = git(repo, ["push", "--quiet", "origin", "HEAD:refs/heads/$branch"])?
+    let body = render_range(repo, refs, "HEAD")?
+    if pull is .Some(_) {
+        let _ = gh(repo, ["pr", "edit", branch, "--title", title, "--body", body])?
+    } else {
+        let _ = gh(repo, ["pr", "create", "--base", "main", "--head", branch, "--label", SYNC_LABEL, "--title", title, "--body", body])?
+    }
+}
+
+/// Lets GitHub put `pull` in the merge queue once its checks pass, unless it was already told to.
+priv fn merge_when_green(repo: str, pull: SyncPull) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if pull.auto_merge { return }
+    let _ = gh(repo, ["pr", "merge", "${pull.number}", "--auto", "--merge", "--match-head-commit", pull.head.clone()])?
+}
+
+/// Closes `pull` if it brings a commit in `held`, because a pull request can't give one back. The next
+/// run opens one that ends before it.
+priv fn close_if_held(repo: str, refs: SyncRefs, pull: SyncPull, held: Vec<str>) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let _ = git(repo, ["fetch", "--quiet", "origin", "refs/heads/${pull.branch}"])?
+    for commit in held {
+        if !is_ancestor(repo, commit, pull.head)? || is_ancestor(repo, commit, refs.main)? { continue }
+        let problem = "#${pull.number} already has ${commit_line(repo, commit)?}, which is held back"
+        let _ = gh(repo, ["pr", "close", "${pull.number}", "--comment", "Closed: $problem. The next sync ends before it."])?
+        return .Some(problem)
+    }
+    .None
+}
+
+/// Moves `pull` along if it can land, and returns what somebody has to look at. `.None` means it can't
+/// land as it is, so new commits may join it.
+priv fn tend_pull(repo: str, pull: SyncPull, now: i64) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    match pull_state(pull) {
+        .Failed | .Slow => .None
+        .Queued => {
+            std.sys.Stdio.write_out("#${pull.number} is in the merge queue\n")?
+            .Some([])
+        }
+        .Cleared => {
+            merge_when_green(repo, pull)?
+            .Some([])
+        }
+        .Unmeasured => {
+            if now - pull.committed_at > SPEED_GRACE { return .Some(["nobody has measured the speed of #${pull.number}"]) }
+            std.sys.Stdio.write_out("#${pull.number} is waiting for the speed gate\n")?
+            .Some([])
+        }
+    }
+}
+
+/// Runs one sync and returns what somebody has to look at. A new pull request gets the branch
+/// `new_branch`. It leaves another commit checked out.
+priv fn sync(repo: str, refs: SyncRefs, new_branch: str, now: i64) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, Error } {
+    let problems: Vec<str> = []
+    let held = held_commits(repo, open_issues(repo, HOLD_LABEL)?)?
+    let pull = open_pull(repo)?
+    if pull is .Some(open) {
+        if close_if_held(repo, refs, open, held)? is .Some(problem) { return [problem] }
+        let state = pull_state(open)
+        // GitHub leaves this on when a commit is added, which would then queue without a benchmark.
+        if open.auto_merge && state != .Queued && state != .Cleared {
+            let _ = gh(repo, ["pr", "merge", "${open.number}", "--disable-auto"])?
+        }
+        if tend_pull(repo, open, now)? is .Some(waiting) { return waiting }
+        if state == .Slow { problems.push("#${open.number} makes a benchmark slower") } else {
+            report_failure(repo, refs, open)?
+            problems.push("#${open.number} failed its checks")
+        }
+    }
+    check_out_base(repo, refs, pull)?
+    let commits = commits_to_sync(repo, refs.upstream, held)?
+    let unguarded = unguarded_count(repo, refs.upstream, commits)?
+    let clean = clean_count(repo, commits.slice(0, unguarded))?
+    let stop = first_stop(repo, commits, unguarded, clean)?
+    if stop is .Some(s) { problems.push("${commit_line(repo, s.commit)?} ${s.why}") }
+    report_stop(repo, stop)?
+    if clean > 0 { propose(repo, refs, pull, new_branch, commits[clean - 1])? }
+    std.sys.Stdio.write_out("added $clean of ${commits.len()} commits\n")?
+    problems
+}

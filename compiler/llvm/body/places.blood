@@ -992,8 +992,6 @@ pub fn place_has_union_field(place: BirPlace) -> bool {
     } else { false }
 }
 
-priv const UNION_WALK_DEPTH: u32 = 32
-
 /// Strips a single outer `view` or `mut` wrapper from `ty`.
 pub fn peel_ref_ty(m: BirModule, ty: u32) -> u32 {
     if ty.to_u64() >= m.types.len() { return ty }
@@ -1001,69 +999,6 @@ pub fn peel_ref_ty(m: BirModule, ty: u32) -> u32 {
         BirTypeNode.View { elem } | BirTypeNode.Mut { elem } => elem,
         _ => ty,
     }
-}
-
-/// The types a search for a union or padding has been through: structs and enums by definition, tuples
-/// by type. They're shared inside a type, so following every path would take twice as long for each
-/// level of `(T, T)`.
-priv struct InlineWalk { defs: Vec<u32> = [], defs_spill: SpillU32Set = SpillU32Set {}, tuples: Set<u32> = Set.new() }
-
-/// Whether definition `def` is new to `walk`, which then holds it.
-priv fn enters_def(mut walk: InlineWalk, def: u32) -> bool {
-    if spill_u32_has(walk.defs, mut walk.defs_spill, def) { return false }
-    spill_u32_push(mut walk.defs, mut walk.defs_spill, def)
-    true
-}
-
-priv fn struct_contains_union_seen(m: BirModule, memo: AbiMemo, def: u32, depth: u32, mut walk: InlineWalk) -> bool {
-    if depth > UNION_WALK_DEPTH { return true }
-    if !enters_def(mut walk, def) { return false }
-    if memo_struct_row(memo, def) is Option.Some(row) {
-        if m.structs[row.to_u64()].repr is BirRepr.Union { return true }
-        for f in m.structs[row.to_u64()].fields {
-            if ty_contains_union_seen(m, memo, f.ty, depth + 1, mut walk) { return true }
-        }
-        return false
-    }
-    let Option.Some(row) = memo_enum_row(memo, def) else { return false }
-    for v in m.enums[row.to_u64()].variants {
-        for f in v.fields {
-            if ty_contains_union_seen(m, memo, f.ty, depth + 1, mut walk) { return true }
-        }
-    }
-    false
-}
-
-priv fn ty_contains_union_seen(m: BirModule, memo: AbiMemo, ty: u32, depth: u32, mut walk: InlineWalk) -> bool {
-    if depth > UNION_WALK_DEPTH { return true }
-    if ty.to_u64() >= m.types.len() { return false }
-    match m.types[ty.to_u64()] {
-        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => struct_contains_union_seen(m, memo, def, depth, mut walk),
-        BirTypeNode.Array { elem, len } => len != 0 && ty_contains_union_seen(m, memo, elem, depth + 1, mut walk),
-        BirTypeNode.Tuple { items } => {
-            if !walk.tuples.insert(ty) { return false }
-            for it in items {
-                if ty_contains_union_seen(m, memo, it, depth + 1, mut walk) { return true }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-/// Whether struct or enum `def` is a `@repr(C, union)` or contains one inline (directly or
-/// through nested structs, enums, tuples or non-empty fixed arrays). Cycle-safe; returns `false`
-/// for non-union records within `UNION_WALK_DEPTH`, and fails closed (`true`) past the cap.
-pub fn struct_contains_union(m: BirModule, memo: AbiMemo, def: u32, depth: u32) -> bool {
-    let walk = InlineWalk {}
-    struct_contains_union_seen(m, memo, def, depth, mut walk)
-}
-
-/// Whether `ty` is or contains a `@repr(C, union)` inline. Cycle-safe; returns `false` for
-/// non-union types within `UNION_WALK_DEPTH`, and fails closed (`true`) past the cap.
-pub fn ty_contains_union(m: BirModule, memo: AbiMemo, ty: u32, depth: u32) -> bool {
-    let walk = InlineWalk {}
-    ty_contains_union_seen(m, memo, ty, depth, mut walk)
 }
 
 /// Size and alignment of struct or enum definition `def`.
@@ -1078,55 +1013,6 @@ pub fn def_size_align(m: BirModule, mut memo: AbiMemo, def: u32) -> TypeLayout {
         Option.Some(value) => value.total,
         Option.None => TypeLayout { size: 0, align: 1 },
     }
-}
-
-priv fn ty_may_have_padding_seen(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32, mut walk: InlineWalk) -> bool {
-    if depth > UNION_WALK_DEPTH { return true }
-    if ty.to_u64() >= m.types.len() { return false }
-    match m.types[ty.to_u64()] {
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => false,
-        BirTypeNode.Array { elem, len } => len != 0 && ty_may_have_padding_seen(m, mut memo, elem, depth + 1, mut walk),
-        BirTypeNode.Tuple { items } => {
-            if !walk.tuples.insert(ty) { return false }
-            if items.len() == 0 { return true }
-            let no_align: Vec<u32> = Vec.new()
-            match plan_layout(m, mut memo, items, no_align, 0) {
-                Option.Some(plan) => { if plan.holes > 0 { return true } }
-                Option.None => { return true }
-            }
-            for it in items {
-                if ty_may_have_padding_seen(m, mut memo, it, depth + 1, mut walk) { return true }
-            }
-            false
-        }
-        BirTypeNode.Struct { def } => {
-            if !enters_def(mut walk, def) { return false }
-            let Option.Some(row) = memo_struct_row(memo, def) else { return true }
-            if m.structs[row.to_u64()].fields.len() == 0 { return true }
-            let Option.Some(plan) = struct_plan(m, mut memo, def) else { return true }
-            if plan.holes > 0 { return true }
-            if m.structs[row.to_u64()].repr is BirRepr.Union { return false }
-            for f in m.structs[row.to_u64()].fields {
-                if ty_may_have_padding_seen(m, mut memo, f.ty, depth + 1, mut walk) { return true }
-            }
-            false
-        }
-        BirTypeNode.Enum { def } => match enum_layout(m, mut memo, def) {
-            Option.Some(el) => match el.encoding {
-                EnumEncoding.Fieldless | EnumEncoding.Uninhabited => false,
-                EnumEncoding.Tagged | EnumEncoding.Niche { .. } => true,
-            },
-            Option.None => true,
-        },
-        _ => uses_reg_cell(m, mut memo, ty),
-    }
-}
-
-/// Whether writing a value of `ty` into a `@repr(C, union)` may copy unwritten padding or
-/// inactive variant bytes (`undef`/`poison`) into the union's storage.
-pub fn ty_may_have_padding(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32) -> bool {
-    let walk = InlineWalk {}
-    ty_may_have_padding_seen(m, mut memo, ty, depth, mut walk)
 }
 
 @derive(Copy)

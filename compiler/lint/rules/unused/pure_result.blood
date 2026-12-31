@@ -6,8 +6,8 @@
 /// * no `@interior_mut` parameter (directly or transitively through structs, enums, refined types,
 ///   tuples, arrays, SIMD, `view`, `mut`, `[T]`, `buf<T>`, `std.sync.{Atomic,Mutex,Channel,Sink,Receiver}`,
 ///   `std.rt` atomic cells, and `std.sync.Shared<T>` when `T` carries interior mutability)
-/// * not `@intrinsic`, `std.dbg`, or `std.mem.trim_heap` (which perform runtime side effects with
-///   empty `needs {}`)
+/// * not `@intrinsic` or a side-effecting stdlib function listed in `upr_is_impure_std_fn` (which
+///   perform runtime side effects with empty `needs {}`)
 /// * not a higher-order callback-taking call (`|..|`, `fn(..)`, `forwards_fails`, or inline block
 ///   parameters) and not an indirect call through a closure/local (`Callee.Local`)
 ///
@@ -20,7 +20,6 @@ namespace blood.lint;
 priv const UPR_TYPE_DEPTH: u64 = 32u64
 priv const UPR_TYPE_BUDGET: u64 = 512u64
 priv const UPR_CALLABLE_DEPTH: u32 = 16u32
-priv const UPR_EVIDENCE_DEPTH: u32 = 32u32
 
 @derive(Eq, std.Hash, Copy)
 priv struct UprVisit { priv row: u32, priv variant: u32, priv mask: u64 }
@@ -274,27 +273,24 @@ priv fn upr_sig_evidence_is_pure(sig: blood.Sig) -> bool {
     }
 }
 
-priv fn upr_evidence_is_pure(subject: LintSubject, table: Vec<blood.Evidence>, eid: blood.EvidenceId, depth: u32) -> bool {
-    if depth >= UPR_EVIDENCE_DEPTH { return false }
-    let idx = blood.Ordinal.index(eid)
-    if idx >= table.len() { return false }
-    match table[idx] {
-        blood.Evidence.Bound { .. } => false
-        blood.Evidence.Impl { slot, inner, .. } => {
-            if slot.slots.len() == 0u64 {
-                let Option.Some(own) = subject.sig else { return false }
-                if !upr_sig_evidence_is_pure(own) { return false }
-            } else {
-                let Option.Some(row) = blood.row_at(subject.env, slot) else { return false }
-                let ru = row.to_u64()
-                if ru >= subject.env.sig_count() || !upr_sig_evidence_is_pure(subject.env.sig_view(ru)) { return false }
-            }
-            for child in inner {
-                if !upr_evidence_is_pure(subject, table, child, depth + 1u32) { return false }
-            }
-            true
-        }
+priv fn upr_evidence_is_pure(subject: LintSubject, table: Vec<blood.Evidence>, eid: blood.EvidenceId) -> bool {
+    let pure = true
+    try {
+        blood.own.each_evidence_row(table, 0, eid) { i => pure = pure && upr_row_is_pure(subject, table[i]) }?
+        pure
+    } catch { blood.Unsupported { .. } => false }
+}
+
+/// [[upr_evidence_is_pure]] for one row, without what's nested in it.
+priv fn upr_row_is_pure(subject: LintSubject, row: blood.Evidence) -> bool {
+    let blood.Evidence.Impl { slot, .. } = row else { return false }
+    if slot.slots.len() == 0u64 {
+        let Option.Some(own) = subject.sig else { return false }
+        return upr_sig_evidence_is_pure(own)
     }
+    let Option.Some(sig_row) = blood.row_at(subject.env, slot) else { return false }
+    let ru = sig_row.to_u64()
+    ru < subject.env.sig_count() && upr_sig_evidence_is_pure(subject.env.sig_view(ru))
 }
 
 priv fn upr_expr_is_closure(def: blood.Def, e: std.meta.Expr, depth: u32) -> bool {
@@ -309,6 +305,37 @@ priv fn upr_expr_is_closure(def: blood.Def, e: std.meta.Expr, depth: u32) -> boo
 priv fn upr_slot_label(subject: LintSubject, slot: u16) -> str {
     let raw = perf_env_slot_name(subject, slot)
     if raw.len != 0u64 { blood.ingest.vis_label(raw) } else { "" }
+}
+
+/// Standard library functions that perform runtime side effects through private runtime externs
+/// or raw memory/table operations while declaring empty `needs {}` and no `mut` parameter.
+priv fn upr_is_impure_std_fn(label: str) -> bool {
+    match label {
+        "std.dbg"
+        | "std.mem.trim_heap"
+        | "std.sys.Thread.join"
+        | "std.SharedRwPin.store_u16_le"
+        | "std.SharedRwPin.store_u32_le"
+        | "std.SharedRwPin.store_u64_le"
+        | "std.SharedRwPin.zero"
+        | "std.sync.next_unique_id"
+        | "std.sync.latch_process_seed"
+        | "std.hot.box_new"
+        | "std.hot.box_new_shared"
+        | "std.hot.box_take"
+        | "std.hot.box_into_inner"
+        | "std.hot.try_box_new"
+        | "std.hot.try_box_new_shared"
+        | "std.hot.try_box_new_shared_with_key"
+        | "std.hot.try_box_take"
+        | "std.hot.try_box_put"
+        | "std.hot.try_box_claim"
+        | "std.hot.try_box_ticket"
+        | "std.hot.try_box_lease"
+        | "std.hot.try_box_into_inner"
+        | "std.hot.try_box_drop" => true
+        _ => false
+    }
 }
 
 priv fn upr_check_fn_sig(
@@ -377,7 +404,7 @@ priv fn upr_pure_call_name(
         if upr_ty_has_interior_mut(g.types, subject.env, std.u32.MAX, false, 0u64, aty, mut walk) { return Option<str>.None }
     }
     for eid in evidence {
-        if !upr_evidence_is_pure(subject, g.evidence, eid, 0u32) { return Option<str>.None }
+        if !upr_evidence_is_pure(subject, g.evidence, eid) { return Option<str>.None }
     }
     match callee {
         blood.Callee.Local { .. } | blood.Callee.Member { .. } => Option<str>.None
@@ -388,9 +415,7 @@ priv fn upr_pure_call_name(
         }
         blood.Callee.Slot { slot } => {
             let label = upr_slot_label(subject, slot)
-            // `std.dbg` and `std.mem.trim_heap` perform runtime side effects (stderr output and
-            // host allocator trimming) through private runtime externs with empty `needs {}`.
-            if label == "std.dbg" || label == "std.mem.trim_heap" { return .None }
+            if upr_is_impure_std_fn(label) { return .None }
             let Option.Some(row) = blood.row_at(subject.env, blood.SlotPath { slots: [slot] }) else {
                 return Option<str>.None
             }

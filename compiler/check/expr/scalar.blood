@@ -565,6 +565,53 @@ priv fn val_is_const_int_zero(env: Env, s: State, node: u32, ty: blood.TyNode) -
     expr_is_const_int_zero(env.d, v_origin(s, node), target, s.b.g.header.overflow)?
 }
 
+/// The value of literal operand `e` at `target` as an error shows it, or `None` when it isn't known
+/// or traps on its own.
+priv fn const_int_text(d: blood.Def, e: std.meta.Expr, target: compiler.BirScalar, overflow: std.meta.OverflowMode) -> Option<str> fails { blood.Unsupported } {
+    let fuel = CONST_INT_MAX_VISITS
+    let .Bits { bits } = expr_const_int_at(d, e, target, overflow, 0, mut fuel)? else { return .None }
+    .Some(if compiler.is_signed_int(target) { "${blood.eval.scalar_signed(target, bits)}" } else { "$bits" })
+}
+
+/// Why the literal operator `e` always traps at `row`'s type, with the values that overflow it, or
+/// `None` when one of its operands overflows by itself.
+priv fn const_overflow_msg(d: blood.Def, e: std.meta.Expr, row: blood.codec.ScalarRow, overflow: std.meta.OverflowMode) -> Option<str> fails { blood.Unsupported } {
+    let shown = match d.exprs[e.id] {
+        .Binary { op, lhs, rhs } => {
+            let shift = op is .Shl | .Shr
+            let fuel = CONST_INT_MAX_VISITS
+            let rhs_target = if shift && expr_int_suffix(d, rhs, 0, mut fuel) is .Fixed { scalar } { scalar } else { row.bir }
+            let .Some(left) = const_int_text(d, lhs, row.bir, overflow)? else { return .None }
+            let .Some(right) = const_int_text(d, rhs, rhs_target, overflow)? else { return .None }
+            let text = "$left ${blood.pratt_binop_spelling(op)} $right"
+            if shift { return .Some("shift out of range (`$text` always traps; shift a `${row.spell}` by less than ${row.bits})") }
+            text
+        }
+        .Unary { operand, .. } => {
+            let .Some(value) = const_int_text(d, operand, row.bir, overflow)? else { return .None }
+            "-($value)"
+        }
+        _ => return .None
+    }
+    .Some("integer overflow (`$shown` overflows `${row.spell}` and always traps; use a wider type or a smaller value)")
+}
+
+/// Refuses the operator at `at` when its operands are literals and it overflows `n`, so it
+/// would trap on every run. An operand that overflows by itself is refused at its own place, and a
+/// `const` by the stage that evaluates it.
+priv fn refuse_const_overflow(env: Env, s: State, n: blood.TyNode, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
+    if env.d.kind is blood.DefKind.Const { return }
+    let .Some(scalar) = blood.codec.scalar_of_ty(n) else { return }
+    let .Expr { id } = at else { return }
+    let e = std.meta.Expr { id: id.to_u64() }
+    let row = blood.codec.scalar_row(scalar)
+    let overflow = s.b.g.header.overflow
+    let fuel = CONST_INT_MAX_VISITS
+    if !(expr_const_int_at(env.d, e, row.bir, overflow, 0, mut fuel)? is .Traps) { return }
+    let .Some(text) = const_overflow_msg(env.d, e, row, overflow)? else { return }
+    fail reject(at, blood.Code.InvalidOperator, [blood.DiagArg.Word { text }])
+}
+
 /// Reserve an emission slot ahead of a right-hand operand when checking a compound untyped
 /// left-hand operand second for sibling-driven type inference, so trapping left-hand arithmetic
 /// executes before the right-hand operand.
@@ -858,6 +905,7 @@ pub fn scalar_closed_unary(env: Env, mut s: State, op: std.meta.UnOp, operand: u
         std.meta.UnOp.Neg => match n { blood.TyNode.Int { signed, .. } => signed, _ => n is blood.TyNode.Float }
     }
     if !ok { fail reject(at, blood.Code.InvalidOperator, [scalar_arg(s.b.g.types, t)]) }
+    if op is .Neg { refuse_const_overflow(env, s, raw_n, at)? }
     v_unary(env, mut s, op, x, t, origin)?
 }
 
@@ -908,6 +956,7 @@ pub fn scalar_closed_op(env: Env, mut s: State, op: std.meta.BinOp, lhs: u32, rh
     if op is .Div | .Rem && n is .Int && val_is_const_int_zero(env, s, rhs, n)? {
         fail reject_div_zero(op, at)
     }
+    if scalar_family(op) is .Numeric | .Integer { refuse_const_overflow(env, s, n, at)? }
     Option.None
 }
 

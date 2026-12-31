@@ -14,6 +14,8 @@ sudo apt-get install -y --no-install-recommends git curl jq clang build-essentia
 platform=linux-x86_64
 ```
 
+Ubuntu's LLVM 18 works, but LLVM 23 can make faster programs, and release builds say when yours is older. Install `libllvm23` from [apt.llvm.org](https://apt.llvm.org) and Vial picks it up.
+
 Then [build Vial](#build-vial).
 
 ## macOS 15 or later, Apple silicon
