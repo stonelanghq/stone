@@ -1,0 +1,122 @@
+/// Walking the matches of a pattern through a text, when they may lie close together.
+namespace std
+
+/// Longest pattern looked for this way. Longer ones can't have a second match in the same 64 bytes often
+/// enough to pay for it.
+priv const NEAR_MATCH_MAX: u64 = 32;
+
+/// How close to the one before a match has to be for the bytes after it to be checked all at once.
+/// Farther apart, most of those checks would find nothing.
+priv const NEAR_MATCH_GAP: u64 = 32;
+
+/// Shorter texts are over before this pays.
+priv const NEAR_TEXT_MIN: u64 = 128;
+
+/// Finds a pattern's matches in one text, from the start on. Every loop over matches is written once and compiled
+/// for both finders. The one for [[NearMatches]] stays out of line, so that text it doesn't pay for never runs any
+/// of it.
+priv trait MatchFinder {
+    fn from_start() -> Self;
+
+    /// The first match of `needle` in `s` at `from` or later. `end` is the length of `s`, which isn't worked out
+    /// again for every match. `s` and `needle` are the same in every call, and `from` only grows.
+    fn next(mut finder: Self, s: str, end: u64, from: u64, needle: str) -> Option<u64>;
+}
+
+/// Whether to walk on with [[NearMatches]] from `from`, where the first match ended: another one may start within
+/// [[NEAR_MATCH_GAP]] bytes. The others take [[FarMatches]], a plain loop of searches, though matches may come
+/// closer together later on.
+@inline(always)
+priv fn may_be_near(s: str, from: u64, needle: str) -> bool {
+    // The length alone settles it for short texts, where a few instructions more would show.
+    s.len >= NEAR_TEXT_MIN && needle.len <= NEAR_MATCH_MAX && has_near_room(s, from, needle.len) && look_near(s, from, needle).starts.trailing_zeros() < NEAR_MATCH_GAP
+}
+
+@inline(always)
+priv fn found_before(end: u64, at: u64) -> Option<u64> { if at == end { Option.None } else { Option.Some(at) } }
+
+/// Searches anew after every match.
+priv struct FarMatches {}
+
+impl MatchFinder for FarMatches {
+    @inline(always) fn from_start() -> Self { FarMatches {} }
+    @inline(always) fn next(mut _finder: Self, s: str, end: u64, from: u64, needle: str) -> Option<u64> { found_before(end, replace_find_sub(s, needle, from)) }
+}
+
+/// Where the next match may be: at `end` or later, or in the 64 bytes before `end` where `starts` has a bit.
+/// There the pattern's first, middle and last byte fit.
+@derive(Copy)
+priv struct NearStarts { end: u64, starts: u64 }
+
+/// [[replace_find_sub]] scans far ahead fast but takes about 40 cycles to start and stop. So after a
+/// match that came within [[NEAR_MATCH_GAP]] bytes, the next 64 are checked all at once, and their
+/// matches are handed out one by one. It goes on like that until a place that looked like one isn't.
+///
+/// A check that no match comes of is a waste. After one, the next `skip` close matches go without, about twice as
+/// many every time, until a check pays again. `wasted` is how many the last one was followed by.
+priv struct NearMatches { near: NearStarts, wasted: u64, skip: u64 }
+
+impl MatchFinder for NearMatches {
+    @inline(always) fn from_start() -> Self { NearMatches { near: NearStarts { end: 0, starts: 0 }, wasted: 0, skip: 0 } }
+    @inline(always) fn next(mut finder: Self, s: str, end: u64, from: u64, needle: str) -> Option<u64> {
+        let search_from: u64 = from;
+        if finder.near.starts != 0 {
+            let (at, rest): (u64, NearStarts) = take_near(finder.near, s, from, needle);
+            finder.near = rest;
+            if at != end {
+                finder.wasted = 0;
+                finder.skip = 0;
+                return Option.Some(at)
+            };
+            search_from = std.num.max(from, rest.end)
+        };
+        let at: u64 = replace_find_sub(s, needle, search_from);
+        if at == end { return Option.None };
+        if at - from < NEAR_MATCH_GAP && has_near_room(s, at, 2 * needle.len) {
+            if finder.skip > 0 { finder.skip -= 1 } else {
+                finder.near = look_near(s, at + needle.len, needle);
+                // Until a match comes of it.
+                finder.wasted = 2 * finder.wasted + 1;
+                finder.skip = finder.wasted
+            }
+        };
+        Option.Some(at)
+    }
+}
+
+/// The match at the first of the starts in `near`, or `s.len` when it isn't one, and what's left to walk. The
+/// walk ends at the first near miss, because text with many of them is faster to search. After the last start
+/// it goes on to the next 64 bytes. `near` goes in and out by value, so that it stays in registers where matches
+/// are rare.
+@inline(never)
+@overflow(wrap)
+priv fn take_near(near: NearStarts, s: str, from: u64, needle: str) -> (u64, NearStarts) requires needle.len() >= 2 {
+    let starts: u64 = near.starts;
+    while starts != 0 {
+        let at: u64 = near.end - 64 + starts.trailing_zeros();
+        starts = starts & (starts - 1);
+        // Overlaps the match before it.
+        if at < from { continue };
+        if !s.matches_at(at, needle) { return (s.len, NearStarts { end: at + 1, starts: 0 }) };
+        if starts == 0 && has_near_room(s, near.end, needle.len) { return (at, look_near(s, near.end, needle)) };
+        return (at, NearStarts { end: near.end, starts })
+    };
+    (s.len, NearStarts { end: near.end, starts: 0 })
+}
+
+/// Whether a match that starts 63 bytes after `at` and ends `skip` bytes after that is still in `s`.
+@inline(always)
+priv fn has_near_room(s: str, at: u64, skip: u64) -> bool requires at <= s.len() { s.len - at >= 63 + skip }
+
+/// Checks the 64 bytes from `at` for places a match may start.
+@inline(never)
+@overflow(wrap)
+priv fn look_near(s: str, at: u64, needle: str) -> NearStarts requires needle.len() >= 2 {
+    let hay: [u8] = s;
+    let middle: u64 = needle.len / 2;
+    let last: u64 = needle.len - 1;
+    let starts: u64 = std.bytes.mask64(hay, at, needle.byte(0)) & std.bytes.mask64(hay, at + last, needle.byte(last));
+    // With two bytes the middle one is the last.
+    if middle != last { starts = starts & std.bytes.mask64(hay, at + middle, needle.byte(middle)) };
+    NearStarts { end: at + 64, starts }
+}
