@@ -758,8 +758,8 @@ priv fn split_deque<T>(front: u64, back: u64, item: |u64| -> T) -> std.VecDeque<
 
 /// Every way of reading a whole deque agrees with the list it was built from, wherever its items are.
 priv fn check_whole_deque<T: std.Clone + std.Eq + std.Show + std.Storable>(item: |u64| -> T) needs { std.r#test.Asserts } {
-    for front in [0u64, 1, 2, 3, 8, 9, 17] {
-        for back in [0u64, 1, 2, 3, 8, 9, 17] {
+    for front in [0u64, 1, 2, 3, 8, 9, 17, 35] {
+        for back in [0u64, 1, 2, 3, 8, 9, 17, 35] {
             let n = front + back
             let want: Vec<T> = [item(i) for i in 0..n]
             let d = split_deque<T>(front, back, item)
@@ -793,6 +793,157 @@ test "reading a whole deque keeps its order wherever the items are" {
     check_whole_deque<u64>({ i => i })
     check_whole_deque<str>({ i => make_label(i) })
     check_whole_deque<(u8, u64)>({ i => (i.to_u8(), i) })
+}
+
+// Whole items move as blocks picked by their size, so each size has its own way to go wrong.
+test "reading a whole deque works for items of every size" {
+    check_whole_deque<u8>({ i => i.to_u8() })
+    check_whole_deque<u16>({ i => i.to_u16() * 771 })
+    check_whole_deque<(u8, u8, u8)>({ i => (i.to_u8(), 1, i.to_u8()) })
+    check_whole_deque<i32>({ i => -i.to_i32() })
+    check_whole_deque<f32>({ i => i.to_f32() })
+    check_whole_deque<f64>({ i => i.to_f64() })
+}
+
+test "reading a whole deque works for bigger items of every size" {
+    check_whole_deque<(u32, u32, u32)>({ i => (i.to_u32(), 7, i.to_u32() + 1) })
+    check_whole_deque<(u64, u64)>({ i => (i, i + 1) })
+    check_whole_deque<(u64, str)>({ i => (i, make_label(i)) })
+    check_whole_deque<((u64, u64), (u64, u64, u64))>({ i => ((i, 1), (i + 1, 2, i + 2)) })
+    check_whole_deque<(str, str)>({ i => (make_label(i), "$i") })
+    check_whole_deque<(u64, str, str)>({ i => (i, make_label(i), "$i") })
+}
+
+@derive(Copy)
+@align(32)
+priv struct Wide { a: u64, b: u64, c: u64, d: u64 }
+
+test "a deque keeps its items aligned when it becomes a slice" {
+    for n in 1..40u64 {
+        let d = split_deque<Wide>(n, n, { i => Wide { a: i, b: i, c: i, d: i } })
+        let pin = std.rt.SlicePin<Wide> { slice: d.view_of_mut() }
+        assert std.rt.cell_load_at<u64>(std.rt.slice_pin_addr<Wide>(pin)) % 32 == 0
+    }
+}
+
+priv fn check_few_in_front<T: std.Clone + std.Eq + std.Show + std.Storable>(item: |u64| -> T) needs { std.r#test.Asserts } {
+    for front in 1..=6u64 {
+        let xs: Vec<T> = Vec.with_capacity(256)
+        for i in front..200 { xs.push(item(i)) }
+        let d = std.VecDeque.from_vec(move xs)
+        for i in 0..front { d.push_front(item(front - 1 - i)) }
+        let want: Vec<T> = [item(i) for i in 0..200]
+        let before: u64 = std.perf.heap_allocs()
+        let items = d.view_of_mut()
+        assert std.perf.heap_allocs() == before
+        assert items == want[0..200]
+        d.push_front(item(200))
+        assert d.pop_front() == Option.Some(item(200)) && d.pop_back() == Option.Some(item(199))
+    }
+}
+
+test "a few items on the front join a long deque where it has room" {
+    check_few_in_front<u8>({ i => i.to_u8() })
+    check_few_in_front<u64>({ i => i })
+    check_few_in_front<(u32, u32, u32)>({ i => (i.to_u32(), 7, i.to_u32() + 1) })
+    check_few_in_front<str>({ i => make_label(i) })
+    check_few_in_front<(str, str)>({ i => (make_label(i), "$i") })
+}
+
+test "a few items on the front join a long deque that is full" {
+    let xs: Vec<u64> = Vec.with_capacity(200)
+    while xs.len() < xs.cap() { xs.push(xs.len() + 2) }
+    let n = xs.len() + 2
+    let d = std.VecDeque.from_vec(move xs)
+    d.push_front(1)
+    d.push_front(0)
+    assert d.view_of_mut() == [i for i in 0..n]
+}
+
+/// An item whose `==` adds one to the counter at `calls`. Counting allocations wouldn't do: LLVM may remove one.
+@derive(Copy)
+priv struct Counted { id: u64, calls: u64 }
+impl std.Eq for Counted {
+    fn eq(a: Self, b: Self) -> bool {
+        let _ = std.rt.atomic_fetch_add_at<u64>(a.calls, 1, .Relaxed)
+        a.id == b.id
+    }
+}
+
+test "contains stops at the block of four that has the item, the front stack's blocks first" {
+    // The front stack has 99 at its bottom and 0 on top, and the back one 100 at its bottom.
+    for (id, passed) in [(99u64, 0u64), (90, 8), (0, 96), (100, 100), (109, 108)] {
+        let calls = std.sync.Shared.new_atomic<u64>(0)
+        let at = std.rt.shared_atomic_addr<u64>(calls)
+        let d = split_deque<Counted>(100, 100, { i => Counted { id: i, calls: at } })
+        let found = d.contains(Counted { id, calls: at })
+        let count = std.rt.atomic_load_at<u64>(at, .Relaxed)
+        std.sync.Shared.release_atomic<u64>(move calls)
+        assert found
+        assert count > passed && count <= passed + 4
+    }
+}
+
+/// `len` letters with the one at `at` changed, or none when `at` is past the end.
+priv fn changed_text(len: u64, at: u64) -> str {
+    let s: str = ""
+    for i in 0..len { s.push(if i == at { "#" } else { "x" }) }
+    s
+}
+
+test "contains tells apart text that differs in one letter or in length" {
+    for n in 0..=40u64 {
+        let key = changed_text(n, n)
+        let d = split_deque<str>(n / 2, n - n / 2, { at => changed_text(n, at) })
+        d.push_back(changed_text(n + 1, n + 1))
+        if n > 0 { d.push_front(changed_text(n - 1, n)) }
+        assert !d.contains(key)
+        for at in 0..n { assert d.contains(changed_text(n, at)) }
+        let e = d.clone()
+        d.push_front(key.clone())
+        e.push_back(key.clone())
+        assert d.contains(key) && e.contains(key)
+    }
+}
+
+/// Makes a deque of 3 MB, turns it into what `way` says, and drops that. Answers how many items it had.
+@inline(never)
+priv fn make_and_drop(way: u64) -> u64 {
+    let xs: Vec<str> = [make_label(i) for i in 0..15000]
+    let d = std.VecDeque.from_vec(move xs)
+    for i in 0..15000 { d.push_front(make_label(i)) }
+    match way {
+        0 => d.len(),
+        1 => d.view_of_mut().len,
+        2 => d.into_vec().len(),
+        _ => { let e = d.clone(); let n = e.view_of_mut().len; n + d.into_vec().len() - n },
+    }
+}
+
+test "deques give their memory back" {
+    // A sanitizer holds freed blocks back.
+    if (std.rt.rt_sanitize_flags() & std.rt.CACHE_GUARD_ON) != 0 || std.rt.rt_asan_enabled() { return }
+    // Blocks this big go straight back to the system, so the process only grows if some aren't freed.
+    for way in 0..4u64 {
+        for _ in 0..3 { assert make_and_drop(way) == 30000 }
+        let before: u64 = std.perf.rss_bytes() ?? 0
+        for _ in 0..40 { assert make_and_drop(way) == 30000 }
+        // One lost stack a round would be 14 MB or more, and the text 57 MB or more.
+        assert (std.perf.rss_bytes() ?? 0) < before + 8_000_000
+    }
+}
+
+test "copying a whole deque allocates its list once" {
+    for (front, back) in [(0u64, 0u64), (0, 40), (40, 0), (20, 20)] {
+        let d = split_deque<u64>(front, back, { i => i })
+        let e = split_deque<(u64, u64, u64)>(front, back, { i => (i, i, i) })
+        let before: u64 = std.perf.heap_allocs()
+        let xs = d.to_vec_cloned()
+        let ys = e.to_vec_cloned()
+        assert std.perf.heap_allocs() == before + (if front + back == 0 { 0u64 } else { 2 })
+        xs.push(1)
+        assert xs.len() == ys.len() + 1
+    }
 }
 
 test "a deque made from a list takes over its storage" {
@@ -928,6 +1079,7 @@ priv fn check_changes<T: std.Clone + std.Eq + std.Show + std.Storable>(item: |u6
 
 test "changing one place of a deque does what it does to a list" {
     check_changes<u64>({ i => i })
+    check_changes<u8>({ i => i.to_u8() })
     check_changes<str>({ i => make_label(i) })
     check_changes<(u8, u64)>({ i => (i.to_u8(), i) })
 }
