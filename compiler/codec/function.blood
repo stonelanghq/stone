@@ -19,6 +19,10 @@ pub const TAIL_TARGET: u8 = 128;
 pub const EXPORT_SIGNAL_SAFE: u8 = 128;
 /// Optional trailer byte for top-level `@interpolator` functions (distinct from `LANG_TRAILER` = 76).
 pub const INTERPOLATOR_TRAILER: u8 = 73u8;
+/// Optional trailer for a top-level `@ct` function, after any `@interpolator` byte: this byte, the
+/// number of secret parameters, each one's index plus one, then `1` (public result) or `2`
+/// (secret result), so the trailer never ends in zero. Interface: callers read it.
+pub const CT_TRAILER: u8 = 67u8;
 /// When `(tail & TAIL_MODE) == TAIL_MODE` (`3`, unused by `OverflowMode`), one extension byte
 /// immediately follows `tail`: low 2 bits hold the real `OverflowMode` (`0..=2`), bit 2 holds
 /// `@inline(never)`, and bit 3 flags a trailing 2-byte LE `target_features` mask. Both are
@@ -136,6 +140,9 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
         if (tail & TAIL_INTRINSIC) != 0 { fail Malformed { at: r.at } }
         r.at = r.at + 1
     }
+    let ct: Option<blood.SigCt> = if site is FnSite.Item && r.at < bs.len && bs[r.at] == CT_TRAILER {
+        Option.Some(read_ct_trailer(bs, mut r, n)?)
+    } else { Option.None }
     let iface_start = match site { FnSite.Member { start } => start, FnSite.Item => 0 }
     if end > iface_start { iface.reserve((end - iface_start) + 6) }
     project_span(bs, r.projected, r.uses, iface_start, end, mut iface)?
@@ -143,9 +150,34 @@ pub fn read_fn_at(bs: [u8], mut r: Reader, mut d: blood.Def, mut iface: Vec<u8>,
     put_intrinsic_suffix(intrinsic, mut iface)
     if export_name is Option.Some { value } { put_str(mut iface, value) }
     if interpolator { iface.push(INTERPOLATOR_TRAILER) }
+    if ct is Option.Some { value } { put_ct_trailer(value, mut iface) }
     r.locals = base; r.in_iface = true
     if site is FnSite.Member { r.type_params = ty_base }
-    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features }
+    blood.DefFn { type_params, budget, todo, params, ret, from_clause, errors, services, pre, post, body, overflow: mode, always_inline: inline_always, inline_hint: inline_marked && !inline_always, cold, inline_never, export_name, intrinsic, target_mask, signal_safe, interpolator, target_features, ct }
+}
+
+/// Reads a [[CT_TRAILER]] at `r.at` for a function of `params` parameters.
+priv fn read_ct_trailer(bs: [u8], mut r: Reader, params: u64) -> blood.SigCt fails { Malformed } {
+    let at = r.at
+    r.at = r.at + 1
+    let n = read_le(bs, mut r, 1)?
+    let secret: Vec<u32> = []
+    for _i: u64 in 0..n {
+        let v = read_le(bs, mut r, 1)?
+        if v == 0 || v - 1 >= params || secret.contains((v - 1).to_u32()) { fail Malformed { at } }
+        secret.push((v - 1).to_u32())
+    }
+    let flag = read_le(bs, mut r, 1)?
+    if flag != 1 && flag != 2 { fail Malformed { at } }
+    blood.SigCt { secret, secret_return: flag == 2 }
+}
+
+/// Writes the [[CT_TRAILER]] for `ct`.
+pub fn put_ct_trailer(ct: blood.SigCt, mut out: Vec<u8>) {
+    out.push(CT_TRAILER)
+    out.push(ct.secret.len().to_u8())
+    for i in ct.secret { out.push((i + 1).to_u8()) }
+    out.push(if ct.secret_return { 2u8 } else { 1u8 })
 }
 
 @inline
@@ -209,15 +241,21 @@ pub fn put_fn_at(d: blood.Def, f: blood.DefFn, mut out: Vec<u8>, base: u64) fail
         if !(d.kind is blood.DefKind.Fn) || f.intrinsic is Option.Some { fail Malformed { at: out.len() } }
         out.push(INTERPOLATOR_TRAILER)
     }
+    if f.ct is Option.Some { value } {
+        if !(d.kind is blood.DefKind.Fn) || value.secret.len() > 254 { fail Malformed { at: out.len() } }
+        for i in value.secret { if i.to_u64() >= f.params.len() || i >= 254 { fail Malformed { at: out.len() } } }
+        put_ct_trailer(value, mut out)
+    }
 }
 
 /// Conservative over-approximation of whether a valid `DefTag.Fn` canonical byte slice
 /// (`encode_into` / `SlotForm.canon`) carries a post-`annotated` trailer: `export_name`,
-/// `target_flag`, `intrinsic`, `interpolator`, or `LANG_TRAILER`. All five end in a non-zero
+/// `target_flag`, `intrinsic`, `interpolator`, `@ct`, or `LANG_TRAILER`. All six end in a non-zero
 /// byte (via `export_name_ok`, non-zero target option byte, [[intrinsic_name_ok]],
-/// `INTERPOLATOR_TRAILER`, and `lang_item_known`), whereas a plain function ends in `tail == 0`.
+/// `INTERPOLATOR_TRAILER`, [[CT_TRAILER]]'s closing `1` or `2`, and `lang_item_known`), whereas
+/// a plain function ends in `tail == 0`.
 /// May also return `true` for other non-zero tail bytes (`@inline`, `@cold`, non-default
-/// overflow). Guarantees no false negatives only for those five trailers; must not be used to
+/// overflow). Guarantees no false negatives only for those six trailers; must not be used to
 /// detect `target_features` or `annotated`, which can end in `0x00`. Returns `false` on an
 /// empty slice, so callers that must fail closed should reject `canon.len() == 0` first.
 pub fn fn_may_have_trailer(canon: [u8]) -> bool {
