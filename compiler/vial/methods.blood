@@ -1,0 +1,138 @@
+/// The methods that `impl`s, layers, traits and services have, and which compiled code belongs to each.
+namespace blood.drive
+
+/// One body of code: the definition it's written in, and for a method its number there. A trait's or
+/// service's own method is compiled again for each `impl` or layer that inherits it, which `heir` names.
+@derive(Eq, std.Hash)
+priv struct BodyId { def: blood.Hash, op: Option<u32> = .None, heir: Option<blood.Hash> = .None }
+
+/// The `impl` or layer that the method behind `key` runs for. The linker puts that evidence last.
+priv fn heir_of(key: blood.link.CanonInstKey) -> Option<blood.Hash> {
+    if key.bounds.is_empty() { return .None }
+    let last = key.bounds[key.bounds.len() - 1]
+    if last.is_empty() || last[0].to_u64() >= key.impls.len() { return .None }
+    let def = key.impls[last[0].to_u64()].def.to_u64()
+    if def < key.defs.len() { .Some(blood.DefSubject.id(key.defs[def])) } else { .None }
+}
+
+/// What `unit` was compiled from, the most exact answer last. A closure has no body of its own.
+priv fn bodies_of(unit: blood.link.LinkUnit) -> Vec<BodyId> {
+    match unit.origin {
+        .Plain => [BodyId { def: unit.id }]
+        .Instance { key } => {
+            let written = BodyId { def: blood.DefSubject.id(key.def), op: key.op }
+            [written.clone(), BodyId { heir: heir_of(key), ..written }]
+        }
+        .Lifted => []
+    }
+}
+
+/// The unit that `unit` is a closure of.
+priv fn parent_of(unit: blood.link.LinkUnit) -> Option<blood.Hash> {
+    match unit.origin {
+        .Lifted { parent, .. } => .Some(parent)
+        .Instance { key } => if key.def is .Lifted { parent, .. } { .Some(parent) } else { .None }
+        .Plain => .None
+    }
+}
+
+/// A method that an `impl`, layer, trait or service has, written there or inherited.
+priv struct Method {
+    name: str
+    /// The number a call uses for it, where something can be called on.
+    call: u32
+    /// Any way to recognize its code.
+    bodies: Vec<BodyId>
+}
+
+/// The definition that slot `path` of `row` names.
+priv fn slot_of(row: blood.query.FrontSigRow, path: blood.SlotPath) -> Option<blood_core.DefId> {
+    if path.slots.is_empty() || path.slots[0].to_u64() >= row.edges.len() { return .None }
+    let lineage = row.edges[path.slots[0].to_u64()]?
+    .Some(blood.query.as_id(lineage))
+}
+
+/// The methods that a trait or service writes for whoever inherits them, each by its own number.
+priv fn own_methods(kind: blood.DefKind, id: blood_core.DefId, heir: Option<blood.Hash>) -> Vec<Method> {
+    let (ops, written) = match kind {
+        .Trait { ops, defaults: .Some(d), .. } | .Service { ops, defaults: .Some(d), .. } => (ops.clone(), d.bodies.clone())
+        _ => return []
+    }
+    let def = blood.query.close_identity(id)
+    // The linker numbers these among the ones that have a body.
+    [
+        Method { name: ops[written[k].op.to_u64()].name.clone(), call: written[k].op, bodies: [BodyId { def, op: .Some(k.to_u32()), heir }] }
+        for k in 0..written.len()
+    ]
+}
+
+/// The methods of an `impl`: the ones it writes, and the ones its trait writes for it.
+priv fn impl_methods(mut cs: blood.query.QuerySession, id: blood_core.DefId, row: blood.query.FrontSigRow) -> Vec<Method> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Impl { target, ops: written, .. } = row.sig.node else { return [] }
+    let .Some(trait_id) = slot_of(row, target) else { return [] }
+    let .Some(owner) = kind_at(mut cs, trait_id)? else { return [] }
+    let .Trait { ops, .. } = owner else { return [] }
+    let def = blood.query.close_identity(id)
+    let inherited = own_methods(owner, trait_id, .Some(def))
+    let out: Vec<Method> = []
+    for n in 0..ops.len() {
+        let call = n.to_u32()
+        // A derived `impl` lists every method as its own but still gets some from its trait, so both can fit.
+        let bodies = [m.bodies[0].clone() for m in inherited if m.call == call]
+        if blood.impl_dense_op(written, call) is .Some(k) { bodies.push(BodyId { def, op: .Some(k) }) }
+        if !bodies.is_empty() { out.push(Method { name: ops[n].name.clone(), call, bodies }) }
+    }
+    out
+}
+
+/// The methods of a layer: the ones it writes, and the ones its services write for it.
+priv fn layer_methods(
+    mut cs: blood.query.QuerySession, id: blood_core.DefId, ops: Vec<blood.DefOp>, row: blood.query.FrontSigRow,
+) -> Vec<Method> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Layer { services, routes, .. } = row.sig.node else { return [] }
+    let def = blood.query.close_identity(id)
+    let out: Vec<Method> = []
+    for n in 0..routes.len() {
+        let call = n.to_u32()
+        match routes[n] {
+            .Written { member, body, .. } => out.push(Method {
+                name: ops[member.to_u64()].name.clone(), call, bodies: [BodyId { def, op: .Some(blood.Ordinal.index(body).to_u32()) }]
+            })
+            .Inherited { target, body } => {
+                let .Some(service) = slot_of(row, services[target.to_u64()]) else { continue }
+                let .Some(owner) = kind_at(mut cs, service)? else { continue }
+                let m = own_methods(owner, service, .Some(def))[blood.Ordinal.index(body)].clone()
+                out.push(Method { call, ..m })
+            }
+            // Another layer's method, or one this layer can't be asked for.
+            .Forward | .Required => ()
+        }
+    }
+    out
+}
+
+/// Every method that definition `id` has.
+priv fn methods_of(mut cs: blood.query.QuerySession, id: blood_core.DefId, kind: blood.DefKind) -> Vec<Method> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    match kind {
+        .Trait | .Service => own_methods(kind, id, .None)
+        .Impl => match cs.contract_row(id)? { .Some(row) => impl_methods(mut cs, id, row)?, .None => [] }
+        .Layer { ops, .. } => match cs.contract_row(id)? { .Some(row) => layer_methods(mut cs, id, ops, row)?, .None => [] }
+        _ => []
+    }
+}
+
+/// What kind of definition `id` is, with its source.
+priv fn kind_at(mut cs: blood.query.QuerySession, id: blood_core.DefId) -> Option<blood.DefKind> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Some(member) = cs.member_at(id)? else { return .None }
+    let def: Option<blood.Def> = try blood.ingest.hydrate_slot_def(member.form, member.targets)
+    match def { .Some(d) => .Some(d.kind), .None => .None }
+}
+
+/// The code that calling method `call` of the definition in `env`'s first slot runs, or `None` while a
+/// type or a service is left to fill in.
+priv fn closed_method(env: blood.Sigs, call: u32) -> Option<blood.link.CanonInstKey> {
+    let refs: Vec<blood.UnitRef> = [.Impl { slot: blood.SlotPath { slots: [0] }, type_args: [], inner: [] }, .ImplOp { imp: 0, op: call }]
+    let caller = blood.Unit { hash: blood.zero_hash(), strings: [], types: [], refs, body: [], type_args: [] }
+    let code: Option<blood.link.ClosedRef> = try blood.link.close_unit_ref(caller, 1, .None, env)
+    if code is .Some(.Code { key, .. }) { .Some(key.clone()) } else { .None }
+}

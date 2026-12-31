@@ -1,11 +1,13 @@
 namespace blood.codec
 
 /// Arena tests build their definitions directly, not through a whole-definition wire.
-pub fn type_fixture() -> blood.Def {
+priv fn type_fixture() -> blood.Def {
     empty_def()
 }
 
-pub fn type_roundtrip(wire: Vec<u8>, expected: std.meta.TyNode) -> bool fails { Unsupported, Malformed } {
+priv fn type_roundtrip(
+    wire: Vec<u8>, expected: std.meta.TyNode,
+) -> bool fails { Unsupported, Malformed } {
     let r = Reader {}
     let d = type_fixture()
     d.types.push(std.meta.TyNode.Other)
@@ -59,7 +61,7 @@ test "a zero-length array type round trips" {
     }
 }
 
-pub fn type_malformed_at(wire: Vec<u8>, start: u64, expected: u64) -> bool {
+priv fn type_malformed_at(wire: Vec<u8>, start: u64, expected: u64) -> bool {
     let r = Reader { at: start }
     let d = type_fixture()
     try { read_type(wire.view_of(), mut r, mut d)?; false }
@@ -141,5 +143,87 @@ test "a closure ceiling is a parameter's own type on the wire and malformed anyw
             let _ = read_param_binder_tagged(nested_param.view_of(), mut r3, mut d3, false)?
             false
         } catch { Malformed { at } => at == 0, Unsupported { .. } => false }
+    }
+}
+
+/// Reads one type as a body does, and writes it again the same way.
+priv fn shared_rewrite(wire: Vec<u8>) -> (blood.Def, Vec<u8>) fails { Unsupported, Malformed } {
+    let r = Reader { in_body: true }
+    let d = type_fixture()
+    let ty = read_type(wire.view_of(), mut r, mut d)?
+    if r.at != wire.len() { fail Malformed { at: r.at } }
+    let out: Vec<u8> = []
+    let shared = SharedOut { in_body: true }
+    put_body_type(d, 0, ty, mut out, mut shared)?
+    (move d, move out)
+}
+
+priv fn shared_malformed(wire: Vec<u8>) -> bool {
+    try { let _ = shared_rewrite(wire)?; false } catch { Malformed { .. } => true, Unsupported { .. } => false }
+}
+
+/// `(a, b)` where `a` is a shared `[bool]` and `b` is `again`.
+priv fn shared_pair(again: Vec<u8>) -> Vec<u8> {
+    let wire: Vec<u8> = [TY_TAG_TUPLE, 2, 0, 0, 0, TY_TAG_SHARED, TY_TAG_SLICE, TY_TAG_BOOL]
+    wire.append_move(again.clone())
+    wire
+}
+
+test "a shared type is one row, and is written once" {
+    let wire = shared_pair([TY_TAG_AGAIN, 0, 0, 0, 0])
+    let (d, out) = shared_rewrite(wire)?
+    assert out == wire
+    assert d.types.len() == 3 && d.shared_types == [1]
+    assert d.types[2] is std.meta.TyNode.Tuple { items } && items[0].id == 1 && items[1].id == 1
+}
+
+test "a type can only be shared in a body, once, and pointed back to after that" {
+    assert type_malformed_at([TY_TAG_SHARED, TY_TAG_SLICE, TY_TAG_BOOL], 0, 0)
+    assert type_malformed_at([TY_TAG_AGAIN, 0, 0, 0, 0], 0, 0)
+    assert shared_malformed([TY_TAG_AGAIN, 0, 0, 0, 0])
+    assert shared_malformed(shared_pair([TY_TAG_AGAIN, 1, 0, 0, 0]))
+    assert shared_malformed(shared_pair([TY_TAG_SHARED, TY_TAG_AGAIN, 0, 0, 0, 0]))
+    assert shared_malformed(shared_pair([TY_TAG_AGAIN, 0, 0, 0]))
+}
+
+/// Otherwise the same definition would have a second spelling, with a hash of its own.
+test "what a body shared can't be pointed back to once the body ends" {
+    let body: Vec<u8> = [EXPR_TAG_HOLE]
+    body.append_move(shared_pair([TY_TAG_AGAIN, 0, 0, 0, 0]))
+    let r = Reader {}
+    let d = type_fixture()
+    let _ = read_expr(body.view_of(), mut r, mut d)?
+    assert r.at == body.len() && d.shared_types == [1]
+    assert !r.in_body && r.shared.is_empty()
+    let again: Vec<u8> = [TY_TAG_AGAIN, 0, 0, 0, 0]
+    for in_body in [true, false] {
+        let after = Reader { in_body }
+        after.shared.insert(1, 1)
+        let read = try { read_type(again.view_of(), mut after, mut d)?.id == 1 } catch { Malformed { at } => at != 0, Unsupported { .. } => false }
+        assert read == in_body
+    }
+}
+
+/// A pointer back must not get a type past [[MAX_WIRE_DEPTH]] that couldn't be written in full.
+test "pointing back to a shared type counts its depth" {
+    for (extra, fits) in [(211u64, true), (212u64, false)] {
+        let wire: Vec<u8> = [TY_TAG_TUPLE, 2, 0, 0, 0, TY_TAG_SHARED]
+        for _ in 0..300 { wire.push(TY_TAG_SLICE) }
+        wire.push(TY_TAG_BOOL)
+        for _ in 0..extra { wire.push(TY_TAG_SLICE) }
+        wire.append_move([TY_TAG_AGAIN, 0, 0, 0, 0])
+        assert shared_malformed(wire) != fits
+        let d = type_fixture()
+        d.types.push(std.meta.TyNode.Bool)
+        for i in 0..300 + extra { d.types.push(std.meta.TyNode.Slice { elem: std.meta.Ty { id: i } }) }
+        d.types.push(std.meta.TyNode.Tuple { items: [std.meta.Ty { id: 300 }, std.meta.Ty { id: 300 + extra }] })
+        d.shared_types = [300]
+        let out: Vec<u8> = []
+        let shared = SharedOut { in_body: true }
+        let written = try { put_body_type(d, 0, std.meta.Ty { id: d.types.len() - 1 }, mut out, mut shared)?; true } catch {
+            Unsupported { what } => { assert what == "type nesting limit"; false }
+            Malformed { .. } => { assert false; false }
+        }
+        assert written == fits && (!fits || out == wire)
     }
 }

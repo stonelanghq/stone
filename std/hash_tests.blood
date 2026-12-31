@@ -1050,6 +1050,48 @@ test "fnv1a32 matches reference vectors, streaming splits, and high-bit bytes" {
     }
 }
 
+/// The bytes the `wyhash_lanes` tests hash: byte `i` is `(i * 7 + (i >> 8) * 13 + 1) & 0xff`.
+priv fn wy_pattern(n: u64) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { b.push_byte(((i * 7 + (i >> 8) * 13 + 1) & 0xff).to_u8()) }
+    b
+}
+
+/// Zig's `std.hash.Wyhash` vectors, which come from `test_vector.cpp` at wyhash commit `77e50f2`:
+/// seed `i` for the `i`-th string.
+test "wyhash_lanes gives the reference wyhash digests" {
+    let msgs: [str; 7] = [
+        "", "a", "abc", "message digest", "abcdefghijklmnopqrstuvwxyz",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+    ]
+    let want: [u64; 7] = [
+        0x0409_638e_e2bd_e459, 0xa841_2d09_1b5f_e0a9, 0x32dd_92e4_b291_5153, 0x8619_1240_89a3_a16b,
+        0x7a43_afb6_1d7f_5f40, 0xff42_329b_90e5_0d58, 0xc39c_ab13_b115_aad3,
+    ]
+    for i in 0..7 { assert std.hash.wyhash_lanes(msgs[i], i) == want[i] }
+}
+
+/// `wyhash_lanes` against wyhash.h at commit `77e50f2` compiled from C: every length from 0 to 300
+/// under three seeds, folded into one value, and seed 42 on each side of the 16- and 48-byte paths
+/// and at 1,000 and 1,000,000 bytes.
+test "wyhash_lanes matches the C reference at every length to 300 and past the 48-byte blocks" {
+    let big: std.bytes.Bytes = wy_pattern(1000000)
+    let v: [u8] = big.view_of()
+    let fold: u64 = 0
+    for seed in [0u64, 7u64, std.u64.MAX] {
+        for n in 0u64..301u64 { fold = fold.wrapping_mul(31).wrapping_add(std.hash.wyhash_lanes(v[0..n], seed)) }
+    }
+    assert fold == 14481111249761750819u64
+    let pins: [(u64, u64); 12] = [
+        (16, 1442856088674538268), (17, 6424473381024518730), (47, 6621062740370523989),
+        (48, 1451487839711361632), (49, 14675043812412312212), (95, 6520350303411463675),
+        (96, 4290247918168734683), (97, 18186600032043464341), (144, 14451863814891529332),
+        (145, 17818170733611138795), (1000, 6195566564996507633), (1000000, 2968804745912537727),
+    ]
+    for (n, h) in pins { assert std.hash.wyhash_lanes(v[0..n], 42) == h }
+}
+
 test "wyhash matches WyHash bit-for-bit across lengths 0..=260, 512, 1024 and multiple seeds" {
     assert std.hash.wyhash(b"", 0u64) == 9453038937549525072u64
     assert std.hash.wyhash(b"abc", 0) == 17646187461290568941
@@ -1208,6 +1250,74 @@ test "blake3 subtree_cv_x4_span matches blake3_subtree_cv on native" {
     }
 }
 
+test "blake3 partial-lane SIMD tails match scalar chunks across 32-bit counter wrap and mask unused keyed lanes" {
+    let at: u64 = 7
+    let buf: Vec<u8> = Vec.with_capacity(8 * CHUNK_LEN + at)
+    for i in 0u64..(8 * CHUNK_LEN + at) { buf.push(((i * 37 + 11) % 251).to_u8()) }
+    let v = buf.view_of()
+    let key: [u32; 8] = [
+        0x0123_4567, 0x89ab_cdef, 0xfedc_ba98, 0x7654_3210,
+        0x1357_9bdf, 0x2468_ace0, 0xdead_beef, 0xcafe_babe,
+    ]
+    let flag_modes: [u32; 4] = [0, KEYED_HASH, DERIVE_KEY_CONTEXT, DERIVE_KEY_MATERIAL]
+    let tail_cases: [u64; 4] = [0, 1, 14, 15]
+    let ctrs: [u64; 9] = [
+        0xffff_fff8, 0xffff_fff9, 0xffff_fffa, 0xffff_fffb,
+        0xffff_fffc, 0xffff_fffd, 0xffff_fffe, 0xffff_ffff,
+        0x1234_5678_ffff_fffc,
+    ]
+    for fl in flag_modes {
+        let k = if fl == 0 || fl == DERIVE_KEY_CONTEXT { IV } else { key }
+        for ctr in ctrs {
+            for n in 1u64..=3 {
+                for tb in tail_cases {
+                    let span = n * CHUNK_LEN + tb * BLOCK_LEN
+                    // Exact-span slice with non-zero offset proves zero trailing over-read.
+                    let exact = v[0..at + span]
+                    let out: [[u32; 8]; 4] = [[0xaaaa_aaaa; 8]; 4]
+                    let tail_cv: [u32; 8] = [0x5555_5555; 8]
+                    compress_tail_x4(mut out, mut tail_cv, k, exact, at, n, tb, ctr, fl)
+                    if tb == 0 { assert tail_cv == [0x5555_5555u32; 8] }
+                    for lane in 0..n {
+                        assert out[lane] == compress_chunk(k, exact, at + lane * CHUNK_LEN, ctr + lane, fl)
+                    }
+                    if blake3_is_keyed(fl) {
+                        for lane in n..4 { assert out[lane] == [0u32; 8] }
+                    }
+                    for rem in [1u64, 40, 64] {
+                        let got_tail: [u32; 8] = [0; 8]
+                        finish_tail_chunk_cv_into(mut got_tail, k, tail_cv, tb, v, at + span, rem, ctr + n, fl)
+                        let want_tail = compress_partial_chunk(k, fl, v[at + n * CHUNK_LEN..at + span + rem], ctr + n, 0)
+                        assert got_tail == want_tail
+                    }
+                }
+            }
+            for n in 6u64..=7 {
+                for tb in tail_cases {
+                    let span = n * CHUNK_LEN + tb * BLOCK_LEN
+                    let exact = v[0..at + span]
+                    let out: [[u32; 8]; 8] = [[0xaaaa_aaaa; 8]; 8]
+                    let tail_cv: [u32; 8] = [0x5555_5555; 8]
+                    compress_tail_x8(mut out, mut tail_cv, k, exact, at, n, tb, ctr, fl)
+                    if tb == 0 { assert tail_cv == [0x5555_5555u32; 8] }
+                    for lane in 0..n {
+                        assert extract_cv8_lane(out, lane) == compress_chunk(k, exact, at + lane * CHUNK_LEN, ctr + lane, fl)
+                    }
+                    if blake3_is_keyed(fl) {
+                        for lane in n..8 { assert extract_cv8_lane(out, lane) == [0u32; 8] }
+                    }
+                    for rem in [1u64, 40, 64] {
+                        let got_tail: [u32; 8] = [0; 8]
+                        finish_tail_chunk_cv_into(mut got_tail, k, tail_cv, tb, v, at + span, rem, ctr + n, fl)
+                        let want_tail = compress_partial_chunk(k, fl, v[at + n * CHUNK_LEN..at + span + rem], ctr + n, 0)
+                        assert got_tail == want_tail
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "blake3 chunk length constants match CHUNK_BLOCKS * BLOCK_LEN" {
     assert CHUNK_LEN == CHUNK_BLOCKS * BLOCK_LEN
     assert std.hash.BLAKE3_CHUNK_LEN == CHUNK_LEN
@@ -1232,6 +1342,88 @@ test "blake3 gstack depth constants match derived budget and flush accepts full 
     flush_gstack4(mut h4, g4, GSTACK4_DEPTH, 1u64, GSTACK4_BATCHES, GSTACK4_SHIFT)
     assert h4.depth == 54u64 && h4.chunks == 4u64
     assert std.hash_tests.eq_cv(h4.stack[53u64], collapse4_to_cv(g4[10u64], IV, 0u32))
+}
+
+/// Plain, keyed and derive-key digests on each side of 16 chunks and at 32, where one-shot hashing
+/// takes the 16-lane kernels on a CPU with AVX-512. The values come from the `blake3` crate
+/// (1.8.2) on the official vectors' input, key and context.
+test "blake3 plain, keyed and derive-key digests at 16383, 16384, 16385 and 32768 bytes" {
+    let ctx: str = "BLAKE3 2019-12-27 16:29:52 test vectors context"
+    let want: [(u64, str, str, str); 4] = [
+        (16383, "7529418ecb789a30254899f229522ccde05234d2019c5ec5072bc4685a57658d", "94a774bca8bbc4b2d6c4ff008c7b52c972be8d75d109c8e9b71198caa5b290a3", "b3e1d778996472c73d49c9801e6ea466212e2580c7435652c48cdc8f62fb730d"),
+        (16384, "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4", "9e9fc4eb7cf081ea7c47d1807790ed211bfec56aa25bb7037784c13c4b707b0d", "160e18b5878cd0df1c3af85eb25a0db5344d43a6fbd7a8ef4ed98d0714c3f7e1"),
+        (16385, "1dabe216be2578830263b049de1639f39f05a4da616b9b78c7a5e4e41662fd1f", "9f1e8750b485576aa8af42e403bfb340665b45a952799d0155756c994db7dfd2", "3e5b2c02a576a65e8c7f37815b7a06a31834df3246441049f2dbf11398271072"),
+        (32768, "162183d1f9184474f5a5c9e6224e66720cdb6523f822e52d9b1efa30893f48f9", "b55ea5b43fc6d975a3084de4a7947e3416bdcfc67f090999f54903e1298e6b0f", "74f1ef1f6e8645f358b879bef080c70ab4acbc05c2b9033757b2d20b996fac88"),
+    ]
+    for (n, plain, keyed, derived) in want {
+        let buf: std.bytes.Bytes = std.hash_tests.make_pattern(n)
+        let view: [u8] = buf.view_of()
+        assert std.hash_tests.eq32(std.hash.blake3(view), std.hash_tests.hex32(plain))
+        assert std.hash_tests.eq32(std.hash.blake3_keyed(std.hash_tests.test_key(), view), std.hash_tests.hex32(keyed))
+        assert std.hash_tests.eq32(std.hash.blake3_derive_key(ctx, view), std.hash_tests.hex32(derived))
+    }
+}
+
+/// The two-batch 8-wide result for sixteen chunks at `counter`, the layout
+/// `compress_16chunks_into` writes.
+priv fn blake3_16chunks_x8(k: [u32; 8], data: [u8], counter: u64, flags: u32) -> [[u32; 16]; 8] {
+    let lo: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(k, data, 0, counter, flags, CHUNK_BLOCKS)
+    let hi: [simd<u32, 8>; 8] = compress_8chunks_x8_blocks(k, data, 8 * CHUNK_LEN, counter + 8, flags, CHUNK_BLOCKS)
+    let out: [[u32; 16]; 8] = [[0; 16]; 8]
+    for wi in 0..8 {
+        let a = std.simd.u32x8.to_array(lo[wi])
+        let b = std.simd.u32x8.to_array(hi[wi])
+        for j in 0..8 { out[wi][j] = a[j]; out[wi][8 + j] = b[j] }
+    }
+    out
+}
+
+/// The 16-lane AVX-512 kernels against the 8-wide ones they stand in for: every flag set, and
+/// counters whose low 32 bits carry inside the sixteen lanes. Without AVX-512 only the dispatching
+/// wrappers are checked, since they then take the 8-wide path themselves.
+test "blake3 16-lane AVX-512 chunk and parent kernels match the 8-wide ones" {
+    let buf = Vec.filled(16 * CHUNK_LEN, 0u8)
+    // No two chunks alike, so a kernel that reads the wrong chunk changes the answer.
+    for i in 0..buf.len() { buf[i] = ((i * 167 + (i >> 8) * 101 + 31) & 0xff).to_u8() }
+    let data = buf.view_of()
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = ((i * 53 + 7) & 0xff).to_u8() }
+    let k = key_words(key)
+    let wide = std.cpu.has_avx512_v4()
+    for flags in [0u32, KEYED_HASH, DERIVE_KEY_MATERIAL] {
+        for counter in [0u64, 16u64, 0xffff_fff0u64, 0xffff_fff1u64, 0xffff_fff8u64, 0xffff_ffffu64, (7u64 << 32) | 0xffff_fff9u64] {
+            let want = blake3_16chunks_x8(k, data, counter, flags)
+            let got: [[u32; 16]; 8] = [[0; 16]; 8]
+            compress_16chunks_wide(mut got, k, data, 0, counter, flags)
+            assert got == want
+            if wide {
+                let got16: [[u32; 16]; 8] = [[0; 16]; 8]
+                compress_16chunks_x16_into(mut got16, k, data, 0, counter, flags)
+                assert got16 == want
+            }
+        }
+        let gs: [[[u32; 16]; 8]; 9] = [[[0; 16]; 8]; 9]
+        gs[2] = blake3_16chunks_x8(k, data, 0, flags)
+        gs[3] = blake3_16chunks_x8(k, data, 16, flags)
+        let kv = splat_key_x8(k)
+        let pf = std.simd.u32x8.splat(flags | PARENT)
+        let lo = merge_gstack_half(kv, gs[2], pf)
+        let hi = merge_gstack_half(kv, gs[3], pf)
+        let want: [[u32; 16]; 8] = [[0; 16]; 8]
+        for wi in 0..8 {
+            let a = std.simd.u32x8.to_array(lo[wi])
+            let b = std.simd.u32x8.to_array(hi[wi])
+            for j in 0..8 { want[wi][j] = a[j]; want[wi][8 + j] = b[j] }
+        }
+        let g = gs
+        merge_gstack_top_wide(k, mut g, 2, flags)
+        assert g[2] == want && g[3] == gs[3]
+        if wide {
+            let g16 = gs
+            merge_gstack_top_x16(k, mut g16, 2, flags)
+            assert g16[2] == want && g16[3] == gs[3]
+        }
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -1814,6 +2006,74 @@ test "blake3 short copy, 2-chunk one-shot, exact 4-chunk stream, and SIMD collap
     let (tlo, thi) = std.hash.blake3_tag(std.hash.derive_key_cv_short(ctx_s), tw0, tw1, tw2, tw3)
     assert tlo == std.bytes.load_u64_le(dk_tag, 0u64)
     assert thi == std.bytes.load_u64_le(dk_tag, 8u64)
+}
+
+test "blake3 unaligned prefix realignment and partial-tail one-shot match chunked streaming across modes" {
+    let max_len: u64 = 131072 + 64
+    let buf: Vec<u8> = Vec.with_capacity(max_len)
+    for i in 0u64..max_len { buf.push((i % 251).to_u8()) }
+    let v = buf.view_of()
+    let key: [u8; 32] = [0x3c; 32]
+    let ctx = "blood 2026-12-30 blake3 tail test"
+    let lens: [u64; 28] = [
+        2048, 2049, 2560, 2561, 3072, 3073, 3160, 4008,
+        4032, 4095, 4096, 4097, 4608, 4609, 5000, 5120,
+        5121, 6144, 6145, 6656, 6657, 7168, 7169, 7256,
+        8104, 8128, 8191, 8192,
+    ]
+    let offsets: [u64; 4] = [0, 1, 31, 63]
+    for n in lens {
+        for off in offsets {
+            let sl = v[off..off + n]
+            // Reference via 1000-byte chunks (never triggers multi-chunk SIMD tails).
+            let rp = std.hash.Blake3.new()
+            let rk = std.hash.Blake3.keyed(key)
+            let rd = std.hash.Blake3.derive_key(ctx)
+            let pos: u64 = 0
+            while pos < n {
+                let step = if n - pos < 1000 { n - pos } else { 1000 }
+                rp.update(sl[pos..pos + step])
+                rk.update(sl[pos..pos + step])
+                rd.update(sl[pos..pos + step])
+                pos += step
+            }
+            let wp = rp.finish()
+            let wk = rk.finish()
+            let wd = rd.finish()
+            assert std.hash.blake3(sl) == wp
+            assert std.hash.blake3_keyed(key, sl) == wk
+            assert std.hash.blake3_derive_key(ctx, sl) == wd
+            let sp = std.hash.Blake3.new(); sp.update(sl); assert sp.finish() == wp
+            let sk = std.hash.Blake3.keyed(key); sk.update(sl); assert sk.finish() == wk
+            let sd = std.hash.Blake3.derive_key(ctx); sd.update(sl); assert sd.finish() == wd
+            let xof_want: [u8; 100] = [0; 100]
+            let xof_got: [u8; 100] = [0; 100]
+            rd.finish_into(mut xof_want)
+            sd.finish_into(mut xof_got)
+            assert xof_got == xof_want
+            for i in 0..32 { assert xof_want[i] == wd[i] }
+        }
+    }
+    // Exercise every h.chunks & 7 misalignment (0..7), mid-chunk push_tail_* continuations
+    // (3210, 4618, 6700, 8104), and post-peel multi-batch update_aligned_pow2 (25 * 1024 -> 32 chunks)
+    // across 128 KiB.
+    let big_len: u64 = 131072
+    let big = v[1..1 + big_len]
+    let want_p = std.hash.blake3(big)
+    let want_k = std.hash.blake3_keyed(key, big)
+    let want_d = std.hash.blake3_derive_key(ctx, big)
+    let prefixes: [u64; 19] = [
+        0, 1, 63, 64, 88, 1023, 1024, 1025, 2048, 3072,
+        3210, 4096, 4618, 5120, 6144, 6700, 7168, 8104, 25600,
+    ]
+    for pre in prefixes {
+        let hp = std.hash.Blake3.new(); hp.update(big[0..pre]); hp.update(big[pre..big_len])
+        assert hp.finish() == want_p
+        let hk = std.hash.Blake3.keyed(key); hk.update(big[0..pre]); hk.update(big[pre..big_len])
+        assert hk.finish() == want_k
+        let hd = std.hash.Blake3.derive_key(ctx); hd.update(big[0..pre]); hd.update(big[pre..big_len])
+        assert hd.finish() == want_d
+    }
 }
 
 test "xxh64 short/long split and streaming interleaved-state copy boundaries" {

@@ -117,13 +117,34 @@ priv fn remove_stale(path: str) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-/// Finds a baseline that can't gate `suites` before minutes of benchmarks do.
-priv fn check_baseline(path: str, suites: Vec<str>) needs { std.sys.Fs } fails { Error } {
+/// The gated suites the baseline at `path` lacks, which must all be in [[NEW_SUITES]]: each is new,
+/// reported and not compared, so adding a gated suite doesn't fail every older baseline. Any other
+/// gated suite the baseline lacks is refused before minutes of benchmarks run.
+priv fn new_suites(path: str, suites: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     let baseline = read_json<Baseline>(path)?
+    let fresh: Vec<str> = []
     for suite in suites {
-        if !baseline.suites.any({ entry => entry.id == suite }) {
+        if baseline.suites.any({ entry => entry.id == suite }) { continue }
+        if !NEW_SUITES.to_vec().contains(suite) {
             fail Error { code: 1, message: "baseline ${path} has no result for gated suite ${suite}" }
         }
+        std.sys.Stdio.eprintln("vial-bench: gated suite ${suite} is new: baseline ${path} has no result for it, so it isn't compared. It's gated from the first baseline that has it.")
+        fresh.push(suite.clone())
+    }
+    fresh
+}
+
+/// Fails unless each new suite in `fresh` ran cleanly in the report at `candidate`: it isn't
+/// compared, so its own status is all that stands between a broken build and a pass.
+priv fn check_new_ran(candidate: str, fresh: Vec<str>) needs { std.sys.Fs } fails { Error } {
+    if fresh.is_empty() { return }
+    let report = read_json<Baseline>(candidate)?
+    for suite in fresh {
+        let .Some(entry) = report.suites.find({ entry => entry.id == suite }) else {
+            fail Error { code: 1, message: "new gated suite ${suite} has no result in ${candidate}" }
+        }
+        let status = entry.status ?? "missing"
+        if status != "ok" { fail Error { code: 1, message: "new gated suite ${suite} didn't run cleanly: status ${status}" } }
     }
 }
 
@@ -131,28 +152,33 @@ priv fn check_baseline(path: str, suites: Vec<str>) needs { std.sys.Fs } fails {
 priv fn finish_comparison(
     options: Options,
     suites: Vec<str>,
+    fresh: Vec<str>,
     bench: BenchOutput,
     candidate: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     if !options.markdown { write_stdout(bench.stdout)? }
     if bench.code > 1 { return bench.code }
     let comparison = parse_comparison(bench.stdout)?
-    check_compared(comparison.rows, suites)?
+    check_compared(comparison.rows, suites.filter { suite => !fresh.contains(suite) })?
+    check_new_ran(candidate, fresh)?
+    // `bench-run` fails a comparison with no rows in common; when every suite asked for is new,
+    // that's expected, and nothing failed.
+    let code: u8 = if comparison.rows.is_empty() && suites.all({ suite => fresh.contains(suite) }) { 0 } else { bench.code }
     if options.markdown || options.markdown_out is .Some(_) {
         let detail = if options.all_rows { Detail.Every } else { Detail.Folded }
-        let markdown = render_markdown(comparison, read_json<Report>(candidate)?, bench.code, detail)
+        let markdown = render_markdown_with(comparison, read_json<Report>(candidate)?, code, detail, fresh)
         if options.markdown { write_stdout(markdown)? }
         if options.markdown_out is .Some(path) { write_file(path, markdown)? }
     }
-    bench.code
+    code
 }
 
 priv fn run_suites(options: Options, suites: Vec<str>, base: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
     let argv = run_argv(options, suites, base)
     let env = env_with("BENCH_BLOOD_TEST_PROFILE", (options.blood_test_profile ?? .Quick).name())
     let .Some(path) = base else { return run_bench(argv, .Some(env), .Inherit)?.code }
-    check_baseline(path, suites)?
-    finish_comparison(options, suites, run_bench(argv, .Some(env), .Capture)?, report_path(options))?
+    let fresh = new_suites(path, suites)?
+    finish_comparison(options, suites, fresh, run_bench(argv, .Some(env), .Capture)?, report_path(options))?
 }
 
 priv fn execute(options: Options, system: std.os.Os) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Error } {
@@ -167,8 +193,9 @@ priv fn execute(options: Options, system: std.os.Os) -> u8 needs { std.sys.Clock
         .DryRun => run_bench(dry_run_argv(options, suites), .None, .Inherit)?.code,
         .Run { base } => run_suites(options, suites, base)?,
         .Compare { base, candidate } => {
+            let fresh = new_suites(base, suites)?
             let bench = run_bench(compare_argv(options, base, candidate), .None, .Capture)?
-            finish_comparison(options, suites, bench, candidate)?
+            finish_comparison(options, suites, fresh, bench, candidate)?
         },
         .BuildToolchains { folder, commit } => {
             build_toolchains(options.repo, folder, commit)?

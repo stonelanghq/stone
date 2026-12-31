@@ -1,0 +1,139 @@
+/// How much memory a function and what it calls can ask for.
+namespace blood.vial
+
+/// Asking for this many bytes at once is no way to run out of memory, if the source says how many.
+priv const MOST_MEMORY: u64 = 1 << 20
+
+/// The number a register may stand for.
+@derive(Copy, Eq)
+priv enum Amount {
+    /// One that's written in the source.
+    Number { n: u64 }
+    /// Whatever the function was given.
+    Param { at: u32 }
+    Any
+}
+
+/// What `place` always holds: what the caller gave, or the one thing that's ever put there.
+priv fn amount_at(s: Subject, place: compiler.BirPlace) -> Amount {
+    if !place.projections.is_empty() { return .Any }
+    let stored: Vec<u32> = []
+    for block in s.function.blocks {
+        for inst in block.insts {
+            if !compiler.local_operands(inst.op).writes.contains(place.root) { continue }
+            let .StorePlace { place: to, src } = inst.op else { return .Any }
+            if !to.projections.is_empty() { return .Any }
+            stored.push(src)
+        }
+    }
+    for at in 0..s.function.params.len() {
+        if s.function.params[at].slot == place.root { return if stored.is_empty() { .Param { at: at.to_u32() } } else { .Any } }
+    }
+    if stored.len() == 1 { amount_in(s, stored[0]) } else { .Any }
+}
+
+/// What register `reg` always holds.
+priv fn amount_in(s: Subject, reg: u32) -> Amount {
+    let out: Option<Amount> = .None
+    for block in s.function.blocks {
+        for inst in block.insts {
+            let (first, second) = compiler.op_defs(inst.op)
+            if first != .Some(reg) && second != .Some(reg) { continue }
+            let made: Amount = match inst.op {
+                .Const { value: .Scalar { bits, .. }, .. } => .Number { n: bits }
+                .LoadConstDef { def_hash, .. } => match s.numbers.lookup(def_hash) { .Some(n) => .Number { n }, .None => .Any }
+                .LoadPlace { place, .. } => amount_at(s, place)
+                _ => .Any
+            }
+            // Set in two places, it can be either.
+            if out is .Some(other) && other != made { return .Any }
+            out = .Some(made)
+        }
+    }
+    out ?? .Any
+}
+
+/// A request for memory: how many items, and how many bytes each of them takes.
+@derive(Copy)
+priv struct Request { count: Amount, each: u64 }
+
+/// Room for as many values of type `ty` as register `count` says. Each may bring any amount of memory of its own.
+priv fn request_for(s: Subject, count: u32, ty: u32) -> Request {
+    let one = s.rooms[ty.to_u64()]
+    Request { count: if one.owns { .Any } else { amount_in(s, count) }, each: one.bytes }
+}
+
+/// What the operations of `s` ask for. Adding to a list, a text or a recursive value has no limit, since nothing
+/// says how often it happens. The runtime stops the program when it couldn't get what it was asked for.
+priv fn requests_of(s: Subject) -> Vec<Request> {
+    let out: Vec<Request> = []
+    for block in s.function.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .BufFilled { count, elem_ty, .. } => out.push(request_for(s, count, elem_ty))
+                .ArenaAllocSlice { len, elem_ty, .. } => out.push(request_for(s, len, elem_ty))
+                .RtAlloc { size: n, .. } | .BufGrowU8 { new_cap: n, .. } => out.push(Request { count: amount_in(s, n), each: 1 })
+                .BufPush | .BufCopyBytes | .StrPush | .StrConcat | .ConstructRec => out.push(Request { count: .Any, each: 1 })
+                .RtTrap { kind, .. } => if is_out_of_memory(s, kind) { out.push(Request { count: .Any, each: 1 }) }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+/// The numbers that `s` passes function `at` as parameter `param`. A function that's passed on can be given
+/// anything.
+priv fn amounts_passed(s: Subject, at: u64, param: u32) -> Vec<Amount> {
+    let out: Vec<Amount> = []
+    for block in s.function.blocks {
+        for inst in block.insts {
+            if inst.op is .Call { callee, args, .. } && s.callees.lookup(callee) == .Some(at) {
+                let reg: Option<u32> = if param.to_u64() < args.len() && args[param.to_u64()] is .ByValue { reg: r, .. } { .Some(r) } else { .None }
+                out.push(match reg { .Some(r) => amount_in(s, r), .None => .Any })
+                continue
+            }
+            let operands: Vec<compiler.OpOperand> = []
+            compiler.bir_op_operands(inst.op, mut operands)
+            if operands.any({ operand => operand is .Callee { id } && s.callees.lookup(id) == .Some(at) }) { out.push(.Any) }
+        }
+    }
+    out
+}
+
+/// What's known so far about the memory a function takes: whether it has no limit, and the parameters that say
+/// how many items it takes, each with the size of one.
+priv struct Demand { any: bool = false, params: Vec<(u32, u64)> = [] }
+
+/// Adds what `r` asks for, and says whether that's news.
+priv fn Demand.add(mut d: Demand, r: Request) -> bool {
+    let unlimited = match r.count {
+        .Number { n } => n.saturating_mul(r.each) > MOST_MEMORY
+        .Param { at } => { if d.params.contains((at, r.each)) { return false }; d.params.push((at, r.each)); return true }
+        .Any => true
+    }
+    let news = unlimited && !d.any
+    d.any = d.any || unlimited
+    news
+}
+
+/// Whether each function takes memory with no limit. One that takes as much as it's given leaves the answer to
+/// its callers. The runtime isn't in the report, so what it takes counts for whoever called it.
+priv fn memory_in(program: Vec<Subject>, calls: Vec<Vec<u64>>) -> Vec<bool> {
+    let demands = [Demand { any: fills } for fills in filling_in(program)]
+    for i in 0..program.len() { for r in requests_of(program[i]) { let _ = demands[i].add(r) } }
+    loop {
+        let changed = false
+        for i in 0..program.len() {
+            for at in calls[i] {
+                if demands[at].any && is_runtime(program[at].name) && demands[i].add(Request { count: .Any, each: 1 }) { changed = true }
+                for (param, each) in demands[at].params.clone() {
+                    for count in amounts_passed(program[i], at, param) { if demands[i].add(Request { count, each }) { changed = true } }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    // Anyone can call what the person named, with any number.
+    [demands[i].any || (program[i].named && !demands[i].params.is_empty()) for i in 0..program.len()]
+}

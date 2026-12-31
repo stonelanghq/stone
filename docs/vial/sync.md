@@ -38,9 +38,9 @@ Only when none is open, start a branch called `sync/...` from `main`, and open t
 
 Tests don't notice slow code. The first sync passed almost all of them with BLAKE3 at 2.1 times the instructions.
 
-A sync can't land until vialhq has posted a benchmark of its last commit that found every row level. The hourly run doesn't queue it before that. If somebody else does, the queue's `speed` job fails `vial-ci ok`, which `main` requires. That goes for any pull request with commits from Anomaly's `dev` or our mirror of it, whatever its label. The mirror still has a commit after they rewrite it away. A commit it doesn't have yet counts too if GitHub made it, which is how Anomaly lands everything today. If they ever push one to `dev` straight from a machine, a pull request can bring it here without a benchmark until the next hourly run copies it. A comment that was edited doesn't count, so post a new one instead.
+A sync can't land until stonelangbot has posted a benchmark of its last commit that found every row level. The hourly run doesn't queue it before that. If somebody else does, the queue's `speed` job fails `vial-ci ok`, which `main` requires. That goes for any pull request with commits from Anomaly's `dev` or our mirror of it, whatever its label. The mirror still has a commit after they rewrite it away. A commit it doesn't have yet counts too if GitHub made it, which is how Anomaly lands everything today. If they ever push one to `dev` straight from a machine, a pull request can bring it here without a benchmark until the next hourly run copies it. A comment that was edited doesn't count, so post a new one instead.
 
-This posts one, from any machine that's signed in as vialhq and has a checkout:
+This posts one, from any machine that's signed in as stonelangbot and has a checkout:
 
 ```sh
 git fetch origin
@@ -119,8 +119,16 @@ git fetch origin && git fetch https://github.com/anomalyco/blood.git dev:refs/re
 vial-ci pace origin/main anomaly/dev --now "$(date +%s)" --day today --header
 ```
 
+## Commits we leave out
+
+Each of these came with a sync, and a commit of ours takes it out again. Git counts it as merged, so later syncs don't bring it back. If Anomaly changes the same lines again, expect a conflict, and leave the old commit out there too. Take it off this list when a pull request brings it back without a slower benchmark.
+
+| Commit | What it does | Why we leave it out |
+| --- | --- | --- |
+| `5ecad1c0b` | Groups functions into object files for release builds by how they call each other | Six benchmarks take more instructions, `sort_unstable_by_1000` 2.32 times as many |
+
 ## Access
 
-The workflow acts as the vialhq app, because GitHub's own token can't push changes to workflow files, and pull requests it opens start no checks. The app has a [workload federation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/making-authenticated-api-requests-with-a-github-app-in-a-github-actions-workflow) policy for one `job_workflow_ref`, `vial-lang/vial/.github/workflows/vial-sync.yml@refs/heads/main`, in this repository's ID. Only the job that syncs can use it, not the one that builds `vial-ci`.
+The workflow acts as the stonelangbot app, because GitHub's own token can't push changes to workflow files, and pull requests it opens start no checks. The app has a [workload federation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/making-authenticated-api-requests-with-a-github-app-in-a-github-actions-workflow) policy for one `job_workflow_ref`, `stonelanghq/vial/.github/workflows/vial-sync.yml@refs/heads/main`, in this repository's ID. Only the job that syncs can use it, not the one that builds `vial-ci`.
 
 So GitHub's secrets hold no key. The app's private key is on the owner's Mac mini, and a token made with it can do everything the app can, including posting a benchmark. Whoever has that key can get a slow sync past the gate.

@@ -828,3 +828,35 @@ test "join: direct 2-table ProbeInt scan matches slow path across shapes and agg
         assert fast_agg_hdr_miss(big.view_of(), 0, 293, 6, mut ahc) is .None
     }
 }
+
+test "a rowid join probing the table it scans reads each page about once" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/self-join-reads.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT); BEGIN;")?
+        let st = db.prepare("INSERT INTO t VALUES (?1, printf('%.*c', 900, 'p'));")?
+        let filled = try {
+            for i in 1i64..20_001 {
+                st.reset(mut db)?
+                st.bind(1, .Int(i))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        // About 20 MB of pages, far past the page cache.
+        let ps = db.query("PRAGMA page_size")?
+        let pc = db.query("PRAGMA page_count")?
+        let .Int(size) = ps.rows[0].vals[0] else { fail Error.Mismatch }
+        let .Int(pages) = pc.rows[0].vals[0] else { fail Error.Mismatch }
+        let table: u64 = size.to_u64() * pages.to_u64()
+        let r1 = db.session.pager.bytes_read
+        let j = db.query("SELECT count(*), sum(length(t2.pad)) FROM t t1 JOIN t t2 ON t2.id = t1.id")?
+        assert j.rows[0].vals[0] is .Int(20_000) && j.rows[0].vals[1] is .Int(18_000_000)
+        let join = db.session.pager.bytes_read - r1
+        // Each probe finds its leaf in the scan's read-ahead window rather
+        // than reading it again, and the window survives the probes.
+        assert join < table + table / 4
+    }
+}
