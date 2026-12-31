@@ -1,11 +1,12 @@
 namespace vial_ci;
 
-/// Stands in for both compilers: `blood` refuses `pkg/bad/`, `seed` refuses `tools/vial/bad`, and
-/// `git` is the real one.
+/// Stands in for both compilers: `blood` refuses `pkg/bad/`, and `pkg/late/` until that has a file `fixed`. `seed`
+/// refuses `tools/vial/bad`, and `git` is the real one.
 priv layer FakeCompilers: std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let refused = match cmd.program {
-            "blood" => cmd.args.contains("pkg/bad/"),
+            "blood" => cmd.args.contains("pkg/bad/") || cmd.args.contains("pkg/late/")
+                && std.sys.Process.run_status(git_command(cmd.cwd, ["cat-file", "-e", "HEAD:pkg/late/fixed"]))?.status != .Code(0),
             "seed" => cmd.cwd.ends_with("tools/vial/bad"),
             _ => return std.sys.Process.run_status(cmd)?,
         }
@@ -21,6 +22,7 @@ priv fn commit_workspace(repo: str) -> str needs { std.sys.Fs, std.sys.Process }
         ("tools/bootstrap-members.txt", "# closure\nstd\ncompiler\npkg/core\n"),
         ("std/package.blood", ""), ("compiler/package.blood", ""), ("pkg/core/package.blood", ""),
         ("pkg/http/package.blood", ""), ("pkg/http/h3/package.blood", ""), ("pkg/bad/package.blood", ""),
+        ("pkg/late/package.blood", ""),
         ("docs/package.blood", ""), ("bench/ui/package.blood", ""), ("bench/ingress/package.blood", ""),
         ("tools/vial/ci/package.blood", ""), ("tools/vial/bad/package.blood", ""), ("tools/prof/package.blood", ""),
     ])?
@@ -73,6 +75,37 @@ test "each commit is judged on what it changed, not on the ones around it" {
     }
 }
 
+test "a commit from before main moved on may need main to type-check" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeCompilers } {
+        with_repo { repo =>
+            let start = commit_workspace(repo)?
+            let main = commit(repo, [("pkg/late/fixed", ""), ("shared", "main's\n")])?
+            let _ = git(repo, ["checkout", "--quiet", "--detach", start.clone()])?
+            let late = commit(repo, [("pkg/late/a.blood", ""), ("shared", "ours\n")])?
+            let bad = commit(repo, [("pkg/bad/a.blood", "")])?
+            let compilers = Compilers { blood: "blood", seed: "seed" }
+            assert check_commits(repo, main, bad, compilers)? == [bad.clone()]
+            assert check_commits(repo, start, bad, compilers)? == [late, bad]
+        }?
+    }
+}
+
+test "CI's HEAD^1 and HEAD^2 still name main and the change after a commit is checked out" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeCompilers } {
+        with_repo { repo =>
+            let start = commit_workspace(repo)?
+            let main = commit(repo, [("pkg/late/fixed", ""), ("shared", "main's\n")])?
+            let _ = git(repo, ["checkout", "--quiet", "--detach", start.clone()])?
+            let _ = commit(repo, [("pkg/late/a.blood", ""), ("shared", "ours\n")])?
+            let bad = commit(repo, [("pkg/bad/a.blood", "")])?
+            let _ = git(repo, ["checkout", "--quiet", "--detach", main.clone()])?
+            let _ = git(repo, ["merge", "--quiet", "--no-commit", "-X", "ours", bad.clone()])?
+            let _ = commit_all(repo)?
+            assert check_commits(repo, "HEAD^1", "HEAD^2", Compilers { blood: "blood", seed: "seed" })? == [bad]
+        }?
+    }
+}
+
 test "commits merged in from another branch aren't ours to check" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         with_repo { repo =>
@@ -83,6 +116,21 @@ test "commits merged in from another branch aren't ours to check" {
             let _ = git(repo, ["merge", "--quiet", "--no-commit", theirs])?
             let merge = commit_all(repo)?
             assert added_commits(repo, base, merge)? == [ours, merge]
+        }?
+    }
+}
+
+test "a commit that main has isn't checked again when the ones after it have older dates" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            let shared = commit_at(repo, "shared", 1_900_000_000)?
+            // More commits than Git looks past.
+            for i in 0..12 { let _ = commit_at(repo, "old$i", 1_000_000_000 + i.to_i64())? }
+            let base = git(repo, ["rev-parse", "HEAD"])?.trim()
+            let _ = git(repo, ["checkout", "--quiet", "-b", "change", shared.clone()])?
+            let ours = commit_at(repo, "ours", 1_900_000_001)?
+            assert git(repo, ["rev-list", "--first-parent", "$base..$ours"])?.lines().contains(shared)
+            assert added_commits(repo, base, ours)? == [ours]
         }?
     }
 }

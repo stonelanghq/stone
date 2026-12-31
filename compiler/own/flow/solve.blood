@@ -551,9 +551,31 @@ priv fn origin_join_row(
     slabs.block_origins[dst_b].push(SlotOrigin { slot: src.slot, inline_bits: src.inline_bits, word_off: off })
     .Inserted { off, ordered }
 }
+/// Lends the row pool to `sc` for active block `block` when `w > 1`: `sc` points at the block's rows
+/// in it, and rows the ops write are appended behind it. `origin_rows_return` takes the pool back
+/// before any join; until then `slabs.origin_word_pool` holds `sc`'s spare buffer.
+priv fn origin_rows_lend(mut sc: OriginScratch, mut slabs: FlowSlabs, block: blood.cfg.BlockId) {
+    origin_scratch_clear(mut sc)
+    std.mem.swap(mut sc.words, mut slabs.origin_word_pool)
+    sc.shared = sc.words.len().to_u32()
+    sc.own_from = sc.shared
+    origin_scratch_point(mut sc, slabs.block_origins[blood.Ordinal.index(block)])
+}
+/// Ends `origin_rows_lend`: the pool is `slabs`' again, and `sc.words` keeps only the rows `sc`
+/// owns, so a slot's row is in `slabs.origin_word_pool` below `sc.shared` and at
+/// `origin_own_at` in `sc.words` from there.
+priv fn origin_rows_return(mut sc: OriginScratch, mut slabs: FlowSlabs) {
+    let shared = sc.shared.to_u64()
+    slabs.origin_word_pool.truncate(0)
+    for i in shared..sc.words.len() { slabs.origin_word_pool.push(sc.words[i]) }
+    sc.words.truncate(shared)
+    std.mem.swap(mut sc.words, mut slabs.origin_word_pool)
+    sc.own_from = 0u32
+}
 /// Prepares each touched slot's outgoing representation for active block `src_b` when `w > 1`:
-/// shared with its stored row when unchanged and nonzero, skipped when non-cross-block or unchanged and all-zero,
-/// otherwise copied from the scratch row.
+/// shared with its stored row when unchanged, skipped when non-cross-block or unchanged and all-zero,
+/// otherwise copied from the scratch row. A row still in the pool is unchanged, and never all-zero
+/// (`OriginEmpty.Skip` stores none).
 priv fn origin_prepare_out_rows_into(
     cross_block: [bool],
     slabs: FlowSlabs,
@@ -571,9 +593,14 @@ priv fn origin_prepare_out_rows_into(
             out.push(.Skip)
             continue
         }
+        let raw = sc.slot_off[vi]
+        if raw < sc.shared {
+            out.push(.Pool(raw))
+            continue
+        }
         if ti < b_len && slabs.block_origins[src_b][ti].slot == slot {
             let stored_off = slabs.block_origins[src_b][ti].word_off
-            let soff = sc.slot_off[vi].to_u64()
+            let soff = origin_own_at(sc, raw)
             let any_bits = 0u64
             let same = for k in 0..w {
                 let sw = sc.words[soff + k]
@@ -642,7 +669,7 @@ priv fn flow_join_origins_cursor_shared(
                     origin_join_row(mut slabs, b, row, w, .Pool, empty_words, .Keep, index, prior, mut pool)
                 }
                 .Scratch => {
-                    let src = sc.slot_off[vi]
+                    let src = origin_own_at(sc, sc.slot_off[vi]).to_u32()
                     let row = SlotOrigin { slot, inline_bits: 0u64, word_off: src }
                     origin_join_row(mut slabs, b, row, w, .Scratch, sc.words, .Skip, index, prior, mut pool)
                 }
@@ -742,7 +769,8 @@ priv fn flow_join_origins_copy(
     OriginEdgeJoin { changed, ordered: kept_ordered }
 }
 
-priv fn flow_load_origin_cursor(mut cur: StateCursor, slabs: FlowSlabs, block: blood.cfg.BlockId, state_w: u64, fw: u64, w: u64) {
+/// Loads everything of `block`'s entry state the origin solve reads but its origin rows.
+priv fn flow_load_origin_cursor(mut cur: StateCursor, slabs: FlowSlabs, block: blood.cfg.BlockId, state_w: u64, fw: u64) {
     let b = blood.Ordinal.index(block)
     if slabs.has_element_take {
         let base = b * fw
@@ -753,7 +781,6 @@ priv fn flow_load_origin_cursor(mut cur: StateCursor, slabs: FlowSlabs, block: b
             cur.vacancies = slabs.block_vacancies[b].clone()
         }
     }
-    if w > 0 { origin_scratch_load_block(mut cur.origins, slabs, block) }
     cur.parent_edge_lids.truncate(0)
     cur.parent_edge_words.truncate(0)
     cur.parent_reads.truncate(0)
@@ -1112,7 +1139,7 @@ priv fn flow_tl_wake(
 /// Registers `bid` only for non-empty candidate temporaries left unpromoted on exit (at most one
 /// entry per `(candidate, block)`), folds its outgoing loans into `waiter_loans`, and resets
 /// per-block scratch.
-priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, bid: blood.cfg.BlockId, w: u64) {
+priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, pool: Vec<u64>, bid: blood.cfg.BlockId, w: u64) {
     let b = blood.Ordinal.index(bid)
     let any_wait = false
     for ci_u in tl.touched_cands {
@@ -1130,8 +1157,11 @@ priv fn flow_tl_finish(mut tl: TempLenderCross, sc: OriginScratch, bid: blood.cf
             if !tl.cross[vi] { continue }
             let raw = sc.slot_off[vi]
             if raw == std.u32.MAX { continue }
-            let soff = raw.to_u64()
-            for k in 0..w { tl.waiter_loans[k] = tl.waiter_loans[k] | sc.words[soff + k] }
+            if raw < sc.shared {
+                live_or(mut tl.waiter_loans, 0, pool, raw.to_u64(), w)
+            } else {
+                live_or(mut tl.waiter_loans, 0, sc.words, origin_own_at(sc, raw), w)
+            }
         }
     }
     for raw in tl.work { tl.seen[raw.to_u64() >> 6] = 0u64 }
@@ -1269,7 +1299,12 @@ priv fn flow_solve_origins_counted(
             origin_rows_sort(mut slabs, b)
             unsorted[b] = false
         }
-        flow_load_origin_cursor(mut cur, slabs, bid, state_w, fw, w)
+        flow_load_origin_cursor(mut cur, slabs, bid, state_w, fw)
+        if w > 1 {
+            origin_rows_lend(mut cur.origins, mut slabs, bid)
+        } else if w == 1 {
+            origin_scratch_load_block(mut cur.origins, slabs, bid)
+        }
         for ai in a_lo..a_hi {
             flow_step(ctx.g, ctx.domains, ctx.mode, ctx.oracle, loans, mut cur, plan.act_ops[ai])
         }
@@ -1307,6 +1342,7 @@ priv fn flow_solve_origins_counted(
         let tl_used = has_tl && succs_len > 0
         let tl_promoted = tl_used && flow_tl_mark_outgoing(mut tl, ctx.domains, loans, cur.origins, w)
         let cross = if tl_promoted { tl.cross.view_of() } else { ctx.domains.view_slot_cross_block.view_of() }
+        if w > 1 { origin_rows_return(mut cur.origins, mut slabs) }
         if w > 1 && succs_len > 0 {
             origin_prepare_out_rows_into(cross, slabs, b, cur.origins, w, mut out_rows)
         }
@@ -1351,7 +1387,7 @@ priv fn flow_solve_origins_counted(
                 order_index, order_len, mut wl,
             )
         }
-        if tl_used { flow_tl_finish(mut tl, cur.origins, bid, w) }
+        if tl_used { flow_tl_finish(mut tl, cur.origins, slabs.origin_word_pool, bid, w) }
     }
     if w > 0 {
         for b in 0..n {

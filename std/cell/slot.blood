@@ -1,0 +1,82 @@
+/// State an operation changes in place through a view, without a lock (`std.cell.Slot<T>`).
+///
+/// A layer reaches its state only through a view. [[Cell]] swaps whole `Copy` values there, and
+/// `std.sync.Mutex` locks. A `Slot` opens any owned value as `mut` for one operation that calls
+/// nobody else, such as a push:
+///
+/// ```blood
+/// layer Tree.Live: Tree {
+///     let nodes: std.cell.Slot<Vec<Node>> = std.cell.Slot.new([])
+///     fn open(tag: Tag) -> () { nodes.edit(tag, { mut n, tag => n.push(.Open(tag.clone())) }) }
+/// }
+/// ```
+///
+/// # Why two openings never overlap
+///
+/// Natively, opening a slot runs no check of its own and moves nothing. The types rule out these:
+///
+/// | What can't happen | What rules it out |
+/// |---|---|
+/// | The operation gets back to its own slot | It's a plain `fn`: no captures, and no services, so no host calls either. Its argument is `Shareable`, which a slot, a view of one and a struct holding either are not. A view of a `Mutex` around the slot can be passed, and so can its `std.hot` handle: see below |
+/// | Another thread opens it | `@interior_mut` makes a slot not `Shareable`, so `fork` and `Shared` refuse it. Sending a whole slot through a `Channel` is fine: it still has one owner |
+/// | A view of the value outlives the opening | The result is `Storable`, which holds no views |
+/// | A borrowed value is left inside | `T` is `Storable` |
+/// | The slot moves or is dropped while open | [[Slot.edit]] borrows it until it returns |
+///
+/// Two `Shareable` values can still lead back to an open slot, and what stops them is elsewhere:
+///
+/// - A view of `Mutex<Slot<T>>` or `Shared<Mutex<Slot<T>>>`, because a slot is `Portable`. Whoever
+///   edits that slot holds the lock, so locking it again inside the edit traps on re-entry.
+/// - A `std.hot` handle, a plain `u64`. Whoever edits that slot has the box leased, so claiming it
+///   again is refused.
+///
+/// So `Slot` depends on `Mutex` never letting its own thread in twice, and on `std.hot` lending a
+/// box once at a time. Relaxing either makes two live `mut` borrows possible here.
+///
+/// Don't relax a bound here either: without `Shareable` on the argument, `s.edit(s, ..)` compiles
+/// and opens the slot twice. A slot that lends its value to a block, which may call anything, would
+/// have to check at run time, and must be a type of its own: `edit` inside such a block would get
+/// past it.
+///
+/// # After a trap
+///
+/// A trap in the middle of an edit can leave the slot holding a value that has already moved: `op`
+/// may be at `t = f(move t)`, and the BIR VM moves the value out for the whole edit. Nobody gets to
+/// see it. On the VM a trap ends the run. Natively an `@export` can catch one, but a slot that
+/// outlives that frame sits in a `Mutex`, which is then poisoned, or in a `std.hot` box, which stays
+/// taken.
+namespace std.cell;
+
+/// Storage changed behind a view. An array, because a slice of it can be lent as `mut` in place.
+@interior_mut
+priv struct SlotValue<T> { items: [T; 1] }
+
+/// One owned value that [[Slot.edit]] changes through a view of the slot.
+pub struct Slot<T> { priv value: SlotValue<T> }
+
+/// A slot holding `value`, inline: no allocation.
+@inline
+pub fn Slot.new<T: std.Storable>(move value: T) -> Slot<T> {
+    Slot<T> { value: SlotValue<T> { items: [value] } }
+}
+
+@inline
+priv fn slot_addr<T>(v: SlotValue<T>) -> u64 = @intrinsic("atomic_addr");
+
+/// Runs `op` on the value in place, and returns what it returns. `arg` is how `op` gets anything
+/// from outside, because it can't capture. To take the value out, `std.mem.replace` it.
+pub fn Slot.edit<T: std.Storable, A: std.Shareable, R: std.Storable>(s: Slot<T>, arg: A, op: fn(mut T, A) -> R) -> R {
+    if std.perf.steps() > 0 { return slot_edit_moved<T, A, R>(s.value, arg, op) }
+    let pin = std.rt.SlicePin<T> { slice: s.value.items[0..1] }
+    let cell: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(pin))
+    op(mut cell[0], arg)
+}
+
+/// [[Slot.edit]] on the BIR VM, which can't write through a lent slice: the value moves out and back.
+priv fn slot_edit_moved<T: std.Storable, A: std.Shareable, R: std.Storable>(v: SlotValue<T>, arg: A, op: fn(mut T, A) -> R) -> R {
+    let at = slot_addr<T>(v)
+    let items: [T; 1] = std.rt.cell_load_at<[T; 1]>(at)
+    let out = op(mut items[0], arg)
+    std.rt.cell_store_at<[T; 1]>(at, move items)
+    out
+}

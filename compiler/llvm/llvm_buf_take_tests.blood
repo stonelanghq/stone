@@ -8,7 +8,7 @@ namespace compiler;
 //         4=OptBuf, 5=leaf, 6=Wrap, 7=const
 //  types: 0=(), 1=u64, 2=buf<u64>, 3=buf<buf<u64>>,
 //         4=OptBuf { Empty, Some(buf<buf<u64>>) }, 5=view buf<buf<u64>>,
-//         6=Wrap { items: buf<buf<u64>> }, 7=buf<buf<buf<u64>>>
+//         6=Wrap { items: buf<buf<u64>> }, 7=buf<buf<buf<u64>>>, 8=buf<Wrap>
 priv fn btk_module(id: u64) -> BirModule {
     let m = empty_module()
     m.refs = [
@@ -17,7 +17,7 @@ priv fn btk_module(id: u64) -> BirModule {
     ]
     m.types = [
         .Unit, ty_scalar(.U64), ty_buf(1), ty_buf(2),
-        .Enum { def: 4 }, .View { elem: 3 }, .Struct { def: 6 }, ty_buf(3),
+        .Enum { def: 4 }, .View { elem: 3 }, .Struct { def: 6 }, ty_buf(3), ty_buf(6),
     ]
     m.enums = [BirEnumDef {
         def: 4,
@@ -131,6 +131,73 @@ test "push_buf_get gates direct non-static takes and fails closed on edge source
     // Non-owning buf<u64> take never loads cap or emits bgtk/retain.
     let (ir_u64, u64_no_glue) = btk_emit_get(BtkGetSpec { slot_ty: 2, dst_ty: 1, proof: .Unproved }, .Place { place: p0 })?
     assert !ir_u64.contains("_c = load i64") && !ir_u64.contains("%bgtksh_") && u64_no_glue
+}
+
+/// The IR of `op` on an `Inout` parameter `b: buf<Wrap>` no proof covers, with `Wrap` `linear` or not.
+/// Registers: 0=u64 index, 1=Wrap, 2=[Wrap], 3=u64.
+priv fn btk_emit_wraps(linear: bool, op: BirOp) -> str fails { BodyGap } {
+    let (c, fe, _, _) = buf_op_ctx()
+    let m = btk_module(0xB780)
+    m.types.push(.Slice { elem: 6 })
+    m.structs[0].linear = linear
+    let memo = emit_memo(m)
+    let f = ir_probe_fn(
+        0,
+        [BirParam { name: "b", slot: 0, ty: 8, convention: .Inout }],
+        [BirSlot { id: 0, name: "b", ty: 8, kind: .ParamInout }],
+        0, [1, 6, 9, 1], [], 0,
+    )
+    let fl = RcFlags { needs_zero: false, borrowed: false }
+    c.f = f.clone()
+    c.abi = for_function(m, mut memo.abi, f)
+    c.ownership = FnOwnership { slots: [fl], regs: [fl, fl, fl, fl], blocks: [] }
+    fe.frame.regs = ["%r_0", "%areg_1", "%r_2", "%r_3"]
+    let out = ""
+    push_buf_op(mut out, mut fe, c, m, mut memo, op)?
+    out
+}
+
+test "a list of linear elements is changed in place, and the same list of plain elements copies a constant first" {
+    let b = BirPlace { root: 0, projections: [] }
+    let elem = BirPlace { root: 0, projections: [.Index { index: 0, elem_ty: 6, bounds: .Checked }] }
+    let ops: Vec<BirOp> = [
+        .BufSet { place: b.clone(), index: 0, elem: 1, bounds: .Checked, taken: false },
+        .BufSet { place: b.clone(), index: 0, elem: 1, bounds: .Checked, taken: true },
+        .BufSlice { dst: 2, elem_ty: 6, place: b.clone(), start: 0, end: 3, writable: true, bounds: .Checked },
+    ]
+    for op in ops {
+        let plain = btk_emit_wraps(false, op)?
+        assert plain.contains("@__blood_buf_cow_") && plain.contains("_c = load i64")
+        let linear = btk_emit_wraps(true, op)?
+        assert !linear.contains("@__blood_buf_cow_") && !linear.contains("_c = load i64")
+        // Only the question about the block goes. The bounds check stays.
+        assert linear.contains("@__blood_trap_bounds")
+    }
+
+    let take: BirOp = .BufGet { dst: 1, source: .Place { place: b }, index: 0, bounds: .Checked, take: true }
+    assert btk_emit_wraps(false, take)?.contains("%bgtksh_")
+    let taken = btk_emit_wraps(true, take)?
+    assert !taken.contains("%bgtksh_") && !taken.contains("@__blood_retain_") && taken.contains("@__blood_trap_bounds")
+
+    // `b[i].items = ..` reaches the element through the place walk.
+    for linear in [false, true] {
+        let (c, fe, _, _) = buf_op_ctx()
+        let m = btk_module(0xB7C0)
+        m.structs[0].linear = linear
+        let memo = emit_memo(m)
+        c.f = ir_probe_fn(
+            0,
+            [BirParam { name: "b", slot: 0, ty: 8, convention: .Inout }],
+            [BirSlot { id: 0, name: "b", ty: 8, kind: .ParamInout }],
+            0, [1], [], 0,
+        )
+        c.abi = for_function(m, mut memo.abi, c.f)
+        fe.frame.regs = ["%r_0"]
+        let out = ""
+        let _ = walk_place(mut out, mut fe, c, m, mut memo, elem, true)?
+        assert out.contains("@__blood_buf_cow_") == !linear
+        assert out.contains("@__blood_trap_bounds")
+    }
 }
 
 @derive(Copy)

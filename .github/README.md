@@ -13,7 +13,7 @@
 
 AI agents write code faster than anyone can review it. Vial's answer: every function will carry a proof that it can't crash, can't touch freed memory and can't reach past its permissions, and a checker small enough to read in an afternoon will verify all of it, in milliseconds, on every build.
 
-Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's programming language. We start from Blood 0.0.25, keep merging Anomaly's work, and build this on top:
+Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's programming language. It's up to date with Blood 0.0.28, keeps merging Anomaly's work and builds this on top:
 
 ## The plan
 

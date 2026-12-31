@@ -899,7 +899,8 @@ priv fn env_has_malloc_override(env: u64) -> bool {
 /// `brk` heap (reused by later smaller allocations with zero page-fault / `munmap` churn and no
 /// `16 -> 32 MiB` `brk`-to-`mmap` copy), while `> 32 MiB` buffers still use `mmap`/`mremap` and
 /// return immediately on drop. Skipping once threads exist avoids both live-`environ` races against
-/// `Env.setenv` and glibc's MT-Unsafe `mallopt(3)`.
+/// `Env.setenv` and glibc's MT-Unsafe `mallopt(3)`. Embedded `staticlib`/`cdylib` images leave the
+/// host process's allocator thresholds untouched while still settling the one-shot latch.
 @cold
 @overflow(trap)
 priv fn tune_glibc_mmap(total: u64) {
@@ -909,6 +910,7 @@ priv fn tune_glibc_mmap(total: u64) {
     if std.rt.atomic_load_at<u32>(root_at(ROOT_GLIBC_ONCE), std.sync.Ordering.Acquire) != 0u32 { return () }
     let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(root_at(ROOT_GLIBC_ONCE), 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire);
     if !won { return () }
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_PROCESS_OWNED), std.sync.Ordering.Acquire) == 0u32 { return () }
     if pool_state() != POOL_IDLE { return () }
     if host_multi_threaded() { return () }
     if (rt_sanitize_flags() & CACHE_SAN_ACTIVE) != 0u64 { return () }
@@ -2692,17 +2694,11 @@ priv fn buf_cache_ext_unused(table: u64) -> bool {
     }
 }
 
-/// Empties every class's list and gives up every slab this thread owns ([[slab_abandon_all]]), so
-/// a thread that ends pins none of its memory. Safe to call repeatedly (a second call sees zeroed
-/// heads and extension and returns immediately); native `RtMode.Library` calls it from
-/// `@__blood_arena_foreign_exit`.
+/// Empties this thread's cached block lists and gives up every slab it owns ([[slab_abandon_all]]),
+/// without the thread-exit hooks [[buf_flush]] runs. Safe to call repeatedly.
 @overflow(trap)
-pub fn buf_flush() {
+pub fn buf_flush_caches() {
     if std.os.target_os() == 3u8 { return () }
-    if std.os.target_os() < 2u8 {
-        if tls_get(TLS_NET_WAKE) != 0 { net_wake_thread_exit() }
-        if rt_prof_active() { rt_prof_flush_thread(true) } else { let _ = rt_prof_try_late_init(true) }
-    }
     let table: u64 = tls_get(TLS_BUF_EXT);
     // Slab heads live in the extension. With no extension and no inline
     // free list there is nothing to drain or validate. In particular an
@@ -2722,6 +2718,20 @@ pub fn buf_flush() {
         tls_set(TLS_BUF_EXT, 0)
         rt_free(table)
     }
+}
+
+/// Empties every class's list and gives up every slab this thread owns ([[slab_abandon_all]]), so
+/// a thread that ends pins none of its memory. Safe to call repeatedly (a second call sees zeroed
+/// heads and extension and returns immediately); native `RtMode.Library` calls it from
+/// `@__blood_arena_foreign_exit`.
+@overflow(trap)
+pub fn buf_flush() {
+    if std.os.target_os() == 3u8 { return () }
+    if std.os.target_os() < 2u8 {
+        if tls_get(TLS_NET_WAKE) != 0 { net_wake_thread_exit() }
+        if rt_prof_active() { rt_prof_flush_thread(true) } else { let _ = rt_prof_try_late_init(true) }
+    }
+    buf_flush_caches()
 }
 
 @inline(always)
@@ -3050,6 +3060,11 @@ priv fn buf_grow_val_fast_a16(elem_size: u64, site: u64) -> (u64, u64) {
 /// `(fresh, new_cap)` for the caller to store into its own slot: the slot's address never crosses
 /// the call, so `{ ptr, len, cap }` stays register-promoted. `cap == 0` marks a static block,
 /// which is copied and never written back.
+///
+/// WebAssembly returns one value, so on `wasm32` the first answer carries both: the data pointer in
+/// the low 32 bits, the capacity in the high ones. The second is the capacity still, for a compiler
+/// that reads both. A list that would need a capacity past `u32::MAX` traps there as out of memory.
+/// Only elements of no size get that far.
 @overflow(wrap)
 pub fn buf_grow_val(data: u64, len: u64, cap: u64, elem_size: u64, site: u64) -> (u64, u64) {
     if std.os.target_os() == 3u8
@@ -3076,17 +3091,23 @@ pub fn buf_grow_val_aligned(data: u64, len: u64, cap: u64, elem_size: u64, elem_
 @cold
 @overflow(trap)
 priv fn buf_grow_val_slow(data: u64, len: u64, cap: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64) {
-    if len >= BUF_CAP_LIMIT - 1u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    // `len + 1` can't overflow after this, and on `wasm32` it fits in 32 bits.
+    let most: u64 = if std.os.target_os() == 3u8 { 4294967295u64 } else { BUF_CAP_LIMIT - 1u64 }
+    if len >= most { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
     let want: u64 = len + 1u64;
     // Follows `buf_cap(want)` inline (without marking `buf_class_span` `@inline`, which would
     // consume cross-shard `DIRECT_LEAF_MAX_PER_UNIT` slots) to preserve exact VM `buf_push_cap`
     // parity (O(1) amortized 2x growth), then delegates class rounding to `buf_class_span_flags`.
     let base_cap: u64 = if want <= 4u64 { 4u64 }
-        else if want > 140737488355328u64 { BUF_CAP_LIMIT - 1u64 }
+        else if std.os.target_os() == 3u8 && want > 2147483648u64 || want > 140737488355328u64 { most }
         else { 1u64 << (64u64 - std.u64.leading_zeros(want - 1u64)) };
     let flags: u64 = rt_sanitize_flags();
     let (k, new_cap): (u64, u64) = buf_class_span_flags(base_cap, elem_size, flags);
-    (buf_resize_aligned(data, cap, std.u64.wrapping_mul(len, elem_size), new_cap, k, elem_size, elem_align, site, flags), new_cap)
+    let fresh: u64 = buf_resize_aligned(data, cap, std.u64.wrapping_mul(len, elem_size), new_cap, k, elem_size, elem_align, site, flags);
+    if std.os.target_os() != 3u8 { return (fresh, new_cap) }
+    // Never true here, and what keeps the packing right if a capacity is ever worked out another way.
+    if new_cap > 4294967295u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    (fresh | (new_cap << 32u64), new_cap)
 }
 
 /// Observed macOS arm64 `xzone_malloc` segmented-to-huge (`MALLOC_LARGE`) cutoff in bytes,
