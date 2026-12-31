@@ -2599,6 +2599,43 @@ test "drive e2e: calls returning [view str; N] and sret view aggregates pass dev
     }
 }
 
+test "drive build: --strip-blame makes a wasm32 module smaller, keeps the names --symbols asks for, and still traps" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { std.test.skip("requires non-Windows host and wasm-ld"); return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"repro\"] }\n" } else { "Workspace { members: [\"std\", \"repro\"] }\n" })?
+        // Eight reads that can each be out of range.
+        tgt_lib_app("$dir/repro", ["repro_mix"], [("lib.blood", """
+            namespace repro
+
+            @inline(never)
+            priv fn kept_name(a: [u8], i: u64) -> u8 {
+                let x = a[i] ^ a[i + 3] ^ a[i + 9] ^ a[i * 2]
+                x ^ a[i * 3] ^ a[i * 5] ^ a[i * 7] ^ a[i * 11]
+            }
+
+            @export("repro_mix")
+            pub fn mix(a: [u8], i: u64) -> u32 { kept_name(a, i).to_u32() }
+            """)])?
+        let plain = "$dir/plain.wasm"
+        let stripped = "$dir/stripped.wasm"
+        for (out, strip_blame) in [(plain.clone(), false), (stripped.clone(), true)] {
+            k2_build_expect_ok_std(dir, "$dir/db", .Build { entry: "repro", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, opt: .Some(.Os), symbols: true, strip_blame }, mut lib, id)?
+            assert bt_bytes_contains(std.sys.Fs.read(out)?.view_of(), "kept_name")
+        }
+        assert std.sys.Fs.read(stripped)?.len() < std.sys.Fs.read(plain)?.len()
+
+        let .Some(js) = bt_js_runtime() else { bt_skip_no_js(dir); return }
+        let script = "const e = new WebAssembly.Instance(new WebAssembly.Module(require('node:fs').readFileSync(process.argv.at(-1)))).exports; const p = e.blood_alloc(64, 1); new Uint8Array(e.memory.buffer, p, 64).fill(0); if (e.repro_mix(p, 64, 5n) !== 0) process.exit(2); try { e.repro_mix(p, 64, 6n) } catch (t) { process.exit(t instanceof WebAssembly.RuntimeError ? 0 : 3) } process.exit(4)"
+        for out in [plain, stripped] {
+            let ran = std.sys.Process.run_status(std.sys.argv_command([js.clone(), "-e", script.clone(), out.clone()]))?
+            assert blood.drive_core.exit_code(ran.status) == 0u32
+        }
+    }
+}
+
 test "drive build: wasm32-unknown-unknown cdylib emits zero LLVM 19 getelementptr nuw/nusw flags across all shards (#307)" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = build_scratch()?
