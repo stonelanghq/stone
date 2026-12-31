@@ -237,7 +237,69 @@ priv fn check_escape_why(g: blood.cfg.Cfg, d: BodyDomains, flow: FlowResult, cur
         Option.None => (check_loan_lender(d, flow.loans, li), Option<u32>.None)
     }
     let local = if raw_local is Option.Some && raw_local == lender { Option<u32>.None } else { raw_local }
-    Why.Escape { local, lender, borrow_op: flow.loans.metas[li].site, binder }
+    Why.Escape { local, lender, borrow_op: flow.loans.metas[li].site, binder, const_array: check_const_array(g, d, flow.loans, li) }
+}
+/// The kind of `const` array loan `li` borrows, when it borrows the copy a body makes of one. The
+/// copy may sit in an unnamed local, filled once. The walk to the loan's origin stops after 16 parents,
+/// as `check_loan_lender`'s does; past that the refusal keeps its general hint.
+priv fn check_const_array(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> Option<blood.ConstArrayKind> {
+    let cur = li
+    for _ in 0..16 {
+        if cur >= loans.metas.len() { return .None }
+        let meta = loans.metas[cur]
+        if meta.source is .FrameLocal { root } {
+            if !check_lender_paths_valid(loans, d, meta.lender_off.to_u64(), meta.lender_len.to_u64(), .PathsOnly) { return .None }
+            let whole = meta.lender_len > 0 && d.tree.paths[blood.Ordinal.index(loans.lender_pool[meta.lender_off.to_u64()])].steps.len() == 0
+            return check_const_array_root(g, root, whole)
+        }
+        let .Some(parent) = meta.direct_parent else { return .None }
+        if parent.to_u64() == cur { return .None }
+        cur = parent.to_u64()
+    }
+    .None
+}
+/// `check_const_array` for one frame root; `whole` when the loan borrows all of it.
+priv fn check_const_array_root(g: blood.cfg.Cfg, root: blood.cfg.Root, whole: bool) -> Option<blood.ConstArrayKind> {
+    let temp = match root {
+        .Temp { temp } => temp
+        .Local { local } => {
+            let li = blood.Ordinal.index(local)
+            if li >= g.locals.rows.len() || g.locals.rows[li].pres_local is .Some { return .None }
+            let from: Option<blood.cfg.TempId> = .None
+            for op in g.ops.rows {
+                let .Fill { dst, src } = op else { continue }
+                if g.place_view(dst).root != root { continue }
+                if from is .Some || g.place_view(dst).steps.len() != 0 { return .None }
+                from = .Some(src)
+            }
+            from ?? return .None
+        }
+        .Arena => return .None
+    }
+    if blood.Ordinal.index(temp) >= g.temps.rows.len() { return .None }
+    for op in g.ops.rows {
+        match op {
+            .Read { dst, site } if dst == temp => {
+                // A part of a constant, read into a register of its own.
+                let place = g.place_view(g.use_site(site).place)
+                let .Temp { temp: base } = place.root else { return .None }
+                let part = g.ops.rows.any({ def => def is .Pure { dst: made, scalar: .Const, .. } && made == base })
+                return if part && place.steps.len() > 0 { .Some(.Other) } else { .None }
+            }
+            .Pure { dst, scalar: .Const, .. } if dst == temp => return check_const_array_kind(g, temp, whole)
+            _ => ()
+        }
+    }
+    .None
+}
+priv fn check_const_array_kind(g: blood.cfg.Cfg, temp: blood.cfg.TempId, whole: bool) -> Option<blood.ConstArrayKind> {
+    let nodes: view Vec<blood.TyNode> = g.types.nodes
+    let ty = blood.Ordinal.index(g.temp_ty(temp))
+    if ty >= nodes.len() { return .None }
+    match nodes[ty] {
+        .Array { elem, .. } => if whole && nodes[blood.Ordinal.index(elem)] is .Int { signed: false, bits: 8 } { .Some(.Bytes) } else { .Some(.Other) }
+        _ => if whole { .None } else { .Some(.Other) }
+    }
 }
 /// The named binder of the innermost `for` element loan that escaping loan `li` is, descends
 /// from, or lends to what `holder` keeps (in a nested loop, the inner binder, whose storage the

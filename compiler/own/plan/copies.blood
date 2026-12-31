@@ -58,6 +58,58 @@ priv fn plan_loan_copied(ctx: PlanCopyCtx, li: u64) -> bool {
     }
 }
 
+/// Whether every value `root` ever holds is constant text: a `const` or literal, or a field, element
+/// or copy of one. Copying such text copies the pointer to its static bytes, so a view of them
+/// outlives the copy. `depth` bounds the locals and registers followed, and `defs` holds the body's
+/// `own_temp_defs` once a register needs them.
+priv fn plan_root_static_text(ctx: PlanCopyCtx, root: blood.cfg.Root, depth: u64, mut defs: Option<Vec<Option<blood.cfg.OpId>>>) -> bool {
+    let ty = flow_root_ty(ctx.g, root) ?? return false
+    if depth == 0 || !flow_const_text_only(ctx.domains, ty) { return false }
+    match root {
+        .Temp { temp } => {
+            let ti = blood.Ordinal.index(temp)
+            if ti < ctx.mode.const_temps.len() && ctx.mode.const_temps[ti] { return true }
+            if defs is .None { defs = .Some(own_temp_defs(ctx.g, TempDefMode.Unique)) }
+            defs is .Some(at) && ti < at.len() && at[ti] is .Some(op)
+                && ctx.g.ops.rows[blood.Ordinal.index(op)] is .Read { site, .. }
+                && plan_place_static_text(ctx, ctx.g.use_site(site).place, depth - 1, mut defs)
+        }
+        .Local { local } => {
+            if blood.Ordinal.index(local) < ctx.g.header.param_count.to_u64() { return false }
+            let filled = false
+            for op in ctx.g.ops.rows {
+                let same = match op {
+                    .Fill { dst, src } => if ctx.g.place_view(dst).root != root { true } else {
+                        filled = true
+                        ctx.g.place_view(dst).steps.len() == 0 && plan_root_static_text(ctx, .Temp(src), depth - 1, mut defs)
+                    }
+                    .Bind { local: bound, site } => if bound != local { true } else {
+                        filled = true
+                        plan_place_static_text(ctx, ctx.g.use_site(site).place, depth - 1, mut defs)
+                    }
+                    _ => true
+                }
+                if !same { return false }
+            }
+            filled && !ctx.g.uses.rows.any({ u => u.how is .Mut && ctx.g.place_view(u.place).root == root })
+        }
+        .Arena => false
+    }
+}
+
+/// Whether `place` reaches a part of constant text (`plan_root_static_text`) through fields and
+/// array elements alone.
+priv fn plan_place_static_text(ctx: PlanCopyCtx, id: blood.cfg.PlaceId, depth: u64, mut defs: Option<Vec<Option<blood.cfg.OpId>>>) -> bool {
+    let place = ctx.g.place_view(id)
+    place.steps.all(|step| step is .Field | .Element) && plan_root_static_text(ctx, place.root, depth, mut defs)
+}
+
+/// Whether loan `li` borrows constant bytes. `LentHeap` borrows what is behind its root, never the
+/// root's slot. This walks the body, so only a loan about to be refused asks.
+priv fn plan_loan_static_text(ctx: PlanCopyCtx, li: u64, mut defs: Option<Vec<Option<blood.cfg.OpId>>>) -> bool {
+    ctx.flow.loans.metas[li].source is .LentHeap { root } && plan_root_static_text(ctx, root, 8, mut defs)
+}
+
 /// The copy loan `li` points into, if the plan made one. A projection it reads in place
 /// (`plan_rewrite_site`) points where it was read from.
 priv fn plan_loan_copy(ctx: PlanCopyCtx, li: u64, mut memo: compiler.AbiMemo) -> Option<blood.cfg.Root> {
@@ -191,11 +243,12 @@ priv fn plan_refuse_outlived_copies(ctx: PlanCopyCtx, mut memo: compiler.AbiMemo
     if copies.len() == 0 { return }
     let w = ctx.flow.slabs.loan_words_stride.to_u64()
     let pw_ok = check_parent_words_valid(n, w, ctx.flow.loans.parent_words.len())
+    let defs: Option<Vec<Option<blood.cfg.OpId>>> = .None
     for li in 0..n {
         if flow_in_place_loan(ctx.g, ctx.flow.loans, li) || plan_loan_copied(ctx, li) { continue }
         for (from, root) in copies {
             if from != li && pw_ok && !own_bit(ctx.flow.loans.parent_words, li * w, from) { continue }
-            if !plan_loan_outlives_copy(ctx, li, from, root) { continue }
+            if !plan_loan_outlives_copy(ctx, li, from, root) || plan_loan_static_text(ctx, from, mut defs) { continue }
             let local: Option<u32> = if root is .Local(local) { ctx.g.locals.rows[blood.Ordinal.index(local)].pres_local } else { .None }
             fail own_ownership_gap(ctx.g.op_site(ctx.flow.loans.metas[li].site), blood.PartialGap.CopyOutlived, local)
         }

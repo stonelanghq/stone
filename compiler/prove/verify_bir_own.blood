@@ -1761,10 +1761,125 @@ pub fn own_copy_source_precise(hidden: Vec<bool>, slot: u64) -> bool {
 @derive(Copy)
 priv enum LeaveScope { Caller, ForkPublish { borrows: bool } }
 
+/// The slots of one body that only ever hold constant text (`own_static_text_slots`), solved the first
+/// time a return would otherwise be refused.
+priv struct OwnStaticText { priv slots: Option<Vec<bool>> = .None }
+
+/// Whether every owner a value of `ty` holds is `str`, with nothing a shared reader may write: such
+/// a value out of a constant points at the constant's own bytes, however often it is copied.
+priv fn own_text_only_ty(m: compiler.BirModule, memo: compiler.AbiMemo, ty: u32, depth: u64) -> bool {
+    if depth == 0 || ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar | compiler.BirTypeNode.Str => true
+        compiler.BirTypeNode.Array { elem, .. } => own_text_only_ty(m, memo, elem, depth - 1)
+        compiler.BirTypeNode.Tuple { items } => items.all(|item| own_text_only_ty(m, memo, item, depth - 1))
+        compiler.BirTypeNode.Struct { def } => {
+            let si = compiler.memo_struct_row(memo, def) ?? return false
+            let s = m.structs[si.to_u64()]
+            !(s.repr is compiler.BirRepr.Union) && !s.interior_mut && !s.linear
+                && s.fields.all(|field| own_text_only_ty(m, memo, field.ty, depth - 1))
+        }
+        _ => false
+    }
+}
+
+/// Whether `place` reaches its value through fields and array elements alone, so the value is part
+/// of the slot itself.
+priv fn own_place_inline(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace) -> bool {
+    let ty = f.slots[place.root.to_u64()].ty.to_u64()
+    for p in place.projections {
+        let inside = ty < m.types.len() && match p {
+            compiler.BirProj.Field { .. } => m.types[ty] is compiler.BirTypeNode.Struct | compiler.BirTypeNode.Tuple
+            compiler.BirProj.Index { .. } => m.types[ty] is compiler.BirTypeNode.Array { .. }
+            _ => false
+        }
+        if !inside { return false }
+        ty = compiler.proj_ty(p).to_u64()
+    }
+    true
+}
+
+/// Per slot, whether every value stored in it is constant text: a `const` or literal, a part of
+/// one, or a copy of one. Baked text has `cap == 0`, which a load, a store and a clone all keep, so
+/// its bytes outlive the slot. A slot that is written in part, moved out of or lent `mut` is none,
+/// and so is one that holds a slice of text, whose bytes may sit in this frame.
+///
+/// Keep this apart from `own_cap0_str_slots_with`. That one also trusts borrowed slices of literals,
+/// and its answer drops loans at calls: sharing it would weaken this proof or change what compiles.
+priv fn own_static_text_slots(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, memo: compiler.AbiMemo, pl: OwnPlaces) -> Vec<bool> {
+    let ns = f.slots.len(); let nr = f.reg_types.len()
+    let ok = [(s.kind is compiler.BirSlotKind.Temp | compiler.BirSlotKind.Local) && own_text_only_ty(m, memo, s.ty, 16) for s in f.slots]
+    let stored = Vec.filled(ns, false)
+    for bi: u64 in 0..f.blocks.len() {
+        for ii: u64 in 0..f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii]
+            let k = pl.k0[bi] + ii
+            for pi: u64 in pl.at[k]..pl.at[k + 1] {
+                let sr = pl.uses[pi].place.root.to_u64()
+                if sr >= ns || pl.uses[pi].kind is OwnPlaceKind.Read { continue }
+                let whole = pl.uses[pi].kind is OwnPlaceKind.Write && (inst.ownership is .Some(compiler.OwnershipOp.ScopeEnd { .. }) || match inst.op {
+                    compiler.BirOp.DropSlot { slot } => slot.to_u64() == sr
+                    compiler.BirOp.StorePlace { place, .. } => place.projections.len() == 0 && place.root.to_u64() == sr
+                    _ => false
+                })
+                if !whole { ok[sr] = false }
+                if whole && inst.op is compiler.BirOp.StorePlace { .. } { stored[sr] = true }
+            }
+        }
+    }
+    for s in 0..ns { if !stored[s] { ok[s] = false } }
+    // Strike the slots something else reaches until none is left to strike.
+    loop {
+        let text = Vec.filled(nr, false)
+        // Blocks need not be in dominance order, so a chain of field reads may take several passes.
+        loop {
+            let grew = false
+            for blk in f.blocks { for inst in blk.insts {
+                let (d0, _) = compiler.op_defs(inst.op)
+                let .Some(d) = d0 else { continue }
+                let du = d.to_u64()
+                // As in `own_cap0_str_regs`, a register defined twice proves nothing.
+                if du >= nr || text[du] || (cfg.def_block.len() != 0 && cfg.def_block.get(du) == std.u32.MAX) { continue }
+                let from_const = match inst.op {
+                    compiler.BirOp.StrConst { .. } => true
+                    compiler.BirOp.LoadConstDef { .. } => own_text_only_ty(m, memo, f.reg_types[du], 16)
+                    compiler.BirOp.LoadPlace { place, .. } => own_static_text_place(m, f, ok, place)
+                    compiler.BirOp.ExtractField { base, .. } => base.to_u64() < nr && text[base.to_u64()]
+                    _ => false
+                }
+                if from_const { text[du] = true; grew = true }
+            } }
+            if !grew { break }
+        }
+        let struck = false
+        for blk in f.blocks { for inst in blk.insts {
+            if inst.op is compiler.BirOp.StorePlace { place, src } && place.root.to_u64() < ns && ok[place.root.to_u64()]
+                && !(src.to_u64() < nr && text[src.to_u64()]) {
+                ok[place.root.to_u64()] = false
+                struck = true
+            }
+        } }
+        if !struck { return ok }
+    }
+}
+
+/// Whether `place` is part of a slot `own_static_text_slots` proves holds constant text alone.
+priv fn own_static_text_place(m: compiler.BirModule, f: compiler.BirFunction, slots: Vec<bool>, place: compiler.BirPlace) -> bool {
+    place.root.to_u64() < slots.len() && slots[place.root.to_u64()] && own_place_inline(m, f, place)
+}
+
+/// Whether a loan on `lender` borrows the bytes of a constant `str`, which the return does not free.
+priv fn own_lends_static_text(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, memo: compiler.AbiMemo, pl: OwnPlaces, lender: compiler.BirPlace, mut fixed: OwnStaticText) -> bool {
+    let ty = compiler.place_ty(f, lender).to_u64()
+    if ty >= m.types.len() || !(m.types[ty] is compiler.BirTypeNode.Str) { return false }
+    if fixed.slots is .None { fixed.slots = .Some(own_static_text_slots(m, f, cfg, memo, pl)) }
+    fixed.slots is .Some(slots) && own_static_text_place(m, f, slots, lender)
+}
+
 priv fn own_check_return_word(
     m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership,
     arena: LoanArena, mut om: OwnMemo, bi: u32, ni: u32, wi: u64, raw: u64,
-    scope: LeaveScope,
+    scope: LeaveScope, cfg: BirCfg, pl: OwnPlaces, mut fixed: OwnStaticText,
 ) fails { OwnInvalid } {
     let mask = raw
     while mask != 0 {
@@ -1789,6 +1904,8 @@ priv fn own_check_return_word(
                     && ((loan_kind_is_storage(sp.kind) && own_frame_lender(m, f, own, sp.lender))
                         || own_lender_freed_at_return(m, f, own, mut om, sp.lender))
                 {
+                    // The slot is freed here, but bytes that belong to a constant are not.
+                    if sp.kind is .Place { exclusive: false, storage: false, forwarded: false } && own_lends_static_text(m, f, cfg, om.abi, pl, sp.lender, mut fixed) { continue }
                     fail own_fail(f, bi, ni, OwnRule.BorrowedReturn)
                 }
             }
@@ -1801,18 +1918,18 @@ priv fn own_check_return_word(
 priv fn own_check_leaving(
     m: compiler.BirModule, f: compiler.BirFunction, own: compiler.FnOwnership,
     arena: LoanArena, loans: LoanTable, mut om: OwnMemo, bi: u32, ni: u32,
-    lo: u64, hi: u64, scope: LeaveScope = .Caller,
+    lo: u64, hi: u64, cfg: BirCfg, pl: OwnPlaces, mut fixed: OwnStaticText, scope: LeaveScope = .Caller,
 ) fails { OwnInvalid } {
     if loans.active.len() == 0 { return () }
     for vu: u64 in lo..hi {
         if !lt_has(loans, vu.to_u32()) { continue }
         let m0 = loans.w0.get(vu)
-        if m0 != 0 { own_check_return_word(m, f, own, arena, mut om, bi, ni, 0, m0, scope)? }
+        if m0 != 0 { own_check_return_word(m, f, own, arena, mut om, bi, ni, 0, m0, scope, cfg, pl, mut fixed)? }
         if loans.has_overflow {
             for oi: u64 in 0..loans.rows[vu].len() {
                 let mask = loans.rows[vu][oi]
                 if mask != 0 {
-                    own_check_return_word(m, f, own, arena, mut om, bi, ni, oi + 1, mask, scope)?
+                    own_check_return_word(m, f, own, arena, mut om, bi, ni, oi + 1, mask, scope, cfg, pl, mut fixed)?
                 }
             }
         }
@@ -1823,6 +1940,7 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
     let nr = f.reg_types.len(); let ns = f.slots.len(); let nb = f.blocks.len()
     if om.value_nominals.len() == 0 && m.types.len() > 0 { om.value_nominals = own_value_nominal_types(m, om.abi) }
     let tb = om.borrow_types; let vn = om.value_nominals; let cap0_regs = if pl.has_str_const { own_cap0_str_regs(m, f, cfg, own) } else { Vec.filled(nr, false) }; let cap0 = own_cap0_str_slots_with(m, f, pl, cap0_regs)
+    let fixed = OwnStaticText {}
     let rt_roots: Vec<u32> = []
     if cfg.flags.has_loans {
         for blk in f.blocks {
@@ -2156,7 +2274,7 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                         let borrows = own_ty_borrows(bt, own_reg_ty_at(f, reg))
                         own_check_leaving(
                             m, f, own, arena, rloans, mut om, bi.to_u32(), ii.to_u32(),
-                            vlo, vhi, .ForkPublish { borrows },
+                            vlo, vhi, cfg, pl, mut fixed, .ForkPublish { borrows },
                         )?
                     }
                     _ => ()
@@ -2173,13 +2291,13 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
             let term = f.blocks[bi].term
             if term is compiler.BirTerminator.Return { value } {
                 let (vlo, vhi) = own_reg_range(lay, value)
-                own_check_leaving(m, f, own, arena, rloans, mut om, bi.to_u32(), ni.to_u32(), vlo, vhi)?
+                own_check_leaving(m, f, own, arena, rloans, mut om, bi.to_u32(), ni.to_u32(), vlo, vhi, cfg, pl, mut fixed)?
             }
             if own_exits_to_caller(term) && sloans.active.len() > 0 {
                 for si: u64 in 0..ns {
                     if !own_mut_param_slot_borrows(f, bt, si) { continue }
                     let (plo, phi) = own_slot_range(lay, si.to_u32())
-                    own_check_leaving(m, f, own, arena, sloans, mut om, bi.to_u32(), ni.to_u32(), plo, phi)?
+                    own_check_leaving(m, f, own, arena, sloans, mut om, bi.to_u32(), ni.to_u32(), plo, phi, cfg, pl, mut fixed)?
                 }
             }
             for si: u64 in cfg.succ_off.get(bi).to_u64()..cfg.succ_off.get(bi + 1).to_u64() {

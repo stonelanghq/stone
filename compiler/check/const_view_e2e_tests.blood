@@ -1,0 +1,134 @@
+/// End-to-end tests for views into constants, from parse through ownership, close and the eval VM:
+/// text a `const` holds lives for the whole run, so a function may return a view of it.
+namespace blood.check;
+
+/// Constants another namespace exports, next to the bodies under test.
+priv const CV_TABLES: str = """
+namespace tables;
+pub struct Row { pub name: str, pub n: u64 }
+pub struct Deep { pub row: Row, pub names: [str; 2] }
+pub const WORDS: str = "ab cd"
+pub const MADE: str = std.text.concat(WORDS, "!")
+pub struct Bag { pub names: Vec<str> }
+pub const BAG: Bag = Bag { names: Vec<str> { items: std.buf.new<str>() } }
+pub const LONG: str = "a constant longer than the bytes a string handle holds"
+pub const NAMES: [str; 3] = ["first", "second", "third, which is also longer than a handle"]
+pub const TB: Row = Row { name: "table", n: 7u64 }
+pub const ROWS: [Row; 2] = [Row { name: "zero", n: 0u64 }, Row { name: "one", n: 1u64 }]
+pub const DEEP: Deep = Deep { row: Row { name: "deep", n: 2u64 }, names: ["left", "right"] }
+"""
+
+priv const CV_TEXT: str = "namespace std;\npub fn std.text.concat(a: str, b: str) -> str = @intrinsic(\"str_concat\");\npub fn std.text.push(mut s: str, x: str) = @intrinsic(\"str_push\");\n"
+
+/// `ok:<value>` when `body` compiles and `entry` runs, or the first refusal.
+priv fn cv_run(body: str) -> str fails { blood.drive.CloseFault, NotFound } {
+    try { "ok:${check_k2_run([("vec.blood", FSP_STD), ("rt.blood", FX_STD_RT), ("text.blood", CV_TEXT), ("tables.blood", CV_TABLES)], "namespace cv;\n$body", "cv.entry", 400000)?}" } catch {
+        blood.drive.CloseFault.Check { fault } => match fault.why {
+            blood.drive.Why.Rejected { diags } => "rej:${fsp_diag(diags)}"
+            blood.drive.Why.Unsupported { gap } => "unsup:${blood.feature_name(gap.feature)}:${gap.rule}"
+            _ => "fault:${fault.item}"
+        }
+        blood.drive.CloseFault.Unsupported { gap, .. } => "unsup:${blood.feature_name(gap.feature)}:${gap.rule}"
+        blood.Rejected { diags } => "rej:${fsp_diag(diags)}"
+        blood.Unsupported { feature, rule, .. } => "unsup:${blood.feature_name(feature)}:${rule}"
+        blood.drive.CloseFault.InvalidBir { reason, .. } => "bir:$reason"
+        blood.drive.CloseFault.BodyGap { reason, .. } => "gap:$reason"
+        blood.eval.Gap { what } => "eval_gap:$what"
+        blood.eval.Trap { .. } => "trap"
+        blood.drive.CloseFault.ConstEval { what, .. } => "const_eval:$what"
+        _ => ?
+    }
+}
+
+test "a view of a constant's text can be returned and read by the caller" {
+    // Each `f` returns text, and `entry` checks what the caller sees after `f`'s frame is gone.
+    let cases: Vec<(str, str, str)> = [
+        ("fn f() -> view str { tables.WORDS }", "f()", "ab cd"),
+        ("fn f() -> view str { tables.WORDS[0u64..2u64] }", "f()", "ab"),
+        ("fn f(lo: u64, hi: u64) -> view str { tables.LONG[lo..hi] }", "f(2u64, 10u64)", "constant"),
+        // A constant computed by a call is written out as text like any other.
+        ("fn f() -> view str { tables.MADE }", "f()", "ab cd!"),
+        ("fn f() -> view str { tables.MADE[3u64..6u64] }", "f()", "cd!"),
+        ("fn f() -> view str { tables.TB.name }", "f()", "table"),
+        ("fn f() -> view str { tables.TB.name[1u64..3u64] }", "f()", "ab"),
+        ("fn f(i: u64) -> view str { tables.NAMES[i] }", "f(1u64)", "second"),
+        ("fn f(i: u64) -> view str { tables.NAMES[i] }", "f(2u64)", "third, which is also longer than a handle"),
+        ("fn f(i: u64) -> view str { tables.NAMES[i][0u64..3u64] }", "f(1u64)", "sec"),
+        ("fn f(i: u64) -> view str { tables.ROWS[i].name }", "f(1u64)", "one"),
+        ("fn f() -> view str { tables.DEEP.row.name }", "f()", "deep"),
+        ("fn f(i: u64) -> view str { tables.DEEP.names[i][1u64..4u64] }", "f(1u64)", "igh"),
+        ("fn f(c: bool) -> view str { if c { tables.WORDS[3u64..5u64] } else { tables.TB.name } }", "f(false)", "table"),
+        ("fn f(c: bool, i: u64) -> view str { if c { tables.NAMES[i] } else { \"none\" } }", "f(true, 0u64)", "first"),
+        ("fn f(i: u64) -> view str { match i { 0 => tables.WORDS[0u64..2u64], 1 => tables.NAMES[1], _ => \"none\" } }", "f(1u64)", "second"),
+        ("fn g<T>(x: T, i: u64) -> view str { tables.NAMES[i] }\nfn f() -> view str { g(true, 0u64) }", "f()", "first"),
+        ("fn f<T>(x: T) -> view str { tables.WORDS[0u64..2u64] }", "f(1u64)", "ab"),
+    ]
+    let msg = ""
+    for (body, call, want) in cases {
+        let got = cv_run("${body}\nfn entry() -> u64 { let v = ${call}; if v == \"${want}\" { v.len } else { 1000u64 + v.len } }")?
+        if got != "ok:${want.len}" { msg.push("\n${body} => ${got}") }
+    }
+    std.r#test.assert_msg(msg.len() == 0, msg)
+}
+
+test "a view of text the function frees is still refused beside a constant" {
+    // Each pair is a body and the call that reaches it.
+    let bodies: Vec<(str, str)> = [
+        ("fn f(c: bool) -> view str { let s = tables.WORDS; if c { s = std.text.concat(\"x\", \"y\") }; s[0u64..2u64] }", "f(true)"),
+        ("fn f(i: u64) -> view str { let a = tables.NAMES; a[0] = std.text.concat(\"x\", \"y\"); a[i] }", "f(0u64)"),
+        ("fn f() -> view str { let t = tables.Row { name: std.text.concat(tables.WORDS, \"!\"), n: 1u64 }; t.name }", "f()"),
+        ("fn f(c: bool) -> view str { let t = tables.TB; if c { t.name = std.text.concat(\"x\", \"y\") }; t.name[0u64..1u64] }", "f(true)"),
+        ("fn f(move s: str, c: bool) -> view str { if c { tables.WORDS[0u64..2u64] } else { s[0u64..1u64] } }", "f(std.text.concat(\"x\", \"y\"), false)"),
+        ("fn f() -> view tables.Row { tables.TB }", "f().name"),
+        // A `mut` change to the function's copy of a constant.
+        ("fn f() -> view str { let s = tables.WORDS; std.text.push(mut s, \"x\"); s[0u64..1u64] }", "f()"),
+        ("fn grow(mut s: str) { s = std.text.concat(s, \"x\") }\nfn f() -> view str { let s = tables.WORDS; grow(mut s); s[0u64..1u64] }", "f()"),
+        ("fn grow(mut s: str) { s = std.text.concat(s, \"x\") }\nfn f(i: u64) -> view str { let t = tables.TB; grow(mut t.name); t.name[0u64..1u64] }", "f(0u64)"),
+        ("fn f(n: u64) -> view str { let s = tables.WORDS; let i: u64 = 0; while i < n { s = std.text.concat(\"x\", \"y\"); i = i + 1u64 }; s[0u64..1u64] }", "f(2u64)"),
+        ("fn f(n: u64) -> view str { let s = tables.WORDS; let i: u64 = 0; while i < n { std.text.push(mut s, \"y\"); i = i + 1u64 }; s[0u64..1u64] }", "f(2u64)"),
+        // `Vec` owns more than text, so its constant is copied, not shared.
+        ("fn f() -> view str { std.buf.get(tables.BAG.names.items, 0u64) }", "f()"),
+    ]
+    let msg = ""
+    for (body, call) in bodies {
+        let got = cv_run("${body}\nfn entry() -> u64 { let v = ${call}; v.len }")?
+        if !(got.starts_with("rej:view_escapes") || got.starts_with("unsup:ownership")) { msg.push("\n${body} => ${got}") }
+    }
+    std.r#test.assert_msg(msg.len() == 0, msg)
+}
+
+/// The hint `body`'s first refusal prints, or how it ended when it isn't a `view_escapes`.
+priv fn cv_hint(body: str) -> str fails { blood.drive.CloseFault, NotFound, blood.Unsupported, blood.eval.Gap, blood.eval.Trap } {
+    let diags = try { let _ = check_k2_run([("vec.blood", FSP_STD), ("rt.blood", FX_STD_RT), ("text.blood", CV_TEXT), ("tables.blood", CV_TABLES)], "namespace cv;\n$body\nfn entry() -> u64 { let v = f(); v.len }", "cv.entry", 400000)?; return "ok" } catch {
+        blood.drive.CloseFault.Check { fault } => match fault.why {
+            blood.drive.Why.Rejected { diags } => diags.clone()
+            _ => return "fault:${fault.item}"
+        }
+        blood.Rejected { diags } => diags.clone()
+        _ => ?
+    }
+    if diags.len() == 0 || !(diags[0].code is blood.Code.ViewEscapes) { return "rej:${fsp_diag(diags)}" }
+    blood.diag.diag_hint(diags[0], blood.drive_core.slot_names_of(.None))
+}
+
+test "a returned slice of a constant array says how to declare it instead" {
+    let consts = "const BYTES: [u8; 3] = [97u8, 98u8, 99u8]\nconst NUMS: [u32; 3] = [1u32, 2u32, 3u32]\nstruct S { nums: [u8; 3] }\nconst BOX: S = S { nums: [1u8, 2u8, 3u8] }\n"
+    let bytes = cv_hint("${consts}fn f() -> [u8] { BYTES[0u64..2u64] }")?
+    std.r#test.assert_msg(bytes.contains("declare the constant as `[u8]` instead of `[u8; N]`"), bytes)
+    for body in ["fn f() -> [u32] { NUMS[0u64..2u64] }", "fn f() -> [u8] { BOX.nums[0u64..2u64] }"] {
+        let other = cv_hint("${consts}${body}")?
+        std.r#test.assert_msg(other.contains("return the start and end") && !other.contains("declare"), other)
+    }
+    // An array this function made is not a constant.
+    let own = cv_hint("fn f() -> [u8] { let a: [u8; 3] = [1u8, 2u8, 3u8]; a[0u64..2u64] }")?
+    std.r#test.assert_msg(!own.contains("`const`") && own.contains("local"), own)
+}
+
+/// What the hint above and `docs/guide/ownership.md` tell people to write.
+test "a slice of a `[u8]` constant can be returned" {
+    let consts = "const BYTES: [u8] = b\"ab cd\"\n"
+    let whole = cv_run("${consts}fn f() -> [u8] { BYTES }\nfn entry() -> u64 { let s = f(); if s[4u64] == 100u8 { s.len } else { 0u64 } }")?
+    std.r#test.assert_msg(whole == "ok:5", whole)
+    let part = cv_run("${consts}fn f(a: u64, b: u64) -> [u8] { BYTES[a..b] }\nfn entry() -> u64 { let s = f(3u64, 5u64); if s[0u64] == 99u8 { s.len } else { 0u64 } }")?
+    std.r#test.assert_msg(part == "ok:2", part)
+}
