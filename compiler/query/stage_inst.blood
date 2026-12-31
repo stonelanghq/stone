@@ -1597,15 +1597,17 @@ priv fn inst_unit_tier(lu: blood.link.LinkUnit, move planned: Option<compiler.Bi
     } catch {
         blood.Unsupported { .. } | std.Malformed { .. } => return (.HostEffectful, .None)
     }
-    let tier = inst_fn_tier(f)
+    let tier = inst_fn_tier(f, lu.unit.types)
     (tier, .Some(f))
 }
 
 /// Native sort and string-spare helpers use raw loads, stores and slice views behind a
 /// `steps() == 0` guard. The VM answers these operations from guest cells or raises a Gap if
-/// reached. Any other nondeterministic operation still requires native execution.
-priv fn inst_fn_tier(f: compiler.BirFunction) -> TestTier {
+/// reached. A pinned value only loaded back (`inst_pins_load_back`) is as pure as reading it. Any
+/// other nondeterministic operation still requires native execution.
+priv fn inst_fn_tier(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> TestTier {
     let tier = TestTier.Pure
+    let pins_pure: Option<bool> = .None
     for block in f.blocks {
         if block.term is .Interrupt { return .HostEffectful }
         for inst in block.insts {
@@ -1614,14 +1616,73 @@ priv fn inst_fn_tier(f: compiler.BirFunction) -> TestTier {
                 .PerfCounter { counter: .Steps, .. }
                 | .RtSlicePtr | .RtSliceFromParts | .RtBufFromParts | .RtLoadU8 | .RtLoadU64
                 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy | .RtMemmove | .RtMemcmp
-                | .AtomicAddr | .CellLoad | .CellStore => {
+                | .CellStore => {
                     tier = .RunDependent
+                }
+                .AtomicAddr | .CellLoad => {
+                    let pure = pins_pure ?? inst_pins_load_back(f, types)
+                    pins_pure = .Some(pure)
+                    if !pure { tier = .RunDependent }
                 }
                 _ => return .HostEffectful
             }
         }
     }
     tier
+}
+
+/// Whether `f` pins a value, which is enough for its declared facts to call it nondeterministic.
+priv fn inst_has_pin(f: compiler.BirFunction) -> bool {
+    f.blocks.any(|b| b.insts.any(|i| i.op is compiler.BirOp.AtomicAddr))
+}
+
+/// Whether every address `f` pins is used only to load the pinned value back, so no address
+/// reaches a result. The pin must be a one-field struct loaded as that field's type: that is what
+/// the VM answers from a pinned cell. Loaded as itself, as a view, or as anything else (a `u64` over
+/// a `str` is a real address), the VM and native code differ, or two runs do. A `MakeStruct` of the
+/// same type in `f` tells the field's type; without one the answer is no.
+priv fn inst_pins_load_back(f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>) -> bool {
+    let pins: Vec<(u32, u32)> = []
+    let fields: Vec<(u32, u32)> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .AtomicAddr { dst, place } => {
+                    if place.projections.len() != 0 || pins.any(|p| p.0 == dst) { return false }
+                    let slot = f.slots.get_view(place.root.to_u64()) ?? return false
+                    pins.push((dst, slot.ty))
+                }
+                .MakeStruct { dst, fields: parts } if parts.len() == 1 =>
+                    fields.push((f.reg_types[dst.to_u64()], f.reg_types[parts[0].to_u64()]))
+                _ => ()
+            }
+        }
+    }
+    let reads: Vec<u32> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .AtomicAddr { .. } { continue }
+            if inst.op is .CellLoad { dst, addr } {
+                let pinned = for p in pins { if p.0 == addr { break p.1 } } else { return false }
+                let loaded = f.reg_types[dst.to_u64()]
+                if types[loaded.to_u64()] is .View | .Mut || !fields.contains((pinned, loaded)) { return false }
+            } else {
+                reads.clear()
+                compiler.op_push_reads(inst.op, mut reads)
+                if reads.any(|r| pins.any(|p| p.0 == r)) { return false }
+            }
+            let (a, b) = compiler.op_defs(inst.op)
+            if pins.any(|p| a == .Some(p.0) || b == .Some(p.0)) { return false }
+        }
+        let used: Option<u32> = match block.term {
+            .Branch { cond, .. } => .Some(cond)
+            .Switch { discr, .. } => .Some(discr)
+            .Return { value, .. } => .Some(value)
+            .Jump | .Trap | .Interrupt => .None
+        }
+        if pins.any(|p| used == .Some(p.0)) { return false }
+    }
+    true
 }
 
 /// Whether a trusted-`std` leaf `std.Vec.cap` body matches the exact linked symbol, `std.Vec<T>`
@@ -1810,8 +1871,8 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
                 } else {
                     flags = flags | UNIT_FLAG_RUN_DEPENDENT
                 }
-            } else if tier is .Pure && scan_calls.len() == 0 {
-                // A nondeterministic leaf with no visible reason is still unproved.
+            } else if tier is .Pure && scan_calls.len() == 0 && !(reused is .Some(f) && inst_has_pin(f)) {
+                // A nondeterministic leaf with no visible reason is still unproved. A pin is one.
                 flags = flags | UNIT_FLAG_PROCESS
             } else {
                 flags = flags | tier.flags()

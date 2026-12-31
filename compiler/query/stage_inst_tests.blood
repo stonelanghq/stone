@@ -1856,27 +1856,27 @@ priv fn si_nondet_probe_lu(id: blood.Hash, move strings: Vec<str>, move body: Ve
 test "a host read overrides VM steps and raw memory in the same unit" {
     let ret = compiler.BirTerminator.Return { value: 0, origin: .None }
     let ops: Vec<compiler.BirOp> = [.PerfCounter { dst: 0, counter: .Steps }, .RtLoadU64 { dst: 1, base: 0, off: 0 }]
-    let guarded = inst_fn_tier(si_nondet_probe_fn([0, 0], ops.clone(), ret, 0))
+    let guarded = inst_fn_tier(si_nondet_probe_fn([0, 0], ops.clone(), ret, 0), [.Unit])
     assert guarded is .RunDependent && !guarded.cacheable()
     assert guarded.worst(.HostEffectful) is .HostEffectful
     assert TestTier.from_flags(guarded.flags() | UNIT_FLAG_CCALL) is .HostEffectful
     ops.push(.MonotonicNs { dst: 2 })
-    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], ops, ret, 0)) is .HostEffectful
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], ops, ret, 0), [.Unit]) is .HostEffectful
 
     let place = compiler.BirPlace { root: 0, projections: [] }
     let slice_ops: Vec<compiler.BirOp> = [
         .RtSliceFromParts { dst: 1, elem_ty: 0, place, data: 0, len: 0 },
     ]
-    assert inst_fn_tier(si_nondet_probe_fn([0, 0], slice_ops.clone(), ret, 0)) is .RunDependent
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0], slice_ops.clone(), ret, 0), [.Unit]) is .RunDependent
     slice_ops.push(.MonotonicNs { dst: 2 })
-    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], slice_ops, ret, 0)) is .HostEffectful
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], slice_ops, ret, 0), [.Unit]) is .HostEffectful
 
     let buf_ops: Vec<compiler.BirOp> = [
         .RtBufFromParts { dst: 1, elem_ty: 0, elem_size: 1, data: 0, len: 0, cap: 0 },
     ]
-    assert inst_fn_tier(si_nondet_probe_fn([0, 0], buf_ops.clone(), ret, 0)) is .RunDependent
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0], buf_ops.clone(), ret, 0), [.Unit]) is .RunDependent
     buf_ops.push(.MonotonicNs { dst: 2 })
-    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], buf_ops, ret, 0)) is .HostEffectful
+    assert inst_fn_tier(si_nondet_probe_fn([0, 0, 0], buf_ops, ret, 0), [.Unit]) is .HostEffectful
 }
 
 /// Run `stage_inst` on a nondeterministic concrete `() -> ()` unit and return `(body.flags.bits, calls.len())`.
@@ -2036,6 +2036,16 @@ test "stage_inst gates RunDependent on trusted std and keeps unproved pure std l
     let (call_bits, call_calls) = si_run_dependent_gate_probe("std", .Some(.Std), true, pure_ops)?
     assert call_calls == 1u64 && (call_bits & UNIT_FLAG_PROCESS) == 0u8 && (call_bits & UNIT_FLAG_RUN_DEPENDENT) == 0u8
     assert TestTier.from_flags(call_bits) is .Pure
+
+    // A leaf that pins a value and loads its field back has a visible reason, so it's pure.
+    let pin_ops: Vec<compiler.BirOp> = [
+        .MakeStruct { dst: 0, struct_hash: 0, fields: [1] },
+        .AtomicAddr { dst: 2, place: compiler.BirPlace { root: 0, projections: [] } },
+        .CellLoad { dst: 1, addr: 2 },
+        .Const { dst: 0, value: .Unit },
+    ]
+    let (pin_bits, pin_calls) = si_run_dependent_gate_probe("std", .Some(.Std), false, pin_ops)?
+    assert pin_calls == 0 && TestTier.from_flags(pin_bits) is .Pure
 }
 
 test "a memory move behind a steps check doesn't make a test native-only" {
@@ -2045,7 +2055,56 @@ test "a memory move behind a steps check doesn't make a test native-only" {
         .RtMemmove { dst: 0, doff: 0, src: 0, soff: 0, len: 0 },
         .CellStore { addr: 0, val: 0 },
     ]
-    assert inst_fn_tier(si_nondet_probe_fn([0], moves, ret, 0)) is .RunDependent
+    assert inst_fn_tier(si_nondet_probe_fn([0], moves, ret, 0), [.Unit]) is .RunDependent
+}
+
+/// A function that pins `slots[0]` and loads a register of type `loaded` back from the address,
+/// then runs `extra`. Registers: 0 the pinned struct, 1 its field, 2 the address, 3 the load, 4 a
+/// spare `u64`.
+priv fn si_pin_probe(pinned: u32, field: u32, loaded: u32, make: bool, move extra: Vec<compiler.BirOp>, ret: u32) -> compiler.BirFunction {
+    let ops: Vec<compiler.BirOp> = []
+    if make { ops.push(.MakeStruct { dst: 0, struct_hash: 0, fields: [1] }) }
+    ops.push(.AtomicAddr { dst: 2, place: compiler.BirPlace { root: 0, projections: [] } })
+    ops.push(.CellLoad { dst: 3, addr: 2 })
+    ops.append_move(move extra)
+    let f = si_nondet_probe_fn([pinned, field, 1, loaded, 1], ops, .Return { value: ret, origin: .None }, 0)
+    f.slots = [compiler.BirSlot { id: 0, name: "pin", ty: pinned, kind: .Local }]
+    f
+}
+
+test "a pinned value loaded back as its field's type is pure, and any other use of the address isn't" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U64 }, .Str, .Struct { def: 0 }, .View { elem: 2 }]
+    let text: u32 = 2
+    let pin: u32 = 3
+    let lent: u32 = 4
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    assert inst_fn_tier(si_pin_probe(pin, text, text, true, [], 3), types) is .Pure
+
+    // The VM answers the struct's field, a view's address, or a different value's bits.
+    assert inst_fn_tier(si_pin_probe(pin, text, pin, true, [], 3), types) is .RunDependent
+    assert inst_fn_tier(si_pin_probe(pin, lent, lent, true, [], 3), types) is .RunDependent
+    assert inst_fn_tier(si_pin_probe(pin, text, 1, true, [], 3), types) is .RunDependent
+    // Nothing in the function says what the field's type is, or the pin isn't a whole slot.
+    assert inst_fn_tier(si_pin_probe(pin, text, text, false, [], 3), types) is .RunDependent
+    let part = si_pin_probe(pin, text, text, true, [], 3)
+    part.blocks[0].insts[1].op = .AtomicAddr { dst: 2, place: compiler.BirPlace { root: 0, projections: [.Field { field_idx: 0, field_ty: text }] } }
+    assert inst_fn_tier(part, types) is .RunDependent
+
+    // The address leaves the load: returned, copied, stored, added to, or written over.
+    assert inst_fn_tier(si_pin_probe(pin, text, text, true, [], 2), types) is .RunDependent
+    let escapes: Vec<compiler.BirOp> = [
+        .Copy { dst: 4, src: 2 },
+        .StorePlace { place: place.clone(), src: 2 },
+        .CellStore { addr: 2, val: 1 },
+        .Copy { dst: 2, src: 4 },
+        .AtomicAddr { dst: 2, place },
+        .CellLoad { dst: 3, addr: 4 },
+    ]
+    for op in escapes { assert inst_fn_tier(si_pin_probe(pin, text, text, true, [op.clone()], 3), types) is .RunDependent }
+
+    // Loading twice is still only loading, and a host read still wins.
+    assert inst_fn_tier(si_pin_probe(pin, text, text, true, [.CellLoad { dst: 3, addr: 2 }], 3), types) is .Pure
+    assert inst_fn_tier(si_pin_probe(pin, text, text, true, [.MonotonicNs { dst: 4 }], 3), types) is .HostEffectful
 }
 
 test "inst_unit_tier reuses planned or decoded BirFunction and fails closed on corrupt body" {
