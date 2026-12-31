@@ -3,18 +3,26 @@ namespace bsqlite;
 /// One run of `sql` with bind reuse on or off: rows (or the error kind), and
 /// the reuse counters.
 priv fn br_run(mut db: Database, sql: str, reuse: bool) -> (str, u64, u64) needs { std.sys.Fs } {
+    let (text, reused, fresh, _) = br_run_checks(mut db, sql, reuse, true)
+    (text, reused, fresh)
+}
+
+/// br_run, with the kept post-bind checks on or off, and how many runs used them.
+priv fn br_run_checks(mut db: Database, sql: str, reuse: bool, checks: bool) -> (str, u64, u64, u64) needs { std.sys.Fs } {
     let reused: u64 = 0
     let fresh: u64 = 0
+    let kept: u64 = 0
     let r = try {
         fresh_catalog(mut db.session)?
         let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
         let q = parse_select(sql)?
-        let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key, no_bind_reuse: !reuse }
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key, no_bind_reuse: !reuse, no_check_reuse: !checks }
         let rel = relation()
         let out = Output.memory()
         let res = try { run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut out)? }
         reused = env.bind_reused
         fresh = env.bind_fresh
+        kept = env.checks_reused
         if res is .Err(e) { fail e }
         let text: str = ""
         for row in rel.rows {
@@ -33,8 +41,8 @@ priv fn br_run(mut db: Database, sql: str, reuse: bool) -> (str, u64, u64) needs
         text
     }
     match r {
-        .Ok(text) => (text, reused, fresh),
-        .Err(e) => ("ERR:${tp_err(e)}", reused, fresh),
+        .Ok(text) => (text, reused, fresh, kept),
+        .Err(e) => ("ERR:${tp_err(e)}", reused, fresh, kept),
     }
 }
 
@@ -158,17 +166,51 @@ test "a per-row subquery gives the same rows and errors with its bind reused or 
         ]
         let reused: u64 = 0
         let fresh: u64 = 0
+        let kept: u64 = 0
         for sql in qs {
             let (off, _, _) = br_run(mut db, sql, false)
-            let (on, r, f) = br_run(mut db, sql, true)
+            let (on, r, f, k) = br_run_checks(mut db, sql, true, true)
+            let (redo, _, _, k0) = br_run_checks(mut db, sql, true, false)
             assert "$sql => $on" == "$sql => $off"
+            // The checks run_bound keeps from a child's first run give what
+            // working them out on every run gives.
+            assert "$sql => $redo" == "$sql => $off"
+            assert k0 == 0
             reused += r
             fresh += f
+            kept += k
         }
+        // Most reused binds reuse their checks too (a `||` in the child
+        // stops it).
+        assert kept * 10 >= reused * 9
         // A guard that turned reuse off everywhere would show here: 15,943
         // runs reused a bind and 629 bound afresh (first runs and value
         // class changes) when this was written.
         assert reused >= 15000 && fresh <= 700
+    }
+}
+
+test "a per-row child with a concatenation checks its BETWEEN on every run" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse-concat.db", "/")?
+        defer Database.close(move db)
+        // Row 2's text is past the 16 MB a concatenated BETWEEN bound may
+        // build, so its run is refused; rows 1 and 3 aren't. A check kept
+        // from row 1 would let row 2 through.
+        let _ = db.exec("CREATE TABLE k(x TEXT); CREATE INDEX kx ON k(x); INSERT INTO k VALUES ('aa'), ('ab'), ('b'); CREATE TABLE o(id INTEGER PRIMARY KEY, s TEXT); INSERT INTO o VALUES (1, 'a'), (2, printf('%.*c', 17000000, 'a')), (3, 'b');")?
+        for sql in [
+            "SELECT o.id, (SELECT count(*) FROM k WHERE k.x BETWEEN o.s || 'a' AND o.s || 'z') FROM o",
+            "SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM k WHERE k.x BETWEEN o.s || '' AND 'zz')",
+        ] {
+            let (redo, _, _, _) = br_run_checks(mut db, sql, true, false)
+            let (on, reused, _, _) = br_run_checks(mut db, sql, true, true)
+            assert "$sql => $on" == "$sql => $redo"
+            assert reused > 0
+        }
+        // sqlite3 3.55.0's answers once row 2 is gone.
+        let _ = db.exec("DELETE FROM o WHERE id = 2;")?
+        let (short, _, _, _) = br_run_checks(mut db, "SELECT o.id, (SELECT count(*) FROM k WHERE k.x BETWEEN o.s || 'a' AND o.s || 'z') FROM o", true, true)
+        assert short == "1,2;3,0;"
     }
 }
 
