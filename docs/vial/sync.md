@@ -53,7 +53,7 @@ The hourly run puts a level sync at the front of the queue, but only once its ch
 
 You can also queue a sync by hand:
 
-- **Straight into the queue,** and the run leaves it alone. If the queue drops it, the next run reports the failed job and adds Anomaly's new commits, unless [somebody is repairing it](#failed-checks). With new commits, the sync needs a new benchmark.
+- **Straight into the queue,** and the run leaves it alone. If the queue drops it, the next run reports the failed job and adds Anomaly's new commits, unless [somebody is repairing it](#failed-checks). A sync that signpost opened by hand counts as under repair from the start. With new commits, the sync needs a new benchmark.
 - **Not with auto-merge.** That puts it at the back of the queue, so the run turns it off again.
 
 If a row is slower, find the commit to blame and [hold it back](#failed-checks), or fix it on the sync's branch.

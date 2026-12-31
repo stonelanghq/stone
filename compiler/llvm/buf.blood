@@ -269,7 +269,7 @@ pub fn push_buf_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
         BirOp.BufSet { place, index, elem, bounds, taken } => {
             invalidate_union_caps(mut out, fe, place)
             let can_take = taken && !c.recoverable_handles
-            let owned = buf_is_non_static(fe, c, place)
+            let owned = buf_is_non_static(fe, c, m, memo.abi, place)
             let idx = reg_ssa(fe, index)
             let (p, ty): (str, u32) = walk_place(mut out, mut fe, c, m, mut memo, place, true)?
             let stack_handle = buf_stack_handle(c, fe, m, place, ty, BufHandleAccess.Write)
@@ -343,7 +343,7 @@ pub fn push_buf_get(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
             // `never_static` treats `view buf<T>` as buffer-free, so require a direct `buf<T>`
             // place rather than a dereferenced thin view.
             let direct_buf = raw_ty.to_u64() < m.types.len() && m.types[raw_ty.to_u64()] is BirTypeNode.Buf
-            take_owned = take_owns && direct_buf && buf_is_non_static(fe, c, place)
+            take_owned = take_owns && direct_buf && buf_is_non_static(fe, c, m, memo.abi, place)
             let need_cap = take_owns && !take_owned
             let (bh, bl, bc): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bg$n", p, buf_len_range(c, fe, m, memo, place, raw_ty, bty), need_cap)
             if buf_stack_handle(c, fe, m, place, raw_ty, BufHandleAccess.Read) { stack_slot = p }
@@ -399,7 +399,7 @@ pub fn push_buf_slice(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
         if writable { record_buf_slice_union_cap(mut out, fe, dst, res_p, "%bslres_l_$n") }
         return
     }
-    let need_cap = writable && !buf_never_static(c, place)
+    let need_cap = writable && !buf_never_static(c, m, memo.abi, place)
     let (h, l, cap): (str, str, str) = buf_handle_load_ranged(mut out, fe, "bsl$n", p, buf_len_range(c, fe, m, memo, place, raw_ty, ty), need_cap)
     emit_buf_slice_bounds(mut out, mut fe, n, bounds, lo, hi, l)
     // Every `buf<T>` with `len > 0` carries a non-null `data` pointer, including ZSTs: empty
@@ -422,7 +422,7 @@ pub fn push_buf_slice(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
     push_ir_label_id(mut out, "bsl_nn_", n)
     let pred: str = "bsl_nn_$n";
     let slice_access = if writable { BufHandleAccess.Write } else { BufHandleAccess.Read }
-    let ptr = if writable && !buf_never_static(c, place) {
+    let ptr = if writable && !buf_never_static(c, m, memo.abi, place) {
         let (sym, site): (str, str) = buf_cow_at(mut fe, c, m, mut memo, ty)?
         pred = "bsl_ptr_$n";
         buf_static_guard(mut out, mut fe, "bsl", n, p, h, l, cap, sym, site, "bsl_nn_$n", pred, false)
@@ -709,26 +709,50 @@ pub enum FillZero {
 
 // `FnCtx` wrappers over the BIR-only never-static analysis in `compiler/codegen/never_static.blood`.
 
+/// Whether `ty` is a nominal declared `linear`.
+priv fn ty_is_linear_nominal(m: BirModule, abi: AbiMemo, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Struct { def } => memo_struct_row(abi, def) is .Some(at) && m.structs[at.to_u64()].linear
+        .Enum { def } => memo_enum_row(abi, def) is .Some(at) && m.enums[at.to_u64()].linear
+        _ => false
+    }
+}
+
 /// Whether `place` is a buffer that never holds a static `.rodata` block: its root slot is one
-/// `buf_never_static_roots` proved for the function, and every projection is a `Field` or enum
-/// `Variant` step into that slot.
-pub fn buf_never_static(c: FnCtx, place: BirPlace) -> bool {
-    buf_roots_never_static(c.never_static.view_of(), place)
+/// `buf_never_static_roots` proved for the function and every projection is a `Field` or enum
+/// `Variant` step into that slot, or its elements are linear.
+pub fn buf_never_static(c: FnCtx, m: BirModule, abi: AbiMemo, place: BirPlace) -> bool {
+    buf_never_static_at(c, m, abi, place, place.projections.len())
 }
 
 /// `buf_never_static` for `place`'s first `upto` projections: a mutable buffer projection guards
 /// the buffer it indexes, not the buffer it lands in.
-pub fn buf_never_static_at(c: FnCtx, place: BirPlace, upto: u64) -> bool {
-    buf_roots_never_static_at(c.never_static.view_of(), place, upto)
+///
+/// Only a `const` or a C call that fills a list hands out a block with `cap == 0`, and the checker
+/// lets neither hold a linear value, so a buffer of linear elements owns its block wherever it is
+/// reached from.
+pub fn buf_never_static_at(c: FnCtx, m: BirModule, abi: AbiMemo, place: BirPlace, upto: u64) -> bool {
+    if buf_roots_never_static_at(c.never_static.view_of(), place, upto) { return true }
+    let elem = if upto < place.projections.len() {
+        let .Index { elem_ty, .. } = place.projections[upto] else { return false }
+        elem_ty
+    } else {
+        let ty = place_ty(c.f, place).to_u64()
+        if ty >= m.types.len() { return false }
+        let .Buf { elem } = m.types[ty] else { return false }
+        elem
+    }
+    ty_is_linear_nominal(m, abi, elem)
 }
 
 /// Whether `place` is known detached from static `.rodata` in the current block: either never
 /// static, or copied by a hoisted guard ahead of the enclosing loop.
-pub fn buf_is_non_static(fe: FnEmitter, c: FnCtx, place: BirPlace) -> bool {
-    buf_never_static(c, place) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, place.projections.len()))
+pub fn buf_is_non_static(fe: FnEmitter, c: FnCtx, m: BirModule, abi: AbiMemo, place: BirPlace) -> bool {
+    buf_is_non_static_at(fe, c, m, abi, place, place.projections.len())
 }
 
 /// `buf_is_non_static` for `place`'s first `upto` projections.
-pub fn buf_is_non_static_at(fe: FnEmitter, c: FnCtx, place: BirPlace, upto: u64) -> bool {
-    buf_never_static_at(c, place, upto) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, upto))
+pub fn buf_is_non_static_at(fe: FnEmitter, c: FnCtx, m: BirModule, abi: AbiMemo, place: BirPlace, upto: u64) -> bool {
+    buf_never_static_at(c, m, abi, place, upto) || (fe.cow_active.len() > 0u64 && cow_buf_is_active(fe.cow_active, place, upto))
 }

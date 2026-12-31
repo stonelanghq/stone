@@ -252,7 +252,8 @@ priv fn tramp_fails_enum_matches(m: BirModule, res: BirEnumDef, nom: BirEnumDef)
 /// check. Under [[cdylib_firewall]], saves and nulls `@__blood_export_jmp` before the first trap
 /// check (including `callback_off_thread`) and restores it on both normal and `cb_abort` returns
 /// after arena cleanup, so a trap inside a callback exits instead of jumping across intervening C
-/// frames.
+/// frames. On wasm32 a closure that reads its env also traps `callback_off_thread` when no host
+/// call is open.
 pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, mut traps: TrapSiteTable, target: LlvmTarget, flags: HeadFlags, key: u32, cb: CCallback, rt_mode: RtMode, apple_objc: bool) fails { BodyGap } {
     require_target_ptr_width(memo.abi.ptr, target, "trampoline ABI memo")?
     let f = m.functions[fn_row_or_gap(memo.abi.functions, key)?].function
@@ -303,6 +304,7 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let suffix = memo_cb_tag(m, memo, key)?
     let ctx_mode = cb_ctx_mode(m, f, cb)
     let is_fallible = f.fails is Option.Some
+    let reads_env = cb.captures > 0 || is_fallible
     let guard_jmp: bool = cdylib_firewall(rt_mode, target)
     let embeds_eh: bool = darwin_frame_eh(target, rt_mode, apple_objc)
     let cb_uw_eh: bool = !embeds_eh && target_is_darwin(target) && apple_objc
@@ -315,18 +317,24 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     let pw = target_ptr_width(target)
     let pal = ptr_bytes(pw)
     if m.uses_arena { head.push("  %cb_base_p = ${rt_tls_addr_call(rt_mode, target, "@__blood_arena_base")}\n  %cb_base_in = load ptr, ptr %cb_base_p, align $pal\n  %cb_arena_owned = icmp eq ptr %cb_base_in, null\n") }
-    let TrampParams { c_params: params, args, backs, regions, body, post_disjoint } = tramp_lower_params(mut t, mut traps, m, mut memo, f, abi, cb, .Callback { ctx_mode, hide_ctx: cb.captures > 0 || is_fallible })?
+    let TrampParams { c_params: params, args, backs, regions, body, post_disjoint } = tramp_lower_params(mut t, mut traps, m, mut memo, f, abi, cb, .Callback { ctx_mode, hide_ctx: reads_env })?
     let c_sret: bool = match cb.ret { CRet.StructVal { def } => c_in_memory(c_aggregate(m, mut memo, target, def)?), _ => false }
     let sret = if c_sret { TrampSret.Indirect } else { TrampSret.Direct }
     let (rt, ext) = tramp_lower_ret(m, mut memo, target, cb.ret, sret, mut params, mut regions, "unsupported callback result")?
     let ctx_val: str = match ctx_mode { CbCtxMode.CtxParam { index } => "%p$index", CbCtxMode.Tls => "%ctx" }
-    let needs_tls_ctx = ctx_mode is CbCtxMode.Tls && (cb.captures > 0 || is_fallible)
-    if cb.captures > 0 || is_fallible {
+    let needs_tls_ctx = ctx_mode is CbCtxMode.Tls && reads_env
+    if reads_env {
         if needs_tls_ctx {
             head.push("  %ctxp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_cbctx_$suffix)\n  %ctx = load ptr, ptr %ctxp, align $pal\n")
         }
         head.push("  %ctxnull = icmp eq ptr $ctx_val, null\n")
-        tramp_trap_if(mut head, t, mut traps, "callback_off_thread", "%ctxnull", "ctxok")
+        let ctx_dead: str = if target_is_wasm(target) {
+            // A host can keep the function and its ctx. With no host call open, the frame that ctx
+            // points into has returned.
+            head.push("  %cb_late = icmp ult i32 %cb_latch, 4\n  %ctxdead = or i1 %ctxnull, %cb_late\n")
+            "%ctxdead"
+        } else { "%ctxnull" }
+        tramp_trap_if(mut head, t, mut traps, "callback_off_thread", ctx_dead, "ctxok")
     }
     if is_fallible {
         head.push("  %cb_esp = getelementptr inbounds $env_ty, ptr $ctx_val, i64 0, i32 1\n  %cb_es = load i64, ptr %cb_esp, align 8\n  %cb_was_err = icmp ne i64 %cb_es, 0\n  br i1 %cb_was_err, label %cb_abort_pre, label %cb_run\ncb_run:\n")
@@ -377,7 +385,9 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     for b in backs { body.push(b) }
     let result = tramp_c_value(mut body, mut t, mut traps, m, mut memo, cb.ret, value_ty, value)?
     let pers: str = if embeds_eh { " personality ptr @__blood_export_personality" } else if cb_uw_eh { " personality ptr @__objc_personality_v0" } else { "" }
-    let wasm_enter: str = if target_is_wasm(target) { "  call void @__blood_wasm_enter()\n" } else { "" }
+    let wasm_enter: str = if !target_is_wasm(target) { "" }
+        else if reads_env { "  %cb_latch = call i32 @__blood_wasm_callback_enter()\n" }
+        else { "  call void @__blood_wasm_enter()\n" }
     let out = "define internal $ext$rt @__blood_cb_$suffix(${c_join(params)}) ${loop_align(t.looped)}#0$pers {\nentry:\n${t.allocas}${wasm_enter}$head$body"
     tramp_arena_restore(mut out, m, flags)
     if m.uses_arena { out.push("  br i1 %cb_arena_owned, label %cb_arena_out, label %cb_ret\ncb_arena_out:\n  call void ${cb_arena_exit_sym()}()\n  br label %cb_ret\ncb_ret:\n") }
@@ -411,7 +421,10 @@ pub fn trampoline_for(mut rows: Vec<EmitRow>, m: BirModule, mut memo: EmitMemo, 
     if is_fallible { tramp_abort_block(mut out, m, mut memo, target, cb.ret, rt, c_sret, rt_mode, embeds_eh, mask_node, pal)? }
     out.push("}\n")
     // Commit TLS global row and TLS tracking only once every fallible emission step succeeds.
-    if target_is_wasm(target) { push_wasm_entry_latch_decls(mut traps, rt_mode) }
+    if target_is_wasm(target) {
+        push_wasm_entry_latch_decls(mut traps, rt_mode)
+        if reads_env { push_wasm_callback_latch_decl(mut traps, rt_mode) }
+    }
     if needs_tls_ctx {
         rows.push(global_row("@__blood_cbctx_$suffix", "@__blood_cbctx_$suffix = internal thread_local global ptr null, align $pal\n", true))
         track_tls(mut memo, ["@__blood_cbctx_$suffix"])

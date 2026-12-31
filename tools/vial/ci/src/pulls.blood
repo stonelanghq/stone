@@ -15,8 +15,7 @@ priv struct SyncPull {
     priv committed_at: i64,
     /// GitHub's verdict over every check of `head`, or `""` before the first one starts.
     priv checks: str,
-    /// Whether somebody is working on it: its last commit is signpost's, not one that the hourly run made.
-    priv repairing: bool,
+    priv repair: Repair,
     /// When the merge queue last let go of it, and the commit the queue had built to test, or `""`. For
     /// #80 and #83, `beforeCommit` was that commit and not the pull request's own.
     priv removed_at: i64,
@@ -25,11 +24,21 @@ priv struct SyncPull {
     priv notes: Vec<str>,
 }
 
+/// Who's working on the sync, going by its last commit.
+@derive(Copy, std.Eq, std.Show)
+priv enum Repair {
+    /// The hourly run made it.
+    Nobody
+    Signpost
+    /// Somebody pushed a moment ago, and GitHub doesn't say yet whose commit it is.
+    JustPushed
+}
+
 priv const SYNC_PULL_QUERY: str = """
     query($$owner: String!, $$name: String!) { repository(owner: $$owner, name: $$name) {
       pullRequests(first: 100, states: OPEN, labels: ["sync"], baseRefName: "main") { pageInfo { hasNextPage } nodes {
         id number headRefName headRefOid isCrossRepository isInMergeQueue autoMergeRequest { enabledAt } author { __typename login }
-        commits(last: 1) { nodes { commit { oid committedDate author { user { login } } statusCheckRollup { state } } } }
+        headRef { target { ... on Commit { oid committedDate author { user { login } } statusCheckRollup { state } } } }
         timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt beforeCommit { oid } } } }
         comments(last: 100) { nodes { body lastEditedAt author { __typename login } } }
       } }
@@ -92,7 +101,9 @@ priv struct OpenPull {
     priv auto_merge_request: Option<AutoMerge>,
     /// `null` once the account is gone.
     priv author: Option<Author>,
-    priv commits: Nodes<PullCommit>,
+    /// The branch itself. GitHub lists only 250 of a pull request's commits, so the last of those needn't be its head.
+    /// `null` once the branch is deleted.
+    priv head_ref: Option<HeadRef>,
     priv timeline_items: Nodes<QueueRemoval>,
     priv comments: Nodes<Comment>,
 }
@@ -102,7 +113,7 @@ priv struct OpenPull {
 priv struct AutoMerge { priv enabled_at: str }
 
 @derive(std.Json)
-priv struct PullCommit { priv commit: CheckedCommit }
+priv struct HeadRef { priv target: CheckedCommit }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -181,13 +192,13 @@ priv fn parse_reply(text: str) -> Repository fails { Error } {
 }
 
 priv fn sync_pull(raw: OpenPull) -> SyncPull fails { Error } {
-    let .Some(last) = raw.commits.nodes.get_cloned(0) else { fail Error { message: "#${raw.number} has no commits" } }
+    let .Some(HeadRef { target: last }) = raw.head_ref else { fail Error { message: "the branch of #${raw.number} is gone: restore it, or close the pull request" } }
     let removal = raw.timeline_items.nodes.get_cloned(0)
-    // GitHub can list an older commit last for a moment after a push. Its checks say nothing about the head, and
-    // whoever pushed may not be done.
-    let is_head = last.commit.oid == raw.head_ref_oid
-    let rollup = if is_head { last.commit.status_check_rollup } else { Option<Rollup>.None }
-    let by_signpost = last.commit.author is .Some(author) && author.user is .Some(account) && account.login == "signpost"
+    // For a moment after a push, GitHub's two answers can differ. The older commit's checks say nothing about the
+    // head, and whoever pushed may not be done.
+    let is_head = last.oid == raw.head_ref_oid
+    let rollup = if is_head { last.status_check_rollup } else { Option<Rollup>.None }
+    let by_signpost = last.author is .Some(author) && author.user is .Some(account) && account.login == "signpost"
     SyncPull {
         number: raw.number,
         id: raw.id.clone(),
@@ -195,9 +206,9 @@ priv fn sync_pull(raw: OpenPull) -> SyncPull fails { Error } {
         head: raw.head_ref_oid.clone(),
         queued: raw.is_in_merge_queue,
         auto_merge: raw.auto_merge_request is .Some(_),
-        committed_at: unix_seconds(last.commit.committed_date)?,
+        committed_at: unix_seconds(last.committed_date)?,
         checks: if rollup is .Some(r) { r.state.clone() } else { "" },
-        repairing: by_signpost || !is_head,
+        repair: if !is_head { .JustPushed } else if by_signpost { .Signpost } else { .Nobody },
         removed_at: if removal is .Some(r) { unix_seconds(r.created_at)? } else { 0 },
         removed_commit: if removal is .Some(r) && r.before_commit is .Some(c) { c.oid.clone() } else { "" },
         notes: app_notes(raw.comments.nodes),

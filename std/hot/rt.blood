@@ -30,10 +30,10 @@ priv const HOT_STATE_FREE: u64 = 0u64;
 priv const HOT_STATE_IDLE: u64 = 1u64;
 priv const HOT_STATE_TAKEN: u64 = 2u64;
 priv const HOT_STATE_BUSY: u64 = 3u64;
-/// [`hot_slot_claim_status`] answer: the handle is not a live, matching, reachable slot. Far below
+/// [[hot_slot_lease_idle]] answer: the handle is not a live, matching, reachable slot. Far below
 /// every aligned cell address, which the slot header puts at `>= 32`.
 pub const HOT_CLAIM_INVALID: u64 = 0u64;
-/// [`hot_slot_claim_status`] answer: the handle is live and of this exact type, but its value is
+/// [[hot_slot_lease_idle]] answer: the handle is live and of this exact type, but its value is
 /// checked out right now — by this thread, or by any thread for a shared `Portable` handle.
 pub const HOT_CLAIM_BUSY: u64 = 1u64;
 /// Marks a live cell ([[HotCellHeader]]), and the slot of a box that belongs to one thread.
@@ -402,63 +402,61 @@ priv fn hot_claim_entry(raw: u64) -> u64 {
 /// After a successful CAS only the shared owner can differ from the
 /// prevalidated metadata. Recheck it before touching the cell.
 @inline @overflow(trap)
-priv fn hot_claim_owner(entry: u64, expected_state: u64, magic: u64) -> bool {
-    if magic != HOT_SLOT_SHARED_MAGIC { return true }
-    let owner = std.rt.atomic_load_at<u64>(entry + 40, std.sync.Ordering.Relaxed)
-    if expected_state == HOT_STATE_IDLE { owner == HOT_OWNER_ANY } else { hot_owner_is_self(owner) }
+priv fn hot_claim_owner(entry: u64, magic: u64) -> bool {
+    magic != HOT_SLOT_SHARED_MAGIC || std.rt.atomic_load_at<u64>(entry + 40, std.sync.Ordering.Relaxed) == HOT_OWNER_ANY
 }
 
 /// What stands in a cell before its payload; a handle opens the cell only if every word matches.
 /// `magic` is [[HOT_SLOT_LIVE_MAGIC]] in every live cell, shared or not, and becomes
 /// [[HOT_SLOT_DEAD_MAGIC]] just before the cell is freed. `@repr(C)`: a cell outlives a hot reload,
 /// so both images have to agree where each word stands.
-@repr(C) @derive(Copy, std.Eq)
+@repr(C) @derive(Copy)
 pub struct HotCellHeader { pub magic: u64, pub gen: u64, pub size: u64, pub align: u64 }
 
-@inline
+/// One branch for the four words: the derived `==` calls out for each.
+@inline(always) @overflow(wrap)
 priv fn hot_cell_hdr_ok(ptr: u64, gen: u64, size: u64, align: u64) -> bool {
-    std.rt.cell_load_at<HotCellHeader>(ptr) == HotCellHeader { magic: HOT_SLOT_LIVE_MAGIC, gen, size, align }
+    let got = std.rt.cell_load_at<HotCellHeader>(ptr);
+    ((got.magic ^ HOT_SLOT_LIVE_MAGIC) | (got.gen ^ gen) | (got.size ^ size) | (got.align ^ align)) == 0u64
 }
 
-/// Out-of-line slow path for non-`SHARED`, `TAKEN`, contended `BUSY`, or lost-CAS claims.
-/// Keeps owner-ID TLS reads and the C11/ARM64 `Acquire` fence off the uncontended `SHARED` `IDLE`
-/// fast path while preserving exact seqlock and ownership semantics on every other state.
+/// Out-of-line slow path for a handle [[hot_slot_lease_idle_scoped]] couldn't claim at once. It says why: the slot is out of bounds, stale, of another type or thread
+/// (`HOT_CLAIM_INVALID`), or checked out (`HOT_CLAIM_BUSY`). A lost CAS tries again here.
+/// Answers `(status_or_ptr, entry, tok)`.
 @cold @overflow(trap)
-priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64, node_a: u64, depth: u64) -> (u64, u64) {
+priv fn hot_slot_claim_slow(raw: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64, node_a: u64, depth: u64) -> (u64, u64, u64) {
     let skip: u64 = std.hot.HOT_LEASE_UNWIND_SKIP
-    let track: bool = depth != 0u64 && expected_state == HOT_STATE_IDLE
-    if track && !hot_lease_unwind_ready() { return (HOT_CLAIM_INVALID, skip) }
-    let want: u64 = (gen << HOT_GEN_SHIFT) | expected_state
+    let track: bool = depth != 0u64
+    if track && !hot_lease_unwind_ready() { return (HOT_CLAIM_INVALID, 0u64, skip) }
+    let entry: u64 = hot_claim_entry(raw)
+    if entry == HOT_CLAIM_INVALID { return (HOT_CLAIM_INVALID, 0u64, skip) }
+    let gen: u64 = raw >> HOT_GEN_SHIFT
+    let want: u64 = (gen << HOT_GEN_SHIFT) | HOT_STATE_IDLE
     let busy: u64 = (gen << HOT_GEN_SHIFT) | HOT_STATE_BUSY
     let shape: HotSlotWant = HotSlotWant { off, size, align, tag_lo, tag_hi }
     let (ptr, tok): (u64, u64) = loop {
         let tag: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)
-        if (tag >> HOT_GEN_SHIFT) != gen { return (HOT_CLAIM_INVALID, skip) }
+        if (tag >> HOT_GEN_SHIFT) != gen { return (HOT_CLAIM_INVALID, 0u64, skip) }
         let tag_state: u64 = tag & HOT_STATE_MASK
-        if tag_state == HOT_STATE_FREE { return (HOT_CLAIM_INVALID, skip) }
+        if tag_state == HOT_STATE_FREE { return (HOT_CLAIM_INVALID, 0u64, skip) }
         let pre = hot_read_slot_meta(entry)
-        let pre_ok_owner: bool = if expected_state == HOT_STATE_IDLE {
-            pre.magic == HOT_SLOT_SHARED_MAGIC
-                || (pre.magic == HOT_SLOT_LIVE_MAGIC && hot_owner_is_self(pre.owner))
-        } else {
-            (pre.magic == HOT_SLOT_LIVE_MAGIC || pre.magic == HOT_SLOT_SHARED_MAGIC)
-                && hot_owner_is_self(pre.owner)
-        }
-        if tag_state != expected_state {
+        let pre_ok_owner: bool = pre.magic == HOT_SLOT_SHARED_MAGIC
+            || (pre.magic == HOT_SLOT_LIVE_MAGIC && hot_owner_is_self(pre.owner))
+        if tag_state != HOT_STATE_IDLE {
             // Order pre's relaxed loads before tag2 on ARM64/C11 so a recycled slot
             // cannot report BUSY on a stale wrong-typed handle. Zero cost on IDLE CAS.
             std.sync.fence(std.sync.Ordering.Acquire)
             let tag2: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)
-            if (tag2 >> HOT_GEN_SHIFT) != gen { return (HOT_CLAIM_INVALID, skip) }
-            if !hot_slot_meta_ok(shape, pre, pre_ok_owner) { return (HOT_CLAIM_INVALID, skip) }
-            if expected_state == HOT_STATE_IDLE && (tag_state == HOT_STATE_TAKEN || tag_state == HOT_STATE_BUSY) {
-                return (HOT_CLAIM_BUSY, skip)
+            if (tag2 >> HOT_GEN_SHIFT) != gen { return (HOT_CLAIM_INVALID, 0u64, skip) }
+            if !hot_slot_meta_ok(shape, pre, pre_ok_owner) { return (HOT_CLAIM_INVALID, 0u64, skip) }
+            if tag_state == HOT_STATE_TAKEN || tag_state == HOT_STATE_BUSY {
+                return (HOT_CLAIM_BUSY, entry, skip)
             }
-            return (HOT_CLAIM_INVALID, skip)
+            return (HOT_CLAIM_INVALID, 0u64, skip)
         }
         let tag2: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)
-        if (tag2 >> HOT_GEN_SHIFT) != gen { return (HOT_CLAIM_INVALID, skip) }
-        if !hot_slot_meta_ok(shape, pre, pre_ok_owner) { return (HOT_CLAIM_INVALID, skip) }
+        if (tag2 >> HOT_GEN_SHIFT) != gen { return (HOT_CLAIM_INVALID, 0u64, skip) }
+        if !hot_slot_meta_ok(shape, pre, pre_ok_owner) { return (HOT_CLAIM_INVALID, 0u64, skip) }
         let (won, cur_tok): (bool, u64) = if track {
             hot_slot_claim_and_link(entry, gen, node_a, depth)
         } else {
@@ -468,17 +466,16 @@ priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64,
             (ok, skip)
         }
         if won {
-            if !hot_claim_owner(entry, expected_state, pre.magic) {
+            if !hot_claim_owner(entry, pre.magic) {
                 if cur_tok != skip {
                     hot_slot_unclaim_and_unlink(entry, gen, cur_tok)
                 } else {
                     std.rt.atomic_store_at<u64>(entry, want, std.sync.Ordering.Release)
                 }
-                return (HOT_CLAIM_INVALID, skip)
+                return (HOT_CLAIM_INVALID, 0u64, skip)
             }
             break (pre.ptr, cur_tok)
         }
-        if expected_state != HOT_STATE_IDLE { return (HOT_CLAIM_INVALID, skip) }
     }
     if !hot_cell_hdr_ok(ptr, gen, size, align) {
         if tok != skip {
@@ -486,110 +483,130 @@ priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64,
         } else {
             std.rt.atomic_store_at<u64>(entry, want, std.sync.Ordering.Release)
         }
-        return (HOT_CLAIM_INVALID, skip)
+        return (HOT_CLAIM_INVALID, 0u64, skip)
     }
-    (ptr, tok)
+    (ptr, entry, tok)
 }
 
-/// Inline uncontended `SHARED` `IDLE` fast path returning `(status_or_ptr, entry, tok)`:
-/// 1 Acquire load of `entry`, branchless same-cache-line shape/tag validation (so wrong-type
-/// probers never flip `entry` to `BUSY`), 1 `AcqRel` CAS (or [[hot_slot_claim_and_link]] when
-/// `depth != 0`), and the cell-header check (rolling back via
-/// [[hot_slot_unclaim_and_unlink]] if `tok != HOT_LEASE_UNWIND_SKIP`).
+/// One word of a slot, at byte `off`. `wasm32` images have one thread, so a plain load is the same
+/// there, and its offset folds into the instruction.
+@inline(always) @overflow(wrap)
+priv fn hot_slot_word(entry: u64, off: u64) -> u64 {
+    if std.os.target_os() == 3u8 { return rt_load_u64(entry, off) }
+    std.rt.atomic_load_at<u64>(entry + off, std.sync.Ordering.Relaxed)
+}
+
+/// Where `raw`'s slot is, and whether the table has handed that slot out. Only then may it be read.
+/// The table's base is stored before the first bump, so any slot below the bump has its table.
+@inline(always) @overflow(wrap)
+priv fn hot_slot_at(raw: u64) -> (bool, u64) {
+    let root: u64 = root_at(0u64)
+    let slot: u64 = raw & HOT_SLOT_MASK
+    let bump: u64 = std.rt.atomic_load_at<u64>(root + ROOT_HOT_TBL_BUMP, std.sync.Ordering.Acquire);
+    (slot < bump, std.rt.atomic_load_at<u64>(root + ROOT_HOT_TBL_BASE, std.sync.Ordering.Relaxed) + (slot << HOT_SLOT_SHIFT))
+}
+
+/// Whether the slot at `entry` reads `want` and holds a box of the asked type that this thread may
+/// use: a shared one nobody has taken, or its own. Also answers the cell's address.
+///
+/// The word at `entry` holds the generation and image tag, so a match also rules out reserved slot
+/// 0 and retired slots, whose words never read `IDLE` or `BUSY`. The box tag hashes the type's state
+/// ABI, which fixes its size and alignment (`compiler.state_abi_hash_ty`), so those two are only
+/// compared in the cell's own header.
+@inline(always) @overflow(wrap)
+priv fn hot_slot_matches(entry: u64, want: u64, off: u64, tag_lo: u64, tag_hi: u64) -> (bool, u64) {
+    let word: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)
+    let ptr: u64 = hot_slot_word(entry, 8u64)
+    let owner: u64 = hot_slot_word(entry, 40u64)
+    let magic: u64 = if owner == HOT_OWNER_ANY { HOT_SLOT_SHARED_MAGIC } else { HOT_SLOT_LIVE_MAGIC }
+    let diff: u64 = (word ^ want) | (ptr & (off - 1u64)) | (hot_slot_word(entry, 24u64) ^ tag_lo)
+        | (hot_slot_word(entry, 32u64) ^ tag_hi) | (hot_slot_word(entry, 56u64) ^ magic);
+    (diff == 0u64 && ptr != 0u64 && (owner == HOT_OWNER_ANY || owner == hot_tid_peek()), ptr)
+}
+
+/// Moves a slot whose word was just read as `want` to `next`, and says whether this claim won it.
+/// `wasm32` images have one thread and no signal handlers, so nothing runs between the read and
+/// this store. Elsewhere it's a CAS, for a pinned box too: a host may call an `@export` from a
+/// signal handler on the owning thread.
+@inline(always) @overflow(wrap)
+priv fn hot_slot_swap(entry: u64, want: u64, next: u64) -> bool {
+    if std.os.target_os() == 3u8 {
+        std.rt.atomic_store_at<u64>(entry, next, std.sync.Ordering.Relaxed)
+        return true
+    }
+    let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+        entry, want, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    won
+}
+
+/// Claims an `IDLE` slot into `BUSY`, answering `(status_or_ptr, entry, tok)`. A shared box, or this
+/// thread's own, is claimed inline when nobody holds it. Everything else goes to
+/// [[hot_slot_claim_slow]], before the slot has changed: a wrong-type probe never flips it.
+/// The swap certifies what was read before it, because those words can't change within a generation.
 @inline(always) @overflow(wrap)
 pub fn hot_slot_lease_idle_scoped(raw: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64, node_a: u64, depth: u64) -> (u64, u64, u64) {
     let skip: u64 = std.hot.HOT_LEASE_UNWIND_SKIP
     if depth != 0u64 && !hot_lease_unwind_ready() { return (HOT_CLAIM_INVALID, 0u64, skip) }
-    let entry: u64 = hot_claim_entry(raw)
-    if entry == HOT_CLAIM_INVALID { return (HOT_CLAIM_INVALID, 0u64, skip) }
-    let gen: u64 = raw >> HOT_GEN_SHIFT
-    let high: u64 = raw & 0xFFFF_FFFF_FFFF_0000u64
-    let want: u64 = high | HOT_STATE_IDLE
-    let tag: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)
-    let magic: u64 = std.rt.atomic_load_at<u64>(entry + 56u64, std.sync.Ordering.Relaxed)
-    if ((tag ^ want) | (magic ^ HOT_SLOT_SHARED_MAGIC)) == 0u64 {
-        let ptr: u64 = std.rt.atomic_load_at<u64>(entry + 8u64, std.sync.Ordering.Relaxed)
-        let s_size: u64 = std.rt.atomic_load_at<u64>(entry + 16u64, std.sync.Ordering.Relaxed)
-        let s_lo: u64 = std.rt.atomic_load_at<u64>(entry + 24u64, std.sync.Ordering.Relaxed)
-        let s_hi: u64 = std.rt.atomic_load_at<u64>(entry + 32u64, std.sync.Ordering.Relaxed)
-        let s_align: u64 = std.rt.atomic_load_at<u64>(entry + 48u64, std.sync.Ordering.Relaxed)
-        let diff: u64 = (ptr & (off - 1u64))
-            | (s_size ^ size)
-            | (s_align ^ align)
-            | (s_lo ^ tag_lo)
-            | (s_hi ^ tag_hi)
-        if ptr == 0u64 || diff != 0u64 { return (HOT_CLAIM_INVALID, 0u64, skip) }
-        let (won, tok): (bool, u64) = if depth != 0u64 {
-            hot_slot_claim_and_link(entry, gen, node_a, depth)
-        } else {
-            let (_, ok): (u64, bool) = std.rt.atomic_cas_at<u64>(
-                entry, want, high | HOT_STATE_BUSY, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
-            )
-            (ok, skip)
-        }
-        if won {
-            if !hot_cell_hdr_ok(ptr, gen, size, align) {
-                if tok != skip {
-                    hot_slot_unclaim_and_unlink(entry, gen, tok)
-                } else {
-                    std.rt.atomic_store_at<u64>(entry, want, std.sync.Ordering.Release)
-                }
+    let (in_table, entry) = hot_slot_at(raw)
+    if in_table {
+        let high: u64 = raw & 0xFFFF_FFFF_FFFF_0000u64
+        let (ok, ptr) = hot_slot_matches(entry, high | HOT_STATE_IDLE, off, tag_lo, tag_hi)
+        if ok {
+            let gen: u64 = raw >> HOT_GEN_SHIFT
+            let (won, tok): (bool, u64) = if depth != 0u64 {
+                hot_slot_claim_and_link(entry, gen, node_a, depth)
+            } else {
+                (hot_slot_swap(entry, high | HOT_STATE_IDLE, high | HOT_STATE_BUSY), skip)
+            }
+            if won {
+                if hot_cell_hdr_ok(ptr, gen, size, align) { return (ptr, entry, tok) }
+                hot_slot_unclaim_and_unlink(entry, gen, tok)
                 return (HOT_CLAIM_INVALID, 0u64, skip)
             }
-            return (ptr, entry, tok)
         }
     }
-    let (status, tok): (u64, u64) = hot_slot_claim_slow(entry, gen, HOT_STATE_IDLE, off, size, align, tag_lo, tag_hi, node_a, depth)
-    (status, entry, tok)
+    hot_slot_claim_slow(raw, off, size, align, tag_lo, tag_hi, node_a, depth)
 }
 
-/// Inline uncontended `SHARED` `IDLE` fast path returning `(status_or_ptr, entry)`, with unwind
-/// tracking disabled (`depth == 0`).
+/// [[hot_slot_lease_idle_scoped]] with unwind tracking disabled (`depth == 0`), answering
+/// `(status_or_ptr, entry)`.
 @inline(always) @overflow(wrap)
 pub fn hot_slot_lease_idle(raw: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64) -> (u64, u64) {
     let (ptr, entry, _): (u64, u64, u64) = hot_slot_lease_idle_scoped(raw, off, size, align, tag_lo, tag_hi, 0u64, 0u64)
     (ptr, entry)
 }
 
-@inline @overflow(wrap)
-pub fn hot_slot_lease_status(raw: u64, expected_state: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64) -> (u64, u64) {
-    if expected_state == HOT_STATE_IDLE {
-        return hot_slot_lease_idle(raw, off, size, align, tag_lo, tag_hi)
+/// Claims the slot of a box this thread took, to put its value back: answers the cell's address, the
+/// slot, and whether the box is shared. The address is `0` for any other handle, whose slot is left
+/// as it was. Finish with [[hot_slot_finish_put]].
+@inline(always) @overflow(wrap)
+pub fn hot_slot_claim_taken(raw: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64) -> (u64, u64, bool) {
+    let (in_table, entry) = hot_slot_at(raw)
+    if !in_table { return (0u64, 0u64, false) }
+    let want: u64 = (raw & 0xFFFF_FFFF_FFFF_0000u64) | HOT_STATE_TAKEN
+    let word: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire)
+    let ptr: u64 = hot_slot_word(entry, 8u64)
+    let magic: u64 = hot_slot_word(entry, 56u64)
+    let shared: bool = magic == HOT_SLOT_SHARED_MAGIC
+    let diff: u64 = (word ^ want) | (ptr & (off - 1u64)) | (hot_slot_word(entry, 24u64) ^ tag_lo) | (hot_slot_word(entry, 32u64) ^ tag_hi)
+    if diff != 0u64 || ptr == 0u64 || !(shared || magic == HOT_SLOT_LIVE_MAGIC) || !hot_owner_is_self(hot_slot_word(entry, 40u64)) {
+        return (0u64, 0u64, false)
     }
-    let entry: u64 = hot_claim_entry(raw)
-    if entry == HOT_CLAIM_INVALID { return (HOT_CLAIM_INVALID, 0u64) }
-    let (ptr, _): (u64, u64) = hot_slot_claim_slow(entry, raw >> HOT_GEN_SHIFT, expected_state, off, size, align, tag_lo, tag_hi, 0u64, 0u64)
-    (ptr, entry)
+    // With one thread nothing can see the slot before the value is back, so it stays `TAKEN`.
+    let one_thread: bool = std.os.target_os() == 3u8
+    if !one_thread && !hot_slot_swap(entry, want, want + (HOT_STATE_BUSY - HOT_STATE_TAKEN)) { return (0u64, 0u64, false) }
+    if !hot_cell_hdr_ok(ptr, raw >> HOT_GEN_SHIFT, size, align) {
+        if !one_thread { std.rt.atomic_store_at<u64>(entry, want, std.sync.Ordering.Release) }
+        return (0u64, 0u64, false)
+    }
+    (ptr, entry, shared)
 }
 
-/// The one claim core: validate `raw` from `expected_state` (`1=IDLE` or `2=TAKEN`), CAS it into
-/// `BUSY (3)`, and answer `HOT_CLAIM_INVALID`, `HOT_CLAIM_BUSY`, or the aligned cell pointer.
-@inline @overflow(trap)
-pub fn hot_slot_claim_status(raw: u64, expected_state: u64, off: u64, size: u64, align: u64, box_tag: (u64, u64)) -> u64 {
-    let (tag_lo, tag_hi) = box_tag
-    let (ptr, _) = hot_slot_lease_status(raw, expected_state, off, size, align, tag_lo, tag_hi)
-    ptr
-}
-
-/// Trapping claim: `Invalid` and `Busy` alike fold into `0`, so every caller keeps its trap or
-/// `Option.None` exactly as before while [`hot_slot_claim_status`] carries the three-way answer
-/// [`std.hot.try_box_claim`] reports.
-@overflow(trap)
-pub fn hot_slot_claim(raw: u64, expected_state: u64, off: u64, size: u64, align: u64, box_tag: (u64, u64)) -> u64 {
-    let res: u64 = hot_slot_claim_status(raw, expected_state, off, size, align, box_tag)
-    if res <= HOT_CLAIM_BUSY { 0u64 } else { res }
-}
-
-/// Stamps the claiming thread as the active taker and publishes `TAKEN`, so only this thread
-/// can call `box_put` while the value is checked out (including for shared `Portable` handles).
-@overflow(trap)
-pub fn hot_slot_mark_taken(raw: u64) {
-    let slot: u64 = raw & HOT_SLOT_MASK
-    let gen: u64 = raw >> HOT_GEN_SHIFT
-    let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_HOT_TBL_BASE), 0u64)
-    let slots: u64 = hot_table_slots(tbase)
-    if slot == 0u64 || slot >= slots || !hot_gen_live(gen) { return }
-    let entry: u64 = tbase + (slot << HOT_SLOT_SHIFT)
+/// Stamps this thread as the taker of the slot it just claimed and publishes `TAKEN`, so only this
+/// thread can put the value back (including for shared `Portable` handles).
+@inline @overflow(wrap)
+pub fn hot_slot_mark_taken(entry: u64, gen: u64) {
     std.rt.atomic_store_at<u64>(entry + 40u64, hot_self_tid(), std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(entry, (gen << HOT_GEN_SHIFT) | HOT_STATE_TAKEN, std.sync.Ordering.Release)
 }
@@ -597,24 +614,14 @@ pub fn hot_slot_mark_taken(raw: u64) {
 /// Re-verifies an active `BUSY` lease before a scoped borrow restores its payload and publishes
 /// `IDLE`: checks handle/table bounds, matching `entry` and `gen`, `BUSY` state, slot metadata,
 /// owner invariant (`HOT_OWNER_ANY` for shared, this thread's [[TLS_HOT_TID]] for thread-pinned),
-/// cached `ptr`, and the 32-byte cell header.
-@overflow(trap)
+/// cached `ptr`, and the 32-byte cell header. The lease has the slot to itself, so one read will do.
+@overflow(wrap)
 pub fn hot_slot_leased_ok(raw: u64, entry: u64, ptr: u64, gen: u64, off: u64, size: u64, align: u64, box_tag: (u64, u64)) -> bool {
-    let want_entry: u64 = hot_claim_entry(raw)
-    if want_entry == HOT_CLAIM_INVALID || want_entry != entry || (raw >> HOT_GEN_SHIFT) != gen {
-        return false
-    }
-    let busy: u64 = (gen << HOT_GEN_SHIFT) | HOT_STATE_BUSY
-    if std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire) != busy { return false }
+    let (in_table, at) = hot_slot_at(raw)
+    if !in_table || at != entry || (raw >> HOT_GEN_SHIFT) != gen { return false }
     let (tag_lo, tag_hi) = box_tag
-    let meta: HotSlotMeta = hot_read_slot_meta(entry)
-    let owner_ok: bool = (meta.magic == HOT_SLOT_SHARED_MAGIC && meta.owner == HOT_OWNER_ANY)
-        || (meta.magic == HOT_SLOT_LIVE_MAGIC && hot_owner_is_self(meta.owner))
-    let shape: HotSlotWant = HotSlotWant { off, size, align, tag_lo, tag_hi }
-    if meta.ptr != ptr || !hot_slot_meta_ok(shape, meta, owner_ok) { return false }
-    std.sync.fence(std.sync.Ordering.Acquire)
-    if std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire) != busy { return false }
-    hot_cell_hdr_ok(ptr, gen, size, align)
+    let (ok, got) = hot_slot_matches(entry, (gen << HOT_GEN_SHIFT) | HOT_STATE_BUSY, off, tag_lo, tag_hi)
+    ok && got == ptr && hot_cell_hdr_ok(ptr, gen, size, align)
 }
 
 /// Returns `((gen << HOT_GEN_SHIFT) | HOT_STATE_BUSY, (gen << HOT_GEN_SHIFT) | HOT_STATE_TAKEN)`
@@ -724,20 +731,12 @@ pub fn hot_cell_wipe(at: u64, len: u64) {
     str_volatile_zero_span(at, len)
 }
 
-/// Publishes `IDLE` after `box_put`, resetting `owner_tid` back to `HOT_OWNER_ANY` for shared
-/// handles so another thread may claim it next with full `Release`/`Acquire` synchronization.
-@overflow(trap)
-pub fn hot_slot_finish_put(raw: u64) {
-    let slot: u64 = raw & HOT_SLOT_MASK
-    let gen: u64 = raw >> HOT_GEN_SHIFT
-    let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_HOT_TBL_BASE), 0u64)
-    let slots: u64 = hot_table_slots(tbase)
-    if slot == 0u64 || slot >= slots || !hot_gen_live(gen) { return }
-    let entry: u64 = tbase + (slot << HOT_SLOT_SHIFT)
-    if std.rt.atomic_load_at<u64>(entry + 56u64, std.sync.Ordering.Relaxed) == HOT_SLOT_SHARED_MAGIC {
-        std.rt.atomic_store_at<u64>(entry + 40u64, HOT_OWNER_ANY, std.sync.Ordering.Relaxed)
-    }
-    std.rt.atomic_store_at<u64>(entry, (gen << HOT_GEN_SHIFT) | HOT_STATE_IDLE, std.sync.Ordering.Release)
+/// Publishes `IDLE` once the value is back. A shared box first forgets its taker, so another thread
+/// may claim it next with full `Release`/`Acquire` synchronization.
+@inline(always) @overflow(wrap)
+pub fn hot_slot_finish_put(entry: u64, gen: u64, shared: bool) {
+    if shared { std.rt.atomic_store_at<u64>(entry + 40u64, HOT_OWNER_ANY, std.sync.Ordering.Relaxed) }
+    hot_slot_unclaim_leased(entry, gen)
 }
 
 /// Clears the slot's metadata, publishes it `FREE` at [[hot_gen_next]], and recycles it onto the
