@@ -2623,10 +2623,17 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let min_seen: u32 = std.u32.MAX
     let min_nt_seen: u32 = std.u32.MAX
     let parsed: Vec<Option<Query>> = []
-    for _ in 0..q.subqueries.len() { parsed.push(.None) }
-    // The cached parses count against MAX_RETAINED like the runner's other buffers.
+    let binds: Vec<Option<BindReuse>> = []
+    for _ in 0..q.subqueries.len() { parsed.push(.None); binds.push(.None) }
+    // The cached parses and binds count against MAX_RETAINED like the runner's other buffers.
     let parsed_charge: u64 = 0
-    defer { env.retained -= parsed_charge }
+    let saved_bind_charged: u64 = env.bind_charged
+    defer {
+        env.retained -= parsed_charge
+        env.retained -= env.bind_charged - saved_bind_charged
+        env.bind_charged = saved_bind_charged
+        env.bind_reuse = .None
+    }
     let loop_res = try {
         let row_bytes = std.bytes.Bytes.new()
         let lend_vals: Vec<Val> = Vec.with_capacity(t.cols.len)
@@ -2712,7 +2719,13 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 // parse_subquery leaves LIMIT and OFFSET unevaluated (it parses
                 // in describe mode), and eval_scoped_bounds below draws them,
                 // random() included, on every run.
-                let child: Query = match parsed[si] {
+                // A bound snapshot whose value classes fit this row skips
+                // parse and bind (bind_or_reuse only patches it).
+                let snap_child: Option<Query> = if !env.no_bind_reuse && binds[si] is .Some(br) {
+                    reusable_child(br, env.outer, env.outer_extra.view_of())
+                } else { .None }
+                let from_snap: bool = snap_child is .Some
+                let child: Query = if snap_child is .Some(sc) { sc } else { match parsed[si] {
                     .Some(pq) => pq.clone(),
                     .None => {
                         let c = parse_subquery(q.subqueries[si], mut env)?
@@ -2722,7 +2735,10 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                         parsed[si] = .Some(c.clone())
                         c
                     }
-                }
+                } }
+                // LIMIT and OFFSET evaluated per run (random() included) keep
+                // the child off reuse; eval_scoped_bounds clears them below.
+                let bounds_free: bool = child.bounds.len() == 0
                 eval_scoped_bounds(mut child, q.subqueries[si].values.view_of(), mut env)?
                 let c_charge: u64 = 0
                 defer { env.retained -= c_charge }
@@ -2733,7 +2749,18 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
                 if !(kind is .Membership) { clamp_single_row(mut child) }
                 let srel = relation()
                 let ssink = Output.memory()
+                // Bind the child once and refill its outer values on later runs.
+                let offer: bool = from_snap || (bounds_free && bind_reuse_ok(child, env))
+                if offer {
+                    let br: BindReuse = match std.mem.replace(mut binds[si], .None) {
+                        .Some(b) => b,
+                        .None => BindReuse { depth: mode.depth + 1 },
+                    }
+                    br.armed = from_snap
+                    env.bind_reuse = .Some(move br)
+                }
                 let _ = run_query(mut p, mut child, s, mut env, Run { destination: .Typed, depth: mode.depth + 1, exists_only: kind is .Exists, trusted_indexes: mode.trusted_indexes }, mut srel, mut ssink)?
+                if offer { binds[si] = std.mem.replace(mut env.bind_reuse, .None) }
                 child.outer = .None
                 child.outer_extra = []
                 env.retained -= c_charge

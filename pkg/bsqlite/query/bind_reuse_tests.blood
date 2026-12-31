@@ -1,0 +1,285 @@
+namespace bsqlite;
+
+/// One run of `sql` with bind reuse on or off: rows (or the error kind), and
+/// the reuse counters.
+priv fn br_run(mut db: Database, sql: str, reuse: bool) -> (str, u64, u64) needs { std.sys.Fs } {
+    let reused: u64 = 0
+    let fresh: u64 = 0
+    let r = try {
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let q = parse_select(sql)?
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key, no_bind_reuse: !reuse }
+        let rel = relation()
+        let out = Output.memory()
+        let res = try { run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut out)? }
+        reused = env.bind_reused
+        fresh = env.bind_fresh
+        if res is .Err(e) { fail e }
+        let text: str = ""
+        for row in rel.rows {
+            for c in 0..row.vals.len() {
+                if c > 0 { text.push(",") }
+                match row.vals[c] {
+                    .Null => text.push("NULL"),
+                    .Int(i) => text.push("$i"),
+                    .Real(f) => text.push("$f"),
+                    .Text(b) => text.push(std.text.from_utf8_slice(b.view_of()) ?? "?"),
+                    .Blob(b) => text.push("x${b.len()}"),
+                }
+            }
+            text.push(";")
+        }
+        text
+    }
+    match r {
+        .Ok(text) => (text, reused, fresh),
+        .Err(e) => ("ERR:${tp_err(e)}", reused, fresh),
+    }
+}
+
+test "a per-row subquery gives the same rows and errors with its bind reused or redone" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse.db", "/")?
+        defer Database.close(move db)
+        cw_fill(mut db)?
+        // Every query of the correlated WHERE (dcw.sh) and correlated count
+        // (exq.sh) differentials, plus outer values in folded bounds, a
+        // NULL-able column and NOCASE.
+        let qs: [str] = [
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k = d.a * 3)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)",
+            "SELECT d.a FROM t d WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 10)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k < d.a AND u.v = d.g)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE abs(u.k - d.a) = 1)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k BETWEEN d.a AND d.a + 1 AND u.v > d.g)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k = d.a) AND NOT EXISTS (SELECT 1 FROM u WHERE u.k = d.a + 2)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a * 2 - 3 AND u.k < d.a * 2 + 3 AND u.v IS NULL)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM e WHERE e.k < d.a)",
+            "SELECT d.a FROM t d WHERE NOT EXISTS (SELECT 1 FROM e WHERE e.k < d.a) AND d.a < 4",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.n * 13)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.w = d.s AND u.k < d.a)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.w = d.s COLLATE NOCASE AND u.k < d.a / 4)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 1 AND EXISTS (SELECT 1 FROM t x WHERE x.a = u.k + d.g))",
+            "SELECT d.a FROM t d WHERE d.g IN (SELECT u.v FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE d.g NOT IN (SELECT u.v FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE d.g NOT IN (SELECT u.v FROM u WHERE u.k < d.a AND u.v IS NOT NULL)",
+            "SELECT d.a FROM t d WHERE d.n IN (SELECT u.v FROM u WHERE u.k > d.a)",
+            "SELECT d.a FROM t d WHERE d.n NOT IN (SELECT u.v FROM u WHERE u.k > d.a AND u.v IS NOT NULL)",
+            "SELECT d.a FROM t d WHERE d.a IN (SELECT u.k / 2 FROM u WHERE u.v > d.g)",
+            "SELECT d.a FROM t d WHERE d.b IN (SELECT 'b' || u.v FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE d.a IN (SELECT u.w FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE CAST(d.a AS TEXT) IN (SELECT u.k FROM u WHERE u.k < d.a + 5)",
+            "SELECT d.a FROM t d WHERE d.s IN (SELECT u.w FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE (d.g, d.n) IN (SELECT u.v, u.v FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE d.g = (SELECT max(u.v) FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE d.g < (SELECT count(*) FROM u WHERE u.k < d.a) - 50",
+            "SELECT d.a FROM t d WHERE (SELECT count(*) FROM u WHERE u.k > d.a) = 0",
+            "SELECT d.a FROM t d WHERE (SELECT max(u.v) FROM u WHERE u.k > d.a) IS NULL",
+            "SELECT d.a FROM t d WHERE (SELECT max(u.v) FROM u WHERE u.k < d.a) IS NOT d.g",
+            "SELECT d.a FROM t d WHERE d.a BETWEEN (SELECT min(u.k) FROM u WHERE u.v = d.g AND u.k > d.a - 20) AND 200",
+            "SELECT d.a FROM t d WHERE (SELECT avg(u.v) FROM u WHERE u.k < d.a) > 4.5",
+            "SELECT d.a FROM t d WHERE (SELECT u.w FROM u WHERE u.k > d.a ORDER BY u.k LIMIT 1) = 'ab'",
+            "SELECT d.a FROM t d WHERE (SELECT u.v FROM u WHERE u.k > d.a ORDER BY u.k LIMIT 1 OFFSET 2) = d.g",
+            "SELECT d.a FROM t d WHERE d.s = (SELECT u.w FROM u WHERE u.k = d.a * 2 + 2)",
+            "SELECT d.a FROM t d WHERE d.s = (SELECT u.w FROM u WHERE u.k > d.a ORDER BY u.k LIMIT 1) COLLATE NOCASE",
+            "SELECT d.a FROM t d WHERE NOT (SELECT count(*) FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE d.g = 3 OR EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 110)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 110) OR d.g = 3",
+            "SELECT d.a FROM t d WHERE CASE WHEN d.g > 4 THEN EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100) ELSE d.a < 3 END",
+            "SELECT d.a FROM t d WHERE (d.g > 4 AND (SELECT count(*) FROM u WHERE u.k < d.a) > 40) OR d.a = 1",
+            "SELECT d.a FROM t d WHERE coalesce((SELECT max(u.v) FROM u WHERE u.k > d.a + 100), -1) < 0 AND d.g = 0",
+            "SELECT d.a FROM t d WHERE (SELECT count(*) FROM u WHERE u.k < (SELECT max(x.a) FROM t x WHERE x.a < d.a)) = 3",
+            "SELECT d.a FROM t d WHERE d.g > 5 AND d.a IN (SELECT u.k FROM u WHERE u.v < d.g) AND d.a < 60",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)",
+            "SELECT count(*), sum(d.a), max(d.b) FROM t d WHERE (SELECT count(*) FROM u WHERE u.k < d.a) > 20",
+            "SELECT d.g, count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 90) GROUP BY d.g ORDER BY 1",
+            "SELECT d.g, count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 50) GROUP BY d.g HAVING count(*) > 2 ORDER BY 2 DESC, 1",
+            "SELECT DISTINCT d.g FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100) ORDER BY 1",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a) ORDER BY d.g DESC, d.a LIMIT 5",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a) LIMIT 4 OFFSET 3",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 50) ORDER BY d.a DESC LIMIT 3 OFFSET 2",
+            "SELECT d.a, (SELECT count(*) FROM u WHERE u.k < d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 105)",
+            "SELECT group_concat(d.a) FROM t d WHERE d.g IN (SELECT u.v FROM u WHERE u.k > d.a + 80)",
+            "SELECT d.g, group_concat(d.a) FROM t d WHERE d.a > (SELECT count(*) FROM u WHERE u.v = d.g) * 20 GROUP BY d.g ORDER BY 1",
+            "SELECT total(d.n) FROM t d WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k > d.a)",
+            "SELECT d.a, x.a FROM t d JOIN t x ON x.a = d.a + 1 WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + x.g + 100)",
+            "SELECT d.a, u.k FROM t d LEFT JOIN u ON u.k = d.a WHERE EXISTS (SELECT 1 FROM t y WHERE y.a > d.a + coalesce(u.v, 0) + 110)",
+            "SELECT d.a FROM (SELECT a, g FROM t WHERE a < 50) d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 60)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM (SELECT k FROM u WHERE v > 2) z WHERE z.k > d.a + 100)",
+            "SELECT d.a FROM t d WHERE d.a > 1000 AND (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL",
+            "SELECT d.a FROM t d WHERE (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL AND d.a > 1000",
+            "SELECT count(*) FROM t d WHERE d.a < 1000 OR (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL",
+            "SELECT count(*) FROM t d WHERE CASE WHEN d.a > 1000 THEN (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL ELSE 1 END",
+            "SELECT count(*) FROM t d WHERE d.g = 99 AND EXISTS (SELECT json(u.w) FROM u WHERE u.k < d.a)",
+            "SELECT d.a FROM t d WHERE (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL",
+            "SELECT d.a FROM t d WHERE d.a > 100 AND (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL",
+            "SELECT d.a, (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 200)",
+            "SELECT count(*) FROM t d WHERE d.a < 1000 OR (SELECT count(*) FROM u x, u y, u z WHERE x.k < d.a) > 0",
+            "SELECT d.a FROM t d ORDER BY (SELECT count(*) FROM u WHERE u.k < d.a), d.a LIMIT 3",
+            "SELECT d.g FROM t d GROUP BY d.g HAVING EXISTS (SELECT 1 FROM u WHERE u.k > d.g * 20)",
+            "SELECT d.a FROM t d JOIN t x ON x.a = d.a AND EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)",
+            "SELECT d.a, row_number() OVER () FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 110)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 1 LIMIT 0)",
+            "SELECT d.g, count(*) FROM t d GROUP BY d.g HAVING count(*) > (SELECT count(*) FROM u WHERE u.k < d.g)",
+            "SELECT d.a FROM t d WHERE d.a < 3 UNION ALL SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 110)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 37)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.g < d.g)",
+            "SELECT count(*) FROM t d WHERE (SELECT count(*) FROM t t2 WHERE t2.a < d.a) > 3",
+            "SELECT count(*) FROM t d WHERE d.a IN (SELECT t2.a - 1 FROM t t2 WHERE t2.g = d.g)",
+            "SELECT count(*) FROM t d WHERE NOT EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 1)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 1) AND d.a < 4 ORDER BY 1",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a AND d.g + 1 > 3)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.b = d.b || '')",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = -d.a)",
+            "SELECT count(*) FROM t d WHERE d.g = (SELECT max(t2.g) FROM t t2 WHERE t2.a < d.a)",
+            "SELECT count(*) FROM t d WHERE d.g > (SELECT avg(t2.g) FROM t t2 WHERE t2.b = d.b)",
+            "SELECT d.a, d.g FROM t d WHERE d.g = (SELECT min(g) FROM t t2 WHERE t2.a > d.a + 190) ORDER BY 1",
+            "SELECT count(*) FROM t d WHERE d.a NOT IN (SELECT t2.a + 1 FROM t t2 WHERE t2.g = d.g)",
+            "SELECT count(*) FROM t d WHERE d.a IN (SELECT t2.a + 1 FROM t t2 WHERE t2.g = d.g) OR d.g = 3",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 1) AND EXISTS (SELECT 1 FROM t t3 WHERE t3.a = d.a - 1)",
+            "SELECT count(*) FROM t d WHERE CASE WHEN d.g > 5 THEN EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 100) ELSE 0 END",
+            "SELECT sum(d.a) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a BETWEEN d.a + 1 AND d.a + 2 AND t2.g = 0)",
+            "SELECT count(*) FROM t d JOIN t e ON e.a = d.a WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = e.a + d.g)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 1 LIMIT 0)",
+            "SELECT count(*) FROM (SELECT a, g FROM t) d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 37)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 1 AND EXISTS (SELECT 1 FROM t t3 WHERE t3.a = t2.a + d.g))",
+            "SELECT d.a FROM t d WHERE (SELECT t2.b FROM t t2 WHERE t2.a = d.a + 1) = 'b5' ORDER BY 1",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = d.a + 1) GROUP BY d.g HAVING count(*) > 0 ORDER BY 1",
+            "SELECT count(*) FROM t d WHERE (SELECT count(*) FROM t t2 WHERE t2.a < d.a AND t2.g = d.g) = 2",
+            "UPDATE t SET g = g WHERE EXISTS (SELECT 1 FROM t t2 WHERE t2.a = t.a + 1)",
+            "DELETE FROM t WHERE a > 1000 AND EXISTS (SELECT 1 FROM t t2 WHERE t2.a = t.a + 1)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t x WHERE x.a < d.a + 1 AND x.a > d.a - 2)",
+            "SELECT count(*) FROM t d WHERE (SELECT count(*) FROM t x WHERE x.a BETWEEN d.a - 3 AND d.a + 3) = 7",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t x WHERE x.a = d.g * 2 + 1)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t x WHERE x.a >= d.n AND x.a <= d.n)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM t x WHERE x.s = d.s AND x.a = d.a + 3)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.w = d.s COLLATE NOCASE AND u.k > d.a)",
+        ]
+        let reused: u64 = 0
+        let fresh: u64 = 0
+        for sql in qs {
+            let (off, _, _) = br_run(mut db, sql, false)
+            let (on, r, f) = br_run(mut db, sql, true)
+            assert "$sql => $on" == "$sql => $off"
+            reused += r
+            fresh += f
+        }
+        // A guard that turned reuse off everywhere would show here: 15,943
+        // runs reused a bind and 629 bound afresh (first runs and value
+        // class changes) when this was written.
+        assert reused >= 15000 && fresh <= 700
+    }
+}
+
+test "a per-row subquery binds again when an outer value changes class, as INTEGER to REAL" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse-flip.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE o(k INTEGER PRIMARY KEY, v, iv INTEGER); INSERT INTO o VALUES (1, 1, 1), (2, 2.5, 2.5), (3, 3, 3.0), (4, 4.5, 4), (5, 'x', '6'), (6, NULL, NULL), (7, 7, 7.5), (8, X'01', 8); CREATE TABLE w(k INTEGER PRIMARY KEY, r REAL); INSERT INTO w VALUES (1, 0.5), (2, 1.5), (3, 2.5), (4, 3.5), (5, 4.5), (6, 5.5), (7, 6.5), (8, 7.5), (9, 8.5), (10, 9.5);")?
+        // sqlite3 3.55.0's answers.
+        let cases: [(str, str)] = [
+            ("SELECT o.k, (SELECT count(*) FROM w WHERE w.k < o.v) FROM o ORDER BY o.k", "1,0;2,2;3,2;4,4;5,10;6,0;7,6;8,10;"),
+            ("SELECT o.k, (SELECT count(*) FROM w WHERE w.r < o.iv) FROM o ORDER BY o.k", "1,1;2,2;3,3;4,4;5,6;6,0;7,7;8,8;"),
+            ("SELECT group_concat(o.k) FROM o WHERE (SELECT count(*) FROM w WHERE w.k <= o.v) > 2", "3,4,5,7,8;"),
+            ("SELECT group_concat(o.k) FROM o WHERE EXISTS (SELECT 1 FROM w WHERE w.r = o.iv + 0.5)", "1,3,4,5,8;"),
+            ("SELECT group_concat(o.k) FROM o WHERE (SELECT max(w.k) FROM w WHERE w.k BETWEEN o.iv AND o.iv + 1) = 4", "3;"),
+        ]
+        for i in 0..cases.len {
+            let (sql, want) = cases[i]
+            let (off, _, _) = br_run(mut db, sql, false)
+            let (on, reused, fresh) = br_run(mut db, sql, true)
+            assert "$sql => $off" == "$sql => $want"
+            assert "$sql => $on" == "$sql => $want"
+            // v changes class on every row (INTEGER, REAL, INTEGER, REAL, TEXT,
+            // NULL, INTEGER, BLOB): each run binds again.
+            if i == 0 { assert fresh == 8 && reused == 0 }
+            // iv: INTEGER, REAL, INTEGER, INTEGER, INTEGER, NULL, REAL, INTEGER.
+            if i == 1 { assert fresh == 6 && reused == 2 }
+        }
+    }
+}
+
+test "a per-row subquery with a LIMIT drawn per run is never reused" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse-rand.db", "/")?
+        defer Database.close(move db)
+        cw_fill(mut db)?
+        // The LIMIT is evaluated on each run, so the bind can't be kept: with
+        // the same seed, reuse on and off draw the same values in the same order.
+        for sql in [
+            "SELECT d.a, (SELECT count(*) FROM (SELECT 1 FROM u WHERE u.k > d.a LIMIT abs(random()) % 9)) FROM t d WHERE d.a < 40",
+            "SELECT count(*) FROM t d WHERE (SELECT count(*) FROM (SELECT 1 FROM u WHERE u.k > d.a - 1000 LIMIT length(randomblob(1)) * (abs(random()) % 3))) = 2",
+            "SELECT d.a, (SELECT u.k FROM u WHERE u.k > d.a ORDER BY u.k LIMIT 1 OFFSET abs(random()) % 4) FROM t d WHERE d.a < 40",
+        ] {
+            db.set_random_seed([0x41u8; 32])?
+            let (off, _, _) = br_run(mut db, sql, false)
+            db.set_random_seed([0x41u8; 32])?
+            let (on, reused, _) = br_run(mut db, sql, true)
+            assert "$sql => $on" == "$sql => $off"
+            assert reused == 0
+        }
+    }
+}
+
+test "a per-row LIKE refolds an outer pattern on every run, as GLOB and ESCAPE match" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse-like.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE o(k INTEGER PRIMARY KEY, p TEXT, g TEXT, e TEXT); INSERT INTO o VALUES (1, 'a%', 'a*', '\\'), (2, '%c', '*c', '!'), (3, '_bc', '?bc', '#'), (4, 'b%', 'b*', '\\'), (5, 'ABC', 'A*', '\\'), (6, '!%bc', 'x*', '!'), (7, NULL, NULL, '\\'); CREATE TABLE i(s TEXT); INSERT INTO i VALUES ('abc'), ('%bc');")?
+        // sqlite3 3.55.0's answers. bind folds a literal LIKE pattern into a
+        // fast plan; with the pattern from the outer row, row 1's plan would
+        // cut later patterns at its offsets (%c and _bc would miss abc).
+        let cases: [(str, str)] = [
+            ("SELECT k, EXISTS(SELECT 1 FROM i WHERE s LIKE o.p) FROM o ORDER BY k", "1,1;2,1;3,1;4,0;5,1;6,0;7,0;"),
+            ("SELECT k, EXISTS(SELECT 1 FROM i WHERE s GLOB o.g) FROM o ORDER BY k", "1,1;2,1;3,1;4,0;5,0;6,0;7,0;"),
+            ("SELECT k, EXISTS(SELECT 1 FROM i WHERE s LIKE o.p ESCAPE o.e) FROM o WHERE o.e IS NOT NULL ORDER BY k", "1,1;2,1;3,1;4,0;5,1;6,1;7,0;"),
+            ("SELECT k, (SELECT count(*) FROM i WHERE s NOT LIKE o.p) FROM o ORDER BY k", "1,1;2,0;3,0;4,2;5,1;6,2;7,0;"),
+            ("SELECT k, (SELECT group_concat(s LIKE o.p) FROM i) FROM o ORDER BY k", "1,1,0;2,1,1;3,1,1;4,0,0;5,1,0;6,0,0;7,NULL;"),
+            ("SELECT group_concat(k) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE s LIKE o.p)", "1,2,3,5;"),
+            ("SELECT group_concat(k) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE o.p LIKE s)", "3,5,6;"),
+        ]
+        for i in 0..cases.len {
+            let (sql, want) = cases[i]
+            let (off, _, _) = br_run(mut db, sql, false)
+            let (on, reused, _) = br_run(mut db, sql, true)
+            assert "$sql => $off" == "$sql => $want"
+            assert "$sql => $on" == "$sql => $want"
+            // The LIKE child still reuses its bind (TEXT on 6 rows, NULL on 1).
+            if i == 0 { assert reused >= 4 }
+        }
+    }
+}
+
+test "a per-row subquery over FTS5, a CTE, a view or a derived table never reuses its bind" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/bind-reuse-src.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE VIRTUAL TABLE ft USING fts5(body); INSERT INTO ft VALUES ('apple pie'),('banana split'),('cherry tart'); CREATE TABLE o(k INTEGER PRIMARY KEY, q TEXT); INSERT INTO o VALUES (1,'apple'),(2,'banana'),(3,'kiwi'); CREATE TABLE b(x INT, y INT); INSERT INTO b VALUES (1,10),(1,11),(2,20),(3,30),(3,31),(3,32); CREATE VIEW vb AS SELECT x, y FROM b WHERE y > 10;")?
+        // sqlite3 3.55.0's answers. These sources are prepared before bind
+        // with the outer row in scope (FTS5 evaluates MATCH there), so a kept
+        // bind would carry row 1's MATCH into every row.
+        let cases: [(str, str)] = [
+            ("SELECT k, (SELECT count(*) FROM ft WHERE ft MATCH o.q) FROM o ORDER BY k", "1,1;2,1;3,0;"),
+            ("SELECT k, EXISTS (SELECT 1 FROM ft WHERE body MATCH o.q) FROM o ORDER BY k", "1,1;2,1;3,0;"),
+            ("SELECT group_concat(k) FROM o WHERE EXISTS (SELECT 1 FROM ft WHERE ft MATCH o.q)", "1,2;"),
+            ("WITH c AS (SELECT x, y FROM b) SELECT k, (SELECT count(*) FROM c WHERE c.x = o.k) FROM o ORDER BY k", "1,2;2,1;3,3;"),
+            ("WITH c AS (SELECT x, y FROM b WHERE y > 10) SELECT k, (SELECT max(c.y) FROM c WHERE c.x = o.k + 0) FROM o ORDER BY k", "1,11;2,20;3,32;"),
+            ("SELECT k, (SELECT count(*) FROM vb WHERE vb.x = o.k) FROM o ORDER BY k", "1,1;2,1;3,3;"),
+            ("SELECT k, (SELECT max(y) FROM vb WHERE vb.x < o.k + 1) FROM o ORDER BY k", "1,11;2,20;3,32;"),
+            ("SELECT k, (SELECT count(*) FROM (SELECT x FROM b WHERE y > 10) d WHERE d.x = o.k) FROM o ORDER BY k", "1,1;2,1;3,3;"),
+        ]
+        for i in 0..cases.len {
+            let (sql, want) = cases[i]
+            let (off, _, _) = br_run(mut db, sql, false)
+            let (on, reused, _) = br_run(mut db, sql, true)
+            assert "$sql => $off" == "$sql => $want"
+            assert "$sql => $on" == "$sql => $want"
+            assert "$sql => $reused" == "$sql => 0"
+        }
+        // The same shape over the stored table still reuses.
+        let (on, reused, _) = br_run(mut db, "SELECT k, (SELECT max(y) FROM b WHERE b.x < o.k + 1) FROM o ORDER BY k", true)
+        assert on == "1,11;2,20;3,32;"
+        assert reused == 2
+    }
+}
