@@ -1,0 +1,69 @@
+namespace bsqlite;
+
+/// One run of `sql` with recursive arms run directly or always as queries:
+/// rows (or the error kind) and the generations run directly.
+priv fn fa_run(mut db: Database, sql: str, fast: bool) -> (str, u64) needs { std.sys.Fs } {
+    let runs: u64 = 0
+    let r = try {
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let q = parse_select(sql)?
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key, no_fast_arm: !fast }
+        let rel = relation()
+        let out = Output.memory()
+        let res = try { run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut out)? }
+        runs = env.fast_arm_runs
+        if res is .Err(e) { fail e }
+        let text: str = ""
+        for row in rel.rows {
+            for c in 0..row.vals.len() {
+                if c > 0 { text.push(",") }
+                match row.vals[c] {
+                    .Null => text.push("NULL"),
+                    .Int(i) => text.push("$i"),
+                    .Real(f) => text.push("$f"),
+                    .Text(b) => text.push(std.text.from_utf8_slice(b.view_of()) ?? "?"),
+                    .Blob(b) => text.push("x${b.len()}"),
+                }
+            }
+            text.push(";")
+        }
+        text
+    }
+    match r {
+        .Ok(text) => (text, runs),
+        .Err(e) => ("ERR:${tp_err(e)}", runs),
+    }
+}
+
+test "a recursive arm run directly on each generation gives what a query run gives" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/fast-arm.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(x INTEGER, s TEXT COLLATE NOCASE); INSERT INTO t VALUES (1, 'a'), (5, 'B'), (9, 'c');")?
+        db.set_random_seed([0x41u8; 32])?
+        let qs: [str] = [
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 50) SELECT group_concat(i) FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT i FROM c LIMIT 4 OFFSET 7",
+            "WITH RECURSIVE c(i, s) AS (SELECT 1, 'a' UNION ALL SELECT i * 2, s || i FROM c WHERE i < 1000) SELECT * FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT x FROM t UNION ALL SELECT i + 10 FROM c WHERE i < 40) SELECT group_concat(i) FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION SELECT (i * 7) % 11 FROM c) SELECT group_concat(i) FROM c",
+            "WITH RECURSIVE c(s) AS (SELECT s FROM t UNION SELECT upper(s) FROM c) SELECT group_concat(s) FROM c",
+            "WITH RECURSIVE c(r) AS (SELECT 0.5 UNION ALL SELECT r * 3 FROM c WHERE r < 1e6) SELECT group_concat(r) FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT CASE WHEN i % 2 = 0 THEN NULL ELSE i + 1 END FROM c WHERE i IS NOT NULL) SELECT count(*), count(i) FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT 9223372036854775800 UNION ALL SELECT i + 3 FROM c WHERE i < 9223372036854775807) SELECT * FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 3 LIMIT 2) SELECT * FROM c",
+            "SELECT x, (WITH RECURSIVE c(i) AS (SELECT x UNION ALL SELECT i + 1 FROM c WHERE i < x + 2) SELECT group_concat(i) FROM c) FROM t",
+        ]
+        let runs: u64 = 0
+        for sql in qs {
+            let (off, _) = fa_run(mut db, sql, false)
+            let (on, n) = fa_run(mut db, sql, true)
+            assert "$sql => $on" == "$sql => $off"
+            runs += n
+        }
+        // A guard that never ran an arm directly would show here: 106
+        // generations ran directly when this was written.
+        assert runs >= 100
+    }
+}
