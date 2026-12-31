@@ -329,6 +329,107 @@ test "wasm32 latch IR is emitted once per wasm runtime and omitted on native tar
     assert !nat.contains("__blood_wasm_latch") && !nat.contains("__blood_wasm_enter")
 }
 
+/// A call to `component(i32, i8) -> ret` that can throw, in a function whose register 0 has type
+/// `ret_ty` (0 is `()`, 1 `i32`, 2 `u8`, 3 `f64`).
+priv fn wtl_throwing_call(target: LlvmTarget, ret: CRet, ret_ty: u32) -> str fails { BodyGap } {
+    let m = empty_module()
+    m.refs = [tcallee(0xC301u64)]
+    m.types = [BirTypeNode.Unit, ty_scalar(.I32), ty_scalar(.U8), ty_scalar(.F64), ty_scalar(.U32)]
+    let f = ir_probe_fn(0, [], [], ret_ty, [ret_ty, 4, 1, 2], [], 0)
+    m.functions = [BirFunctionEntry { def: 0, function: f.clone() }]
+    let no_rc = RcFlags { needs_zero: false, borrowed: false }
+    let memo = emit_memo_for(m, target)
+    let ctx = FnCtx { f: f.clone(), target, abi: for_function(m, mut memo.abi, f), ownership: FnOwnership { slots: [], regs: [no_rc, no_rc, no_rc, no_rc], blocks: [] }, strings: static_strings() }
+    let fe = FnEmitter { frame: ValueFrame { slots: [], regs: ["%r0", "%r1", "%r2", "%r3"], next: 0 }, key: tsym(0), traps: trap_table(), glue: [], states: [], moved: [], at: .None, target, ptr_width: target_ptr_width(target) }
+    let sig = CSignature { symbol: "component", kind: .Plain, params: [.Int { scalar: .I32 }, .Int { scalar: .U8 }], ret, failure: .JsThrown, variadic_from: .None, callbacks: [] }
+    let body = ""
+    c_call(mut body, mut fe, ctx, m, mut memo, 0, .Some(1), sig, [
+        .ByValue { reg: 2, convention: .Read }, .ByValue { reg: 3, convention: .Read },
+    ])?
+    assert !body.contains("@__blood_wasm_host_enter") && !body.contains("@__blood_wasm_host_leave")
+    body
+}
+
+test "a call that can throw catches at the call and sets the thrown slot in the latch check" {
+    let ints = wtl_throwing_call(.Wasm32Unknown, .Int { scalar: .I32 }, 1)?
+    assert std.text.count(ints, "try_table i32 (catch __stone_js_tag 0)") == 1
+    assert ints.contains(".import_module __stone_js_tag, \\22stone:js\\22")
+    assert ints.contains("ptr @component, ptr @__stone_js_slot_new, ptr @__blood_wasm_js_threw)")
+    // A narrow argument is widened: assembly operands have no `zeroext`.
+    assert ints.contains("= zext i8 %r3 to i32")
+    assert ints.contains("%r1 = phi i32 [ 0, %whret_0 ], [ %whslot_0, %whthrew_0 ]")
+    // Entering and checking are the only latch work on the way through.
+    assert ints.contains("%whnext_0 = add i32 %whprev_0, 3") && ints.contains("%whwas_0 = sub i32 %whcur_0, 3")
+
+    assert wtl_throwing_call(.Wasm32Wasi, .Void, 0)?.contains("block\\0Ablock externref\\0Atry_table (catch __stone_js_tag 0)")
+    assert wtl_throwing_call(.Wasm32Unknown, .Float { scalar: .F64 }, 3)?.contains("f64.const 0.0")
+}
+
+/// Exports what a call that throws does to the latch, starting from any latch value.
+priv const WTL_THROW_HARNESS: str = """
+target triple = "wasm32-unknown-unknown"
+@__blood_wasm_latch = external hidden global i32, align 4
+declare hidden void @__blood_wasm_js_threw(i32) nounwind
+declare hidden i32 @__blood_wasm_js_thrown(i32) nounwind
+define i32 @latch() "wasm-export-name"="latch" nounwind {
+  %s = load volatile i32, ptr @__blood_wasm_latch, align 4
+  ret i32 %s
+}
+define i32 @call_that_throws(i32 %prev, i32 %left, i32 %slot) "wasm-export-name"="call_that_throws" nounwind {
+  store volatile i32 %left, ptr @__blood_wasm_latch, align 4
+  call void @__blood_wasm_js_threw(i32 %slot)
+  %got = call i32 @__blood_wasm_js_thrown(i32 %prev)
+  ret i32 %got
+}
+@llvm.used = appending global [2 x ptr] [ptr @latch, ptr @call_that_throws], section "llvm.metadata"
+"""
+
+priv const WTL_THROW_JUDGE: str = """
+const fs = require('node:fs'), assert = require('node:assert/strict');
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const vialJs = { tag: WebAssembly.JSTag, put() {}, get() {}, copy() {}, clear() {} };
+const start = () => new WebAssembly.Instance(mod, { 'stone:js': vialJs }).exports;
+const x = start();
+// A call from an exported frame, then from one that a page's callback opened inside it.
+for (const prev of [1, 5]) {
+  assert.equal(x.call_that_throws(prev, prev + 3, 9), 9);
+  assert.equal(x.latch(), prev);
+}
+const trapped = (prev, left) => {
+  const y = start();
+  assert.throws(() => y.call_that_throws(prev, left, 9), WebAssembly.RuntimeError);
+  assert.equal(y.latch(), 2, 'the instance is retired');
+  const [, , at, n] = new Int32Array(y.memory.buffer, y.__blood_last_trap_ptr(), 4);
+  return Buffer.from(y.memory.buffer, at, n).toString();
+};
+assert.equal(trapped(0, 3), 'a JavaScript import was called outside an exported frame');
+assert.equal(trapped(4, 7), 'a JavaScript import was called outside an exported frame');
+// The call left a frame open inside it, so what it threw can't be trusted.
+assert.equal(trapped(1, 5), '');
+"""
+
+test "a throw restores the latch, and one from outside an exported frame traps and says so" {
+    provide { std.os.Libc } {
+        let (cc, wasm_ld, js) = (ir_judge_cc(), wasm_find_ld(), wasm_find_js_runner())
+        if cc == "" || wasm_ld == "" || js == "" { std.test.skip("requires clang, wasm-ld and node or bun"); return }
+        let dir = std.os.temp_dir("/tmp", "vial-js-latch")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        shard_test_write("$dir/rt.ll", RtInput { js_slots: .Thrown, ..wasm_rt_input(.Library) }.emit_wasm_rt_ir()?)?
+        shard_test_write("$dir/h.ll", WTL_THROW_HARNESS)?
+        for unit in ["rt", "h"] {
+            wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", "-O3", "-Wno-override-module", "-c", "$dir/$unit.ll", "-o", "$dir/$unit.o"])?
+        }
+        wasm_run_checked(wasm_ld, ["--no-entry", "--gc-sections", "--export-memory", "$dir/h.o", "$dir/rt.o", "-o", "$dir/latch.wasm"])?
+        shard_test_write("$dir/judge.cjs", WTL_THROW_JUDGE)?
+        wasm_run_checked(js, ["$dir/judge.cjs", "$dir/latch.wasm"])?
+    }
+}
+
+test "a native build refuses an import that can throw, and says why" {
+    let why = try { wtl_throwing_call(.X86_64Linux, .Void, 0)? } catch { BodyGap { reason } => reason }
+    assert why == "`component` can fail with std.js.Thrown, so only a wasm32 build can call it"
+}
+
 test "wasm32 c_call guards foreign calls before result lowering; trampolines latch" {
     let m = empty_module()
     m.refs = [tcallee(0xC201u64), tlayout(0xC202u64), tlayout(0xC203u64), tlayout(0xC204u64)]
@@ -356,6 +457,8 @@ test "wasm32 c_call guards foreign calls before result lowering; trampolines lat
     let p_out = body_user.find("call void @__blood_wasm_host_leave(i32 ")?
     assert p_in < p_call && p_call < p_out
     assert std.text.count(body_user, "@__blood_wasm_host_leave(") == 1
+    // Every byte of a call that can't throw, so that support for the ones that can never adds to it.
+    assert body_user == "  %whprev_0 = call i32 @__blood_wasm_host_enter()\n  %r0 = call i32 () @host_ping()\n  call void @__blood_wasm_host_leave(i32 %whprev_0)\n"
     assert fe.traps.trap_interns == 0u64
     assert trap_has_site_key(mut fe.traps, "@__blood_wasm_host_enter")
     assert trap_has_site_key(mut fe.traps, "@__blood_wasm_host_leave")
@@ -472,7 +575,7 @@ test "wasm32 instance latch blocks re-entry after traps and allows balanced host
             let ld_args: Vec<str> = []
             if !(entry_link is .Wasi) { ld_args.push("--no-entry") }
             if !(entry_link is .Omitted) { ld_args.push("--export-if-defined=main") }
-            for a in ["--gc-sections", "--allow-undefined", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint", "--strip-all"] {
+            for a in ["--gc-sections", "--allow-undefined", "--stack-first", "-z", "stack-size=1048576", "--lto-O3", "-O3", "--mllvm=-mattr=+simd128,+bulk-memory,+mutable-globals,+sign-ext,+nontrapping-fptoint,+exception-handling", "--strip-all"] {
                 ld_args.push(a.clone())
             }
             for nm in units { ld_args.push("$dir/${kind}_${nm}.o") }

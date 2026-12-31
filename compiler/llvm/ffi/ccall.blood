@@ -568,6 +568,8 @@ priv struct CCalleeSpec { priv callee: str, priv ret_word: Option<CB32Word>, pri
 priv struct CCallMeta {
     priv dst: u32, priv call_id: u64, priv ret_bool: bool, priv fallible_strings: bool, priv struct_ret: bool
     priv target_int_ret: bool, priv cb_fail_dst: Option<u32>, priv errno: Option<u32>, priv errno_scalar: Option<BirScalar>
+    /// The register that gets a thrown JavaScript value's slot, 0 when the call returned.
+    priv js_slot: Option<u32>
 }
 
 priv fn c_errno_scalar(target: LlvmTarget, ret: CRet, errno: Option<u32>) -> Option<BirScalar> fails { BodyGap } {
@@ -805,6 +807,10 @@ priv fn c_build_callee(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, mut 
         }
     }
     let ret_word: Option<CB32Word> = match b32 { Option.Some(nw) => c_b32_ret_word(nw, sig), Option.None => Option.None }
+    if sig.failure is .JsThrown {
+        let callee = js_catching_callee(mut out, fe, c, m, mut memo, s, sig, callee_sym, ret_word, call_id)?
+        return CCalleeSpec { callee, ret_word, wasm_gate: .Guard }
+    }
     let callee: str = "("
     push_join(mut callee, s.types)
     callee.push(") ")
@@ -847,17 +853,13 @@ priv fn c_ret_is_bool(c: FnCtx, m: BirModule, abi: AbiMemo, dst: u32, cb_fail_ds
 @derive(Copy)
 priv struct CCallEmitCtx { priv c: view FnCtx, priv m: view BirModule, priv ret: view CRet, priv meta: view CCallMeta, priv res: view str }
 
-priv fn c_emit_wasm_host_leave(mut out: str, fe: FnEmitter, leave_id: Option<u64>) {
-    if leave_id is .Some(id) {
-        emit_ir0(mut out, fe, "  call void @__blood_wasm_host_leave(i32 %whprev_~n)\n", id)
-    }
-}
-
 priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: CCallEmitCtx, spec: CCalleeSpec, ret_stk: str) fails { BodyGap } {
     let CCallEmitCtx { c, m, ret, meta, res } = ctx
     let callee: view str = spec.callee
     let call_id = meta.call_id
-    let leave_id: Option<u64> = if spec.wasm_gate is WasmHostGate.Guard { .Some(call_id) } else { .None }
+    let leave: WasmLeave = if meta.js_slot is .Some(reg) { .Catching { call_id, slot: fe.frame.regs[reg.to_u64()] } }
+        else if spec.wasm_gate is WasmHostGate.Guard { .Checked { call_id } }
+        else { .Unguarded }
     match ret {
         CRet.Void | CRet.Js => emit_ir1(mut out, fe, "  call void ~0\n", 0, callee)
         CRet.Int { scalar } | CRet.Float { scalar } => {
@@ -882,7 +884,7 @@ priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ct
                 emit_ir4(mut out, fe, "  %cbraw_~n = call ~0~1 ~2\n  ~3 = icmp ne ~1 %cbraw_~n, 0\n", call_id, attr, llvm_scalar(scalar), callee, res)
             } else { emit_ir4(mut out, fe, "  ~0 = call ~1~2 ~3\n", 0, res, attr, llvm_scalar(scalar), callee) }
         }
-        CRet.StructVal { def } => return c_agg_result(mut out, mut fe, c, m, mut memo, meta.dst, def, ret_stk, callee, leave_id)?
+        CRet.StructVal { def } => return c_agg_result(mut out, mut fe, c, m, mut memo, meta.dst, def, ret_stk, callee, leave)?
         CRet.TargetInt { kind, signed } => {
             // The target's C integer, widened back to the word its `std.ffi` wrapper's cell holds.
             let scalar = c_target_int_scalar(c.target, kind, signed)
@@ -897,9 +899,9 @@ priv fn c_emit_call_inst(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ct
         }
         // Pointer and nullable C-string results emit `host_leave` immediately after `call ptr`,
         // before null checks, UTF-8 validation, or string-copy allocation.
-        _ => return c_ptr_result(mut out, mut fe, c, m, mut memo, meta.dst, ret, callee, leave_id)?
+        _ => return c_ptr_result(mut out, mut fe, c, m, mut memo, meta.dst, ret, callee, leave)?
     }
-    c_emit_wasm_host_leave(mut out, fe, leave_id)
+    c_emit_wasm_leave(mut out, fe, leave)
 }
 
 priv fn c_emit_fail_gate(mut out: str, fe: FnEmitter, target: LlvmTarget, s: CSite, ret: CRet, meta: CCallMeta, res: str, ceok: str, ret_word: Option<CB32Word>) -> str {
@@ -913,21 +915,28 @@ priv fn c_emit_fail_gate(mut out: str, fe: FnEmitter, target: LlvmTarget, s: CSi
         else if meta.errno is Option.Some(err_reg) { let out_ssa = fe.frame.regs[err_reg.to_u64()]; c_errno(mut out, fe, target, call_id, CErrnoSpec { raw_ty, raw, out_ssa, join_pfx: "cdone" }) }
         emit_ir2(mut out, fe, "  %cerrf_~n = icmp slt ~0 ~1, 0\n", call_id, raw_ty, raw)
     }
+    if meta.js_slot is Option.Some(reg) {
+        emit_ir1(mut out, fe, "  %cjsf_~n = icmp ne i32 ~0, 0\n", call_id, fe.frame.regs[reg.to_u64()])
+    }
     for fc in s.fail_cbs {
         emit_ir2(mut out, fe, "  %cpgfp_~n = getelementptr inbounds ~0, ptr ~1, i64 0, i32 1\n  %cpgfv_~n = load i64, ptr %cpgfp_~n, align 8\n  %cpgf_~n = icmp ne i64 %cpgfv_~n, 0\n", fc.id, fc.env_ty, fc.env_ptr)
     }
     // What C wrote to an out-parameter is read only when the call succeeded: a failed call (a
-    // fallible callback failed, or errno says C failed) left its out-parameters unspecified, and its
-    // error is the answer. A writable C struct pointer aliases the caller's own record, though, so
-    // its tags are validated after the join, on both paths.
+    // fallible callback failed, errno says C failed, or JavaScript threw) left its out-parameters
+    // unspecified, and its error is the answer. A writable C struct pointer aliases the caller's own
+    // record, though, so its tags are validated after the join, on both paths.
     let n_cbs = s.fail_cbs.len()
-    let n_fail: u64 = (if meta.errno_scalar is Option.Some { 1u64 } else { 0u64 }) + n_cbs
+    let n_fail: u64 = (if meta.errno_scalar is Option.Some || meta.js_slot is Option.Some { 1u64 } else { 0u64 }) + n_cbs
     let gate: bool = n_fail > 0 && (ret is CRet.Int || ret is CRet.StructVal || s.null_outs.len() > 0 || s.copies.len() > 0 || s.outs.len() > 0)
     if !gate { return "" }
     if n_fail == 1 {
         if meta.errno_scalar is Option.Some {
             emit_ir0(mut out, fe, "  br i1 %cerrf_~n, label %cpostx_~n, label %cpost_~n\ncpost_~:", call_id)
             return "%cerrf_$call_id"
+        }
+        if meta.js_slot is Option.Some {
+            emit_ir0(mut out, fe, "  br i1 %cjsf_~n, label %cpostx_~n, label %cpost_~n\ncpost_~:", call_id)
+            return "%cjsf_$call_id"
         }
         emit_ir1(mut out, fe, "  br i1 %cpgf_~0, label %cpostx_~n, label %cpost_~n\ncpost_~:", call_id, ir_id("", s.fail_cbs[0].id))
         return "%cpgf_${s.fail_cbs[0].id}"
@@ -1026,8 +1035,10 @@ priv fn c_check_slot_drift(fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: Emit
 /// The entry-block allocas `call_allocas` planned for this instruction and the fills here are
 /// one count, keyed by the instruction alone: a drift writes the call's operands past its own
 /// allocas, so it is the gap at the end of the emission rather than a stack smash at run time.
-pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, errno: Option<u32>, sig: CSignature, args: Vec<BirCallArg>) fails { BodyGap } {
+pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, dst: u32, failure_reg: Option<u32>, sig: CSignature, args: Vec<BirCallArg>) fails { BodyGap } {
     let slot_base: u64 = fe.call_slots.next
+    let js_slot: Option<u32> = if sig.failure is .JsThrown { failure_reg } else { .None }
+    let errno: Option<u32> = if js_slot is .Some { .None } else { failure_reg }
     let errno_scalar = c_errno_scalar(c.target, sig.ret, errno)?
     if objc_class_of(sig) is Option.Some(cls) { c_objc_class_load(mut out, mut fe, c, m, mut memo, dst, cls)?; return }
     let is_addr = sig.kind is FfiKind.Address
@@ -1046,7 +1057,7 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
         else if alias_ov.len() > 0 { alias_ov }
         else { sig.symbol }
     if missing_sym.len() > 0 && target_lacks_c_symbol(c.target, missing_sym) {
-        c_emit_missing_sym(mut out, mut fe, c, m, mut memo, dst, errno, sig.ret, missing_sym); return
+        c_emit_missing_sym(mut out, mut fe, c, m, mut memo, dst, failure_reg, sig.ret, missing_sym); return
     }
     if is_addr { c_symbol_addr_load(mut out, mut fe, c, m, mut memo, dst, missing_sym)?; return }
     let s = CSite { types: Vec.new(), operands: Vec.new(), guards: Vec.new(), strings: Vec.new(), copies: Vec.new() }
@@ -1077,14 +1088,18 @@ pub fn c_call(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo:
     let target_int_scalar: bool = target_int_ret && m.types[body_reg_ty(c, dst).to_u64()] is BirTypeNode.Scalar
     let res: str = if struct_ret { reg_cell(fe, dst) } else if fallible_strings || cb_fail_dst is Option.Some || (target_int_ret && !target_int_scalar) { "%ccres_$call_id" } else { reg_ssa(fe, dst) }
     let ret_bool = c_ret_is_bool(c, m, memo.abi, dst, cb_fail_dst)
-    let meta = CCallMeta { dst, call_id, ret_bool, fallible_strings, struct_ret, target_int_ret, cb_fail_dst, errno, errno_scalar }
+    let meta = CCallMeta { dst, call_id, ret_bool, fallible_strings, struct_ret, target_int_ret, cb_fail_dst, errno, errno_scalar, js_slot }
     let emit_ctx = CCallEmitCtx { c, m, ret: sig.ret, meta, res }
     let wasm_gate = spec.wasm_gate
-    if wasm_gate is WasmHostGate.Guard {
+    if js_slot is .Some {
+        js_catching_enter(mut out, fe, call_id)
+    } else if wasm_gate is WasmHostGate.Guard {
         emit_ir0(mut out, fe, "  %whprev_~n = call i32 @__blood_wasm_host_enter()\n", call_id)
     }
     c_emit_call_inst(mut out, mut fe, mut memo, emit_ctx, spec, ret_stk)?
-    if wasm_gate is WasmHostGate.Guard {
+    if js_slot is .Some {
+        push_js_catching_decls(mut fe.traps, c.rt_mode)
+    } else if wasm_gate is WasmHostGate.Guard {
         push_wasm_host_latch_decls(mut fe.traps, c.rt_mode)
     }
     let ceok: str = if fallible_strings { "%ceok_$call_id" } else { "" }
