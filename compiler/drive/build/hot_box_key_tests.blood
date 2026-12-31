@@ -1,0 +1,64 @@
+/// What a box claim compiles to: the tag of its type as a constant, never the hash that makes it.
+namespace blood.drive
+
+/// Whether the module at `path` holds BLAKE3's first start word, 0x6a09e667, as the operand of an
+/// `i32.const` or inside a vector constant. Code that runs the hash can't do without it.
+priv fn holds_blake3(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let scalar: [u8; 6] = [0x41, 0xe7, 0xcc, 0xa7, 0xd0, 0x06]
+    let lane: [u8; 4] = [0x67, 0xe6, 0x09, 0x6a]
+    let n = bytes.len()
+    std.bytes.find(bytes, 0, n, scalar) < n || std.bytes.find(bytes, 0, n, lane) < n
+}
+
+test "a wasm32 box claim carries its type's tag as a constant and never hashes it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { return }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-box-key")?
+        defer { std.os.remove_all(dir) ?? () }
+        let saved = bp_quiet()
+        defer { bp_restore(saved) }
+        let root = "$dir/app"
+        b2b_put(root, "package.blood", """
+            Package {
+                name: "app"
+                src: "src"
+                entry: "app.claim"
+                ffi: Ffi { symbols: ["keep_*"] }
+            }
+            """)
+        b2b_put(root, "src/boxes.blood", """
+            namespace app
+
+            struct State<T> { ids: u64, rows: Vec<T> }
+
+            @export("keep_claim")
+            pub fn claim(h: u64) -> u64 {
+                let s = std.hot.box_take<State<u32>>(h)
+                s.ids = s.ids + 1
+                std.hot.box_put(h, move s)
+                std.hot.with_box_mut<State<u32>, u64>(h) { s => s.ids }
+            }
+            """)
+        let (lib, id, mounted) = drive_stage_std(root)?
+        b2b_put(root, "workspace.blood", if mounted { "Workspace { members: [\".\"] }" } else { "Workspace { members: [\".\", \"std\"] }" })
+        let out = "$dir/app.wasm"
+        // A library links with thin LTO, which folds the hash only when it's inline. A program's full LTO
+        // folds it either way.
+        let build = Command.Build { entry: "app.claim", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib }
+        k2_build_expect_ok_std(root, "$dir/db", build, mut lib, id)?
+        assert !holds_blake3(out)?
+        // `holds_blake3` still knows the hash when it's there.
+        b2b_put(root, "src/hash.blood", """
+            namespace app
+
+            @export("keep_hash")
+            pub fn hash(h: u64) -> u32 {
+                let bytes = [h.to_u8()]
+                std.hash.blake3(bytes)[0].to_u32()
+            }
+            """)
+        k2_build_expect_ok_std(root, "$dir/db", build, mut lib, id)?
+        assert holds_blake3(out)?
+    }
+}
