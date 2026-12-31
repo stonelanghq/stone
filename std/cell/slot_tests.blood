@@ -1,0 +1,88 @@
+/// Tests for `std.cell.Slot<T>`. What it refuses is in `compiler/eval/slot_misuse_tests.blood`.
+namespace std.cell_slot_tests;
+
+priv struct Tree { names: Vec<str>, depth: u64 }
+
+priv service Ui {
+    fn open(name: view str) -> ()
+    fn close() -> ()
+    fn finish() -> Tree
+}
+
+priv layer Ui.InSlot: Ui {
+    let tree: std.cell.Slot<Tree> = std.cell.Slot.new(Tree { names: [], depth: 0 })
+    fn open(name: view str) -> () { tree.edit(name, { mut t, name => { t.names.push(name.to_owned()); t.depth += 1 } }) }
+    fn close() -> () { tree.edit((), { mut t, _ => { t.depth -= 1 } }) }
+    fn finish() -> Tree { tree.edit((), { mut t, _ => std.mem.replace(mut t, Tree { names: [], depth: 0 }) }) }
+}
+
+priv fn tag(name: view str, body: () -> ()) needs { Ui } { Ui.open(name); body(); Ui.close() }
+
+test "a tag and its block both change the layer's slot" {
+    provide { Ui.InSlot } {
+        tag("list") { for _ in 0..3u64 { tag("item") { tag("a name longer than an inline string") {} } } }
+        let first = Ui.finish()
+        assert first.names.len() == 7 && first.depth == 0
+        assert first.names[0] == "list" && first.names[6] == "a name longer than an inline string"
+        Ui.open("again")
+        let second = Ui.finish()
+        assert second.names.len() == 1 && second.depth == 1
+    }
+}
+
+test "an edit sees what the last one wrote, through any view of the slot" {
+    let s = std.cell.Slot.new<Vec<u64>>([])
+    let same: view std.cell.Slot<Vec<u64>> = s
+    for i in 0..100u64 {
+        s.edit(i, { mut v, i => v.push(i) })
+        assert same.edit(i, { mut v, i => v[i] }) == i
+    }
+    assert s.edit((), { mut v, _ => v.len() }) == 100
+}
+
+test "opening and editing allocate nothing" {
+    let before = std.perf.heap_allocs()
+    let s = std.cell.Slot.new<(u64, bool)>((1, false))
+    for i in 0..100u64 { s.edit(i, { mut p, i => { p.0 += i; p.1 = !p.1 } }) }
+    assert s.edit((), { mut p, _ => p }) == (4951, false)
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn double(mut n: u64, times: u64) -> u64 { n = n * 2 * times; n }
+
+test "a named function, a value with no bytes, and a slot in a slot" {
+    let n = std.cell.Slot.new<u64>(3)
+    assert n.edit(5, double) == 30 && n.edit(1, double) == 60
+    std.cell.Slot.new<()>(()).edit((), { mut _u, _ => () })
+    let outer = std.cell.Slot.new(std.cell.Slot.new<u64>(1))
+    outer.edit(4, { mut inner, by => inner.edit(by, { mut v, by => { v += by } }) })
+    assert outer.edit((), { mut inner, _ => inner.edit((), { mut v, _ => v }) }) == 5
+}
+
+test "a slot goes to a task through a channel, and the task edits it" {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<std.cell.Slot<Vec<u64>>>(1)
+        defer std.sync.Channel.release(move ch)
+        ch.send(std.cell.Slot.new<Vec<u64>>([1]))
+        let n = scope {
+            let t = fork { ch.recv()?.edit(2u64, { mut v, x => { v.push(x); v.len() } }) }
+            std.tasks.Task.join(move t)?
+        }
+        assert n == 2
+    }
+}
+
+priv fn after_a_sleep(n: u64) -> u64 needs { std.tasks.Tasks } {
+    scope { let t = fork { std.tasks.sleep(std.time.millis(5)) ?? (); n }; std.tasks.Task.join_ok(move t) }
+}
+
+// Simulated tasks run on the BIR VM, which takes the other path through `edit`.
+test "edits between simulated tasks" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = std.cell.Slot.new<Vec<str>>([])
+        for i in 0..3u64 { s.edit(after_a_sleep(i), { mut v, i => v.push("a value longer than inline, $i") }) }
+        let v = s.edit((), { mut v, _ => std.mem.take(mut v) })
+        assert v.len() == 3 && v[2] == "a value longer than inline, 2"
+        assert s.edit((), { mut v, _ => v.len() }) == 0
+    }
+}
