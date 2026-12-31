@@ -1,9 +1,6 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="/docs/stone/brand/vial-logo-dark.svg">
-  <img src="/docs/stone/brand/vial-logo.svg" alt="Stone" width="280">
-</picture>
+# Stone
 
 **Code nobody has to read.**
 
