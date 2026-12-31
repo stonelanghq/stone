@@ -111,15 +111,29 @@ seed_manifest_path() {
   printf '%s/seed.json\n' "$(dirname "${BASH_SOURCE[0]}")"
 }
 
+# seed_tag_version <tag>: the Blood version in a seed's tag, 0.0.28 for both v0.0.28 and seed-v0.0.28-1.
+seed_tag_version() {
+  local version=${1#seed-}
+  version=${version#v}
+  echo "${version%-*}"
+}
+
 # validate_seed_manifest [path]: verify seed.json has a vX.Y.Z tag and 64-hex SHA-256 digests.
+# With "repo": "stonelanghq/stone" it names a compiler of Vial's, tagged seed-vX.Y.Z-N.
 validate_seed_manifest() {
   local path="${1:-$(seed_manifest_path)}"
   command -v jq > /dev/null 2>&1 || die "jq is required to read $path."
   [ -f "$path" ] || die "Missing seed manifest: $path."
+  # jq keeps the last of two equal keys, and another reader may take the first.
+  jq -n -e --stream '[inputs | if length == 2 then .[0] else .[0][:-1] end] | length == (unique | length)' \
+    "$path" > /dev/null || die "Invalid seed manifest, or one with a key twice: $path."
   jq -e '
     type == "object" and
-    (keys | sort == ["sha256", "tag"]) and
-    (.tag | type == "string" and test("\\Av(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\z")) and
+    (keys - ["repo"] == ["sha256", "tag"]) and
+    (if has("repo") then .repo else "anomalyco/blood" end) as $repo |
+    ({"anomalyco/blood": ["v", ""], "stonelanghq/stone": ["seed-v", "-[1-9][0-9]*"]}[$repo | tostring]) as $around |
+    ($around != null) and
+    (.tag | type == "string" and test("\\A" + $around[0] + "(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)" + $around[1] + "\\z")) and
     (.sha256 | type == "object") and
     (.sha256 | to_entries | length >= 2 and all(
       (.key | test("\\A[a-z0-9_-]+\\z")) and
@@ -598,7 +612,7 @@ check_release_metadata_parity() {
   [ ! -L "$seed" ] || die "Seed manifest must not be a symlink: $seed."
   validate_seed_manifest "$seed"
   seed_tag=$(jq -er '.tag' "$seed" | tr -d '\r') || die "Could not read .tag from $seed."
-  seed_ver=${seed_tag#v}
+  seed_ver=$(seed_tag_version "$seed_tag")
   cmp_v=$(semver_cmp "$seed_ver" "$version") || exit 1
   if [ "$cmp_v" -gt 0 ]; then
     die "Seed manifest $seed ($seed_tag) is newer than compiler version v$version."
