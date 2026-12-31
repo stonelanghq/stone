@@ -26,7 +26,9 @@ an index into it. **Every import that takes or returns a `Value` must go through
 
 - An argument is the value's index: read `H[i]`. Don't keep the index after the call returns.
 - A result gets an index of its own, passed as one more last argument. Store the result there and
-  return nothing. A returned value is lost.
+  return nothing. A returned value is lost, and the caller gets `undefined`.
+- An import must not throw. A throw skips every drop on its way out, so the values those functions
+  held are never let go. Catch it in JavaScript.
 - Indices 0 to 3 always hold `null`, `undefined`, `true` and `false`. Never write to them.
 - Keep `H` inside the loader's closure. Don't export it or make it global.
 
