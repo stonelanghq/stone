@@ -8,10 +8,11 @@
 /// chaining values. Flags in the compression say what each call is, and the root's output can be
 /// any length.
 ///
-/// `mix_rows` dispatches single-block rounds (shared by `mix_cv_x4`, `mix_block`, and `blake3_tag`)
+/// `mix_rows` dispatches single-block rounds (shared by `mix_cv_x4` and `mix_block`)
 /// to `mix_rows_x4` (seven straight-line 4-row `simd<u32, 4>` rounds) on native targets and to
 /// `mix_rows_scalar` (`i32.rotr` without per-round lane-insert shuffle chains) on `wasm32`, while
 /// `derive_key_cv_short` calls `mix_rows_x4` directly so compile-time key derivation stays `TargetOs`-free.
+/// `blake3_tag` picks the same rounds per target but always inlines them, to fold a tag of constants.
 /// `compress_4chunks_x4_into` and `merge_gstack4_top` run 4 chunks or 4 parent merges in parallel
 /// on explicit `simd<u32, 4>` vectors with contiguous 16-byte `simd_load` + 4x4 canonical
 /// transposes and byte-shuffle 16/8-bit rotates; on `wasm32` (128-bit SIMD) this keeps the entire
@@ -178,6 +179,18 @@ priv fn round_scalar(
 /// per-half-round scalar-to-SIMD lane insertions and `i8x16.shuffle` chains of [[mix_rows_x4]].
 @overflow(wrap)
 priv fn mix_rows_scalar(
+    cv0: simd<u32, 4>, cv1: simd<u32, 4>,
+    mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
+    c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
+) -> [simd<u32, 4>; 4] {
+    mix_rows_scalar_inline(cv0, cv1, mv0, mv1, mv2, mv3, c_lo, c_hi, block_len, flags)
+}
+
+/// [[mix_rows_scalar]]'s body, for a caller whose inputs are constants: LLVM folds the rounds away
+/// inside the caller, but not across a call.
+@inline(always)
+@overflow(wrap)
+priv fn mix_rows_scalar_inline(
     cv0: simd<u32, 4>, cv1: simd<u32, 4>,
     mv0: simd<u32, 4>, mv1: simd<u32, 4>, mv2: simd<u32, 4>, mv3: simd<u32, 4>,
     c_lo: u32, c_hi: u32, block_len: u32, flags: u32,
@@ -2846,16 +2859,21 @@ pub fn std.hash.blake3_keyed(key: [u8; 32], bytes: [u8]) -> [u8; 32] {
 }
 
 /// First two words of the derived key for four little-endian input words.
-/// Keep fixed-size identities in registers. A known domain and type can
-/// reduce the whole derivation to a pair of constants in the caller.
+/// Keep fixed-size identities in registers. The rounds are inline on every target, so with constant
+/// inputs a build at `--opt 1`, `2`, `3` or `s` leaves two constants. (`z` ignores `@inline(always)`.)
 @inline(always)
 fn std.hash.blake3_tag(key: [u32; 8], a: u64, b: u64, c: u64, e: u64) -> (u64, u64) {
+    let cv0 = std.simd.u32x4.load_slice(key, 0)
+    let cv1 = std.simd.u32x4.load_slice(key, 4)
+    let m0 = std.simd.u32x4.from_array([a.to_u32(), (a >> 32).to_u32(), b.to_u32(), (b >> 32).to_u32()])
+    let m1 = std.simd.u32x4.from_array([c.to_u32(), (c >> 32).to_u32(), e.to_u32(), (e >> 32).to_u32()])
     let z: simd<u32, 4> = std.simd.u32x4.splat(0)
-    let r: [simd<u32, 4>; 4] = mix_rows(
-        std.simd.u32x4.load_slice(key, 0), std.simd.u32x4.load_slice(key, 4),
-        std.simd.u32x4.from_array([a.to_u32(), (a >> 32).to_u32(), b.to_u32(), (b >> 32).to_u32()]),
-        std.simd.u32x4.from_array([c.to_u32(), (c >> 32).to_u32(), e.to_u32(), (e >> 32).to_u32()]),
-        z, z, 0, 0, 32, DERIVE_KEY_MATERIAL | CHUNK_START | CHUNK_END | ROOT)
+    let flags = DERIVE_KEY_MATERIAL | CHUNK_START | CHUNK_END | ROOT
+    let r: [simd<u32, 4>; 4] = if std.os.target_os() == 3u8 {
+        mix_rows_scalar_inline(cv0, cv1, m0, m1, z, z, 0, 0, 32, flags)
+    } else {
+        mix_rows_x4(cv0, cv1, m0, m1, z, z, 0, 0, 32, flags)
+    }
     let out: [u32; 4] = std.simd.u32x4.to_array(r[0] ^ r[2])
     (out[0].to_u64() | (out[1].to_u64() << 32), out[2].to_u64() | (out[3].to_u64() << 32))
 }
