@@ -149,6 +149,27 @@ uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text_ptr, uint64_t
     return 0;
 }
 
+uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len,
+                        uint64_t w, uint64_t h) {
+    BloodSurface *s = surface(host);
+    if (!s || !s.renderer || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0;
+    uint32_t got;
+    @autoreleasepool {
+        got = ui_metal_upload_image(s.renderer, (uint32_t)image, rgba, rgba_len,
+                                    (uint32_t)w, (uint32_t)h);
+    }
+    return got;
+}
+
+uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
+    BloodSurface *s = surface(host);
+    if (!s || !s.renderer || image == 0 || image > UINT32_MAX) return 0;
+    @autoreleasepool {
+        ui_metal_release_image(s.renderer, (uint32_t)image);
+    }
+    return 1;
+}
+
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
 
 uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
@@ -158,10 +179,10 @@ uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, cons
     BloodSurface *s = surface(h);
     // Accept known PresentArgs.flags bits: active (0x1), frame kind (0x6), offscreen (0x8), sync tx (0x10).
     const uint64_t known_flags = 1uLL | 6uLL | (uint64_t)UI_PRESENT_OFFSCREEN | (uint64_t)UI_PRESENT_SYNC_TX;
-    if (!s || (flags & ~known_flags) != 0uLL || sidebar || (nq | nt | ni | nr | nl | nc) > UINT32_MAX) return 0;
+    if (!s || (flags & ~known_flags) != 0uLL || sidebar ||
+        (nq | nt | ni | nr | nl | nm | nc) > UINT32_MAX || (nm && !images)) return 0;
     bool offscreen = (flags & UI_PRESENT_OFFSCREEN) != 0uLL;
     bool sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0uLL) && [NSThread isMainThread];
-    if (nm) NSLog(@"Blood iOS: image uploads unavailable");
     // Extend a solid root behind the safe area, using the same linear sRGB as Metal.
     if (!offscreen && nq && q[0].fill[3] == 1 &&
         s.size.width > 0 && s.size.height > 0 &&
@@ -315,6 +336,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     _link.paused = YES;
+    [self updateLinkFrameRate];
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [self resume:nil];
 }
@@ -349,15 +371,29 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     return YES;
 }
 
+- (void)updateLinkFrameRate {
+    if (!_link) return;
+    NSInteger maxHz = self.window.screen.maximumFramesPerSecond;
+    if (maxHz > 60) {
+        float maxFps = (float)maxHz;
+        // Match shell_mac.m's 80 Hz floor, clamped so min <= preferred <= max.
+        float minFps = fminf(80.0f, maxFps);
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(minFps, maxFps, maxFps);
+    } else {
+        _link.preferredFrameRateRange = CAFrameRateRangeDefault;
+    }
+}
+
 - (void)updateLinkPaused {
     _link.paused = _suspended ||
         (!_retry && !_pendingResize && !_flingActive && !_wantsFrame);
 }
 
-// Returns NO only when a pending terminal Scroll was attempted and send: returned NO.
+// Returns NO when a pending terminal Scroll could not be sent (suspended or send: returned NO).
 - (BOOL)flushPendingScrollEnd {
     uint32_t mods = _pendingScrollEndMods;
     if (!mods) return YES;
+    if (_suspended) return NO;
     _pendingScrollEndMods = 0;
     if (!_renderer) return YES;
     if (![self send:Scroll mods:mods a:0 b:0 text:nil]) {
@@ -390,6 +426,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 - (void)resume:(NSNotification *)notification {
     (void)notification;
     _suspended = NO;
+    [self updateLinkFrameRate];
     _size = CGSizeZero;
     [self setNeedsLayout];
 }
@@ -809,6 +846,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
+    if (_suspended) return;
     UITouch *touch = touches.anyObject;
     if (!touch) return;
     CGPoint p = [touch locationInView:self];
