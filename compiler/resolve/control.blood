@@ -379,31 +379,35 @@ priv enum WhileBodyFrame {
 }
 
 /// Flattened so a crafted `while` body of hundreds of `let`s cannot overflow the native stack:
-/// frames record each open `let`/block and one loop unwinds them in wire order. Every frame adds
-/// one wire level, so `wire_extra` tracks the exact depth and each child `expr` sees its real
-/// parent; the check leaves no chain for the codec's 512-node limit to reject in the seal.
+/// frames record each open `let`/block and one loop unwinds them in wire order. `body_frame_level`
+/// counts wire levels as the codec does, so each child `expr` sees its real parent and the check
+/// leaves no chain for the codec's 512-level limit to reject in the seal.
 priv fn control_while_body(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
     let (outer_lo, outer_hi) = (c.expr_offset, c.expr_end)
     let base_wire_extra = c.wire_extra
     defer { c.expr_offset = outer_lo; c.expr_end = outer_hi; c.wire_extra = base_wire_extra }
     let frames: Vec<WhileBodyFrame> = []
+    let level: u64 = 0
     let cur = body
     let cur_scope = scope
     let res: std.meta.Expr = loop {
         let ci = cur.index()
         if ci >= c.s.exprs.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
         let span = c.s.exprs[ci].span
-        if c.depth + base_wire_extra + frames.len() >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(span) }
+        let nests = !(c.s.exprs[ci].kind is .Let | .Block)
+        let at = body_frame_level(frames, level, nests)
+        if c.depth + base_wire_extra + at >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(span) }
         c.expr_offset = span.lo; c.expr_end = span.hi
         match c.s.exprs[ci].kind {
             blood.SurfaceExprKind.Let { name, ty: written, value, body: rest } => {
                 let owned_name = name.clone()
                 let id = reserve_expr(mut c); let t = control_ty(mut c, written, blood.Open.LetType { expr: id.id.to_u32() })?
-                c.wire_extra = base_wire_extra + frames.len()
+                c.wire_extra = base_wire_extra + at
                 let v = match written { Option.Some(w) => expr_empty_collection(mut c, cur_scope, w, t, value)?, Option.None => Option<std.meta.Expr>.None } ?? expr(mut c, cur_scope, value)?
                 c.wire_extra = base_wire_extra
                 let inner = cur_scope; bind_named(mut c, mut inner, owned_name)
                 frames.push(WhileBodyFrame.Let { id, ty: t, value: v, name: level_name(cur_scope.depth) })
+                level = at
                 cur = rest
                 cur_scope = inner
                 continue
@@ -411,9 +415,10 @@ priv fn control_while_body(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId) 
             blood.SurfaceExprKind.LetPat { pat: p, ty: written, value, otherwise, body: rest } => {
                 let head = LetPatHead { pat: p, ty: written, value, otherwise }
                 let frame = control_let_pat_frame(
-                    mut c, mut cur_scope, head, base_wire_extra + frames.len(),
+                    mut c, mut cur_scope, head, base_wire_extra + at,
                 )?
                 frames.push(.LetPat { frame })
+                level = at
                 cur = rest
                 continue
             }
@@ -438,13 +443,14 @@ priv fn control_while_body(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId) 
                     && !expr_is_let_head(c, value.index())
                 { 1 } else { 0 }
                 let out: Vec<std.meta.Expr> = if stmts_len + extra == 0 { [] } else { Vec.with_capacity<std.meta.Expr>(stmts_len + extra) }
-                c.wire_extra = base_wire_extra + frames.len()
+                c.wire_extra = base_wire_extra + at
                 for si in 0..stmts_len { out.push(expr(mut c, cur_scope, control_expr_at(c.s, ci, si, span)?)?) }
                 match tail {
                     Option.Some(value) => {
                         if value.index() >= c.s.exprs.len() { fail gap(span, blood.Feature.Construct { what: blood.Construct.Malformed }) }
                         if expr_is_let_head(c, value.index()) {
                             frames.push(WhileBodyFrame.Block { id, stmts: out })
+                            level = at
                             c.wire_extra = base_wire_extra
                             cur = value
                             continue
@@ -465,7 +471,7 @@ priv fn control_while_body(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId) 
             }
             _ => {
                 let id = reserve_expr(mut c)
-                c.wire_extra = base_wire_extra + frames.len()
+                c.wire_extra = base_wire_extra + at
                 let f = expr(mut c, cur_scope, cur)?
                 let out: Vec<std.meta.Expr> = [f]
                 frames.push(WhileBodyFrame.Block { id, stmts: out })
@@ -476,6 +482,12 @@ priv fn control_while_body(mut c: Ctx, scope: Scope, body: blood.SurfaceExprId) 
         }
     }
     body_frames_unwind(mut c, move frames, res)
+}
+
+/// The wire level of the next frame after `frames`, whose last one is at `level`. A run of `let`s and
+/// statements is one level however long it is; what `nests`, like a pattern `let`, adds one.
+priv fn body_frame_level(frames: [WhileBodyFrame], level: u64, nests: bool) -> u64 {
+    if frames.len() == 0 { 0 } else if nests || frames[frames.len() - 1] is .LetPat { level + 1 } else { level }
 }
 
 /// Fill the parents reserved in wire preorder, starting with the innermost body.

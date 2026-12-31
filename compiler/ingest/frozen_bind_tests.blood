@@ -83,14 +83,25 @@ priv fn fb_fixture() -> Vec<SourceUnit> {
 /// optional syntax and name data requested by the stage. Keeps no `Surface`: every worker drops
 /// its syntax as soon as the file is summarized.
 priv fn frozen_m1_par_meta(units: Vec<SourceUnit>, workers: u64, need: M1Needs) -> Vec<M1FileInfo> {
-    let (infos, _) = frozen_m1_par_inner_list(.Units(units.view_of()), workers, need, false)
+    let (infos, _) = fbt_m1(.Units(units.view_of()), workers, need, false)
     infos
 }
 
 /// M1 that keeps every parsed `Surface` for M2 (`frozen_m2_par_cached_list`): `surfs[i]` is unit
 /// `i`'s syntax, `None` when it did not parse.
 priv fn frozen_m1_par_keep(units: Vec<SourceUnit>, workers: u64, need: M1Needs) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
-    frozen_m1_par_inner_list(.Units(units.view_of()), workers, need, true)
+    fbt_m1(.Units(units.view_of()), workers, need, true)
+}
+
+priv fn fbt_m1(
+    list: UnitList, workers: u64, need: M1Needs, keep: bool,
+) -> (Vec<M1FileInfo>, Vec<Option<blood.Surface>>) {
+    let pkgs = pack_unit_pkgs_list([], list)
+    frozen_m1_par_inner_list(list, workers, need, keep, pkgs.view_of())
+}
+
+priv fn fbt_m1_ex(u: SourceUnit, need: M1Needs, mut sc: blood.ParseScratch) -> M1FileInfo {
+    fb_m1_of_ex_scratch(u, need, mut sc, package_of_path(u.path))
 }
 
 priv fn fb_enrich_unbound_keys(mut bound: Vec<ParBindOut>, units: UnitList, keys: [str], trusts: [u8]) {
@@ -269,6 +280,141 @@ test "frozen_bind: a same-file priv item in its own namespace pins its qualified
     assert far_bare == blood.zero_hash() && far_full == blood.zero_hash()
 }
 
+/// Root-namespace `priv` structs, enums, and functions pin their bare qualified key only in the
+/// declaring file so dot-method calls find their nominal owner without leaking across files.
+test "frozen_bind: root-namespace priv struct and enum pin qualified owners for dot calls" {
+    let first_text = "priv struct Box { v: u64 }\npriv fn Box.get(b: Box) -> u64 { b.v }\npriv enum Mode { Fast, Slow }\npriv fn Mode.code(m: Mode) -> u64 { match m { .Fast => 1, .Slow => 2 } }\npriv fn hidden() -> u64 { 3 }\npriv fn use_box(b: Box) -> u64 { b.get() }\npriv fn use_mode(m: Mode) -> u64 { m.code() }\npub struct Open { v: u64 }\n"
+    let second_text = "priv struct Box { v: u64 }\npriv fn Box.get(b: Box) -> u64 { b.v + 10 }\npriv fn use_box(b: Box) -> u64 { b.get() }\n"
+    let other_text = "pub struct Other { v: u64 }\npub fn Other.get(o: Other) -> u64 { o.v }\npub fn copy() -> u64 { 0 }\n"
+    let units: Vec<SourceUnit> = [
+        fb_unit("pa/a.blood", first_text),
+        fb_unit("pb/b.blood", second_text),
+        fb_unit("pc/c.blood", other_text),
+    ]
+    let ix = fbt_ix(units)?
+    let dot_ix = build_dot_index(ix)
+    let own_lins = fbt_own_lins(units, ix)
+    let imp = batch_implicit_names(ix)
+    let seen: Vec<blood.Names> = []
+    for i in 0..units.len() {
+        let u = units[i]
+        let Result.Ok(s) = cold_parse_unit(u) else { fail NotFound {} }
+        let own = fb_m2_collect_own_pins(s, own_lins[i].clone(), []).0
+        if i == 0u64 {
+            let open_qual = own.any(|pn| pn.key is ProjectedKey.Qualified { name } && name == "Open")
+            assert !open_qual
+            let box_quals: Vec<ProjectedName> = [pn.clone() for pn in own if pn.key is ProjectedKey.Qualified { name } && name == "Box"]
+            assert box_quals.len() == 1u64
+        }
+        if i == 2u64 {
+            let copy_qual = own.any(|pn| pn.key is ProjectedKey.Qualified { name } && name == "copy")
+            assert !copy_qual
+        }
+        let packed = project_file_packed(
+            collect_surface_refs(s), u.path, own, ix, dot_ix, imp, Option.None,
+        )
+        seen.push(names_from_projected(packed))
+    }
+    let first_box_bare = seen[0].bindings.get("\nBox") ?? blood.zero_hash()
+    let first_box_full = seen[0].bindings.get("Box") ?? blood.zero_hash()
+    let first_mode_bare = seen[0].bindings.get("\nMode") ?? blood.zero_hash()
+    let first_mode_full = seen[0].bindings.get("Mode") ?? blood.zero_hash()
+    let first_hidden_bare = seen[0].bindings.get("\nhidden") ?? blood.zero_hash()
+    let first_hidden_full = seen[0].bindings.get("hidden") ?? blood.zero_hash()
+    assert first_box_bare != blood.zero_hash()
+    assert first_box_full == first_box_bare
+    assert first_mode_bare != blood.zero_hash()
+    assert first_mode_full == first_mode_bare
+    assert first_hidden_bare != blood.zero_hash()
+    assert first_hidden_full == first_hidden_bare
+
+    let second_box_bare = seen[1].bindings.get("\nBox") ?? blood.zero_hash()
+    let second_box_full = seen[1].bindings.get("Box") ?? blood.zero_hash()
+    assert second_box_bare != blood.zero_hash()
+    assert second_box_full == second_box_bare
+    assert second_box_full != first_box_full
+    assert (seen[1].bindings.get("Mode") ?? blood.zero_hash()) == blood.zero_hash()
+    assert (seen[1].bindings.get("hidden") ?? blood.zero_hash()) == blood.zero_hash()
+
+    assert (seen[2].bindings.get("\nBox") ?? blood.zero_hash()) == blood.zero_hash()
+    assert (seen[2].bindings.get("Box") ?? blood.zero_hash()) == blood.zero_hash()
+    assert (seen[2].bindings.get("Box.get") ?? blood.zero_hash()) == blood.zero_hash()
+    assert (seen[2].bindings.get("Mode") ?? blood.zero_hash()) == blood.zero_hash()
+    assert (seen[2].bindings.get("Mode.code") ?? blood.zero_hash()) == blood.zero_hash()
+    assert (seen[2].bindings.get("hidden") ?? blood.zero_hash()) == blood.zero_hash()
+
+    let Option.Some(tbl) = batch_name_table_build(ix) else { fail NotFound {} }
+    let imp_dots = batch_implicit_names_with_dots(BatchNameLookup { ix, tbl }, dot_ix)
+    let imp_full = batch_implicit_names(BatchNameLookup { ix, tbl })
+    assert imp_dots.batch_dots_ready
+    let empty_reusable: Set<Lineage> = Set.new<Lineage>()
+    let first_unit = units[0]
+    let first_lins = own_lins[0]
+    let Result.Ok(s0) = cold_parse_unit(first_unit) else { fail NotFound {} }
+    let refs = collect_surface_refs(s0)
+    let mu = FbM2Unit { idx: 0u64, u: first_unit, lins: first_lins }
+    let batch_ctx = FbM2Ctx { dot_ix, imp: imp_dots, keep_sealed: false, trust: Option.None, reusable: empty_reusable }
+    let full_ctx = FbM2Ctx { dot_ix, imp: imp_full, keep_sealed: false, trust: Option.None, reusable: empty_reusable }
+    let (bound_batch, s1) = fb_m2_surface_batch(ix, tbl, batch_ctx, mu, move s0, refs, source_digest(first_unit.text), [])
+    let scratch = fb_m2_scratch_new()
+    let (bound_full, _) = fb_m2_surface_with(ix, full_ctx, mu, move s1, refs, source_digest(first_unit.text), [], mut scratch)
+    assert bound_batch.faults.len() == 0u64
+    assert bound_full.faults.len() == 0u64
+    assert bound_batch.items[5].sf_key.eq(bound_full.items[5].sf_key)
+    assert bound_batch.items[6].sf_key.eq(bound_full.items[6].sf_key)
+
+    let box_form = slot_form_decode_view(bound_batch.items[5].sf_payload.view_of())?
+    assert box_form.dots.len() == 1u64
+    assert box_form.dots[0].member == "get"
+    let StoredDotOwner.Nominal { slot: box_owner_slot } = box_form.dots[0].owner else { fail NotFound {} }
+    assert bound_batch.items[5].sealed.targets[box_owner_slot.to_u64()] is Target.Follow { lineage: bo_lin } && bo_lin == first_lins[0]
+    assert bound_batch.items[5].sealed.targets[box_form.dots[0].target_slot.to_u64()] is Target.Follow { lineage: bt_lin } && bt_lin == first_lins[1]
+
+    let mode_form = slot_form_decode_view(bound_batch.items[6].sf_payload.view_of())?
+    assert mode_form.dots.len() == 1u64
+    assert mode_form.dots[0].member == "code"
+    let StoredDotOwner.Nominal { slot: mode_owner_slot } = mode_form.dots[0].owner else { fail NotFound {} }
+    assert bound_batch.items[6].sealed.targets[mode_owner_slot.to_u64()] is Target.Follow { lineage: mo_lin } && mo_lin == first_lins[2]
+    assert bound_batch.items[6].sealed.targets[mode_form.dots[0].target_slot.to_u64()] is Target.Follow { lineage: mt_lin } && mt_lin == first_lins[3]
+}
+
+/// A root-namespace `priv` type remains rejected in public default generic type arguments after a
+/// later `namespace` switch in the same file, across both batch-dot and full projection.
+test "frozen_bind: root-namespace priv type cannot leak via later namespace generic default" {
+    let leak_text = "priv struct Secret {}\npub struct Wrap<U> { u: U }\nnamespace sub;\npub struct LeakStruct<T = Secret> { x: u64 }\npub enum LeakEnum<T = Secret> { One }\npub trait LeakTrait<T = Secret> {}\npub struct LeakNested<T = Wrap<Secret>> { x: u64 }\npub fn touch(o: Other) -> u64 { o.get() }\n"
+    let other_text = "pub struct Other { v: u64 }\npub fn Other.get(o: Other) -> u64 { o.v }\n"
+    let units: Vec<SourceUnit> = [
+        fb_unit("pa/leak.blood", leak_text),
+        fb_unit("pb/other.blood", other_text),
+    ]
+    let ix = fbt_ix(units)?
+    let dot_ix = build_dot_index(ix)
+    let own_lins = fbt_own_lins(units, ix)
+    let Option.Some(tbl) = batch_name_table_build(ix) else { fail NotFound {} }
+    let imp_dots = batch_implicit_names_with_dots(BatchNameLookup { ix, tbl }, dot_ix)
+    let imp_full = batch_implicit_names(BatchNameLookup { ix, tbl })
+    assert imp_dots.batch_dots_ready
+    let empty_reusable: Set<Lineage> = Set.new<Lineage>()
+    let leak_unit = units[0]
+    let leak_lins = own_lins[0]
+    let Result.Ok(s0) = cold_parse_unit(leak_unit) else { fail NotFound {} }
+    let refs = collect_surface_refs(s0)
+    assert !refs.needs_full_dots
+    assert refs.dot_members.len() == 1u64
+    let mu = FbM2Unit { idx: 0u64, u: leak_unit, lins: leak_lins }
+    let batch_ctx = FbM2Ctx { dot_ix, imp: imp_dots, keep_sealed: false, trust: Option.None, reusable: empty_reusable }
+    let full_ctx = FbM2Ctx { dot_ix, imp: imp_full, keep_sealed: false, trust: Option.None, reusable: empty_reusable }
+    let (bound_batch, s1) = fb_m2_surface_batch(ix, tbl, batch_ctx, mu, move s0, refs, source_digest(leak_unit.text), [])
+    let scratch = fb_m2_scratch_new()
+    let (bound_full, _) = fb_m2_surface_with(ix, full_ctx, mu, move s1, refs, source_digest(leak_unit.text), [], mut scratch)
+    assert bound_batch.faults.len() == 4u64
+    assert bound_full.faults.len() == 4u64
+    for i in 0u64..4u64 {
+        assert bound_batch.faults[i].diags[0].code is blood.Code.PrivacyViolation
+        assert bound_full.faults[i].diags[0].code is blood.Code.PrivacyViolation
+    }
+}
+
 /// A claim's stub resolves where its attribute was written (`struct inner.Cell` is bound elsewhere),
 /// and a written `@derive impl` keys like its claim, so a reprinted stub keeps the claim's lineage.
 test "frozen_bind: a derive claim keeps its lexical namespace and a reprinted stub keys like it" {
@@ -276,8 +422,10 @@ test "frozen_bind: a derive claim keeps its lexical namespace and a reprinted st
     let (claims, _) = surface_derive_claims(s, "src/c.blood")
     assert claims.len() == 2 && claims[0].lex == "fbk" && claims[1].lex == "fbk" && claims[0].full == "fbk.Eq_for_Row"
     let Result.Ok(ps) = cold_parse_unit(fb_unit("src/p.blood", "namespace fbk;\n@derive impl Eq for Row;\n")) else { fail NotFound {} }
-    let (_, sname) = item_store_names(ps, "src/p.blood", ps.items[0])?
-    assert sname == claims[0].full && fb_item_key(ps, "src/p.blood", ps.items[0], sname) == Option<BindKey>.Some(bind_key_of_store_name(sname))
+    let p_pkg = package_of_path("src/p.blood")
+    let (_, sname) = item_store_names(ps, "src/p.blood", p_pkg, ps.items[0])?
+    let got_k = fb_item_key(ps, "src/p.blood", p_pkg, ps.items[0], sname)
+    assert sname == claims[0].full && got_k == .Some(bind_key_of_store_name(sname))
 }
 
 /// `struct inner.Cell` is bound in `inner` and nothing else in its file names it, so its stub's
@@ -305,8 +453,8 @@ test "frozen_bind: a faulted M1 row is summarized locally and keeps no Surface" 
 test "frozen_bind: frozen_m1_par_inner_list without keep_surface holds no Surface and matches keep" {
     let units = fb_fixture()
     units.push(fb_unit("src/bad.blood", "namespace fb; fn broken( {"))
-    let (meta, none) = frozen_m1_par_inner_list(.Units(units.view_of()), 4, M1Needs { lazy_meta: true }, false)
-    let (kept, surfs) = frozen_m1_par_inner_list(.Units(units.view_of()), 4, M1Needs { lazy_meta: true }, true)
+    let (meta, none) = fbt_m1(.Units(units.view_of()), 4, M1Needs { lazy_meta: true }, false)
+    let (kept, surfs) = fbt_m1(.Units(units.view_of()), 4, M1Needs { lazy_meta: true }, true)
     assert none.len() == 0 && surfs.len() == units.len()
     assert meta.len() == kept.len() && meta.len() == units.len()
     for i in 0..meta.len() {
@@ -414,10 +562,12 @@ test "frozen_bind: affected_ops, UnitList.Ops and lazy_meta gating match full st
     let op_order = stage_v3_affected_ops(delta)
     assert op_order.len() == 2 && op_order[0] == 2u64 && op_order[1] == 3u64
     let ops_list = UnitList.Ops { ops: delta.ops.view_of(), order: op_order.view_of() }
-    let (no_meta, no_surfs) = frozen_m1_par_inner_list(ops_list, 2, M1Needs { project: true, lazy_meta: false }, false)
+    let (no_meta, no_surfs) = fbt_m1(
+        ops_list, 2, M1Needs { project: true, lazy_meta: false }, false,
+    )
     assert no_surfs.len() == 0 && no_meta.len() == 2
     assert no_meta[1].refs.dot_members.len() == 0 && no_meta[1].refs.paths.len() == 0 && !no_meta[1].refs.has_quote
-    let (with_meta, _) = frozen_m1_par_inner_list(ops_list, 2, M1Needs { project: true, lazy_meta: true }, false)
+    let (with_meta, _) = fbt_m1(ops_list, 2, M1Needs { project: true, lazy_meta: true }, false)
     assert with_meta[1].refs.dot_members.len() > 0 && no_meta[1].decls.len() == with_meta[1].decls.len()
     let staged = stage_projected(delta, CommitRule.WhenClean, 1)?
     assert staged.faults.len() == 0 && staged.projections.len() == 3
@@ -626,10 +776,7 @@ priv fn fbt_ck_dense_fixture() -> Vec<CheckoutEntry> {
     entries.push(fbt_ck_entry(row, p_long_c, ns_long, "shared_priv_helper_long", true, 3)); row += 1
     entries.push(fbt_ck_entry(row, p_long_b, "blood.ingest.solo", "only_dot", false, 0)); row += 1
     entries.push(fbt_ck_entry(row, p_long_c, "blood.ingest.solo", "only_priv", true, 0)); row += 1
-    let ik = BindKey.Impl {
-        trait_key: ImplTypeKey.Path { ns: "std", name: "Eq", args: [] },
-        head_key: ImplTypeKey.Path { ns: ns_long.clone(), name: "TargetType", args: [] },
-    }
+    let ik = it_impl_key("std", "Eq", ns_long, "TargetType")
     entries.push(CheckoutEntry { row, key: ik.clone(), stored: "blood.ingest.Eq_for_TargetType", path: p_long_a.clone(), lineage: BindKey.lineage(ik, 0) }); row += 1
     let size = 13u64 * 2u64 + 1u64
     let found = 0u64
@@ -683,8 +830,11 @@ test "checkout_index_freeze: streamed empty, dense, sparse, and out-of-order mat
     let .Some(ix_dense) = checkout_index_build(dense.clone()) else { assert false; return }
     let f_ser = checkout_index_freeze_with(ix_dense, 1u64)
     let b_dense = blood.codec.pack(f_ser)
-    assert b_dense.len() == 8522u64
-    assert fbt_b3_words(b_dense.view_of()) == (5935952810730924421u64, 9930480881836849063u64, 782129442483022900u64, 12354863441376369107u64)
+    assert b_dense.len() == 8551u64
+    assert fbt_b3_words(b_dense.view_of()) == (
+        62589939026216247u64, 9688521273054019649u64,
+        11109497699555540560u64, 13325523360370481451u64,
+    )
     assert blood.codec.pack(checkout_index_freeze_with(ix_dense, 2u64)) == b_dense
     assert blood.codec.pack(checkout_index_freeze_with(ix_dense, 4u64)) == b_dense
     assert blood.codec.pack(checkout_index_freeze_with(ix_dense, 8u64)) == b_dense
@@ -735,8 +885,11 @@ test "checkout_index_freeze: streamed empty, dense, sparse, and out-of-order mat
     let .Some(ix_sparse) = checkout_index_build(move sparse) else { assert false; return }
     let f_sparse = checkout_index_freeze_with(ix_sparse, 1u64)
     let b_sparse = blood.codec.pack(f_sparse)
-    assert b_sparse.len() == 8567u64
-    assert fbt_b3_words(b_sparse.view_of()) == (11630901606278715688u64, 5366590819032465507u64, 4548828603770794254u64, 561039243529045852u64)
+    assert b_sparse.len() == 8596u64
+    assert fbt_b3_words(b_sparse.view_of()) == (
+        2319283597206657811u64, 11003234973602659910u64,
+        1475520383508230062u64, 2110823147804324801u64,
+    )
     assert f_sparse.row_of(dense[0].lineage) == .Some(37u64)
     assert f_sparse.row_of(dense[10].lineage) == .Some(407u64)
 
@@ -3347,21 +3500,21 @@ test "frozen_bind: M2 workers return bind faults and unparsed M1 faults directly
     }
 }
 
-test "frozen_bind: M1DeclRow shrinks to 472 B via side tables and reserves decls including derive claims" {
+test "frozen_bind: M1DeclRow stays 488 B via side tables and reserves decls + derive claims" {
     assert std.mem.size_of<Option<std.NonMaxU32>>() == 4u64
-    assert std.mem.size_of<M1DeclRow>() == 472u64
+    assert std.mem.size_of<M1DeclRow>() == 488u64
 
     let sc = blood.parse_scratch_new()
     // Plain file: no extras or claims allocated, exact decls capacity.
     let plain = fb_unit("src/plain.blood", "namespace sl;\npub fn a() -> u64 { 1 }\npub struct S { x: u64 }\n")
-    let pi = fb_m1_of_ex_scratch(plain, M1Needs { project: true }, mut sc)
+    let pi = fbt_m1_ex(plain, M1Needs { project: true }, mut sc)
     assert pi.decls.len() == 2u64 && pi.extras.cap() == 0u64 && pi.claims.cap() == 0u64
     assert pi.decls[0].extra is .None && pi.decls[1].extra is .None
 
     // File with 16 items and 1 @derive claim: decls.cap() fits 17 without doubling 16 -> 32.
     let src = "namespace sl;\n@derive(std.Eq)\npub struct S0 { x: u64 }\npub service Empty {}\npub enum E { A, B }\n"
     for i in 0u64..13u64 { src.push("pub fn f_${i}() -> u64 { ${i} }\n") }
-    let di = fb_m1_of_ex_scratch(fb_unit("src/d.blood", src), M1Needs { project: true }, mut sc)
+    let di = fbt_m1_ex(fb_unit("src/d.blood", src), M1Needs { project: true }, mut sc)
     assert di.faults.len() == 0u64
     assert di.decls.len() == 17u64 && di.decls.cap() == 17u64
     assert di.claims.len() == 1u64 && di.claims.cap() == 1u64
@@ -3430,8 +3583,8 @@ test "M1 skip_bodies preserves M1FileInfo, guards lazy_meta/keep_surface, and re
     ], "\n")
     let u = fb_unit("src/m1s.blood", src)
     let sc = blood.parse_scratch_new()
-    let full = fb_m1_of_ex_scratch(u, M1Needs { project: true, lazy_meta: false, skip_bodies: false }, mut sc)
-    let skim = fb_m1_of_ex_scratch(u, M1Needs { project: true, lazy_meta: false, skip_bodies: true }, mut sc)
+    let full = fbt_m1_ex(u, M1Needs { project: true, lazy_meta: false, skip_bodies: false }, mut sc)
+    let skim = fbt_m1_ex(u, M1Needs { project: true, lazy_meta: false, skip_bodies: true }, mut sc)
     assert !sc.skip_bodies && sc.keep_doc_text
     assert full.faults.len() == 0 && skim.faults.len() == 0
     assert skim.ns == full.ns && skim.lin_count == full.lin_count
@@ -3464,7 +3617,7 @@ test "M1 skip_bodies preserves M1FileInfo, guards lazy_meta/keep_surface, and re
 
     // Balanced-brace body error is deferred when skip_bodies is active, proving the body was skipped.
     let bad_body = fb_unit("src/bad_body.blood", "namespace m1s;\npub fn f() -> u64 { let = }\n")
-    let bb_skim = fb_m1_of_ex_scratch(bad_body, M1Needs { project: true, skip_bodies: true }, mut sc)
+    let bb_skim = fbt_m1_ex(bad_body, M1Needs { project: true, skip_bodies: true }, mut sc)
     assert bb_skim.faults.len() == 0 && bb_skim.decls.len() == 1
     assert !sc.skip_bodies
 
@@ -3475,8 +3628,8 @@ test "M1 skip_bodies preserves M1FileInfo, guards lazy_meta/keep_surface, and re
         "namespace m1s;\npub fn f() { let =\n    /// stray\n    1\n}\n",
     ] {
         let bu = fb_unit("src/both.blood", text)
-        let bf = fb_m1_of_ex_scratch(bu, M1Needs { project: true, skip_bodies: false }, mut sc)
-        let bs = fb_m1_of_ex_scratch(bu, M1Needs { project: true, skip_bodies: true }, mut sc)
+        let bf = fbt_m1_ex(bu, M1Needs { project: true, skip_bodies: false }, mut sc)
+        let bs = fbt_m1_ex(bu, M1Needs { project: true, skip_bodies: true }, mut sc)
         assert bf.faults.len() == 1 && bs.faults.len() == 1
         assert bs.faults[0].whole_file && bs.faults[0].diags.len() == bf.faults[0].diags.len()
         assert bs.faults[0].diags[0].site == bf.faults[0].diags[0].site
@@ -3484,10 +3637,13 @@ test "M1 skip_bodies preserves M1FileInfo, guards lazy_meta/keep_surface, and re
 
     // lazy_meta and keep_surface both refuse to skip bodies, and a caller's skip_bodies = true is restored.
     sc.skip_bodies = true
-    let lm = fb_m1_of_ex_scratch(u, M1Needs { project: true, lazy_meta: true, skip_bodies: true }, mut sc)
+    let lm = fbt_m1_ex(u, M1Needs { project: true, lazy_meta: true, skip_bodies: true }, mut sc)
     assert sc.skip_bodies
     assert lm.refs.dot_members.len() > 0
-    let (ki, ks) = fb_m1_of_keep_scratch(bad_body, M1Needs { project: true, skip_bodies: true }, mut sc)
+    let bb_pkg = package_of_path(bad_body.path)
+    let (ki, ks) = fb_m1_of_keep_scratch(
+        bad_body, M1Needs { project: true, skip_bodies: true }, mut sc, bb_pkg,
+    )
     assert sc.skip_bodies
     assert ki.faults.len() == 1 && ki.faults[0].whole_file && ks is .None
 }
@@ -3565,4 +3721,56 @@ test "frozen_bind: M2 skips unbound enrichment when a whole-file parse fault app
         all_list, ix, dot_ix, all_lins, [], [], 1, false, all_trusts.view_of(), .Skip,
     )
     assert retry[2].faults.any({ f => f.diags[0].code is .PrivacyViolation })
+}
+
+test "frozen_bind: bundle SourceMap expr_spans follow encoded key order" {
+    let src = """
+        namespace m
+        pub service Svc { fn ping() -> u64 }
+        pub struct Box { n: u64 }
+        pub bundle First = { Svc, Box }
+        pub bundle Second = { Box, Svc }
+        """
+    let units: Vec<SourceUnit> = [fb_unit("src/b.blood", src)]
+    let ix = fbt_ix(units)?
+    let .Some(tbl) = batch_name_table_build(ix) else { fail NotFound {} }
+    let dot_ix = build_dot_index(ix)
+    let imp = batch_implicit_names_with_dots(BatchNameLookup { ix, tbl }, dot_ix)
+    let own_lins = fbt_own_lins(units, ix)
+    let reusable: Set<Lineage> = Set.new()
+    let ctx = FbM2Ctx { dot_ix, imp, keep_sealed: true, trust: .None, reusable }
+    let mu = FbM2Unit { u: units[0], idx: 0, lins: own_lins[0].clone() }
+    let .Ok(surf) = cold_parse_unit(units[0]) else { fail NotFound {} }
+    let refs = fb_collect_surface_refs(surf)
+    let (out, _) = fb_m2_surface_batch(ix, tbl, ctx, mu, move surf, refs, source_digest(src), [])
+    assert out.faults.len() == 0
+    assert out.items.len() == 4
+    let svc_lin = out.items[0].lineage
+    let box_lin = out.items[1].lineage
+    for bi in 2..4 {
+        let it = out.items[bi]
+        let .Some(anchor) = it.anchor else { fail NotFound {} }
+        let d = hydrate_slot_def(it.sealed.slot_form, it.sealed.targets)?
+        let input: [u8] = it.smap_payload.view_of()
+        let r = bind.reader(input)?
+        let sm: SourceMap = bind.Pack.unpack(input, mut r)?
+        bind.finished(input, r)?
+        assert d.exprs.len() == 2
+        assert sm.expr_spans.len() == 2
+        let base = anchor.file_byte_lo.to_u64()
+        for eid in 0..2 {
+            let .Def { target, .. } = d.exprs[eid] else { fail NotFound {} }
+            let .External { slot } = d.refs[target.id] else { fail NotFound {} }
+            let .Follow { lineage } = it.sealed.targets[slot.to_u64()] else { fail NotFound {} }
+            let es = sm.expr_spans[eid]
+            let lo = base + es.rel_lo.to_u64()
+            let hi = lo + es.len.to_u64()
+            if lineage == svc_lin {
+                assert src[lo..hi] == "Svc"
+            } else {
+                assert lineage == box_lin
+                assert src[lo..hi] == "Box"
+            }
+        }
+    }
 }

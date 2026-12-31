@@ -1,0 +1,177 @@
+/// What GitHub says about pull requests. It's read from GitHub's own JSON, not filtered by `gh` first, so
+/// the tests cover what gets left out.
+namespace vial_ci;
+
+/// The open sync pull request. Times are in seconds since 1970, and 0 when there's none.
+priv struct SyncPull {
+    priv number: u64,
+    priv branch: str,
+    priv head: str,
+    priv queued: bool,
+    /// Whether GitHub will queue it by itself once its checks pass.
+    priv auto_merge: bool,
+    priv committed_at: i64,
+    /// GitHub's verdict over every check of `head`, or `""` before the first one starts.
+    priv checks: str,
+    /// When the merge queue last let go of it, and the commit the queue had built to test, or `""`. For
+    /// #80 and #83, `beforeCommit` was that commit and not the pull request's own.
+    priv removed_at: i64,
+    priv removed_commit: str,
+    /// See [[app_notes]].
+    priv notes: Vec<str>,
+}
+
+priv const SYNC_PULL_QUERY: str = """
+    query($$owner: String!, $$name: String!) { repository(owner: $$owner, name: $$name) {
+      pullRequests(first: 10, states: OPEN, labels: ["sync"], baseRefName: "main") { nodes {
+        number headRefName headRefOid isCrossRepository isInMergeQueue autoMergeRequest { enabledAt }
+        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+        timelineItems(last: 1, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt beforeCommit { oid } } } }
+        comments(last: 100) { nodes { body lastEditedAt author { __typename login } } }
+      } }
+    } }
+    """
+
+priv const LANDING_PULL_QUERY: str = """
+    query($$owner: String!, $$name: String!, $$number: Int!) { repository(owner: $$owner, name: $$name) {
+      pullRequest(number: $$number) {
+        headRefOid
+        comments(last: 100) { nodes { body lastEditedAt author { __typename login } } }
+      }
+    } }
+    """
+
+@derive(std.Json)
+priv struct Reply { priv data: ReplyData }
+
+@derive(std.Json)
+priv struct ReplyData { priv repository: Repository }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Repository {
+    /// The answer to [[SYNC_PULL_QUERY]].
+    priv pull_requests: Option<Nodes<OpenPull>>,
+    /// The answer to [[LANDING_PULL_QUERY]].
+    priv pull_request: Option<LandingPull>,
+}
+
+@derive(std.Json)
+priv struct Nodes<T> { priv nodes: Vec<T> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OpenPull {
+    priv number: u64,
+    priv head_ref_name: str,
+    priv head_ref_oid: str,
+    priv is_cross_repository: bool,
+    priv is_in_merge_queue: bool,
+    priv auto_merge_request: Option<AutoMerge>,
+    priv commits: Nodes<PullCommit>,
+    priv timeline_items: Nodes<QueueRemoval>,
+    priv comments: Nodes<Comment>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AutoMerge { priv enabled_at: str }
+
+@derive(std.Json)
+priv struct PullCommit { priv commit: CheckedCommit }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CheckedCommit {
+    priv committed_date: str,
+    priv status_check_rollup: Option<Rollup>,
+}
+
+@derive(std.Json)
+priv struct Rollup { priv state: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct QueueRemoval {
+    priv created_at: str,
+    priv before_commit: Option<CommitId>,
+}
+
+@derive(std.Json)
+priv struct CommitId { priv oid: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct LandingPull {
+    priv head_ref_oid: str,
+    priv comments: Nodes<Comment>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Comment {
+    priv body: str,
+    priv last_edited_at: Option<str>,
+    /// `null` once the account is gone.
+    priv author: Option<Author>,
+}
+
+@derive(std.Json)
+priv struct Author {
+    @std.Json(rename: "__typename")
+    priv kind: str,
+    priv login: str,
+}
+
+/// The comments that hold exactly what the vialhq app wrote. Anybody can comment, a person could be called
+/// vialhq too, and whoever can push here can edit the app's comments.
+priv fn app_notes(comments: Vec<Comment>) -> Vec<str> {
+    [c.body.clone() for c in comments if c.last_edited_at is .None && c.author is .Some(a) && a.kind == "Bot" && a.login == "vialhq"]
+}
+
+/// GitHub's `text`, such as `2026-12-29T05:33:58Z`, in seconds since 1970.
+priv fn unix_seconds(text: str) -> i64 fails { Error } {
+    let time = std.time.parse_rfc3339(text) ?? fail Error { message: "expected a time, not `$text`" }
+    time.ns / 1_000_000_000
+}
+
+priv fn parse_reply(text: str) -> Repository fails { Error } {
+    let reply = std.json.decode<Reply>(text) ?? fail Error { message: "GitHub described the pull request in an unexpected shape" }
+    reply.data.repository
+}
+
+priv fn sync_pull(raw: OpenPull) -> SyncPull fails { Error } {
+    let .Some(last) = raw.commits.nodes.get_cloned(0) else { fail Error { message: "#${raw.number} has no commits" } }
+    let removal = raw.timeline_items.nodes.get_cloned(0)
+    SyncPull {
+        number: raw.number,
+        branch: raw.head_ref_name.clone(),
+        head: raw.head_ref_oid.clone(),
+        queued: raw.is_in_merge_queue,
+        auto_merge: raw.auto_merge_request is .Some(_),
+        committed_at: unix_seconds(last.commit.committed_date)?,
+        checks: if last.commit.status_check_rollup is .Some(r) { r.state.clone() } else { "" },
+        removed_at: if removal is .Some(r) { unix_seconds(r.created_at)? } else { 0 },
+        removed_commit: if removal is .Some(r) && r.before_commit is .Some(c) { c.oid.clone() } else { "" },
+        notes: app_notes(raw.comments.nodes),
+    }
+}
+
+/// The syncs in GitHub's answer. A fork's pull request isn't one, whatever its label: the sync pushes to
+/// the branch, and `origin` has another one by that name or none.
+priv fn parse_open_pulls(text: str) -> Vec<SyncPull> fails { Error } {
+    let open = parse_reply(text)?.pull_requests ?? fail Error { message: "GitHub's answer has no pull requests" }
+    let pulls: Vec<SyncPull> = []
+    for raw in open.nodes { if !raw.is_cross_repository { pulls.push(sync_pull(raw)?) } }
+    pulls
+}
+
+/// The open sync pull request. Two would race each other, so that's an error.
+priv fn open_pull(repo: str) -> Option<SyncPull> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let pulls = parse_open_pulls(gh(repo, ["api", "graphql", "-F", "owner={owner}", "-F", "name={repo}", "-f", "query=$SYNC_PULL_QUERY"])?)?
+    if pulls.len() > 1 {
+        let numbers = ["#${pull.number}" for pull in pulls]
+        fail Error { message: "${std.text.join(numbers, " and ")} are both open syncs: close all but one" }
+    }
+    pulls.get_cloned(0)
+}
