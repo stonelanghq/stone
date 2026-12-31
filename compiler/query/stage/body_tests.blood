@@ -1042,3 +1042,69 @@ test "empty-from trait ops allow closures in impls and defaults while keeping bo
         }
     }
 }
+
+test "a layer op that returns text may call with a closure, and still can't return a borrow" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let request = cutoff_request()
+            let base = """
+                struct World { n: u64, name: str }
+                fn change<R>(mut w: World, use: (mut World) -> R) -> R { use(mut w) }
+                fn made<R>(use: () -> R) -> R { use() }
+                struct Tagged { tag: view str }
+                fn look(use: () -> view str) -> view str { use() }
+                fn retag(mut t: Tagged, use: (mut Tagged) -> ()) { use(mut t) }
+                service Page { fn first(a: str) -> str }
+                service Sink { fn put(mut out: Tagged, a: str) -> str }
+
+                """
+            let clean = [
+                "layer Page.Lit: Page { fn first(a: str) -> str { made({ => \"x\" }) } }",
+                "layer Page.Changes: Page { fn first(a: str) -> str { let w = World { n: 0, name: \"x\" }; change(mut w, { mut to => to.n += 1; to.name.clone() }) } }",
+                "layer Page.Number: Page { fn first(a: str) -> str { let n = made({ => a.len }); if n > 1 { \"x\" } else { \"y\" } } }",
+                "layer Page.Param: Page { fn first(a: str) -> str { made({ => a.clone() }) } }",
+                "layer Page.State(kept: World): Page { fn first(a: str) -> str { made({ => kept.name.clone() }) } }",
+                // A closure's `str` result is its own text, so a slice comes back copied.
+                "layer Page.Slice: Page { fn first(a: str) -> str { made({ => a[0..1] }) } }",
+                "layer Page.StateSlice(kept: World): Page { fn first(a: str) -> str { made({ => kept.name[0..1] }) } }",
+            ]
+            for layer in clean {
+                let seen = real_check("$base$layer", request)?
+                std.r#test.assert_msg(seen.is_clean(), layer)
+            }
+
+            // The state's own text can't be handed over, only copied.
+            let whole = real_check("${base}layer Page.Whole(kept: World): Page { fn first(a: str) -> str { made({ => kept.name }) } }", request)?
+            assert whole.result.issues.len() == 1
+            let moved = decode_answer<blood.drive_core.Fault>(whole.result.issues[0].fault)?
+            assert moved.why is .Rejected { diags } && diags.len() == 1 && diags[0].code is .MovedReadParam
+
+            // Refused by the borrow checks themselves, whether a closure hands the borrow out or
+            // only stands beside it.
+            let param: view str = "first borrows param 0"
+            let state: view str = "layer op first returns a borrow of its state (param 1), which `provide` drops"
+            let sink: view str = "layer op put keeps a borrow in param 0"
+            for (layer, want) in [
+                ("layer Page.Beside: Page { fn first(a: str) -> str { let _ = made({ => a.len }); a[0..1] } }", param),
+                ("layer Page.Param: Page { fn first(a: str) -> str { let v = look({ => a }); v[0..1] } }", param),
+                ("layer Page.Held: Page { fn first(a: str) -> str { let v = made({ => Tagged { tag: a } }); v.tag[0..1] } }", param),
+                ("layer Page.State(kept: World): Page { fn first(a: str) -> str { let v = look({ => kept.name }); v[0..1] } }", state),
+                ("layer Page.Local: Page { fn first(a: str) -> str { let w = a.clone(); let v = look({ => w }); v[0..1] } }", "borrowed view"),
+                ("layer Sink.Param: Sink { fn put(mut out: Tagged, a: str) -> str { retag(mut out, { mut t => t.tag = a }); \"x\" } }", sink),
+                ("layer Sink.State(kept: World): Sink { fn put(mut out: Tagged, a: str) -> str { retag(mut out, { mut t => t.tag = kept.name }); \"x\" } }", sink),
+                ("layer Sink.Local: Sink { fn put(mut out: Tagged, a: str) -> str { let w = a.clone(); retag(mut out, { mut t => t.tag = w }); \"x\" } }", "borrowed view"),
+            ] {
+                let seen = real_check("$base$layer", request)?
+                assert seen.result.issues.len() == 1
+                let fault = decode_answer<blood.drive_core.Fault>(seen.result.issues[0].fault)?
+                let .Rejected { diags } = fault.why else { std.r#test.assert_msg(false, layer); return }
+                assert diags.len() == 1 && diags[0].code is .ViewEscapes
+                let .Word { text } = diags[0].args[0] else { assert false; return }
+                std.r#test.assert_msg(text == want, "$layer: $text")
+            }
+        }
+    }
+}
