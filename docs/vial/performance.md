@@ -18,6 +18,9 @@ On Ubuntu:
 
 - `perf` refuses to start without tools for the running kernel. Another version works too: put the folder of a `perf` from `/usr/lib/linux-tools` first on `PATH`.
 - Set `BLOOD_LIBLLVM` to the path of LLVM 23's `libLLVM.so.23.1`, or the compiler may load an older one.
+- To keep the setting after a restart: `echo 'kernel.perf_event_paranoid = 2' | sudo tee /etc/sysctl.d/99-perf.conf`
+
+Counting has to go on for the whole run, so nothing else may use the counters meanwhile. Intel processors with two kinds of cores don't work: `perf` counts each kind apart there, under names like `cpu_core/cycles:u/`, and the scoreboard refuses.
 
 From the repository root:
 

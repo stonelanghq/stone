@@ -490,7 +490,7 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
         if program.contains(script.crashing) { return bench_output(139, "") }
         let by_vial = program.contains("/bin/vial-") || program.contains("/bin/after-")
         let cycles = if by_vial { script.vial_cycles } else { script.blood_cycles }
-        let timings = read_fixture("/spawned")?.lines().filter({ line => (line.starts_with("/usr/bin/time") || line.starts_with("perf ")) && line.contains(program) })
+        let timings = read_fixture("/spawned")?.lines().filter({ line => (line.starts_with("/usr/bin/time") || line.starts_with("LC_ALL=C perf ")) && line.contains(program) })
         if by_vial && timings.len() <= script.lucky_runs { cycles = cycles / 2 }
         let repeats = std.num.parse_u64(command.args[command.args.len() - 1]) ?? 36
         let instructions = if program.contains(script.hoisted) { 500 } else { 500 * repeats }
@@ -638,7 +638,30 @@ test "the scoreboard stops when the machine can't count cycles" {
     provide { GateHost } {
         std.sys.Stdio.Capture.clear_stderr()
         assert run_scoreboard(["--rows", "fib"], VersusScript { counters: false })? == 2
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("this machine counts no cycles")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("no full count of cycles")
+    }
+}
+
+test "only a full count from perf is used, and never one of nothing" {
+    // `full` after its first line, `shared` and `missed` are from perf 6.8.12 on Ubuntu 24.04: two events, 56 events at
+    // once, and 56 on a program too short for them all. The other lines are made up.
+    let full = "a line of the program's\n388272132,,cycles:u,188721740,100.00,,\n1302217394,,instructions:u,188721740,100.00,3.35,insn per cycle\n"
+    assert perf_counter(full, "cycles:u") == .Some(388272132)
+    assert perf_counter(full, "instructions:u") == .Some(1302217394)
+    let shared = "391742548,,cycles:u,25114760,11.00,,\n1227106155,,instructions:u,20138300,8.00,3.27,insn per cycle\n"
+    let missed = "<not counted>,,cycles:u,0,0.00,,\n<not counted>,,instructions:u,0,0.00,,\n"
+    for report in [shared, missed, "0,,cycles:u,188721740,100.00,,\n", "388272132,,cpu_core/cycles:u/,188721740,100.00,,\n", "388272132,,cycles:u\n", ""] {
+        assert perf_counter(report, "cycles:u") is .None
+    }
+}
+
+test "a Linux machine has a name whichever files it lacks" {
+    provide { GateHost } {
+        assert machine_name(.Linux)? == "Linux"
+        save_fixture("/proc/cpuinfo", "processor\t: 0\nmodel name\t: AMD EPYC\n")?
+        assert machine_name(.Linux)? == "AMD EPYC, Linux"
+        save_fixture("/proc/sys/kernel/osrelease", "7.0.0-44-generic\n")?
+        assert machine_name(.Linux)? == "AMD EPYC, Linux 7.0.0-44-generic"
     }
 }
 
@@ -646,12 +669,14 @@ test "on Linux, perf counts the programs and /proc describes the machine" {
     provide { GateHost } {
         save_fixture("/proc/loadavg", "0.42 9.99 9.99 1/234 5678\n")?
         save_fixture("/proc/cpuinfo", "processor\t: 0\nmodel name\t: AMD EPYC\nprocessor\t: 1\nmodel name\t: AMD EPYC\n")?
+        save_fixture("/etc/os-release", "PRETTY_NAME=\"Ubuntu 24.04.4 LTS\"\nNAME=\"Ubuntu\"\n")?
+        save_fixture("/proc/sys/kernel/osrelease", "7.0.0-44-generic\n")?
         assert run_scoreboard(["--rows", "fib", "--markdown-out", "/out.md"], VersusScript { vial_cycles: 500, vial_instructions: 90 }, .Linux)? == 0
         let table = read_fixture("/out.md")?
         assert table.contains("| `fib` | 0.00 | 0.00 | 0.50 | 0.90 | 0%, 0% | ahead |")
-        assert table.contains("| `AMD EPYC, Linux` | ") && table.contains(" | 0.42 to 0.42 | ")
+        assert table.contains("| `AMD EPYC, Ubuntu 24.04.4 LTS, Linux 7.0.0-44-generic` | ") && table.contains(" | 0.42 to 0.42 | ")
         let spawned = read_fixture("/spawned")?
-        assert spawned.contains("perf stat -x , -e cycles:u,instructions:u -- /repo/target/versus/bin/vial-workloads.main fib 36\n")
+        assert spawned.contains("LC_ALL=C perf stat -x , -e cycles:u,instructions:u -- /repo/target/versus/bin/vial-workloads.main fib 36\n")
         assert !spawned.contains("sysctl") && !spawned.contains("/usr/bin/time")
     }
 }
@@ -662,7 +687,7 @@ test "on Linux, a busy machine and one that can't count stop the scoreboard" {
         save_fixture("/proc/cpuinfo", "processor\t: 0\n")?
         assert run_scoreboard(["--rows", "fib"], VersusScript {}, .Linux)? == BUSY
         std.sys.Stdio.Capture.clear_stderr()
-        for (script, why) in [(VersusScript { counters: false }, "this machine counts no cycles"), (VersusScript { perf_error: "No permission to enable cycles:u event." }, "No permission to enable")] {
+        for (script, why) in [(VersusScript { counters: false }, "no full count of cycles"), (VersusScript { perf_error: "No permission to enable cycles:u event." }, "No permission to enable")] {
             std.sys.Stdio.Capture.clear_stderr()
             assert run_scoreboard(["--rows", "fib", "--no-check-quiet"], script.clone(), .Linux)? == 2
             assert std.sys.Stdio.Capture.stderr_text()?.contains(why)

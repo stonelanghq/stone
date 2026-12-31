@@ -130,23 +130,27 @@ priv fn counter(report: str, label: str) -> Option<u64> {
     .None
 }
 
-/// The number that Linux's `perf stat -x ,` gives for `event`, as in `1000,,cycles:u,250000,100.00,,`.
+/// The number that Linux's `perf stat -x ,` gives for `event`, as in `1000,,cycles:u,250000,100.00,,`. The fifth field
+/// is the share of the time it was counted. Below 100 the number is an estimate, so that's `.None`, and so is a count of 0.
 priv fn perf_counter(report: str, event: str) -> Option<u64> {
     for line in report.lines() {
         let fields = line.split(",")
-        if fields.len() > 2 && fields[2] == event {
-            return .Some(std.num.parse_u64(fields[0]) catch { std.Malformed { .. } | std.Overflow => return .None })
-        }
+        if fields.len() < 5 || fields[2] != event { continue }
+        if fields[4] != "100.00" { return .None }
+        let count = std.num.parse_u64(fields[0]) catch { std.Malformed { .. } | std.Overflow => return .None }
+        return if count > 0 { .Some(count) } else { .None }
     }
     .None
 }
 
-priv fn measure(argv: Vec<str>, system: std.os.Os) -> Sample needs { std.sys.Process } fails { Error } {
+priv fn measure(argv: Vec<str>, system: std.os.Os) -> Sample needs { std.sys.Env, std.sys.Process } fails { Error } {
     let linux = system is .Linux
     let timed: Vec<str> = if linux { ["perf", "stat", "-x", ",", "-e", "cycles:u,instructions:u", "--"] } else { ["/usr/bin/time", "-l"] }
     timed.append_cloned(argv)
     let command = command_of(timed)
     command.stdout = .Null
+    // Some languages write 100,00.
+    if linux { command.env = .Some(env_with("LC_ALL", "C")) }
     let report = run_checked(command)?.stderr
     let counted = if linux {
         (perf_counter(report, "cycles:u"), perf_counter(report, "instructions:u"))
@@ -154,20 +158,20 @@ priv fn measure(argv: Vec<str>, system: std.os.Os) -> Sample needs { std.sys.Pro
         (counter(report, "cycles elapsed"), counter(report, "instructions retired"))
     }
     let (.Some(cycles), .Some(instructions)) = counted else {
-        fail Error { code: 2, message: "this machine counts no cycles: the scoreboard needs macOS on Apple silicon, or Linux where `perf stat -e cycles:u true` works" }
+        fail Error { code: 2, message: "no full count of cycles and instructions: the scoreboard needs macOS on Apple silicon, or Linux where `perf stat -e cycles:u true` works and nothing else uses the counters" }
     }
     Sample { cycles, instructions }
 }
 
 /// Stops before anything is built when Linux can't count here. Most systems need setting up first, and many virtual
 /// machines never can.
-priv fn check_counters(system: std.os.Os) needs { std.sys.Process } fails { Error } {
+priv fn check_counters(system: std.os.Os) needs { std.sys.Env, std.sys.Process } fails { Error } {
     if !(system is .Linux) { return }
     let _ = measure(["true"], system) catch { Error { message, .. } => fail Error { code: 2, message } }
 }
 
 /// Adds `rounds` runs of both programs to `result`, swapping which goes first so drift falls on both.
-priv fn add_rounds(mut result: Score, bench: Workbench, workload: Workload, rounds: u64) needs { std.sys.Process } fails { Error } {
+priv fn add_rounds(mut result: Score, bench: Workbench, workload: Workload, rounds: u64) needs { std.sys.Env, std.sys.Process } fails { Error } {
     let base_argv = workload_argv(bench, .Base, workload, 1)
     let candidate_argv = workload_argv(bench, .Candidate, workload, 1)
     for round in 0..rounds {
@@ -183,7 +187,7 @@ priv fn add_rounds(mut result: Score, bench: Workbench, workload: Workload, roun
 
 /// Times `workload`, and times it again unless it's level: over 84 rows, luck alone gives some of
 /// them a lead in nine rounds of ten, but hardly ever one that lasts.
-priv fn score(bench: Workbench, workload: Workload, rounds: u64) -> Score needs { std.sys.Process } fails { Error } {
+priv fn score(bench: Workbench, workload: Workload, rounds: u64) -> Score needs { std.sys.Env, std.sys.Process } fails { Error } {
     let result = Score { id: workload.id.clone(), base: [], candidate: [] }
     add_rounds(mut result, bench, workload, rounds)?
     if standing_of(result) != .Level { add_rounds(mut result, bench, workload, rounds)? }
@@ -192,7 +196,7 @@ priv fn score(bench: Workbench, workload: Workload, rounds: u64) -> Score needs 
 
 /// Why `side`'s program isn't measuring its loop, when twice the repeats don't cost it about
 /// twice the instructions `samples` took.
-priv fn skipped_work(bench: Workbench, side: Side, workload: Workload, samples: Vec<Sample>) -> Option<str> needs { std.sys.Process } fails { Error } {
+priv fn skipped_work(bench: Workbench, side: Side, workload: Workload, samples: Vec<Sample>) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { Error } {
     if workload.repeats is .None { return .None }
     let doubled = measure(workload_argv(bench, side, workload, 2), bench.system)?.instructions.to_f64()
     let growth = doubled / median_instructions(samples)
@@ -202,7 +206,7 @@ priv fn skipped_work(bench: Workbench, side: Side, workload: Workload, samples: 
 }
 
 /// Times `workload`, or says why its numbers would mean nothing.
-priv fn judge(bench: Workbench, workload: Workload, rounds: u64) -> Verdict needs { std.sys.Process } fails { Error } {
+priv fn judge(bench: Workbench, workload: Workload, rounds: u64) -> Verdict needs { std.sys.Env, std.sys.Process } fails { Error } {
     if !same_output(bench, workload)? { return .Excluded { reason: "the two builds print different answers" } }
     let result = score(bench, workload, rounds)?
     if skipped_work(bench, .Base, workload, result.base)? is .Some(reason) { return .Excluded { reason } }
@@ -211,7 +215,7 @@ priv fn judge(bench: Workbench, workload: Workload, rounds: u64) -> Verdict need
 }
 
 /// [[judge]], but a program that fails only costs its own row.
-priv fn judge_or_leave_out(bench: Workbench, workload: Workload, rounds: u64) -> Verdict needs { std.sys.Process, std.sys.Stdio } fails { Error } {
+priv fn judge_or_leave_out(bench: Workbench, workload: Workload, rounds: u64) -> Verdict needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error } {
     try { judge(bench, workload, rounds)? } catch {
         // What [[run_checked]] fails with.
         Error { code: 1, message } => {
