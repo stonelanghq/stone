@@ -174,7 +174,7 @@ priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Op
                 }
                 if bad is Option.None {
                     bad = for ev in evidence {
-                        if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, req, mut bounds)? is .Some(v) { break .Some(v) }
+                        if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, 0, req, mut bounds)? is .Some(v) { break .Some(v) }
                     } else { Option.None }
                 }
                 if bad is .None && !(req is .Scoped) && cx_callee_blood_unshareable(owner, self_row, env, callee) {
@@ -195,7 +195,7 @@ priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Op
     // the site keeps the evidence the call passed.
     for sc in body.spliced_calls {
         for ev in sc.evidence {
-            if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, req, mut bounds)? is .Some(v) { return .Some(v) }
+            if cx_layer_violation(body, owner, self_row, env, mut m, oracle, ev, 0, req, mut bounds)? is .Some(v) { return .Some(v) }
         }
         if !(req is .Scoped) && cx_callee_blood_unshareable(owner, self_row, env, sc.callee) {
             return cx_service_violation(req)
@@ -216,26 +216,33 @@ priv fn cx_worker_layers(root: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Op
 /// `SigNode.Trait` rows) and requires every service of a non-empty `Layer.services` to resolve and
 /// be `shareable` or `std.tasks.Tasks`. `cx_generics_ev_range` conservatively checks every bound of
 /// `param` at call sites until `SlotBound` stores a bound ordinal.
-priv fn cx_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, ev: blood.EvidenceId, req: ServiceCrossing, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
-    let clean = Set.new<(u64, ServiceCrossing)>()
-    cx_nested_layer_violation(g, owner, self_row, env, mut m, oracle, ev, 0, req, mut bounds, mut clean)?
+priv fn cx_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, ev: blood.EvidenceId, depth: u32, req: ServiceCrossing, mut bounds: Vec<blood.SlotBound>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
+    let memo = blood.EvidenceMemo.new<u8>()
+    let h = 0u32
+    cx_layer_violation_in(g, owner, self_row, env, mut m, oracle, ev, depth, req, mut bounds, mut memo, mut h)?
 }
 
-/// [[cx_layer_violation]] at `depth`. `clean` holds the rows that passed, each with the crossing it
-/// passed for, since nested evidence is shared and following every path doubles the work at each level.
-priv fn cx_nested_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, ev: blood.EvidenceId, depth: u32, req: ServiceCrossing, mut bounds: Vec<blood.SlotBound>, mut clean: Set<(u64, ServiceCrossing)>) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
+priv fn cx_layer_violation_in(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_row: Option<u32>, env: blood.Sigs, mut m: TypeMemo, oracle: CalleeOracle, ev: blood.EvidenceId, depth: u32, req: ServiceCrossing, mut bounds: Vec<blood.SlotBound>, mut memo: blood.EvidenceMemo<u8>, mut out_h: u32) -> Option<blood.WorkerViolation> fails { blood.Unsupported } {
     let i = blood.Ordinal.index(ev)
     if depth > 64 || i >= g.evidence.len() { fail mode_bad(.Whole) }
-    if clean.contains((i, req)) { return .None }
     match g.evidence[i] {
         blood.Evidence.Bound { param, .. } => {
             if !(req is .Scoped) && cx_bound_need_unshareable(owner, self_row, env, param) {
                 return cx_service_violation(req)
             }
             note_slot_bound(mut bounds, blood.SlotBound { slot: param, kind: service_crossing_bound(req) })
+            out_h = 0u32
             return .None
         }
         blood.Evidence.Impl { slot, args, inner } => {
+            // Key by (evidence row, crossing rank); clean hits already recorded their slot bounds.
+            let rank: u64 = match req { .Scoped => 0u64, .Shareable => 1u64, .Stateless => 2u64 }
+            let key = (i << 2) | rank
+            match memo.enter(key, depth, 64u32) {
+                .Hit { height, .. } => { out_h = height; return .None }
+                .OverDepth => fail mode_bad(.Whole)
+                .Miss => ()
+            }
             // A layer a bundle supplies is read through the slot its walked row has (`impl_evidence_slot`).
             if impl_evidence_slot(env, slot) is .Some(si) && si < oracle.slot_sigs.len() && oracle.slot_sigs[si] is .Some(ls) && ls.unshared_extern is .Some(origin) {
                 return .Some(blood.WorkerViolation.UnsharedExtern { origin })
@@ -304,8 +311,14 @@ priv fn cx_nested_layer_violation(g: blood.cfg.Cfg, owner: blood.cfg.Cfg, self_r
             } else if req is .Stateless {
                 return cx_service_violation(req)
             }
-            for child in inner { if cx_nested_layer_violation(g, owner, self_row, env, mut m, oracle, child, depth + 1, inner_req, mut bounds, mut clean)? is .Some(v) { return .Some(v) } }
-            let _ = clean.insert((i, req))
+            let height = 0u32
+            for child in inner {
+                let ch = 0u32
+                if cx_layer_violation_in(g, owner, self_row, env, mut m, oracle, child, depth + 1, inner_req, mut bounds, mut memo, mut ch)? is .Some(v) { return .Some(v) }
+                if ch + 1 > height { height = ch + 1 }
+            }
+            memo.finish(key, 0u8, height)
+            out_h = height
             .None
         }
     }
