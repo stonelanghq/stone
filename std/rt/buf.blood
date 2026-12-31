@@ -3060,6 +3060,11 @@ priv fn buf_grow_val_fast_a16(elem_size: u64, site: u64) -> (u64, u64) {
 /// `(fresh, new_cap)` for the caller to store into its own slot: the slot's address never crosses
 /// the call, so `{ ptr, len, cap }` stays register-promoted. `cap == 0` marks a static block,
 /// which is copied and never written back.
+///
+/// WebAssembly returns one value, so on `wasm32` the first answer carries both: the data pointer in
+/// the low 32 bits, the capacity in the high ones. The second is the capacity still, for a compiler
+/// that reads both. A list that would need a capacity past `u32::MAX` traps there as out of memory.
+/// Only elements of no size get that far.
 @overflow(wrap)
 pub fn buf_grow_val(data: u64, len: u64, cap: u64, elem_size: u64, site: u64) -> (u64, u64) {
     if std.os.target_os() == 3u8
@@ -3086,17 +3091,23 @@ pub fn buf_grow_val_aligned(data: u64, len: u64, cap: u64, elem_size: u64, elem_
 @cold
 @overflow(trap)
 priv fn buf_grow_val_slow(data: u64, len: u64, cap: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64) {
-    if len >= BUF_CAP_LIMIT - 1u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    // `len + 1` can't overflow after this, and on `wasm32` it fits in 32 bits.
+    let most: u64 = if std.os.target_os() == 3u8 { 4294967295u64 } else { BUF_CAP_LIMIT - 1u64 }
+    if len >= most { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
     let want: u64 = len + 1u64;
     // Follows `buf_cap(want)` inline (without marking `buf_class_span` `@inline`, which would
     // consume cross-shard `DIRECT_LEAF_MAX_PER_UNIT` slots) to preserve exact VM `buf_push_cap`
     // parity (O(1) amortized 2x growth), then delegates class rounding to `buf_class_span_flags`.
     let base_cap: u64 = if want <= 4u64 { 4u64 }
-        else if want > 140737488355328u64 { BUF_CAP_LIMIT - 1u64 }
+        else if std.os.target_os() == 3u8 && want > 2147483648u64 || want > 140737488355328u64 { most }
         else { 1u64 << (64u64 - std.u64.leading_zeros(want - 1u64)) };
     let flags: u64 = rt_sanitize_flags();
     let (k, new_cap): (u64, u64) = buf_class_span_flags(base_cap, elem_size, flags);
-    (buf_resize_aligned(data, cap, std.u64.wrapping_mul(len, elem_size), new_cap, k, elem_size, elem_align, site, flags), new_cap)
+    let fresh: u64 = buf_resize_aligned(data, cap, std.u64.wrapping_mul(len, elem_size), new_cap, k, elem_size, elem_align, site, flags);
+    if std.os.target_os() != 3u8 { return (fresh, new_cap) }
+    // Never true here, and what keeps the packing right if a capacity is ever worked out another way.
+    if new_cap > 4294967295u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    (fresh | (new_cap << 32u64), new_cap)
 }
 
 /// Observed macOS arm64 `xzone_malloc` segmented-to-huge (`MALLOC_LARGE`) cutoff in bytes,
