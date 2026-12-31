@@ -35,7 +35,7 @@ loop (i: u64 = 0, acc: u64 = 0) {
     continue(i + 1, acc + i)
 }
 ```
-`for` walks ranges, arrays, slices, `Vec`s and `std.Iter`s; for others use `text.chars()`, `map.entries()` (clones), `map.keys_view()`, `set.items_view()`, `bytes.view_of()`. It may take `else`. `if`/`match` are expressions; `break val` is the loop value; bare `break`/`return` yield `()`. Stateful loops step via `continue(..)` or exit via `break`, `return`, or a non-unit tail.
+`for` walks ranges, arrays, slices, `Vec`s and `std.Iter`s; for others use `text.chars()`, `map.entries()` (clones), `map.keys_view()`, `set.items_view()`, `bytes.view_of()`. It may take `else`. `if`/`match` are expressions; `break val` is the loop value; bare `break`/`return` yield `()`. Stateful loops step via `continue(..)` or exit via `break`, `return`, or a non-unit tail. A bare value must be a block's last line.
 
 ## Generics & traits
 `fn twice<T>(x: T, f: T -> T from { f }) -> T { f(f(x)) }`. Type args infer; write `<Line>` only when unconstrained. Plain `<T>` on `fn`/`impl`/`trait` requires `Discard`; `?Discard` accepts linear values. `struct`/`enum` headers have no implicit `Discard`; `<T: Discard>` opts in. `@derive(...)` writes impls; `==`/`!=` dispatch via `std.Eq`, `< <= > >=` via `std.Ord` (only operator traits; arithmetic built-in). `.clone()` is built in: never derive it, and never `impl` a structural trait (`std.Clone`, `std.Copy`, `Discard`). No `as`: write `x.to_u64()`.

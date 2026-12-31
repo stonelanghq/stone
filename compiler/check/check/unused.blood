@@ -1,0 +1,93 @@
+/// A statement that only computes a value: nothing reads it, so the line does nothing.
+/// `html.ul() { "Hello "` with `html.li() { .. } }` on the next line loses the text that way.
+///
+/// An expression has no effect when it is a literal, a name, a closure nobody calls, or built only
+/// from expressions with no effect: a field or index read, a slice, an operator, an `is` test, a
+/// tuple, a list, a struct or enum value, or text with `$x` in it. A trap is not an effect to
+/// write code for, so overflow and bounds checks don't count as one.
+///
+/// Calls, assignments, `?`, `fail`, jumps, `move` and everything holding one of them stay allowed,
+/// and so does control flow. `unused_pure_result` in `blood lint` covers calls.
+namespace blood.check;
+
+/// Refuses the checked statement `e`, of type `t`, when it has no effect. A value of type `()` or
+/// `Never` loses nothing, and one that must be consumed is refused as `LinearNotConsumed`.
+pub fn unused_reject(env: Env, mut s: State, e: std.meta.Expr, t: blood.TyId) fails { blood.Rejected, blood.Unsupported } {
+    if !unused_no_effect(env, e)? { return }
+    let at = site(e)
+    if !ty_open(mut s, t) {
+        if s.b.g.types.nodes[blood.Ordinal.index(t)] is .Unit | .Never { return }
+        if ref_linear(env, mut s, t, at)? { return }
+    }
+    fail blood.Rejected { diags: [unused_diag(e)] }
+}
+
+priv fn unused_diag(e: std.meta.Expr) -> blood.Diag { blood.Diag { code: .UnusedValue, site: site(e), args: [] } }
+
+/// Whether the refused statement `e` has no effect and `diags` only ask for its literals' types,
+/// which no annotation would make worth writing.
+priv fn unused_untyped(env: Env, e: std.meta.Expr, diags: Vec<blood.Diag>) -> bool fails { blood.Unsupported } {
+    for d in diags { if !(d.code is .UntypedLiteral) { return false } }
+    unused_no_effect(env, e)?
+}
+
+/// Whether the statement `e` is a closure or a function's name, which `feature` says can't be
+/// kept. Where one may be stored is no help when nothing takes it.
+priv fn unused_callable(env: Env, e: std.meta.Expr, feature: blood.Feature) -> bool fails { blood.Unsupported } {
+    feature is .Closure && unused_no_effect(env, e)?
+}
+
+/// Whether running `e` changes nothing. The parser bounds how deep `e` nests.
+priv fn unused_no_effect(env: Env, e: std.meta.Expr) -> bool fails { blood.Unsupported } {
+    let .Some(node) = format_node(env.d, e) else { return false }
+    match node {
+        .Lit | .Local | .Param | .Def | .Closure | .Bool | .Int | .Uint | .LitU64 | .LitI64 | .Str => true
+        .Field { base, .. } | .Is { base, .. } => unused_no_effect(env, base)?
+        .Unary { operand, .. } => unused_no_effect(env, operand)?
+        .ArrayRepeat { value, .. } => unused_no_effect(env, value)?
+        .Binary { lhs, rhs, .. } => unused_no_effect(env, lhs)? && unused_no_effect(env, rhs)?
+        .Index { base, index } => unused_no_effect(env, base)? && unused_no_effect(env, index)?
+        .ByteSlice { base, start, end } =>
+            unused_no_effect(env, base)? && unused_no_effect(env, start)? && unused_no_effect(env, end)?
+        .Tuple { items } => {
+            for item in items { if !unused_no_effect(env, item)? { return false } }
+            true
+        }
+        .List { items, clause: .None } => {
+            for item in items {
+                let ok = match item {
+                    .Value { expr: value } => unused_no_effect(env, value)?
+                    .Keyed { key, value } => unused_no_effect(env, key)? && unused_no_effect(env, value)?
+                }
+                if !ok { return false }
+            }
+            true
+        }
+        .StructInit { fields, .. } | .EnumInit { fields, .. } => {
+            for f in fields { if !unused_no_effect(env, f.value)? { return false } }
+            true
+        }
+        .Let { value, name, body, .. } => unused_format(env, value, name, body)?
+        _ => false
+    }
+}
+
+/// Whether a `let` is a format literal as resolve lowers it (`expr_format_node`), with holes that
+/// have no effect: a buffer that starts as text, is only appended to, and is the block's value.
+priv fn unused_format(env: Env, head: std.meta.Expr, name: str, body: std.meta.Expr) -> bool fails { blood.Unsupported } {
+    if !format_is_text(env.d, head) || format_own_result(env.d, body, name) is .None { return false }
+    let .Some(.Block { stmts, .. }) = format_node(env.d, body) else { return false }
+    for stmt in stmts {
+        let .Some(.Call { callee, args, .. }) = format_node(env.d, stmt) else { return false }
+        if args.len() != 2 { return false }
+        let ok = if args[1].convention is .Inout {
+            format_names(env.d, args[1].value, name) && format_is_show(env, callee, site(stmt))?
+                && unused_no_effect(env, args[0].value)?
+        } else {
+            format_names(env.d, args[0].value, name) && format_is_text(env.d, args[1].value)
+                && open_dot(env.open, stmt.id.to_u32()) is .Some(member) && member == "push"
+        }
+        if !ok { return false }
+    }
+    true
+}
