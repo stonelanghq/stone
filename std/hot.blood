@@ -236,18 +236,26 @@ pub fn try_box_new_shared_with_key<T: std.Portable + std.Storable + ?Discard>(mo
     box_alloc_and_publish_tag<T>(move value, true, (key.tag_lo, key.tag_hi))
 }
 
+/// Claims an idle `raw` as a box of `T`, answering `(status_or_ptr, entry, off)`: the claim's answer,
+/// the slot it holds `BUSY`, and where in the cell the value starts.
+@inline @overflow(wrap)
+priv fn box_claim_idle<T: std.Storable + ?Discard>(raw: u64) -> (u64, u64, u64) {
+    let align = std.mem.align_of<T>()
+    let off = hot_off_for(align)
+    let (tag_lo, tag_hi) = hot_box_tag<T>()
+    let (ptr, entry) = std.rt.hot_slot_lease_idle(raw, off, std.mem.size_of<T>(), align, tag_lo, tag_hi);
+    (ptr, entry, off)
+}
+
 /// Move the value out without copying. Pair immediately with `defer box_put(raw, move value)`,
 /// or prefer [`with_box`] / [`with_box_mut`] / [`try_with_box`] / [`try_with_box_mut`] for
 /// scoped access. Invalid, stale, wrong-type, wrong-thread, corrupted, and already-taken handles trap.
 @overflow(trap)
 pub fn box_take<T: std.Storable + ?Discard>(raw: u64) -> T {
-    let align = std.mem.align_of<T>()
-    let size = std.mem.size_of<T>()
-    let off = hot_off_for(align)
-    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
-    hot_check(ptr != 0u64)
+    let (ptr, entry, off) = box_claim_idle<T>(raw)
+    hot_check(ptr > std.rt.HOT_CLAIM_BUSY)
     let value: T = std.rt.cell_load_at<T>(ptr + off)
-    std.rt.hot_slot_mark_taken(raw)
+    std.rt.hot_slot_mark_taken(entry, raw >> 16u64)
     value
 }
 
@@ -258,7 +266,7 @@ pub fn box_put<T: std.Storable + ?Discard>(raw: u64, move value: T) {
     let align = std.mem.align_of<T>()
     let size = std.mem.size_of<T>()
     let off = hot_off_for(align)
-    let ptr = std.rt.hot_slot_claim(raw, 2u64, off, size, align, hot_box_tag<T>())
+    let ptr = std.rt.hot_slot_claim_taken(raw, off, size, align, hot_box_tag<T>())
     hot_check(ptr != 0u64)
     std.rt.cell_store_at<T>(ptr + off, move value)
     std.rt.hot_slot_finish_put(raw)
@@ -271,13 +279,10 @@ pub fn box_put<T: std.Storable + ?Discard>(raw: u64, move value: T) {
 /// `try_with_box*` owns no capabilities of its own, so a closure it runs cannot reach a service.
 @overflow(trap)
 pub fn try_box_take<T: std.Storable + ?Discard>(raw: u64) -> Option<T> {
-    let align = std.mem.align_of<T>()
-    let size = std.mem.size_of<T>()
-    let off = hot_off_for(align)
-    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
-    if ptr == 0u64 { return Option<T>.None }
+    let (ptr, entry, off) = box_claim_idle<T>(raw)
+    if ptr <= std.rt.HOT_CLAIM_BUSY { return Option<T>.None }
     let value: T = std.rt.cell_load_at<T>(ptr + off)
-    std.rt.hot_slot_mark_taken(raw)
+    std.rt.hot_slot_mark_taken(entry, raw >> 16u64)
     Option<T>.Some(value)
 }
 
@@ -290,7 +295,7 @@ pub fn try_box_put<T: std.Storable + ?Discard>(raw: u64, move value: T) -> Optio
     let align = std.mem.align_of<T>()
     let size = std.mem.size_of<T>()
     let off = hot_off_for(align)
-    let ptr = std.rt.hot_slot_claim(raw, 2u64, off, size, align, hot_box_tag<T>())
+    let ptr = std.rt.hot_slot_claim_taken(raw, off, size, align, hot_box_tag<T>())
     if ptr == 0u64 { return Option<T>.Some(value) }
     std.rt.cell_store_at<T>(ptr + off, move value)
     std.rt.hot_slot_finish_put(raw)
@@ -318,14 +323,11 @@ pub enum BoxClaim<T> {
 /// `Invalid` answer leaves the owner's slot and cell exactly as it found them.
 @overflow(trap)
 pub fn try_box_claim<T: std.Storable + ?Discard>(raw: u64) -> BoxClaim<T> {
-    let align = std.mem.align_of<T>()
-    let size = std.mem.size_of<T>()
-    let off = hot_off_for(align)
-    let status: u64 = std.rt.hot_slot_claim_status(raw, 1u64, off, size, align, hot_box_tag<T>())
+    let (status, entry, off) = box_claim_idle<T>(raw)
     if status == std.rt.HOT_CLAIM_INVALID { return BoxClaim<T>.Invalid }
     if status == std.rt.HOT_CLAIM_BUSY { return BoxClaim<T>.Busy }
     let value: T = std.rt.cell_load_at<T>(status + off)
-    std.rt.hot_slot_mark_taken(raw)
+    std.rt.hot_slot_mark_taken(entry, raw >> 16u64)
     BoxClaim<T>.Claimed { value }
 }
 
@@ -646,11 +648,8 @@ priv fn box_free_empty(raw: u64, ptr: u64, off: u64) {
 /// Invalid, stale, wrong-type, wrong-thread, corrupted, and currently-taken handles trap.
 @overflow(trap)
 pub fn box_into_inner<T: std.Storable + ?Discard>(raw: u64) -> T {
-    let align = std.mem.align_of<T>()
-    let size = std.mem.size_of<T>()
-    let off = hot_off_for(align)
-    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
-    hot_check(ptr != 0u64)
+    let (ptr, _, off) = box_claim_idle<T>(raw)
+    hot_check(ptr > std.rt.HOT_CLAIM_BUSY)
     box_destroy_claimed<T>(raw, ptr, off)
 }
 
@@ -659,11 +658,8 @@ pub fn box_into_inner<T: std.Storable + ?Discard>(raw: u64) -> T {
 /// corrupted, or holds a different type `T`.
 @overflow(trap)
 pub fn try_box_into_inner<T: std.Storable + ?Discard>(raw: u64) -> Option<T> {
-    let align = std.mem.align_of<T>()
-    let size = std.mem.size_of<T>()
-    let off = hot_off_for(align)
-    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, hot_box_tag<T>())
-    if ptr == 0u64 { return Option<T>.None }
+    let (ptr, _, off) = box_claim_idle<T>(raw)
+    if ptr <= std.rt.HOT_CLAIM_BUSY { return Option<T>.None }
     Option<T>.Some(box_destroy_claimed<T>(raw, ptr, off))
 }
 

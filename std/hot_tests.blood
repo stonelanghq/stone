@@ -2170,8 +2170,8 @@ priv fn hot_free_tagged_u64(raw: u64, tag: (u64, u64)) -> u64 {
     let align = std.mem.align_of<u64>()
     let size = std.mem.size_of<u64>()
     let off = hot_off_for(align)
-    let ptr = std.rt.hot_slot_claim(raw, 1u64, off, size, align, tag)
-    assert ptr != 0u64
+    let (ptr, _) = std.rt.hot_slot_lease_idle(raw, off, size, align, tag.0, tag.1)
+    assert ptr > std.rt.HOT_CLAIM_BUSY
     let val = std.rt.cell_load_at<u64>(ptr + off)
     box_free_empty(raw, ptr, off)
     val
@@ -2263,7 +2263,7 @@ test "keyed hot box entry points reject retained prior-domain and prior-ABI BoxK
     assert box_into_inner<u64>(cur_h) == 73u64
 }
 
-test "hot_slot_lease_idle and hot_slot_lease_status preserve invalid, busy, and taken semantics" {
+test "hot_slot_lease_idle and hot_slot_claim_taken preserve invalid, busy, and taken semantics" {
     let align = std.mem.align_of<u64>()
     let size = std.mem.size_of<u64>()
     let off = if align > 32u64 { align } else { 32u64 }
@@ -2271,7 +2271,7 @@ test "hot_slot_lease_idle and hot_slot_lease_status preserve invalid, busy, and 
     let h = box_new_shared(42u64)
     assert std.rt.hot_slot_lease_idle(0u64, off, size, align, lo, hi).0 == std.rt.HOT_CLAIM_INVALID
     assert std.rt.hot_slot_lease_idle(h, off, size, align, lo ^ 1u64, hi).0 == std.rt.HOT_CLAIM_INVALID
-    assert std.rt.hot_slot_lease_status(h, 2u64, off, size, align, lo, hi).0 == std.rt.HOT_CLAIM_INVALID
+    assert std.rt.hot_slot_claim_taken(h, off, size, align, (lo, hi)) == std.rt.HOT_CLAIM_INVALID
     let (ptr, entry) = std.rt.hot_slot_lease_idle(h, off, size, align, lo, hi)
     assert ptr > std.rt.HOT_CLAIM_BUSY
     assert std.rt.hot_slot_lease_idle(h, off, size, align, lo, hi).0 == std.rt.HOT_CLAIM_BUSY
@@ -2281,6 +2281,36 @@ test "hot_slot_lease_idle and hot_slot_lease_status preserve invalid, busy, and 
     assert std.rt.hot_slot_lease_idle(h, off, size, align, lo, hi).0 == std.rt.HOT_CLAIM_BUSY
     box_put<u64>(h, 99u64)
     assert box_into_inner<u64>(h) == 99u64
+}
+
+/// Whether every way in refuses `h`, a `u64` box, and leaves its slot in `state`.
+priv fn hot_slot_refused(h: u64, state: u64) -> bool {
+    try_box_take<u64>(h) is .None && try_box_put<u64>(h, 9u64) is .Some(_) && lease_probe(h) != 2
+        && try_with_box<u64, u64>(h) { x => x } is .None && hot_debug_slot_state(h) == state
+}
+
+test "a slot with a damaged word is refused by claims and puts, and works again once mended" {
+    for h in [box_new<u64>(5u64), box_new_shared<u64>(5u64)] {
+        let entry = hot_debug_entry(h)
+        // The cell's address, both halves of the type tag, the owner and the magic.
+        for off in [8u64, 24u64, 32u64, 40u64, 56u64] {
+            let at = entry + off
+            let word = std.rt.atomic_load_at<u64>(at, .Relaxed)
+            std.rt.atomic_store_at<u64>(at, word ^ 1u64, .Relaxed)
+            assert hot_slot_refused(h, 1u64)
+            std.rt.atomic_store_at<u64>(at, word, .Relaxed)
+            let value = box_take<u64>(h)
+
+            let taken = std.rt.atomic_load_at<u64>(at, .Relaxed)
+            std.rt.atomic_store_at<u64>(at, taken ^ 1u64, .Relaxed)
+            assert hot_slot_refused(h, 2u64)
+            std.rt.atomic_store_at<u64>(at, taken, .Relaxed)
+            box_put<u64>(h, value)
+        }
+        // A dead box's magic, on a slot that otherwise still matches.
+        std.rt.atomic_store_at<u64>(entry + 56u64, std.rt.HOT_SLOT_DEAD_MAGIC, .Relaxed)
+        assert hot_slot_refused(h, 1u64)
+    }
 }
 
 test "BoxLease carries generation across unclaim and retire without reloading cell header" {
