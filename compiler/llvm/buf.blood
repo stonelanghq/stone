@@ -44,7 +44,8 @@ priv fn buf_place_is_non_empty(c: FnCtx, m: BirModule, memo: EmitMemo, place: Bi
 /// `BufFilled` (`buf_alloc_spanned` traps on `>= BUF_CAP_LIMIT`), `RtBufFromParts`
 /// (`emit_rt_buf_from_parts` traps on `len > cap`, `cap == 0 && data != 0`, or `cap >= CAP_LIMIT`),
 /// static baked `BirConstNode.Array` literals (`ir/consts.blood`), `BufPush` (`buf_grow_val` /
-/// `buf_grow_val_aligned` trap on `len >= BUF_CAP_LIMIT - 1`), `BufGrowU8` (`buf_regrow_u8_val*`
+/// `buf_grow_val_aligned` trap on `len >= BUF_CAP_LIMIT - 1`, and on wasm32 on a capacity past
+/// `u32::MAX`, where one register holds both), `BufGrowU8` (`buf_regrow_u8_val*`
 /// via `buf_alloc_spanned` and `< 2^32` reallocs), `BufCopyBytes` (`at + count <= ext`),
 /// `buf_copy_val_aligned`, `BufPop`/`BufTruncate`/`BufDropFrom` (monotone non-increasing), comptime wire
 /// decode (`compiler/comptime/wire.blood`), and the BIR VM (`heap_rt_take_buf`). `@export` rejects
@@ -169,6 +170,27 @@ pub fn buf_handle_store(mut out: str, fe: FnEmitter, spec: BufHandleSpec) {
 
 /// Borrowed IR names and allocation metadata for [[buf_cow_copy]].
 priv struct BufCowSpec { priv tag: view str, priv p: view str, priv ptr: view str, priv len: view str, priv cap: view str, priv sym: view str, priv site: view str }
+
+/// Stages (once per unit) and names the `noinline` helper that calls `grow_sym`
+/// (`std.rt.buf_grow_val*`) on wasm32 and answers in one register: the data pointer in the low 32
+/// bits, the capacity in the high ones. The runtime packs them, and traps if the capacity doesn't fit.
+/// `align_arg` is the caller's alignment argument, empty for the symbol that takes none: see
+/// [[buf_rt_symbol]].
+///
+/// WebAssembly returns one value, so a second one goes through memory, and a function that needs
+/// memory for it moves the stack pointer on every call, also when that path never runs. A push only
+/// needs it to grow.
+pub fn ensure_buf_grow_pack_helper(mut fe: FnEmitter, grow_sym: str, align_arg: str) -> str {
+    let (raw, align) = if align_arg.is_empty() { ("__blood_buf_grow_pack", "") } else { ("__blood_buf_grow_pack_aligned", "i64 %elem_align, ") }
+    let sym = "@$raw"
+    if !trap_has_site_key(mut fe.traps, sym) {
+        push_linkonce_helper(
+            mut fe, raw, "fastcc i64 ${sym}(i64 %data, i64 %len, i64 %cap, i64 %elem_size, ${align}i64 %site) noinline",
+            "entry:\n  %v = call fastcc { i64, i64 } ${grow_sym}(i64 %data, i64 %len, i64 %cap, i64 %elem_size, ${align}i64 %site)\n  %w = extractvalue { i64, i64 } %v, 0\n  ret i64 %w\n}\n",
+        )
+    }
+    sym
+}
 
 /// Copies a place's static (`cap == 0`) block onto the heap through one shared, lifetime-scoped
 /// 24-byte entry-block handle temp per function: the place's own address never reaches the
@@ -475,11 +497,16 @@ priv fn ensure_buf_reserve_helper(mut fe: FnEmitter, grow_sym: str, align_kind: 
     let pal = ptr_bytes(pw)
     let w = cold_branch_prof(ColdEdge.Then)
     let align_param = if align_kind is .Explicit { "i64 %elem_align, " } else { "" }
-    let b32_zero = if pw is PtrWidth.B32 { "  store i64 0, ptr %p, align 8\n" } else { "" }
+    let grow_ir = if pw is PtrWidth.B32 {
+        let pack = ensure_buf_grow_pack_helper(mut fe, grow_sym, align_param)
+        "  %v = call fastcc i64 ${pack}(i64 %data, i64 %l, i64 %c, i64 %elem_size, ${align_param}i64 %site)\n  %d = trunc i64 %v to i32\n  %nc = lshr i64 %v, 32\n  %gh = inttoptr i32 %d to ptr\n  store i64 0, ptr %p, align 8\n"
+    } else {
+        "  %v = call fastcc { i64, i64 } ${grow_sym}(i64 %data, i64 %l, i64 %c, i64 %elem_size, ${align_param}i64 %site) noinline\n  %d = extractvalue { i64, i64 } %v, 0\n  %nc = extractvalue { i64, i64 } %v, 1\n  %gh = inttoptr i64 %d to ptr\n"
+    }
     let commit_ir = if mode is .Commit { "  %want = add nuw i64 %l, 1\n  store i64 %want, ptr %lp, align 8\n" } else { "" }
     // Keep `noinline` without `cold`: `!prof` weights the branch cold when dynamic, while
     // call-site `cold` makes LLVM mark callers `cold minsize` when a grow is proved taken.
-    let body = "entry:\n  %h = load ptr, ptr %p, align 8\n  %lp = getelementptr inbounds ${ht}, ptr %p, i64 0, i32 1\n  %l = load i64, ptr %lp, align 8\n  %cp = getelementptr inbounds ${ht}, ptr %p, i64 0, i32 2\n  %c = load i64, ptr %cp, align 8\n  %full = icmp uge i64 %l, %c\n  br i1 %full, label %grow, label %write${w}\ngrow:\n  %data = ptrtoint ptr %h to i64\n  %v = call fastcc { i64, i64 } ${grow_sym}(i64 %data, i64 %l, i64 %c, i64 %elem_size, ${align_param}i64 %site) noinline\n  %d = extractvalue { i64, i64 } %v, 0\n  %nc = extractvalue { i64, i64 } %v, 1\n  %gh = inttoptr i64 %d to ptr\n${b32_zero}  store ptr %gh, ptr %p, align ${pal}\n  store i64 %nc, ptr %cp, align 8\n  br label %write\nwrite:\n  %wh = phi ptr [ %h, %entry ], [ %gh, %grow ]\n${commit_ir}  %off = mul nuw i64 %l, %elem_size\n"
+    let body = "entry:\n  %h = load ptr, ptr %p, align 8\n  %lp = getelementptr inbounds ${ht}, ptr %p, i64 0, i32 1\n  %l = load i64, ptr %lp, align 8\n  %cp = getelementptr inbounds ${ht}, ptr %p, i64 0, i32 2\n  %c = load i64, ptr %cp, align 8\n  %full = icmp uge i64 %l, %c\n  br i1 %full, label %grow, label %write${w}\ngrow:\n  %data = ptrtoint ptr %h to i64\n${grow_ir}  store ptr %gh, ptr %p, align ${pal}\n  store i64 %nc, ptr %cp, align 8\n  br label %write\nwrite:\n  %wh = phi ptr [ %h, %entry ], [ %gh, %grow ]\n${commit_ir}  %off = mul nuw i64 %l, %elem_size\n"
     let hfe = plain_frame()
     hfe.ptr_width = pw
     emit_unsigned_gep(mut body, hfe, "%ep", "%epi", "i8", "%wh", "%off")
