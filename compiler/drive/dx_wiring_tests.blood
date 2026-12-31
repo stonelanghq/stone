@@ -1196,3 +1196,63 @@ test "dx wiring: std.os.Libc suggests ffi: Ffi {} and builds cleanly once added"
         assert custom_empty.text.contains("ffi.symbols does not admit C symbol abs")
     }
 }
+
+/// The hint `f` is refused with in a file that declares what its samples use.
+priv fn dx_kept_hint(f: str) -> str needs { std.os.Libc } fails { NotFound, std.sys.IoError, blood.store_v2.DiskFault, ImportFault, blood.query.QueryFault } {
+    let src = """
+        namespace own;
+        struct Tag { text: str }
+        struct Row { name: str, tag: Tag, names: [str; 2], tags: [Tag; 2] }
+        fn run(f: () -> str) -> u64 { let _ = f(); 1 }
+        fn keep(move s: str) {}
+        $f
+        """
+    let (d, ctx) = dx_stage_and_check_diag(src, "own.f")?
+    let fault = blood.drive_core.Fault.rejected(blood.drive_core.Stage.Access, "own.f", [d])
+    let text = blood.diag.render_fault_with_store_context(fault, ctx, blood.diag.RenderFormat.Compact)
+    let at = text.find("hint: ")?
+    "${text[at + 6..text.len()].trim()}"
+}
+
+test "dx wiring: a value kept past a borrow is told how to copy the expression written" {
+    provide { std.os.Libc } {
+        let or_move = "here, or change parameter `r` to `move r: T` (and pass `move` at call sites)"
+        for (f, want) in [
+            ("fn f(r: Row) -> str { r.name }", "use `r.name.clone()` $or_move"),
+            ("fn f(r: Row) -> str { r.tag.text }", "use `r.tag.text.clone()` $or_move"),
+            ("fn f(r: Row) -> Tag { r.tag }", "use `r.tag.clone()` $or_move"),
+            ("fn f(r: str) -> str { r }", "use `r.clone()` $or_move"),
+            ("fn f(r: Row) -> Tag { Tag { text: r.name } }", "use `r.name.clone()` $or_move"),
+            ("fn f(r: Row) { keep(move r.name) }", "use `r.name.clone()` $or_move"),
+            // `n` is the text itself here, so copying all of `r` was never needed.
+            ("fn f(r: Row) -> str { let n = r.name; n }", "use `n.clone()` $or_move"),
+            ("fn f(r: Row) -> u64 { run({ => r.name }) }", "use `r.name.clone()` here, or `r.name[..]` to lend it"),
+            ("fn f(r: str) -> u64 { run({ => r }) }", "use `r.clone()` here, or `r[..]` to lend it"),
+            // The struct keeps the text, so a slice of it won't do.
+            ("fn f(r: Row) -> u64 { run({ => let t = Tag { text: r.name }; t.text }) }", "use `r.name.clone()` here"),
+        ] {
+            assert "$f: ${dx_kept_hint(f)?}" == "$f: $want"
+        }
+        for (f, copy) in [
+            ("fn f(r: Row) -> str { r.names[0] }", "r.names[0].clone()"),
+            ("fn f(r: Row, i: u64) -> Tag { r.tags[i + 1] }", "r.tags[i + 1].clone()"),
+            ("fn f(r: Row) -> str { let q = r; q.tag.text }", "q.tag.text.clone()"),
+        ] {
+            let hint = dx_kept_hint(f)?
+            assert "$f: $hint".contains("keep an owned copy (`$copy`") && !hint.contains(".to_owned()")
+        }
+    }
+}
+
+test "dx wiring: what those hints say to write is accepted" {
+    provide { std.os.Libc } {
+        for f in [
+            "fn f(r: Row) -> str { r.name.clone() }", "fn f(r: Row) -> str { r.names[0].clone() }",
+            "fn f(r: Row, i: u64) -> Tag { r.tags[i + 1].clone() }", "fn f(r: Row) -> str { let q = r; q.tag.text.clone() }",
+            "fn f(r: Row) -> u64 { run({ => r.name.clone() }) }", "fn f(r: Row) -> u64 { run({ => r.name[..] }) }",
+            "fn f(r: str) -> u64 { run({ => r[..] }) }",
+        ] {
+            assert "$f: ${try { dx_kept_hint(f)? } catch { NotFound => "accepted", _ => ? }}" == "$f: accepted"
+        }
+    }
+}

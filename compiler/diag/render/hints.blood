@@ -30,15 +30,36 @@ priv fn first_def_name(d: blood.Diag, names: blood.drive_core.SlotNames) -> Opti
 
 priv const VIEW_COPY_FORMS: str = "`.to_owned()` on a `view`, `.to_vec()` on a `[T]` slice, or `.clone()` on a `str` slice or borrowed value"
 
+/// The expression a value kept past its owner was written as, with its copy and its slice spelled
+/// out (`r.name.clone()`, `r.name[..]`). Each is empty where it wouldn't fit or the source isn't known.
+priv struct KeptValue { priv copy: str = "", priv lend: str = "" }
+
+/// Reads the refused expression back from `source` when it's a plain place: a name, a field, an index or a slice.
+priv fn kept_value(d: blood.Diag, source: str, resolved: Option<ResolvedSpan>) -> KeptValue {
+    if !(d.code is .MovedReadParam | .ViewEscapes) { return KeptValue {} }
+    let cause = blood.drive_core.decode_access_cause(d)
+    let .Some(form) = cause.copy_form else { return KeptValue {} }
+    let .Some(res) = resolved else { return KeptValue {} }
+    let .Some(surf) = parse_surface_for_path(res.span.path, source) else { return KeptValue {} }
+    let (lo, hi) = blood.drive_core.clamp_span(source, res.span.start, res.span.end)
+    let is_place = surf.exprs.any({ e =>
+        e.span.lo.to_u64() == lo && e.span.hi.to_u64() == hi && e.kind is .Path | .Field | .Index | .ByteSlice
+    })
+    let place = span_text(source, lo, hi)
+    if !is_place || place.contains("\n") { return KeptValue {} }
+    KeptValue { copy: "$place${form.call()}", lend: if cause.lend { "$place[..]" } else { "" } }
+}
+
 /// A kept view names the local and lender it carries and the spelling that keeps it legal
 /// (Pain #150: "borrowed view" alone named neither the value nor its lender).
-priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> str {
+priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>, kept: KeptValue) -> str {
+    let forms = if kept.copy != "" { "`${kept.copy}`" } else { VIEW_COPY_FORMS }
     let word = hint_word(d)
     let cause = blood.drive_core.decode_access_cause(d)
     if word != "" && word != "borrowed view" && !blood.drive_core.is_access_cause_tag(word) {
         let Option.Some(idx) = breach_parameter(cause.param, word) else { return "" }
         let pname = raw_local_name(idx, pres) ?? "<parameter>"
-        return "the result borrows a parameter that the signature's `from` rows leave out: name it (`-> view T from { $pname }`), or return an owned copy ($VIEW_COPY_FORMS)"
+        return "the result borrows a parameter that the signature's `from` rows leave out: name it (`-> view T from { $pname }`), or return an owned copy ($forms)"
     }
     let loc: Option<u64> = cause.local
     let len: Option<u64> = cause.lender
@@ -48,12 +69,13 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
         let bword = blood.drive_core.cause_local_word(cause, b, pres)
         let held = match loc { Option.Some(l) if l != b => "${blood.drive_core.cause_local_word(cause, l, pres)} keeps $bword, a `for` element", _ => "$bword is a `for` element" }
         let from = match len { Option.Some(l) => " borrowed from ${blood.drive_core.cause_local_word(cause, l, pres)}", Option.None => " the loop borrows" }
-        return "$held$from: keep an owned clone instead (`$bname.clone()`, or a clone of the part kept); `move $bname` moves only the borrow"
+        let part = if kept.copy != "" { forms } else { "`$bname.clone()`, or a clone of the part kept" }
+        return "$held$from: keep an owned clone instead ($part); `move $bname` moves only the borrow"
     }
     if par is Option.Some(p) {
         let pname = raw_local_name(p, pres) ?? "<parameter>"
         let pword = blood.drive_core.cause_local_word(cause, p, pres)
-        let remedy = "return `-> view T from { $pname }` to hand it back, keep an owned copy ($VIEW_COPY_FORMS), or take `move` if the caller can give it up"
+        let remedy = "return `-> view T from { $pname }` to hand it back, keep an owned copy ($forms), or take `move` if the caller can give it up"
         return match loc {
             Option.Some(l) if l != p => "${blood.drive_core.cause_local_word(cause, l, pres)} holds a view of $pword past its lender: $remedy"
             _ => "the view borrows $pword past its lender: $remedy"
@@ -62,13 +84,13 @@ priv fn view_escapes_hint(d: blood.Diag, pres: Option<blood.Presentation>) -> st
     if len is Option.Some(n) {
         let lword = blood.drive_core.cause_local_word(cause, n, pres)
         let prefix = if raw_local_name(n, pres) is Option.Some { "local " } else { "" }
-        let remedy = "keep an owned copy ($VIEW_COPY_FORMS; a local cannot escape via `from`), or `move` $lword if it is owned"
+        let remedy = "keep an owned copy ($forms; a local cannot escape via `from`), or `move` $lword if it is owned"
         return match loc {
             Option.Some(l) if l != n => "${blood.drive_core.cause_local_word(cause, l, pres)} holds a view of $prefix$lword past its scope: $remedy"
             _ => "the view borrows $prefix$lword past its scope: $remedy"
         }
     }
-    let remedy = "keep an owned copy where it is kept ($VIEW_COPY_FORMS), give the owner up with `move` if the caller can, or return `-> view T from { <parameter> }` to hand that parameter back"
+    let remedy = "keep an owned copy where it is kept ($forms), give the owner up with `move` if the caller can, or return `-> view T from { <parameter> }` to hand that parameter back"
     match loc {
         Option.Some(l) => "${blood.drive_core.cause_local_word(cause, l, pres)} is a borrowed view kept past its lender: $remedy"
         Option.None => "the view is kept past what it borrows: $remedy"
@@ -332,9 +354,12 @@ priv fn linear_not_consumed_hint(d: blood.Diag, pres: Option<blood.Presentation>
 /// The sentence the diagnostics that cost real models an extra turn did not say: what to
 /// write, in the spelling Blood accepts. Empty for every other code, so no fault grows a line
 /// it did not earn.
-pub fn diag_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
+pub fn diag_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str { diag_hint_kept(d, names, KeptValue {}) }
+
+/// [[diag_hint]], naming the expression in `kept` where a copy of it is the fix.
+priv fn diag_hint_kept(d: blood.Diag, names: blood.drive_core.SlotNames, kept: KeptValue) -> str {
     match d.code {
-        blood.Code.ViewEscapes => view_escapes_hint(d, names.pres)
+        blood.Code.ViewEscapes => view_escapes_hint(d, names.pres, kept)
         blood.Code.ServiceWiring => service_wiring_hint(d, names)
         blood.Code.LayerServiceMismatch => layer_service_mismatch_hint(d, names)
         blood.Code.ConventionMismatch => convention_mismatch_hint(d, names.pres)
@@ -360,9 +385,12 @@ pub fn diag_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
             if c.param is .Some(p) {
                 if raw_local_name(p, names.pres) is .Some(pname) {
                     let head = "change parameter `$pname` to `move $pname: T`"
+                    if kept.copy != "" { return "use `${kept.copy}` here, or $head (and pass `move` at call sites)" }
                     "$head (and pass `move` at call sites), or pass `$pname.clone()` here"
                 } else { "" }
             } else if c.capture is .Some(cap) {
+                if kept.lend != "" { return "use `${kept.copy}` here, or `${kept.lend}` to lend it" }
+                if kept.copy != "" { return "use `${kept.copy}` here" }
                 let cap_idx: Option<u64> = match cap {
                     .Named { local: idx } => .Some(idx)
                     .Unnamed => .None
@@ -969,7 +997,7 @@ priv fn diag_hint_resolved(d: blood.Diag, names: blood.drive_core.SlotNames, sou
     let next_catch = newline_catch_hint(d, source, resolved)
     if next_catch != "" { return next_catch }
     let while_true = while_true_hint(d, source, resolved)
-    if while_true != "" { while_true } else { diag_hint(d, names) }
+    if while_true != "" { while_true } else { diag_hint_kept(d, names, kept_value(d, source, resolved)) }
 }
 
 priv fn fault_hint_resolved(why: blood.drive.Why, names: blood.drive_core.SlotNames, source: str, resolved: Option<ResolvedSpan>) -> str {
