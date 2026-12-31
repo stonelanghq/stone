@@ -2,7 +2,7 @@
 
 Every speed claim in Vial needs a benchmark run anyone can repeat, and no pull request may slow a gated suite past its limit. `tools/vial/bench/` checks that. It runs Vial's gated suites through Blood's own `blood-dev bench-run`, compares them with a saved baseline, and writes the result as Markdown for the pull request.
 
-To compare Vial with Blood instead, see [Vial against Blood](performance.md).
+To compare Vial with Blood or Rust instead, see [Vial against Blood and Rust](performance.md).
 
 ## Gated suites
 
@@ -64,9 +64,9 @@ A row the baseline has and the new report lacks also fails. `bench-run` skips a 
 
 ## Comparing with the same design in Rust
 
-`rg`, `jq`, `zstd` and SQLite are different designs, so they show how fast Vial's tools are, not what the language costs. That takes the same algorithm, data structures and thread count in both languages, Rust built with overflow checks as Blood's release builds are, the same target CPU, and identical output before any time counts.
+`rg`, `jq`, `zstd` and SQLite are different designs, so they show how fast Vial's tools are, not what the language costs. That takes the same algorithm, data structures and thread count in both languages, and identical output before any time counts.
 
-The gate has no such comparison. [`AGENTS.md`](../../AGENTS.md) limits Rust sources to three places under `bench/`, and none belongs to a gated suite.
+The gate has no such comparison. The [scoreboard](performance.md#against-rust) does, for small programs, against Rust's default release build.
 
 ## Running the gate
 

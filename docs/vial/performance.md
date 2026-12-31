@@ -1,4 +1,4 @@
-# Vial against Blood
+# Vial against Blood and Rust
 
 Vial has to be measurably faster than Blood. The scoreboard shows whether it is: it builds the same programs with Blood and with Vial, runs them in turn, and puts a Vial / Blood ratio on every row. Below 1.00, Vial used fewer processor cycles.
 
@@ -43,6 +43,20 @@ The programs do come from your working folder. The table names its commit, and s
 
 The run stops with exit code `4` if the 1-minute load average is above 0.5. It looks before it builds. A run that can fail on a slower row looks again right before the first round: its own builds raise the load, so it waits up to 5 minutes for that to pass. `--max-load LOAD` raises that and `--no-check-quiet` drops it, for a quick look while other work is running. The table then says it isn't for publishing. Only publish tables from a quiet machine.
 
+## Against Rust
+
+```sh
+target/vial-bench --versus-rust cargo --vial target/toolchains/vial --markdown-out target/rust.md
+```
+
+It compares Vial with the same programs in Rust, by the same rules, and takes the same options. They're in [`rust/`](../../tools/vial/bench-vs-blood/rust), and only use Rust's standard library. Each has the algorithm and data of the Vial one, is written the way Rust usually is, and has to print the same answer.
+
+- **Build:** a plain `cargo build --release` with the version that `rust-toolchain.toml` pins. [rustup](https://rustup.rs) installs Rust and picks that version by itself.
+- **Overflow:** Vial stops when a number overflows. A Rust release build doesn't check, so Vial does more work on some rows, and the ratio counts that against it.
+- **Rows without Rust:** `rust/missing.txt` lists them. The command-line tools have no Rust twin either: `rg` or `jq` would compare designs, not languages.
+
+A new row needs a Rust version or a line in `missing.txt`. Without either, the run ends with exit code `3`.
+
 ## Before and after a change
 
 `--before` compares two commits of this repository instead, and fails when a row got slower. It's for pull requests that change speed, and for merging Anomaly's work:
@@ -82,11 +96,11 @@ Code can get slower without running more instructions. So a busy machine can't c
 | `3` | A build failed, which stops the run before anything is timed. Or a row was left out because a program failed or gave no useful numbers. The table then has the other rows, and slower ones are named too |
 | `4` | The machine is busier than the load limit |
 
-`--versus` has the same exit codes, and only ends with `1` if you add `--fail-on-regression`. The benchmark gate has its own: there `3` means the machine is busy.
+`--versus` and `--versus-rust` have the same exit codes, and only end with `1` if you add `--fail-on-regression`. The benchmark gate has its own: there `3` means the machine is busy.
 
 ## Read it
 
-- **Vial / Blood** is Vial's median cycles over Blood's. The worst rows for Vial come first.
+- **Vial / Blood** is Vial's median cycles over Blood's, or over Rust's in its own table. The worst rows for Vial come first.
 - **Instructions** is the same ratio for instructions, which a busy machine disturbs far less. If it says 1.00 and the cycles don't, suspect noise or memory layout before the change.
 - **Vial is** `ahead` or `behind` only when the medians differ by more than 3% and nine rounds in ten agree, and that still holds after a second set of rounds. Everything else is `level`.
 

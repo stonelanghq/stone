@@ -460,6 +460,8 @@ priv struct VersusScript {
     priv differing: str = "",
     /// Part of the path of programs that crash.
     priv crashing: str = "nothing",
+    /// The row that Rust's program doesn't know.
+    priv crashing_arg: str = "nothing",
 }
 
 priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
@@ -476,6 +478,7 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
         }
         if command.args.contains("status") { return bench_output(0, script.changed) }
         if command.args.contains("HEAD") { return bench_output(0, "dddddddddddddddd\n") }
+        if command.program == "cargo" && command.args == ["--version"] { return bench_output(0, "cargo 1.101.0 in ${command.cwd}\n") }
         if command.args == ["--version"] { return bench_output(0, "blood 0.0.25 from ${command.program}\n") }
         let on_linux = command.program == "perf"
         if on_linux && script.perf_error != "" { return std.sys.Output { status: .Code { code: 255 }, stdout: "", stderr: script.perf_error.clone() } }
@@ -487,6 +490,7 @@ priv layer std.sys.Process.Versus(move script: VersusScript): std.sys.Process ne
         if command.args.contains("show") { return bench_output(0, rows) }
         // A revision's commit has another name, so that taking one for the other shows.
         if program == "git" { return bench_output(0, "${command.args[command.args.len() - 1].replace("^{commit}", "-commit")}\n") }
+        if program.contains("/rust/") && command.args.contains(script.crashing_arg) { return bench_output(2, "") }
         if program.contains(script.crashing) { return bench_output(139, "") }
         let by_vial = program.contains("/bin/vial-") || program.contains("/bin/after-")
         let cycles = if by_vial { script.vial_cycles } else { script.blood_cycles }
@@ -674,11 +678,12 @@ test "on Linux, a busy machine and one that can't count stop the scoreboard" {
 test "scoreboard options that contradict each other are refused before anything runs" {
     provide { GateHost } {
         assert refusal(["--versus", "/old"])? == (2, "vial-bench: --versus needs --vial DIR\n")
-        assert refusal(["--vial", "/new"])? == (2, "vial-bench: --vial needs --versus DIR or --before REV\n")
+        assert refusal(["--vial", "/new"])? == (2, "vial-bench: --vial needs --versus DIR, --versus-rust CARGO or --before REV\n")
+        assert refusal(["--versus-rust", "cargo"])? == (2, "vial-bench: --versus-rust needs --vial DIR\n")
         for (flag, value) in [("--dry-run", ""), ("--suites", "ui"), ("--blood-test-profile", "quick"), ("--pin-core", "0"), ("--collect-counters", ""), ("--blood", "/b"), ("--blood-dev", "blood-dev"), ("--corpus", "/c"), ("--out", "bench/out/vial-gate.json"), ("--compare", "/a.json"), ("--candidate", "/a.json"), ("--all-rows", "")] {
             let args: Vec<str> = ["--versus", "/old", "--vial", "/new", flag.clone()]
             if !value.is_empty() { args.push(value.clone()) }
-            assert refusal(args)? == (2, "vial-bench: --versus and --before can't be combined with ${flag}\n")
+            assert refusal(args)? == (2, "vial-bench: --versus, --versus-rust and --before can't be combined with ${flag}\n")
         }
         assert refusal(["--versus", "/old", "--vial", "/new", "--max-load", "2", "--no-check-quiet"])? == (2, "vial-bench: --max-load and --no-check-quiet contradict each other\n")
         for limit in ["nan", "-1", "low"] {
@@ -691,20 +696,61 @@ test "scoreboard options that contradict each other are refused before anything 
         assert std.sys.Stdio.Capture.stderr_text()? == "vial-bench: workloads.tsv gives x.main different packages in different rows: b\ttwo\tx.main\t1\n"
         std.sys.Fs.remove("/spawned")?
         assert run_scoreboard(["--fail-on-regression", "--allow", "nope"], VersusScript {})? == 2
-        assert refusal(["--after", "topic"])? == (2, "vial-bench: --after needs --versus DIR or --before REV\n")
+        assert refusal(["--after", "topic"])? == (2, "vial-bench: --after needs --before REV\n")
         assert refusal(["--versus", "/old", "--vial", "/new", "--after", "topic"])? == (2, "vial-bench: --after needs --before REV\n")
-        assert refusal(["--versus", "/old", "--before", "main"])? == (2, "vial-bench: --versus can't be combined with --before\n")
-        assert refusal(["--fail-on-regression"])? == (2, "vial-bench: --fail-on-regression needs --versus DIR or --before REV\n")
+        for pair in [["--versus", "/old", "--before", "main"], ["--versus", "/old", "--versus-rust", "cargo"], ["--versus-rust", "cargo", "--before", "main"]] {
+            assert refusal(pair)? == (2, "vial-bench: only one of --versus, --versus-rust and --before can be used at a time\n")
+        }
+        assert refusal(["--fail-on-regression"])? == (2, "vial-bench: --fail-on-regression needs --versus DIR, --versus-rust CARGO or --before REV\n")
         assert refusal(["--versus", "/old", "--vial", "/new", "--allow", "fib"])? == (2, "vial-bench: --allow needs --before REV or --fail-on-regression\n")
-        assert refusal(["--before", "main", "--vial", "/new"])? == (2, "vial-bench: --vial needs --versus DIR\n")
+        assert refusal(["--before", "main", "--vial", "/new"])? == (2, "vial-bench: --vial needs --versus DIR or --versus-rust CARGO\n")
         assert refusal(["--before", "main", "--runs", "2"])? == (2, "vial-bench: --runs must be at least 3 here (got 2)\n")
         assert refusal(["--commit", "topic"])? == (2, "vial-bench: --commit needs --build-toolchains DIR\n")
-        for (flag, value) in [("--dry-run", ""), ("--versus", "/old"), ("--vial", "/new"), ("--before", "main"), ("--after", "topic"), ("--allow", "fib"), ("--fail-on-regression", ""), ("--rows", "fib"), ("--runs", "10"), ("--max-load", "2"), ("--no-check-quiet", ""), ("--markdown", ""), ("--markdown-out", "/out.md")] {
+        for (flag, value) in [("--dry-run", ""), ("--versus", "/old"), ("--vial", "/new"), ("--versus-rust", "cargo"), ("--before", "main"), ("--after", "topic"), ("--allow", "fib"), ("--fail-on-regression", ""), ("--rows", "fib"), ("--runs", "10"), ("--max-load", "2"), ("--no-check-quiet", ""), ("--markdown", ""), ("--markdown-out", "/out.md")] {
             let args: Vec<str> = ["--build-toolchains", "/built", flag.clone()]
             if !value.is_empty() { args.push(value.clone()) }
             assert refusal(args)? == (2, "vial-bench: --build-toolchains can't be combined with ${flag}\n")
         }
         assert !std.sys.Fs.exists("/spawned")?
+    }
+}
+
+/// Compares Vial with Rust over [[WORKLOADS]], of which Rust has all but the ones in `missing`.
+priv fn run_against_rust(args: [str], missing: str, move script: VersusScript) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { cli.Usage, std.sys.IoError } {
+    save_fixture("/repo/tools/vial/bench-vs-blood/workloads.tsv", "${WORKLOADS}files\tprograms\tworkloads.main\t-\tfiles\t{inputs}/log.txt\nmd5\tprograms\tworkloads.main\t5\tmd5\t{repeats}\n")?
+    save_fixture("/repo/tools/vial/bench-vs-blood/rust/missing.txt", missing)?
+    if std.sys.Fs.exists("/spawned")? { std.sys.Fs.remove("/spawned")? }
+    std.sys.Stdio.Capture.clear_stderr()
+    let argv: Vec<str> = ["--repo", "/repo", "--versus-rust", "cargo", "--vial", "/new", "--markdown-out", "/out.md"]
+    argv.append_cloned(args.to_vec())
+    let options = cli.parse<Options>(argv)?
+    provide { std.sys.Process.Versus(move script) } { run_cli(options) }
+}
+
+test "Vial and Rust run the rows both have, and Cargo builds where its compiler is pinned" {
+    provide { GateHost } {
+        assert run_against_rust([], "# a reason\nmd5\n", VersusScript { vial_cycles: 500 })? == 0
+        let spawned = read_fixture("/spawned")?
+        assert spawned.count("cargo build") == 1 && spawned.contains("\ncargo build --release --locked --target-dir /repo/target/versus/bin/rust\n")
+        assert spawned.contains("/bin/rust/release/workloads fib 36\n") && spawned.contains("/bin/vial-workloads.main fib 36\n")
+        // Cargo can't build the Blood program that writes the input files.
+        assert spawned.contains(" /new/blood --db /repo/target/versus/sources/inputs-workloads.main/vial-store build workloads.main ")
+        assert spawned.contains("/bin/rust/release/workloads files /repo/target/versus/inputs/log.txt\n")
+        assert !spawned.contains("bjq") && !spawned.contains("md5")
+        let table = read_fixture("/out.md")?
+        assert table.contains("| Rust | `cargo 1.101.0 in /repo/tools/vial/bench-vs-blood/rust` | - | - |\n")
+        assert table.contains("| all 2 |\n") && table.contains("Vial is ahead on 2 of 2 workloads") && !table.contains("Blood") && !table.contains("**Not")
+        assert run_against_rust(["--max-load", "2"], "md5\n", VersusScript {})? == 0
+        assert read_fixture("/out.md")?.contains("**Not for publishing: ")
+        assert run_against_rust(["--fail-on-regression", "--rows", "fib"], "md5\n", VersusScript { vial_cycles: 1500 })? == 1
+    }
+}
+
+test "a row that's neither in Rust nor in its list of missing ones fails the run" {
+    provide { GateHost } {
+        assert run_against_rust([], "", VersusScript { crashing_arg: "md5" })? == 3
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("vial-bench: left out: md5: a program failed\n")
+        assert read_fixture("/out.md")?.contains("| `fib` |")
     }
 }
 
