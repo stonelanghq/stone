@@ -87,7 +87,7 @@ priv fn recursive_plan(mut env: Scope, body: Query, name: str, sql: str) -> Opti
     if body.bounds.len() > 0 { fail Error.Unsupported }
     let one: Query = arms[0]
     let batch: bool = arms.len() == 1 && body.order.len() == 0 && one.sources.len() == 1 &&
-        !one.distinct && one.group_by.len() == 0 && one.order.len() == 0 && one.limit is .None
+        !one.distinct && one.group_by.len() == 0 && one.order.len() == 0
     .Some(RecursivePlan { arms, dedup: union, batch, setup: fr })
 }
 
@@ -103,43 +103,52 @@ priv fn recursive_order_col(body: Query, k: OrderKey, cols: [ColSpec]) -> u64 fa
     if node.qualifier is .Some { fail Error.Unsupported }
     let nm: str = span_str(body.lits.view_of(), span)
     for i in 0..cols.len { if name_eq(cols[i].name, nm) { return i } }
-    // sqlite3: "1st ORDER BY term does not match any column in the result
-    // set" (the setup arm's names, not the CTE's column list).
-    fail Error.Sql { at: 0 }
+    // sqlite3 also takes a name from a recursive arm, or fails "1st ORDER BY
+    // term does not match any column in the result set"; this looks only at
+    // the setup arm's names.
+    fail Error.Unsupported
 }
 
 /// The queue: FIFO, or ordered by the body's ORDER BY (ties first in).
+/// Popped rows leave nothing behind: the FIFO drops its consumed head once
+/// it's half the Vec, and the heap holds its rows itself.
 priv struct RecQueue {
     priv rows: Vec<OutRow> = [],
     priv head: u64 = 0,
-    /// ORDER BY: a binary heap of indexes into `rows`.
-    priv heap: Vec<u64> = [],
-    priv keys: Vec<(u64, bool, NullPlacement)> = [],
+    /// ORDER BY: a binary heap of rows, `ord` numbering them in arrival order.
+    priv heap: Vec<OutRow> = [],
+    priv seq: u64 = 0,
+    priv keys: Vec<(u64, bool, NullPlacement, Collation)> = [],
 }
+
+priv fn rq_empty_row() -> OutRow { OutRow { vals: [], keys: [], ord: 0, bytes: 0 } }
 
 priv fn rq_len(q: RecQueue) -> u64 {
     if q.keys.len() > 0 { q.heap.len() } else { q.rows.len() - q.head }
 }
 
-priv fn rq_less(q: RecQueue, a: u64, b: u64) -> bool {
-    for k in q.keys {
-        let (col, desc, nulls) = k
-        let ord = compare_owned_term(nulls, desc, .Binary, q.rows[a].vals[col], q.rows[b].vals[col])
+priv fn rq_less(keys: [(u64, bool, NullPlacement, Collation)], a: OutRow, b: OutRow) -> bool {
+    for k in keys {
+        let (col, desc, nulls, coll) = k
+        let ord = compare_owned_term(nulls, desc, coll, a.vals[col], b.vals[col])
         if ord is .Less { return true }
         if ord is .Greater { return false }
     }
-    a < b
+    a.ord < b.ord
 }
 
 priv fn rq_push(mut q: RecQueue, move row: OutRow) {
-    q.rows.push(move row)
-    if q.keys.len() == 0 { return }
-    let i: u64 = q.rows.len() - 1
-    q.heap.push(i)
+    if q.keys.len() == 0 {
+        q.rows.push(move row)
+        return
+    }
+    row.ord = q.seq
+    q.seq += 1
+    q.heap.push(move row)
     let at: u64 = q.heap.len() - 1
     while at > 0 {
         let up: u64 = (at - 1) / 2
-        if !rq_less(q, q.heap[at], q.heap[up]) { break }
+        if !rq_less(q.keys.view_of(), q.heap[at], q.heap[up]) { break }
         q.heap.swap(at, up)
         at = up
     }
@@ -147,30 +156,33 @@ priv fn rq_push(mut q: RecQueue, move row: OutRow) {
 
 priv fn rq_pop(mut q: RecQueue) -> OutRow {
     if q.keys.len() == 0 {
-        let i: u64 = q.head
+        let row: OutRow = std.mem.replace(mut q.rows[q.head], rq_empty_row())
         q.head += 1
-        let row: OutRow = std.mem.replace(mut q.rows[i], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
         if q.head == q.rows.len() {
             q.rows.clear()
+            q.head = 0
+        } else if q.head >= 1024 && q.head * 2 >= q.rows.len() {
+            let rest: Vec<OutRow> = Vec.with_capacity(q.rows.len() - q.head)
+            for i in q.head..q.rows.len() { rest.push(std.mem.replace(mut q.rows[i], rq_empty_row())) }
+            q.rows = move rest
             q.head = 0
         }
         return row
     }
-    let top: u64 = q.heap[0]
     let last: u64 = q.heap.len() - 1
     q.heap.swap(0, last)
-    q.heap.truncate(last)
+    let top: OutRow = q.heap.pop() ?? rq_empty_row()
     let at: u64 = 0
     loop {
         let l: u64 = 2 * at + 1
         if l >= q.heap.len() { break }
         let r: u64 = l + 1
-        let m: u64 = if r < q.heap.len() && rq_less(q, q.heap[r], q.heap[l]) { r } else { l }
-        if !rq_less(q, q.heap[m], q.heap[at]) { break }
+        let m: u64 = if r < q.heap.len() && rq_less(q.keys.view_of(), q.heap[r], q.heap[l]) { r } else { l }
+        if !rq_less(q.keys.view_of(), q.heap[m], q.heap[at]) { break }
         q.heap.swap(m, at)
         at = m
     }
-    std.mem.replace(mut q.rows[top], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
+    top
 }
 
 /// A row's UNION key: equal values (1 and 1.0, or texts equal under the
@@ -216,6 +228,7 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
         let got: Relation = relation()
         let sink = Output.memory()
         let _ = run_query(mut p, mut setup, s, mut env, Run { destination: .Typed, depth }, mut got, mut sink)?
+        apply_relation_real_affinity(mut got)
         if ai == 0 {
             out = move got
         } else {
@@ -228,7 +241,9 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
     let width: u64 = out.cols.len()
     let queue = RecQueue {}
     for k in body.order {
-        queue.keys.push((recursive_order_col(body, k, out.cols.view_of())?, k.desc, k.nulls))
+        let col: u64 = recursive_order_col(body, k, out.cols.view_of())?
+        let coll: Collation = if out.cols[col].has_coll { out.cols[col].coll } else { .Binary }
+        queue.keys.push((col, k.desc, k.nulls, coll))
     }
     name_relation(mut out, columns, env.hash_key)?
     let seen = std.SecureMap.with_key<Vec<u8>, u8>(env.hash_key)
@@ -277,6 +292,7 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
         } else { 1 }
         let cur = relation()
         cur.cols = out.cols.clone()
+        let cur_bytes: u64 = 0
         let stop: bool = false
         for _ in 0..take {
             let row: OutRow = rq_pop(mut queue)
@@ -295,12 +311,16 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
                     env.rec_capped = true
                 }
             }
-            charged -= b
-            env.retained -= b
+            cur_bytes += b
             cur.rows.push(move row)
             if stop { break }
         }
-        if stop { break }
+        // The rows handed to the arms stay charged until the arms have run.
+        if stop {
+            charged -= cur_bytes
+            env.retained -= cur_bytes
+            break
+        }
         env.tables[table] = move cur
         env.bindings[id.raw].state = .Ready
         for arm in plan.arms {
@@ -321,6 +341,7 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
                 env.bindings[id.raw].state = .Resolving
                 fail Error.Sql { at: 0 }
             }
+            apply_relation_real_affinity(mut got)
             for row in move got.rows {
                 if plan.dedup {
                     rec_row_key(row, out.cols.view_of(), mut key)
@@ -336,6 +357,8 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
             }
         }
         env.bindings[id.raw].state = .Resolving
+        charged -= cur_bytes
+        env.retained -= cur_bytes
     }
     out
 }
@@ -351,6 +374,29 @@ priv fn rec_cap_for(q: Query, env: Scope) -> Option<(u64, u64)> {
     let src = q.sources[0]
     if src.sql.len > 0 || !(src.tvf_kind is .None) || src.in_main { return .None }
     let .Some(id) = lookup_cte(env, src.name) else { return .None }
+    // SQLite evaluates a CTE read twice once; a capped read stands apart, so
+    // it must give the full result's first rows: no random() or counters.
+    let body_sql: str = match env.bindings[id.raw].state {
+        .Pending(b) | .Described(b) | .ReadyOuter(b) => b.sql.clone(),
+        _ => return .None,
+    }
+    if rec_body_varies(body_sql) { return .None }
     let want: u64 = if n > std.u64.MAX - q.offset { std.u64.MAX } else { n + q.offset }
     .Some((id.raw, want))
+}
+
+/// A CTE body that can give other rows each time it runs (RNG, change
+/// counters).
+priv fn rec_body_varies(sql: str) -> bool {
+    let b: [u8] = sql
+    let t: Token = lex_at(b, 0)
+    while t.kind != TK_END && t.kind != TK_BAD {
+        let n: Token = lex_at(b, tok_after(t))
+        if tok_punct(b, n, '(') && (tok_is(b, t, "random") || tok_is(b, t, "randomblob") ||
+            tok_is(b, t, "changes") || tok_is(b, t, "total_changes") || tok_is(b, t, "last_insert_rowid")) {
+            return true
+        }
+        t = n
+    }
+    false
 }
