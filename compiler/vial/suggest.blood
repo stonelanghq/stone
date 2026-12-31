@@ -17,6 +17,13 @@ pub struct FnSource {
     exprs: Vec<std.meta.ExprNode>
     pats: Vec<std.meta.PatNode>
     spans: Vec<blood.ingest.ExprSpan>
+    /// The indexes that Blood's prover still checks.
+    open: Set<u64> = Set.new()
+    /// The expressions whose own code writes none of this function's variables. What a call does behind that, say to an
+    /// atomic, isn't known. So one of these may still come to something else the next time.
+    quiet: Set<u64> = Set.new()
+    /// The expressions that read the length of a list or a text and do nothing else.
+    lengths: Set<u64> = Set.new()
 }
 
 /// How one loop could be written.
@@ -34,15 +41,18 @@ pub struct LoopFix {
     edits: Vec<blood.rewrite.SpanEdit> = []
 }
 
-pub fn FnSource.of(def: blood.Def, name: blood_core.DefName, at: blood.diag.StoreSpanContext) -> Option<FnSource> {
+/// Reads a function's source, and `f`, the code it was compiled to.
+pub fn FnSource.of(def: blood.Def, name: blood_core.DefName, at: blood.diag.StoreSpanContext, f: compiler.BirFunction) -> Option<FnSource> {
     let start = at.anchor?.file_byte_lo.to_u64()
     let .Fn { func } = def.kind else { return .None }
     if at.smap.expr_spans.len() != def.exprs.len() { return .None }
-    .Some(FnSource {
+    let s = FnSource {
         name: name.clone(), path: at.path.clone(), start
         text: at.item_text[at.smap.prefix_bytes.to_u64()..at.item_text.len()].clone(), body: func.body.id
         exprs: def.exprs.clone(), pats: def.pats.clone(), spans: at.smap.expr_spans.clone()
-    })
+    }
+    s.read_code(f)
+    .Some(s)
 }
 
 priv fn FnSource.span(s: FnSource, at: u64) -> (u64, u64) {
@@ -117,24 +127,12 @@ priv fn number_in(node: std.meta.ExprNode) -> Option<i64> {
     if n < 1 << 30 { .Some(n.to_i64()) } else { .None }
 }
 
-/// For a call such as `x.len()`, the place of `x` and the method's name.
-priv fn FnSource.method(s: FnSource, at: u64) -> Option<(u64, str)> {
-    let .Call { args, .. } = s.exprs[at] else { return .None }
-    if args.len() != 1 { return .None }
-    let (receiver, call) = (s.words(args[0].value.id), s.words(at))
-    if !call.starts_with("$receiver.") || !call.ends_with("()") { return .None }
-    .Some((args[0].value.id, call[receiver.len() + 1..call.len() - "()".len()].clone()))
-}
-
-/// Methods that leave what they're called on as it is. For any other, such as `xs.push(1)`, the source doesn't say.
-priv const READING: [str; 11] = ["len", "to_u8", "to_u16", "to_u32", "to_u64", "to_i8", "to_i16", "to_i32", "to_i64", "to_f32", "to_f64"]
-
 /// Whether `at` is a variable, a constant, a field, or a length. Reading it again gives the same and costs nothing.
 priv fn FnSource.is_plain(s: FnSource, at: u64) -> bool {
     match s.exprs[at] {
         .Local | .Param | .Def => true
         .Field { base, .. } => s.is_plain(base.id)
-        .Call => s.method(at) is .Some((receiver, name)) && name == "len" && s.is_plain(receiver)
+        .Call { args, .. } => s.lengths.contains(at) && args.all({ arg => s.is_plain(arg.value.id) })
         _ => false
     }
 }
@@ -204,10 +202,10 @@ priv fn FnSource.write(s: FnSource, place: u64, mut turn: Turn) {
 
 /// Notes in `turn` what the call at `at` may write.
 priv fn FnSource.write_args(s: FnSource, at: u64, args: Vec<std.meta.CallArg>, mut turn: Turn) {
-    if s.method(at) is .Some((_, name)) { for known in READING { if known == name { return } } }
     for arg in args {
+        // `xs.push(1)` changes `xs`, and the source doesn't say so. The compiled code does.
         let is_receiver = s.span(arg.value.id).0 == s.span(at).0
-        if is_receiver || !(arg.convention is .Read) { s.write(arg.value.id, mut turn) }
+        if !(arg.convention is .Read) || (is_receiver && !s.quiet.contains(at)) { s.write(arg.value.id, mut turn) }
     }
 }
 
@@ -302,8 +300,8 @@ priv fn LoopFix.row(mut fix: LoopFix, s: FnSource, list: str) -> str {
     }
 }
 
-/// How to write the loop at `at` so that its checks on `open` indexes can go.
-priv fn FnSource.fix(s: FnSource, at: u64, nth: u64, open: Set<u64>) -> Option<LoopFix> {
+/// How to write the loop at `at` so that its checks can go.
+priv fn FnSource.fix(s: FnSource, at: u64, nth: u64) -> Option<LoopFix> {
     let .For { each } = s.exprs[at] else { return .None }
     let .Range { end, .. } = each.source else { return .None }
     let .Bind { name: counter } = s.pats[each.binder.id] else { return .None }
@@ -315,7 +313,7 @@ priv fn FnSource.fix(s: FnSource, at: u64, nth: u64, open: Set<u64>) -> Option<L
     for id in turn.reached {
         let .Index { base, index } = s.exprs[id] else { continue }
         let used = s.variables(base.id)
-        if !open.contains(id) || !turn.keeps(used) { continue }
+        if !s.open.contains(id) || !turn.keeps(used) { continue }
         let .Some(room) = s.room(index.id, turn, end) else { continue }
         if s.is_plain(base.id) { add_need(mut needs, s.words(base.id), room); continue }
         if !s.is_item(base.id, turn) || used.any({ v => turn.written.contains(v) }) { continue }
@@ -336,20 +334,52 @@ priv fn FnSource.fix(s: FnSource, at: u64, nth: u64, open: Set<u64>) -> Option<L
     .Some(fix)
 }
 
-/// The index behind each check that Blood's prover left in `f`.
-priv fn FnSource.open_indexes(s: FnSource, f: compiler.BirFunction) -> Set<u64> {
-    let open: Set<u64> = Set.new()
+/// Takes in what `f`, the code that `s` was compiled to, says about its expressions.
+priv fn FnSource.read_code(mut s: FnSource, f: compiler.BirFunction) {
     for p in blood.vial.promises_of(f, { _ => 0 }).list {
         if !(p.kind is .Bounds && p.proof is .Open) { continue }
-        if p.origin is .Some(origin) && named_index(s.exprs, origin.to_u64()) is .Some(at) { let _ = open.insert(at) }
+        if p.origin is .Some(origin) && named_index(s.exprs, origin.to_u64()) is .Some(at) { let _ = s.open.insert(at) }
     }
-    open
+    let writing: Set<u64> = Set.new()
+    for block in f.blocks {
+        for inst in block.insts {
+            let .Some(origin) = inst.origin else { continue }
+            let at = origin.to_u64()
+            let written: Vec<u32> = []
+            compiler.op_push_writes(inst.op, mut written)
+            let _ = if written.is_empty() { s.quiet.insert(at) } else { writing.insert(at) }
+        }
+    }
+    for at in writing.items_view() { let _ = s.quiet.remove(at) }
+    s.lengths = length_reads(f)
 }
 
-/// Every loop in `s` that could do with a line, given the code it was compiled to.
-pub fn FnSource.loop_fixes(s: FnSource, f: compiler.BirFunction) -> Vec<LoopFix> {
-    let open = s.open_indexes(f)
+/// The expressions that `f` reads one length for, and does nothing else.
+priv fn length_reads(f: compiler.BirFunction) -> Set<u64> {
+    // The register each length is read into.
+    let lengths: Map<u64, u32> = Map.new()
+    let others: Set<u64> = Set.new()
+    for block in f.blocks {
+        for inst in block.insts {
+            let .Some(origin) = inst.origin else { continue }
+            let at = origin.to_u64()
+            match inst.op {
+                // A `Vec` is loaded before its length is read, and the end of a range is stored after that.
+                .LoadPlace => ()
+                .StorePlace { src, .. } if lengths.lookup(at) == .Some(src) => ()
+                .SliceLen { dst, .. } | .BufLen { dst, .. } | .StrLen { dst, .. } if !lengths.contains(at) => lengths.insert(at, dst)
+                _ => { let _ = others.insert(at) }
+            }
+        }
+    }
+    let out: Set<u64> = Set.new()
+    for (at, _) in lengths.entries() { if !others.contains(at) { let _ = out.insert(at) } }
+    out
+}
+
+/// Every loop in `s` that could do with a line.
+pub fn FnSource.loop_fixes(s: FnSource) -> Vec<LoopFix> {
     let statements = s.statements()
     let loops = [at for at in 0..s.exprs.len() if s.exprs[at] is .For]
-    [fix for nth in 0..loops.len() if statements.contains(loops[nth]) && s.fix(loops[nth], nth, open) is .Some(fix)]
+    [fix for nth in 0..loops.len() if statements.contains(loops[nth]) && s.fix(loops[nth], nth) is .Some(fix)]
 }
