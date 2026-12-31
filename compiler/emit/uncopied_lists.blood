@@ -1,0 +1,86 @@
+/// Which lists of a program never hold a constant's block: see `compiler/llvm/glue/uncopied.blood`.
+namespace blood.emit;
+
+/// Whether this link sees everything that could put a constant's block in a list.
+///
+/// A hot-reload image or a static library can get one from another image, and so can a native program
+/// from a library it loads while it runs. A wasm32 module can't: it's one image, and a package can't
+/// ask for an imported memory (`pkg_link_ok`). `Library` is a static library's mode too, and what keeps
+/// those out is that the driver refuses `--staticlib` for wasm32. Without full LTO the question stays, so
+/// there's nothing to gain.
+priv fn emit_sees_every_constant(target: compiler.LlvmTarget, rt_mode: compiler.RtMode, lto: blood.drive_core.LtoMode) -> bool {
+    lto is .Full && compiler.target_is_wasm(target) && rt_mode is .Program | .Library
+}
+
+/// Whether C could leave a list with a block that isn't from the heap: a C function in `sigs` takes a
+/// list to change, or a callback that does. A callback can't get a list that C built to read or to
+/// keep. If that ever changes, it counts here as well.
+priv fn emit_c_fills_lists(sigs: blood.Sigs) -> bool {
+    for sig in sigs.sig_table().view_of() {
+        let .Service { ops, foreign } = sig.node else { continue }
+        if !foreign { continue }
+        for op in ops { if emit_changes_a_list(sig.types, op.params) { return true } }
+    }
+    false
+}
+
+priv fn emit_changes_a_list(types: blood.Types, params: Vec<blood.SigParam>) -> bool {
+    for param in params {
+        if param.binder is .Mut && emit_is_list(types, param.ty) || emit_is_list_callback(types, param.ty) { return true }
+    }
+    false
+}
+
+priv fn emit_is_list_callback(types: blood.Types, ty: blood.TyId) -> bool {
+    let at = blood.Ordinal.index(ty)
+    if at >= types.nodes.len() { return true }
+    match types.nodes[at] {
+        .Fn { params, .. } | .Closure { params, .. } => emit_changes_a_list(types, params)
+        .View { elem } | .Mut { elem } => self(types, elem)
+        .Named { args, .. } => {
+            for arg in args { if self(types, arg) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether changing a `ty` could change a list. Any named type counts: `Vec<T>` is one, and so are
+/// `Bytes` and `StringPool`, which C can write to and which have a list inside.
+priv fn emit_is_list(types: blood.Types, ty: blood.TyId) -> bool {
+    let at = blood.Ordinal.index(ty)
+    if at >= types.nodes.len() { return true }
+    match types.nodes[at] {
+        .Buf | .Param | .Named => true
+        .View { elem } | .Mut { elem } => self(types, elem)
+        _ => false
+    }
+}
+
+/// The unit with the strong copy glue, or none if there's nothing to say or something can't be named:
+/// then every write asks, which is always right.
+priv fn emit_uncopied_lists_unit(prog: blood.query.ClosedBundle, nominal_labels: Map<blood.link.LayoutId, str>, target: compiler.LlvmTarget, lto: blood.drive_core.LtoMode, emitter: compiler.UnitEmitterId) -> Option<EmittedUnit> {
+    if !emit_sees_every_constant(target, prog.rt_mode, lto) || emit_c_fills_lists(prog.sigs) { return .None }
+    let written: Option<str> = try emit_uncopied_lists_ir(prog, nominal_labels, target)
+    let .Some(ir) = written else { return .None }
+    if ir.is_empty() { return .None }
+    let bytes_hex = emit_bytes_hex(ir)
+    let key = emit_entry_unit_key(true, emitter, bytes_hex)
+    .Some(EmittedUnit { name: "uncopied_lists", ir, key, bytes_hex, shared: [] })
+}
+
+/// A constant's type counts with everything it can reach, so a list inside a struct inside another
+/// list does too, empty or not. That's more than there are blocks for, never less. Only `hdr_global`
+/// writes a constant's block, and only `emit_const_shard_prep` gets there, with these same constants.
+/// Anything new that bakes a block has to be in this scan.
+priv fn emit_uncopied_lists_ir(prog: blood.query.ClosedBundle, nominal_labels: Map<blood.link.LayoutId, str>, target: compiler.LlvmTarget) -> str fails { EmitFault, compiler.BodyGap } {
+    let held = entry_shim_new()
+    for c in prog.consts {
+        let _ = emit_intern_ty(TyInternSrc { types: c.slice.types.clone(), defs: c.slice.defs.clone() }, prog.nominals, c.slice.ty, mut held)?
+    }
+    let constants = compiler.list_layouts(entry_shim_module(held)?, target)?
+    let all = entry_shim_new()
+    for layout in prog.nominal_order { let _ = emit_intern_nominal(layout, prog.nominals, mut all)? }
+    let m = entry_shim_module(all)?
+    compiler.uncopied_lists_ir(prog.target, target, m, entry_shim_labels(all, m, nominal_labels), constants)
+}

@@ -1,0 +1,101 @@
+namespace blood.emit
+
+test "only a full LTO link of one wasm32 image sees every constant" {
+    let modes: [compiler.RtMode; 5] = [.Program, .Library, .HostExport, .Shared, .Resident]
+    let ltos: [blood.drive_core.LtoMode; 3] = [.Off, .Thin, .Full]
+    for triple in ["wasm32-unknown-unknown", "wasm32-wasip1", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+        let target = compiler.target_from_triple(triple) ?? fail NotFound {}
+        for rt_mode in modes {
+            for lto in ltos {
+                let want = triple.starts_with("wasm32") && lto is .Full && (rt_mode is .Program || rt_mode is .Library)
+                assert emit_sees_every_constant(target, rt_mode, lto) == want
+            }
+        }
+    }
+}
+
+/// Signatures of one service whose operation takes `param`, over the types `nodes`.
+priv fn ul_sigs(foreign: bool, param: blood.SigParam, nodes: Vec<blood.TyNode>) -> blood.Sigs {
+    let op = blood.SigOp { name: "op", params: [param], ret: blood.Ordinal.of(0), fails: [], symbol: .Some("c_op") }
+    let node = blood.SigNode.Service { origin: blood.NominalOrigin { a: 1, b: 2 }, foreign, ops: [op] }
+    blood.Sigs { slot: [0], defs: [blood.zero_hash()], edges: [[]], sigs: [
+        blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: nodes.clone() }, node },
+    ] }
+}
+
+test "a C function or callback that takes a list to change counts, one that reads it doesn't" {
+    // 0: (), 1: u32, 2: buf<u32>, 3: Vec<u32>, 4: `Bytes`, or any struct,
+    // 5 and 6: callbacks that change and read 3, 8: a type around callback 5
+    let nodes: Vec<blood.TyNode> = [
+        .Unit
+        .Int { signed: false, bits: 32 }
+        .Buf { elem: blood.Ordinal.of(1) }
+        .Named { slot: blood.SlotPath { slots: [0] }, args: [blood.Ordinal.of(1)] }
+        .Named { slot: blood.SlotPath { slots: [1] }, args: [] }
+        .Fn { params: [blood.SigParam { binder: .Mut, ty: blood.Ordinal.of(3) }], ret: blood.Ordinal.of(0) }
+        .Fn { params: [blood.SigParam { binder: .View, ty: blood.Ordinal.of(3) }], ret: blood.Ordinal.of(0) }
+        .Param { index: 0 }
+        .Named { slot: blood.SlotPath { slots: [2] }, args: [blood.Ordinal.of(5)] }
+    ]
+    let cases: [(blood.Binder, u64, bool); 11] = [
+        (.Mut, 1, false), (.Mut, 2, true), (.Mut, 3, true), (.View, 3, false), (.Move, 3, false),
+        (.Mut, 4, true), (.View, 4, false), (.View, 5, true), (.View, 6, false), (.Mut, 7, true), (.View, 8, true),
+    ]
+    for (binder, ty, want) in cases {
+        let param = blood.SigParam { binder, ty: blood.Ordinal.of(ty) }
+        assert emit_c_fills_lists(ul_sigs(true, param, nodes)) == want
+        assert !emit_c_fills_lists(ul_sigs(false, param, nodes))
+    }
+}
+
+test "the unit names a list of a type without a constant, only for a link that sees them all" {
+    provide { std.os.Libc } {
+        let rt_src = """
+            namespace std.rt
+            pub fn buf_copy_val_aligned(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u64, u64) { (a, c, b + d + e + f) }
+            pub fn buf_flush() {}
+            pub fn buf_free_sized(a: u64, b: u64, c: u64) { let _ = a; let _ = b; let _ = c }
+            pub fn buf_grow_val(a: u64, b: u64, c: u64, d: u64, e: u64) -> (u64, u64) { let _ = a; let _ = b; let _ = c; let _ = d; let _ = e; (0u64, 0u64) }
+            pub fn buf_grow_val_aligned(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> (u64, u64) { let _ = a; let _ = b; let _ = c; let _ = d; let _ = e; let _ = f; (0u64, 0u64) }
+            """
+        let vec_src = "namespace std\npub struct Vec<T> { priv items: buf<T> }\n"
+        let src = """
+            namespace t
+            struct Used { size: u32, wide: u64 }
+            const FIXED: std.Vec<u16> = [1u16, 2]
+            @inline(never) fn heap(n: u32) -> std.Vec<Used> { [Used { size: n, wide: 1 }] }
+            @inline(never) fn fixed() -> std.Vec<u16> { FIXED }
+            pub fn main() -> u8 { let _ = heap(3); let _ = fixed(); 0u8 }
+            """
+        let triple = "wasm32-unknown-unknown"
+        let (closed, _) = ed_k2_close_files([("std/rt.blood", rt_src), ("std/vec.blood", vec_src), ("src/lists.blood", src)], "t.main", triple)?
+        let target = compiler.target_from_triple(triple) ?? fail NotFound {}
+        let emitter = compiler.unit_emitter_id(blood.Hash.def(ed_hash(9801)), "")?
+        let unit = emit_uncopied_lists_unit(closed, Map.new(), target, .Full, emitter) ?? fail NotFound {}
+        // One of the two lists, and it's the one that isn't in a constant.
+        assert unit.ir.split("define hidden i64 @__blood_buf_cow_").len() == 2
+        assert closed.consts.len() == 1
+        for lto in [blood.drive_core.LtoMode.Off, .Thin] {
+            assert emit_uncopied_lists_unit(closed, Map.new(), target, lto, emitter) is .None
+        }
+        let native = compiler.target_from_triple("x86_64-unknown-linux-gnu") ?? fail NotFound {}
+        assert emit_uncopied_lists_unit(closed, Map.new(), native, .Full, emitter) is .None
+
+        // The plan of each kind of build: only the full LTO release has the shard.
+        for (purpose, lto, want) in [
+            (blood.drive_core.EmitPurpose.Release, "full", true),
+            (.Release, "thin", false),
+            (.Release, "", false),
+            (.Dev, "full", false),
+            (.Test, "full", false),
+        ] {
+            let flags: Vec<str> = if lto.is_empty() { [] } else { ["-flto=$lto"] }
+            let cc = CcIdentity { version: "0", target: triple.clone(), flags }
+            let (plan, _, _, _) = emit_build_direct_input(closed.clone(), purpose, "clang", cc, "", emitter, 1, .None)?
+            let has = for spec in plan.shards {
+                if spec.kind is .ConstShard { bucket } && bucket == EMIT_UNCOPIED_LISTS_BUCKET { break true }
+            } else { false }
+            assert has == want
+        }
+    }
+}

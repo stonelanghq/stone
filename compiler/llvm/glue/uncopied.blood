@@ -1,0 +1,55 @@
+/// Copy glue for lists that never hold a constant's block, for a link that sees the whole program.
+///
+/// A write to a list asks whether its block is a constant's (`cap == 0`) and then calls
+/// `__blood_buf_cow_<tag>` for a copy. Each unit brings that glue along as `linkonce_odr`. Where no
+/// constant in the program holds a list of the type, the link adds one strong definition that hands
+/// the block back as it is. Full LTO keeps the strong one, inlines it, sees that both ways are the
+/// same, and drops the question.
+///
+/// Both definitions are right for such a type, whichever a linker or an inliner picks: a block with
+/// `cap == 0` has no items then, so no write reaches the call. Only the speed differs. For a type
+/// that does have a constant there's no second definition.
+namespace compiler;
+
+/// The part of a glue tag that names the layout: its last 32 digits. What's before them is a label,
+/// and units can spell that differently for one layout, because two types that share it have two names.
+priv fn tag_layout(tag: str) -> str { tag[tag.len() - 32..tag.len()].clone() }
+
+priv fn list_memo(m: BirModule, target: LlvmTarget, labels: Map<LayoutHash, str>) -> EmitMemo {
+    let syms = empty_emit_syms("uncopied")
+    for layout in labels.keys_view() {
+        if labels.lookup(layout) is .Some(label) { record_nominal_label(mut syms.nominal_labels, layout, label) }
+    }
+    let memo = unit_emit_memo_for(m, target, move syms)
+    populate_nominal_layouts(m, mut memo)
+    memo
+}
+
+/// The layouts of every list type in `m`, as glue tags spell them. Fails if one can't be named, and
+/// then nobody can say what the constants behind `m` hold.
+pub fn list_layouts(m: BirModule, target: LlvmTarget) -> Set<str> fails { BodyGap } {
+    let memo = list_memo(m, target, Map.new())
+    let layouts: Set<str> = Set.new()
+    for ty in 0..m.types.len() {
+        if m.types[ty] is .Buf { let _ = layouts.insert(tag_layout(type_glue_tag_in(m, memo, ty.to_u32())?)) }
+    }
+    layouts
+}
+
+/// The strong copy glue for each list type in `m` whose layout isn't in `constants`, and "" if there
+/// is none. A list of elements of no size keeps its glue: it has no block to tell them apart by.
+pub fn uncopied_lists_ir(triple: str, target: LlvmTarget, m: BirModule, labels: Map<LayoutHash, str>, constants: Set<str>) -> str {
+    let memo = list_memo(m, target, labels)
+    let defs = ""
+    let seen: Set<str> = Set.new()
+    for ty in 0..m.types.len() {
+        let .Buf { elem } = m.types[ty] else { continue }
+        let sized = type_layout(m, mut memo.abi, elem) is .Some(layout) && layout.size > 0
+        if !sized { continue }
+        let tag = try { type_glue_tag_in(m, memo, ty.to_u32())? } catch { BodyGap { .. } => continue }
+        if constants.contains(tag_layout(tag)) || !seen.insert(tag.clone()) { continue }
+        defs.push("define hidden i64 @__blood_buf_cow_${tag}(ptr %old, i64 %len, ptr %site) alwaysinline nounwind {\n  %data = ptrtoint ptr %old to i64\n  ret i64 %data\n}\n")
+    }
+    if defs.is_empty() { return "" }
+    "source_filename = \"blood\"\n${target_header(target, triple)}${defs}"
+}

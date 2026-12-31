@@ -1990,6 +1990,87 @@ pub fn units_push(len: u64) -> u64 {
     }
 }
 
+/// Builds `src` in `dir` as a wasm32 library, checks what its `lists_run` answers, and returns which
+/// of `types` still have copy glue. It runs twice, because the second run would read what the first
+/// left in a constant.
+priv fn bt_wasm_lists(dir: str, mut std_lib: QueryStd, std_id: blood.emit.BinaryIdentity, src: str, answer: str, lto: blood.drive_core.LtoMode, types: Vec<str>) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.sys.IoError, std.os.Errno } {
+    hot_build_write("$dir/src/main.blood", src)?
+    let out = "$dir/lists.wasm"
+    let cmd = Command.Build { entry: "lists", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, symbols: true, lto: .Some(lto) }
+    let rep = tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?
+    if rep.code != 0u8 { std.os.eprint(rep.text)? }
+    assert rep.code == 0u8
+    if bt_js_runtime() is .Some(js) {
+        let script = "const { exports: e } = new WebAssembly.Instance(new WebAssembly.Module(require('node:fs').readFileSync(process.argv.at(-1)))); for (let i = 0; i < 2; i++) { const got = [0, 1, 2, 3, 4].map(which => e.lists_run(which, 1n)).join(' '); if (got !== '$answer') { console.error(i, got); process.exit(3); } }"
+        let ran = std.sys.Process.run_status(std.sys.argv_command([js, "-e", script, out.clone()]))?
+        if blood.drive_core.exit_code(ran.status) != 0u32 { std.os.eprint(ran.stderr)? }
+        assert blood.drive_core.exit_code(ran.status) == 0u32
+    }
+    let wasm = std.sys.Fs.read(out)?
+    [ty.clone() for ty in types if bt_bytes_contains(wasm.view_of(), "__blood_buf_cow_t_Buf_${ty}_")]
+}
+
+// The lists are in structs in another list, and JavaScript picks which one is written to. So nothing
+// but the whole program can tell where they came from. Each case has a type of its own, but `Twin` has
+// the layout of `other.Row`, so it asks as well.
+const LISTS_MAIN: str = """
+namespace lists
+
+pub struct Twin { pub size: u8 }
+pub struct Held { pub heap: Vec<u64>, pub own: Vec<u32>, pub imported: Vec<u16>, pub nested: other.Table, pub twins: Vec<Twin>, pub name: str }
+
+const START: Vec<u32> = [3, 4, 5]
+
+@inline(never) fn heap(mut all: Vec<Held>, at: u64) -> u64 { all[at].heap[at] = 9; all[at].heap[at] }
+@inline(never) fn own(mut all: Vec<Held>, at: u64) -> u64 { all[at].own[at] = 9; all[at].own[at].to_u64() * 10 + START[at].to_u64() }
+@inline(never) fn imported(mut all: Vec<Held>, at: u64) -> u64 { all[at].imported[at] = 9; all[at].imported[at].to_u64() * 10 + other.LIMITS[at].to_u64() }
+@inline(never) fn nested(mut all: Vec<Held>, at: u64) -> u64 { all[at].nested.rows[at] = other.Row { size: 9 }; all[at].nested.rows[at].size.to_u64() * 10 + other.ROWS.rows[at].size.to_u64() }
+@inline(never) fn twin(mut all: Vec<Held>, at: u64) -> u64 { all[at].twins[at] = Twin { size: 9 }; all[at].twins[at].size.to_u64() }
+
+@export("lists_run")
+pub fn lists_run(which: u32, at: u64) -> u32 {
+    let all = [Held { heap: Vec.filled<u64>(i + 2, 1), own: START, imported: other.LIMITS, nested: other.ROWS, twins: [Twin { size: 1 }, Twin { size: 2 }], name: "x" } for i in 0..at + 2]
+    let got = match which { 0 => heap(mut all, at), 1 => own(mut all, at), 2 => imported(mut all, at), 3 => nested(mut all, at), _ => twin(mut all, at) }
+    got.to_u32()
+}
+"""
+
+const LISTS_OTHER: str = """
+namespace other
+
+pub struct Row { pub size: u8 }
+pub struct Table { pub rows: Vec<Row> }
+
+pub const LIMITS: Vec<u16> = [7, 8, 9]
+pub const ROWS: Table = Table { rows: [Row { size: 5 }, Row { size: 6 }] }
+"""
+
+test "drive build: with full LTO, wasm32 only asks before a list write where a constant has the type" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { std.test.skip("requires non-Windows host and wasm-ld"); return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        std.os.mkdir_all("$dir/src")?
+        std.os.mkdir_all("$dir/other")?
+        hot_build_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\", \"other\"] }\n" } else { "Workspace { members: [\".\", \"other\", \"std\"] }\n" })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"lists\"\n    src: \"src\"\n    entry: \"lists.lists_run\"\n    deps: [Dep { name: \"other\" }]\n    ffi: Ffi { symbols: [\"lists_*\"] }\n}\n")?
+        hot_build_write("$dir/other/package.blood", "Package {\n    name: \"other\"\n    src: \".\"\n}\n")?
+        hot_build_write("$dir/other/other.blood", LISTS_OTHER)?
+        let types: Vec<str> = ["u64", "u32", "u16", "Row"]
+        let with_constants: Vec<str> = ["u32", "u16", "Row"]
+        // ThinLTO asks for each, as before. If this fails, the program has become one that LLVM sees
+        // through, and the next line proves nothing.
+        assert bt_wasm_lists(dir, mut std_lib, std_id, LISTS_MAIN, "9 94 98 96 9", .Thin, types)? == types
+        // If `u64` is still here, the linker kept the glue that copies, or stopped folding the other.
+        assert bt_wasm_lists(dir, mut std_lib, std_id, LISTS_MAIN, "9 94 98 96 9", .Full, types)? == with_constants
+        // Now a constant has that type too, with everything the build above left in the store.
+        let with_one = LISTS_MAIN.replace("const START", "const WIDE: Vec<u64> = [1, 2, 3]\nconst START").replace("heap: Vec.filled<u64>(i + 2, 1)", "heap: WIDE").replace("for i in", "for _ in").replace("all[at].heap[at] }", "all[at].heap[at] * 10 + WIDE[at] }")
+        assert bt_wasm_lists(dir, mut std_lib, std_id, with_one, "92 94 98 96 9", .Full, types)? == types
+        if bt_js_runtime() is .None { bt_skip_no_js(dir) }
+    }
+}
+
 priv fn bt_assert_wasm_target_guard(dir: str, mut std_lib: QueryStd, std_id: blood.emit.BinaryIdentity, triple: str, out_path: str, dev: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.sys.IoError, std.os.Errno } {
     let cmd = Command.Build { entry: "tg", out: out_path.clone(), target: triple.clone(), kind: blood.drive_core.LinkKind.CDylib, dev }
     let rep = tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?
