@@ -2250,6 +2250,106 @@ runChecks(we, (n, a) => { bump = (bump + a - 1) & ~(a - 1); const p = bump; bump
     }
 }
 
+priv const LENT_CALLBACK_SRC: str = """
+namespace lend
+
+pub struct Core { pub hooks: Vec<u32>, pub total: f64 }
+
+extern service Js {
+    fn count(hook: (u32, std.ffi.Ctx) -> u32, ctx: std.ffi.Ctx) -> u32 = "js_count"
+    fn scale(hook: (f64, f64, std.ffi.Ctx) -> f64, ctx: std.ffi.Ctx) -> f64 = "js_scale"
+}
+
+@export("lend_start")
+pub fn start(seed: u32) -> u32 {
+    let core = Core { hooks: [seed], total: 1.5 }
+    provide { Js } {
+        let _ = Js.count({ add, _ => { core.hooks[0] += add; core.hooks[0] } }, std.ffi.Ctx.null())
+        let _ = Js.scale({ x, y, _ => { core.total += x * y; core.total } }, std.ffi.Ctx.null())
+    }
+    core.hooks[0] + core.total.to_u32()
+}
+"""
+
+test "drive build: JS calls a lent closure through the table that --export-table exports, in dev and after release LTO" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { std.test.skip("requires non-Windows host and wasm-ld"); return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        hot_build_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        std.os.mkdir_all("$dir/src")?
+        hot_build_write("$dir/src/lend.blood", LENT_CALLBACK_SRC)?
+
+        let plain = "$dir/plain.wasm"
+        let table = "$dir/table.wasm"
+        let table_dev = "$dir/table-dev.wasm"
+        let builds = [
+            ("[\"--allow-undefined\"]", plain.clone(), false),
+            ("[\"--allow-undefined\", \"--export-table\"]", table.clone(), false),
+            ("[\"--allow-undefined\", \"--export-table\"]", table_dev.clone(), true),
+        ]
+        for (ld_flags, out_path, dev) in builds {
+            hot_build_write("$dir/package.blood", "Package {\n    name: \"lend\"\n    version: \"0.1.0\"\n    src: \"src\"\n    ffi: Ffi { symbols: [\"js_*\", \"lend_*\"], wasm: Link { ld_flags: $ld_flags } }\n}\n")?
+            let cmd = Command.Build { entry: "lend", out: out_path.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, dev }
+            let rep = tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?
+            if rep.code != 0 { std.os.eprint(rep.text)? }
+            assert rep.code == 0
+        }
+
+        if bt_js_runtime() is .Some(js) {
+            let script = """
+const fs = require('node:fs');
+const [plainPath, ...tablePaths] = process.argv.slice(-3);
+const load = (path) => new WebAssembly.Module(fs.readFileSync(path));
+const tables = (mod) => WebAssembly.Module.exports(mod).filter((x) => x.kind === 'table').map((x) => x.name).join();
+if (tables(load(plainPath)) !== '') process.exit(2);
+for (const path of tablePaths) {
+  const mod = load(path);
+  if (tables(mod) !== '__indirect_function_table') process.exit(3);
+  let table, onCount;
+  const env = {
+    js_count: (hook, ctx) => onCount(table.get(hook), ctx),
+    js_scale: (hook, ctx) => table.get(hook)(2.5, 4, ctx),
+  };
+  const boot = () => {
+    const e = new WebAssembly.Instance(mod, { env }).exports;
+    if (typeof e.__wasm_call_ctors === 'function') e.__wasm_call_ctors();
+    table = e.__indirect_function_table;
+    return e;
+  };
+  onCount = (hook, ctx) => {
+    if (hook(5, ctx) !== 12) process.exit(4);
+    if (hook(30, ctx) !== 42) process.exit(5);
+    return 0;
+  };
+  if (boot().lend_start(7) !== 53) process.exit(6);
+
+  let refused = 0;
+  onCount = (hook, ctx) => {
+    for (const add of [0xffffffff, 1]) {
+      try { hook(add, ctx); } catch (err) { if (err instanceof WebAssembly.RuntimeError) refused++; }
+    }
+    return 0;
+  };
+  try { boot().lend_start(7); } catch {}
+  if (refused !== 2) process.exit(7);
+
+  let late;
+  onCount = (hook, ctx) => { late = () => hook(1, ctx); return late(); };
+  const e = boot();
+  if (e.lend_start(7) !== 19) process.exit(8);
+  try { late(); process.exit(9); } catch (err) { if (!(err instanceof WebAssembly.RuntimeError)) throw err; }
+  if (new Int32Array(e.memory.buffer, e.__blood_last_trap_ptr(), 1)[0] !== 12) process.exit(10);
+}
+"""
+            let ran = std.sys.Process.run_status(std.sys.argv_command([js, "-e", script, plain, table, table_dev]))?
+            if blood.drive_core.exit_code(ran.status) != 0 { std.os.eprint(ran.stderr)? }
+            assert blood.drive_core.exit_code(ran.status) == 0
+        } else { bt_skip_no_js(dir) }
+    }
+}
+
 priv const PKG_IMAGE_WASM_SRC: str = """
 namespace img_wasm
 
