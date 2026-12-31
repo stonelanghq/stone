@@ -579,6 +579,62 @@ pub fn std.Vec.contains<T: std.Eq + ?Discard>(v: std.Vec<T>, x: T) -> bool {
 @inline(always)
 priv fn slides<T: ?Discard>() -> bool { std.mem.size_of<T>() > 8 && std.perf.steps() == 0 }
 
+/// Whether items are made of whole words, which move faster than bytes.
+@inline(always)
+priv fn is_whole_words<T: ?Discard>() -> bool { std.mem.align_of<T>() == 8 }
+
+/// Trades the two items of `s`, of up to 8 bytes each.
+@inline(always)
+priv fn trade_two<T: ?Discard>(mut s: [T]) requires s.len() == 2 {
+    let size = if std.perf.steps() == 0 && std.mem.size_of<T>() == std.mem.align_of<T>() { std.mem.size_of<T>() } else { 0 }
+    if size == 1 { trade_u8s(sl_slice_ptr<T>(s)) }
+        else if size == 2 { trade_u16s(sl_slice_ptr<T>(s)) }
+        else if size == 4 { trade_u32s(sl_slice_ptr<T>(s)) }
+        else if size == 8 { trade_u64s(sl_slice_ptr<T>(s)) }
+        else { s.swap(0, 1) }
+}
+
+/// LLVM turns a plain swap of two small items into one wide load, which has to wait for the stores that just put them
+/// there. Relaxed atomics are plain moves that it leaves alone.
+@inline(always)
+@overflow(wrap)
+priv fn trade_u8s(at: u64) {
+    let first: u8 = std.rt.atomic_load_at<u8>(at, .Relaxed)
+    let second: u8 = std.rt.atomic_load_at<u8>(at + 1, .Relaxed)
+    std.rt.atomic_store_at<u8>(at, second, .Relaxed)
+    std.rt.atomic_store_at<u8>(at + 1, first, .Relaxed)
+}
+
+/// [[trade_u8s]] for items of 2 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn trade_u16s(at: u64) {
+    let first: u16 = std.rt.atomic_load_at<u16>(at, .Relaxed)
+    let second: u16 = std.rt.atomic_load_at<u16>(at + 2, .Relaxed)
+    std.rt.atomic_store_at<u16>(at, second, .Relaxed)
+    std.rt.atomic_store_at<u16>(at + 2, first, .Relaxed)
+}
+
+/// [[trade_u8s]] for items of 4 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn trade_u32s(at: u64) {
+    let first: u32 = std.rt.atomic_load_at<u32>(at, .Relaxed)
+    let second: u32 = std.rt.atomic_load_at<u32>(at + 4, .Relaxed)
+    std.rt.atomic_store_at<u32>(at, second, .Relaxed)
+    std.rt.atomic_store_at<u32>(at + 4, first, .Relaxed)
+}
+
+/// [[trade_u8s]] for items of 8 bytes.
+@inline(always)
+@overflow(wrap)
+priv fn trade_u64s(at: u64) {
+    let first: u64 = std.rt.atomic_load_at<u64>(at, .Relaxed)
+    let second: u64 = std.rt.atomic_load_at<u64>(at + 8, .Relaxed)
+    std.rt.atomic_store_at<u64>(at, second, .Relaxed)
+    std.rt.atomic_store_at<u64>(at + 8, first, .Relaxed)
+}
+
 /// Moves the last item to the front and the others up one place, or, if not `up`, the first one to the end
 /// and the others down. Loading an item that owns memory also clears where it was, so items made of whole
 /// words move as plain words.
@@ -586,7 +642,7 @@ priv fn slides<T: ?Discard>() -> bool { std.mem.size_of<T>() > 8 && std.perf.ste
 @overflow(wrap)
 priv fn slide<T: ?Discard>(mut s: [T], up: bool) requires s.len() > 0 {
     let (at, n) = (sl_slice_ptr<T>(s), s.len() - 1)
-    let words = if std.mem.align_of<T>() == 8 { std.mem.size_of<T>() / 8 } else { 0 }
+    let words = if is_whole_words<T>() { std.mem.size_of<T>() / 8 } else { 0 }
     if words == 2 { slide_as<(u64, u64)>(at, n, up) }
     else if words == 3 { slide_as<(u64, u64, u64)>(at, n, up) }
     else if words == 4 { slide_as<(u64, u64, u64, u64)>(at, n, up) }
@@ -634,6 +690,24 @@ priv fn slide_small_up<T: ?Discard>(mut s: [T]) requires s.len() > 0 {
     std.rt.cell_store_at<T>(at, move held)
 }
 
+/// [[shift_up]] for a few items of up to 8 bytes, in line, from the front: the item between two places stays in a
+/// register, so no move waits for the one before, as in a chain of swaps.
+@inline(always)
+@overflow(wrap)
+priv fn carry_up<T: ?Discard>(mut s: [T]) requires s.len() > 0 {
+    let size = std.mem.size_of<T>()
+    let to = sl_slice_ptr<T>(s)
+    let end = to + (s.len() - 1) * size
+    let held: T = std.rt.cell_load_at<T>(end)
+    while to != end {
+        let next: T = std.rt.cell_load_at<T>(to)
+        std.rt.cell_store_at<T>(to, move held)
+        held = move next
+        to += size
+    }
+    std.rt.cell_store_at<T>(end, move held)
+}
+
 /// Moves the last item to the front and the others up one place. Trading neighbours is the faster way for
 /// items of 1 and 2 bytes, trading each with the last slot for the rest.
 ///
@@ -674,12 +748,15 @@ priv fn insert_in_bounds<T>(mut b: buf<T>, i: u64, move x: T, calls: bool) requi
     if i < n {
         let s = std.buf.slice_mut<T>(mut b, i, n + 1)
         if slides<T>() {
-            slide<T>(mut s, true)
-        } else if n - i <= 4 {
-            // Setting up the loop below costs more than this few. Trading each with the last slot, not with its
-            // neighbour, lets none wait for the one before.
-            let last = n - i
-            for k in 0..last { s.swap(k, last) }
+            if n - i == 1 && !is_whole_words<T>() { s.swap(0, 1) } else { slide<T>(mut s, true) }
+        } else if n - i == 1 {
+            trade_two<T>(mut s)
+        } else if n - i == 2 {
+            // Each with the last slot, not with its neighbour, so that neither waits for the other.
+            s.swap(0, 2)
+            s.swap(1, 2)
+        } else if n - i <= 8 && std.perf.steps() == 0 && std.mem.size_of<T>() != 0 {
+            carry_up<T>(mut s)
         } else if !calls && n - i <= 64 && std.perf.steps() == 0 && std.mem.size_of<T>() != 0 {
             slide_small_up<T>(mut s)
         } else {
