@@ -48,6 +48,18 @@ BLOOD=/path/to/blood node bench/wasm/resolver-probe/run.mjs
 The probe requires all seven cases to return one resolved expression and rejects host imports.
 Each run uses an isolated store under `bench/wasm/out/` with `BLOOD_OBJ_CACHE=0`.
 
+## Box claims
+
+`hot-box/run.mjs` times one `std.hot` box claim per call from JavaScript, for boxes of one thread and
+shared ones. The state is 352 bytes. `BLOOD` selects the compiler binary:
+
+```sh
+BLOOD=/path/to/blood node bench/wasm/hot-box/run.mjs
+```
+
+The same claims run natively as the `box_*` and `shared_box_*` rows of
+[the scoreboard](../../docs/vial/performance.md).
+
 ## Layout
 
 ```
