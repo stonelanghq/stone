@@ -1,0 +1,326 @@
+/// The command line side of `blood check --proof`: its flag, and the closed programs it counts.
+namespace blood.drive
+
+/// The goal `--proof=N` names: 0 for a bare `--proof`, or `None` without the flag.
+priv fn proof_goal(verb: str, split: SplitFlags) -> Option<u64> fails { CliError } {
+    let .Some(word) = split.values.lookup("--proof") else {
+        return if split.switches.contains("--proof") { .Some(0) } else { .None }
+    }
+    let goal = std.num.parse_u64(word) ?? 0
+    if goal == 0 || goal > 100 {
+        fail CliError.BadOperand { verb: verb.clone(), arg: word, want: "a percentage from 1 to 100 for --proof" }
+    }
+    .Some(goal)
+}
+
+/// `check --proof` closes its targets the way `profile --prove` does. No targets means the checkout.
+priv fn proof_request(names: Vec<str>, goal: u64) -> ProfileRequest {
+    let targets: Vec<str> = if names.is_empty() { ["."] } else { names.clone() }
+    ProfileRequest { entry: targets[0].clone(), mode: .Prove { targets }, proof: .Some(goal) }
+}
+
+/// Where the definitions behind a program's names are.
+@derive(Copy)
+pub struct ProofSource {
+    pub ids: view Map<blood_core.DefName, blood_core.DefId>
+    pub names: view Map<blood_core.DefId, blood_core.DefName>
+    pub sites: view ImportSites
+    pub format: blood.diag.RenderFormat
+}
+
+/// One compiled body, and what the numbers in it stand for.
+priv struct Gathered {
+    subject: blood.vial.Subject
+    /// The definition it's written in.
+    name: blood_core.DefName
+    /// For a closure, the unit it's written in.
+    parent: Option<blood.Hash> = .None
+    /// The function, constant or type that each `def` names.
+    refs: Vec<Option<blood.Hash>> = []
+    types: Vec<compiler.BirTypeNode> = []
+}
+
+/// The functions gathered from closed programs, each once.
+pub struct ProofInput {
+    priv bodies: Vec<Gathered> = []
+    /// Where in `bodies` each unit is.
+    priv at: Map<blood.Hash, u64> = Map.new()
+    /// The number behind each constant that is one.
+    priv numbers: Map<blood.Hash, u64> = Map.new()
+    priv sizes: blood.vial.TypeSizes = blood.vial.TypeSizes.new()
+    /// The definitions the person named, without the ones in test files, which don't ship.
+    priv named: Set<blood_core.DefName> = Set.new()
+    /// Every body in those definitions: what it's called, and any way to recognize its code.
+    priv wanted: Vec<(str, Vec<BodyId>)> = []
+    /// The ways in `wanted`, to look one up.
+    priv wants: Set<BodyId> = Set.new()
+    /// The first subject compiled from each body.
+    priv found: Map<BodyId, u64> = Map.new()
+    /// What to call a body whose definition has several.
+    priv labels: Map<BodyId, str> = Map.new()
+    priv tests: u64 = 0
+    /// Functions that a method or outside code calls directly.
+    priv callees: Set<blood_core.DefId> = Set.new()
+    priv outside: Vec<OutsideCode> = []
+    /// What the source of each definition says.
+    priv written: Map<blood_core.DefName, blood.vial.Written> = Map.new()
+}
+
+/// Notes a body in the code the person named, so that it's reported if no code is found for it.
+priv fn ProofInput.want(mut input: ProofInput, label: str, bodies: Vec<BodyId>) {
+    for b in bodies { let _ = input.wants.insert(b.clone()); input.labels.insert(b.clone(), label.clone()) }
+    input.wanted.push((label.clone(), bodies.clone()))
+}
+
+/// Something that has methods: its name in the report, and its definition.
+priv struct MethodOwner { label: str, id: blood_core.DefId, kind: blood.DefKind }
+
+/// Notes every body in the code the person named, and checks all of it, as `blood check` does. Then adds the
+/// methods that leave nothing to fill in, which nothing may call. Returns what to print when that fails.
+pub fn ProofInput.expect(
+    mut input: ProofInput, move owner: blood.store_v2.Session, move request: blood.query.QueryRequest, records: u64,
+    names: Vec<blood_core.DefName>, source: ProofSource,
+) -> Option<blood.diag.Rendered> needs { std.sys.Fs, std.sys.Process } {
+    let owners: Vec<MethodOwner> = []
+    let ids: Vec<blood_core.DefId> = []
+    for name in names {
+        let label = blood.declared_join(name.ns, name.label)
+        let .Some(id) = source.ids.lookup(name) else { input.wanted.push((label, [])); continue }
+        let .Some(of) = read_definition(mut owner, id, source) else { input.wanted.push((label, [])); continue }
+        if of.def.kind is .Test { input.tests += 1; continue }
+        if of.member.batch is .Test { continue }
+        let _ = input.named.insert(name.clone())
+        ids.push(id)
+        if of.def.kind is .Fn { input.want(label, [BodyId { def: blood.query.close_identity(id) }]) }
+        if of.def.kind is .Impl | .Layer | .Trait | .Service { owners.push(MethodOwner { label, id, kind: of.def.kind.clone() }) }
+    }
+    request.scope = .Roots([blood.query.member_product(id, .Access) for id in ids])
+    input.outside = outside_codes(move ids, mut owner, source)
+    for code in input.outside {
+        for call in code.calls { if call is .Function { id, alone: true } { let _ = input.callees.insert(id) } }
+    }
+    try { input.expect_methods(owner, move request, records, owners, source)? } catch { fault => .Some(qv2_b2b_qfault(fault, source.format)) }
+}
+
+/// Checks what `request` asks for. Then notes every method of `owners`, and adds the ones that leave nothing to
+/// fill in.
+priv fn ProofInput.expect_methods(
+    mut input: ProofInput, owner: blood.store_v2.Session, move request: blood.query.QueryRequest, records: u64,
+    owners: Vec<MethodOwner>, source: ProofSource,
+) -> Option<blood.diag.Rendered> needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    let cs = blood.query.QuerySession.inspect(owner.clone(), request)?
+    defer cs.close()
+    if !cs.is_clean() { return .Some(prof_k2_prove_verdict(mut cs, source.sites, records, request, source.format)) }
+    let closed: Vec<blood_core.Product> = []
+    for o in owners { input.want_methods(mut cs, o, mut request.parameters, mut closed)? }
+    input.add_methods(owner, move request, records, move closed, source)?
+}
+
+/// Notes the methods of `owner`, and lists in `closed` how to compile each one that leaves nothing to fill in.
+priv fn ProofInput.want_methods(
+    mut input: ProofInput, mut cs: blood.query.QuerySession, owner: MethodOwner,
+    mut parameters: Map<blood_core.InputKey, Vec<u8>>, mut closed: Vec<blood_core.Product>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let methods = methods_of(mut cs, owner.id, owner.kind)?
+    for m in methods { input.want("${owner.label}.${m.name}", m.bodies) }
+    if owner.kind is .Trait | .Service { return }
+    let own = blood.query.as_lineage(owner.id)
+    let .Some(row) = cs.contract_row(owner.id)? else { return }
+    let env = cs.rows_env(own, row.def_hash, [.Some(own)], [row.def_hash])?
+    for m in methods {
+        let .Some(key) = closed_method(env, m.call) else { continue }
+        let .Definition { hi, lo } = key.def else { continue }
+        let member: blood_core.Subject = .Member(blood_core.DefId { hi, lo })
+        let raw = blood_core.packed(blood.query.InstRequest { key: move key })
+        let memo = blood.query.inst_memo_of(raw.view_of())
+        parameters.insert(blood.query.inst_key(member, memo), move raw)
+        closed.push(blood_core.Product { subject: member, phase: .Instance, specialization: .Some(memo) })
+    }
+}
+
+/// Compiles these methods and adds them, then does the same for each instance they call.
+priv fn ProofInput.add_methods(
+    mut input: ProofInput, owner: blood.store_v2.Session, move request: blood.query.QueryRequest, records: u64,
+    move methods: Vec<blood_core.Product>, source: ProofSource,
+) -> Option<blood.diag.Rendered> needs { std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    let asked: Set<blood_core.Product> = Set.new()
+    while !methods.is_empty() {
+        request.scope = .Roots(methods.clone())
+        let cs = blood.query.QuerySession.inspect(owner.clone(), request)?
+        defer cs.close()
+        if !cs.is_clean() { return .Some(prof_k2_prove_verdict(mut cs, source.sites, records, request, source.format)) }
+        let instances: Vec<blood_core.Product> = []
+        let types: Vec<blood.link.CanonInstKey> = []
+        for product in methods {
+            let (unit, calls) = method_unit(mut cs, product, mut request.parameters)?
+            types.append_cloned(unit.nominals)
+            let .Some(name) = written_by(mut cs, unit, product) else { continue }
+            input.read_source(mut cs, name, source)
+            if input.add_unit(name, unit, source.format) is .Some(refused) { return .Some(refused) }
+            for call in calls {
+                // A callee with nothing filled in has a closed program of its own.
+                if call.key.specialization is .None { let _ = input.callees.insert(call.key.id); continue }
+                if !input.at.contains(call.id) && asked.insert(call.key.instance()) { instances.push(call.key.instance()) }
+            }
+        }
+        for layout in layouts_behind(mut cs, types)? { input.add_type(layout) }
+        methods = move instances
+    }
+    .None
+}
+
+/// The definition that holds the source of `unit`: for a method an `impl` inherits, that's the trait.
+priv fn written_by(mut cs: blood.query.QuerySession, unit: blood.link.LinkUnit, product: blood_core.Product) -> Option<blood_core.DefName> needs { std.sys.Fs } {
+    if unit.origin is .Instance { key } && key.def is .Definition { hi, lo } { return cs.binding(blood_core.DefId { hi, lo }) }
+    cs.binding(blood.query.QuerySession.member_id(product)?)
+}
+
+/// One method's compiled code, and what it calls. Adds what's needed to ask for those too.
+priv fn method_unit(
+    mut cs: blood.query.QuerySession, product: blood_core.Product, mut parameters: Map<blood_core.InputKey, Vec<u8>>,
+) -> (blood.link.LinkUnit, Vec<blood.query.UnitCall>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let raw = cs.output(product, .CheckedUnit)? ?? fail .Invalid
+    let calls = cs.output(product, .Calls)? ?? fail .Invalid
+    let asks = cs.output(product, .Parameters)?
+    try {
+        if asks is .Some(list) {
+            for (key, value) in blood.query.decode_answer<Vec<(blood_core.InputKey, Vec<u8>)>>(list.view_of())? { parameters.insert(key, value.clone()) }
+        }
+        let body = blood.query.decode_instance_body(raw.view_of())?
+        let origin: blood.link.LinkOrigin = match body.origin {
+            .Plain => .Plain
+            .Instance { key } => .Instance { key: key.clone() }
+            .Lifted { parent, ordinal } => .Lifted { parent, ordinal }
+        }
+        (blood.link.LinkUnit { id: body.id, unit: body.unit, refs: body.refs, nominals: body.nominals, origin }, blood.query.decode_answer<Vec<blood.query.UnitCall>>(calls.view_of())?)
+    } catch { fault => fail .Read(fault) }
+}
+
+/// The functions to compile: `named`, and what methods and outside code call. The runtime is trusted, so it
+/// stays out.
+pub fn ProofInput.roots(input: ProofInput, named: Vec<blood_core.DefName>, decls: [V2Decl], source: ProofSource) -> Vec<blood_core.DefName> {
+    let out = named.clone()
+    for d in decls {
+        let .Some(id) = source.ids.lookup(d.name) else { continue }
+        if input.callees.contains(id) && !blood.vial.is_runtime(blood.declared_join(d.name.ns, d.name.label)) { out.push(d.name.clone()) }
+    }
+    out
+}
+
+/// Adds every function `program` holds. Returns what to print when a body can't be read.
+pub fn ProofInput.add(
+    mut input: ProofInput, program: blood.query.ClosedBundle,
+    unit_names: Map<blood.link.UnitId, blood_core.DefName>, format: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> {
+    for layout in program.nominals.values_view() { input.add_type(layout) }
+    for c in program.consts {
+        if c.baked.nodes[c.baked.root.to_u64()] is .Scalar { bits, .. } { input.numbers.insert(c.baked.def, bits) }
+    }
+    for unit in program.units {
+        let .Some(name) = unit_names.get_view(unit.id) else { continue }
+        if input.add_unit(name, unit.unit, format) is .Some(refused) { return .Some(refused) }
+    }
+    .None
+}
+
+/// Adds a named type for the sizes, unless an earlier program had it.
+priv fn ProofInput.add_type(mut input: ProofInput, layout: blood.link.NominalLayout) {
+    let id = blood.link.nominal_layout_id(layout).hash
+    if !input.sizes.has(id) { input.sizes.add(id, named_type(layout)) }
+}
+
+priv fn ProofInput.add_unit(
+    mut input: ProofInput, name: blood_core.DefName, unit: blood.link.LinkUnit, format: blood.diag.RenderFormat,
+) -> Option<blood.diag.Rendered> {
+    if input.at.contains(unit.id) { return .None }
+    let label = blood.declared_join(name.ns, name.label)
+    let named = input.named.contains(name)
+    for body in bodies_of(unit) {
+        if input.labels.get_cloned(body) is .Some(known) { label = known }
+        if input.wants.contains(body) { named = true }
+        if !input.found.contains(body) { input.found.insert(body.clone(), input.bodies.len()) }
+    }
+    let (function, results) = try { (blood.link.decode_unit_body(unit)?, blood.link.unit_callback_results(unit.unit, unit.refs)?) } catch {
+        std.Malformed { at } => return .Some(qv2_b2b_host_fault("corrupt unit body for `$label` at byte $at", format))
+        blood.Unsupported => return .Some(qv2_b2b_host_fault("invalid unit body frame for `$label`", format))
+    }
+    let written = input.written.get_cloned(name) ?? blood.vial.Written {}
+    input.at.insert(unit.id, input.bodies.len())
+    for layout in results { input.add_type(layout) }
+    if result_of(function, unit) is .Some((id, result)) { input.sizes.add(id, result) }
+    input.bodies.push(Gathered {
+        subject: blood.vial.Subject { name: label, function, written, named }
+        name: name.clone(), parent: parent_of(unit), refs: unit.refs.clone(), types: unit.unit.types.clone()
+    })
+    .None
+}
+
+/// Reads what the source of `name` says, unless that's done. Without a source to read, fewer proven
+/// promises count.
+pub fn ProofInput.read_source(mut input: ProofInput, mut cs: blood.query.QuerySession, name: blood_core.DefName, source: ProofSource) needs { std.sys.Fs } {
+    if input.written.contains(name) { return }
+    let .Some(id) = source.ids.lookup(name) else { return }
+    let member: Option<blood.query.MemberInput> = cs.member_at(id) ?? .None
+    let .Some(found) = member else { return }
+    let def: Option<blood.Def> = try blood.ingest.hydrate_slot_def(found.form, found.targets)
+    let .Some(d) = def else { return }
+    // Reached code gets its methods' names here. `want` already named the rest.
+    for m in methods_of(mut cs, id, d.kind) ?? [] {
+        for b in m.bodies { if !input.labels.contains(b) { input.labels.insert(b.clone(), "${blood.declared_join(name.ns, name.label)}.${m.name}") } }
+    }
+    let spans: Vec<blood.ingest.ExprSpan> = match source.sites.context(name) { .Some(at) => at.smap.expr_spans, .None => [] }
+    input.written.insert(name.clone(), written_in(d.exprs, spans))
+}
+
+/// Adds a body for each definition's outside code. It's part of the function whose parameters it's for. What it
+/// keeps on the stack isn't known, so it counts as nothing.
+priv fn ProofInput.add_outside(mut input: ProofInput) {
+    let first = input.bodies.len()
+    let places: Map<blood_core.DefId, u64> = Map.new()
+    for i in 0..input.outside.len() { places.insert(input.outside[i].id, first + i) }
+    for code in input.outside {
+        let callees: Map<u32, u64> = Map.new()
+        for k in 0..code.calls.len() {
+            let runs = match code.calls[k] {
+                .Function { id, .. } => input.found.lookup(BodyId { def: blood.query.close_identity(id) })
+                .Outside { id } => places.lookup(id)
+            }
+            if runs is .Some(at) { callees.insert(k.to_u32(), at) }
+        }
+        let subject = blood.vial.Subject {
+            name: blood.declared_join(code.name.ns, code.name.label), function: outside_body(code), callees, rooms: [blood.vial.Room { bytes: 0, align: 1 }],
+            named: input.named.contains(code.name), part_of: input.found.lookup(BodyId { def: blood.query.close_identity(code.id) }),
+        }
+        input.bodies.push(Gathered { subject, name: code.name.clone() })
+    }
+}
+
+/// Resolves every `def` to the function or number it stands for, every type to its size, and every closure to the
+/// function it's in, now that all of them are known.
+priv fn ProofInput.link(mut input: ProofInput) {
+    for body in mut input.bodies {
+        for def in 0..body.refs.len() {
+            let .Some(id) = body.refs[def] else { continue }
+            if input.at.lookup(id) is .Some(callee) { body.subject.callees.insert(def.to_u32(), callee) }
+            if input.numbers.lookup(id) is .Some(n) { body.subject.numbers.insert(def.to_u32(), n) }
+        }
+        body.subject.rooms = input.sizes.rooms(body.types, body.refs)
+        if body.parent is .Some(id) { body.subject.part_of = input.at.lookup(id) }
+    }
+    input.add_outside()
+}
+
+pub fn ProofInput.report(move input: ProofInput, sites: ImportSites, goal: u64, format: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    input.link()
+    let names = [body.name.clone() for body in input.bodies]
+    let program: Vec<blood.vial.Subject> = []
+    for body in move input.bodies { program.push(move body.subject) }
+    let report = blood.vial.proof_report(program, { i, promise =>
+        let name = names[i]
+        let (file, line, col, _) = prove_site_loc(prof_k2_site_path(sites, name), promise.origin, sites.context(name))
+        (file, line, col)
+    })
+    report.not_counted = [label.clone() for (label, bodies) in input.wanted if !bodies.any({ b => input.found.contains(b) })]
+    report.tests = input.tests
+    report.render(if goal == 0 { .None } else { .Some(goal) }, format)
+}

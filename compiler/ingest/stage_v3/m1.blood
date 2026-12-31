@@ -136,7 +136,7 @@ priv fn sv3_resolve_m1_entry(
     }
     file_slot = Option<u64>.None
     ix_record_change(mut diff, mut changed_seen, from)
-    if bind_store_name(from) is Option.Some(nm) && nm != d.store_name {
+    if ix_entry_store_name(ix, from, entry.lineage) is Option.Some(nm) && nm != d.store_name {
         move_list.push(Move.Remove { name: nm })
     }
     M1EntryResolution.Existing {
@@ -152,9 +152,11 @@ priv struct M1InlineClaimKey {
     store_name: str
 }
 
-/// Lazy per-file lookup for colliding inline `@derive` claims; untouched on clean files.
+/// Lazy per-file lookup for colliding rows; untouched on clean files.
 priv struct M1InlineClaimLookup {
     built: bool = false
+    /// The first row of each printed name.
+    first_named: Map<str, u64> = Map.new()
     first_claim: std.BTreeMap<M1InlineClaimKey, u64> = std.BTreeMap.new<M1InlineClaimKey, u64>()
     owner_non_fn: std.BTreeMap<u32, bool> = std.BTreeMap.new<u32, bool>()
 }
@@ -172,6 +174,8 @@ priv fn sv3_inline_claim_index_ensure(mut index: M1InlineClaimLookup, info: M1Fi
         } else if !index.owner_non_fn.contains(row.item_idx) {
             index.owner_non_fn.insert(row.item_idx, row.kind is .NonFn)
         }
+        let name = vis_label(row.store_name)
+        if !index.first_named.contains(name) { index.first_named.insert(move name, k) }
     }
 }
 
@@ -210,9 +214,10 @@ priv fn sv3_duplicate_fault(
     mut inline_claims: M1InlineClaimLookup,
 ) -> LocatedFault {
     let d = info.decls[idx]
-    if first == file && d.claim is .Some(ci) && info.claims[ci.to_u64()].owner is ClaimOwner.Inline { item } {
+    if first != file { return duplicate_declaration(file, d.span, label, first) }
+    sv3_inline_claim_index_ensure(mut inline_claims, info)
+    if d.claim is .Some(ci) && info.claims[ci.to_u64()].owner is ClaimOwner.Inline { item } {
         let head = info.claims[ci.to_u64()]
-        sv3_inline_claim_index_ensure(mut inline_claims, info)
         let key = M1InlineClaimKey { item, store_name: d.store_name.clone() }
         if inline_claims.first_claim.get_cloned(key) is .Some(first_k) && first_k < idx
             && info.decls[first_k].claim is .Some(prev_ci)
@@ -229,7 +234,34 @@ priv fn sv3_duplicate_fault(
             return duplicate_declaration(file, d.span, label, first, .Some(detail))
         }
     }
-    duplicate_declaration(file, d.span, label, first)
+    // A name taken by an enum's variant or a trait's op has no row of its own, so the first may be this one.
+    let first_span: Option<blood.TextSpan> = if inline_claims.first_named.get_cloned(label) is .Some(k) && k < idx { .Some(info.decls[k].span) } else { .None }
+    duplicate_declaration(file, d.span, label, first, .None, first_span)
+}
+
+/// Retain a live `BindKey.Impl`'s store spelling and withdraw a changed prior spelling.
+priv fn sv3_record_impl_name(
+    mut ix: NameIndex,
+    key: BindKey,
+    lin: Lineage,
+    store_name: str,
+    move prior: Option<str>,
+    mut move_list: Vec<Move>,
+) {
+    if !(key is BindKey.Impl { .. }) {
+        if ix.impl_names.len() > 0 { let _ = ix.impl_names.remove(lin) }
+        return
+    }
+    match move prior {
+        .Some(old) if old != store_name => move_list.push(Move.Remove { name: old })
+        _ => ()
+    }
+    if store_name != "" {
+        let same = ix.impl_names.get_view(lin) is .Some(cur) && cur == store_name
+        if !same { ix.impl_names.insert(lin, store_name.clone()) }
+    } else if ix.impl_names.len() > 0 {
+        let _ = ix.impl_names.remove(lin)
+    }
 }
 
 /// Whether `sv3_apply_m1_infos` records admitted keys into `diff.changed`.
@@ -289,7 +321,8 @@ priv fn sv3_apply_m1_infos(
         for j in 0..info.decls.len() {
             let d = info.decls[j]
             if is_spoofed_private_key(d.key, d.store_name) {
-                faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [reserved_priv_prefix_diag(d.span)] })
+                let diag = reserved_prefix_diag(d.store_name, d.span)
+                faults.push(LocatedFault { path: file.clone(), span: d.span, diags: [diag] })
                 continue
             }
             if ext_name is .Some(pkg_name) {
@@ -332,6 +365,7 @@ priv fn sv3_apply_m1_infos(
                 )
             }
             let replaced_snippet = false
+            let prior_impl: Option<str> = .None
             let lin: Lineage = match res {
                 M1EntryResolution.HeldConflict { owner_path } => {
                     faults.push(duplicate_declaration(file, d.span, vis_label(d.store_name), owner_path))
@@ -345,7 +379,12 @@ priv fn sv3_apply_m1_infos(
                     if d.store_name != "" && owner_path != "" && !staged.contains(owner_path) {
                         faults.push(duplicate_declaration(file, d.span, vis_label(d.store_name), owner_path))
                         continue
-                    } else if owner_path == "" || owner_path == file {
+                    }
+                    // Read before `index_drop_file_keys` evicts `impl_names` on a cross-file move.
+                    if d.key is .Impl && adopted_from is .None && ix.impl_names.len() > 0 {
+                        prior_impl = ix.impl_names.get_cloned(lineage)
+                    }
+                    if owner_path == "" || owner_path == file {
                         replaced_snippet = owner_path == ""
                         ix.entries.insert(d.key.clone(), NameEntry { lineage, owner: info.origin.clone() })
                         if replaced_snippet && file != "" {
@@ -418,6 +457,11 @@ priv fn sv3_apply_m1_infos(
             }
             if d.kind is .Test { let _ = ix.test_lineages.insert(lin) }
             else if ix.test_lineages.len() > 0 { let _ = ix.test_lineages.remove(lin) }
+            if d.key is .Impl || ix.impl_names.len() > 0 {
+                sv3_record_impl_name(
+                    mut ix, d.key, lin, d.store_name, move prior_impl, mut move_list,
+                )
+            }
             let pos = d.item_idx.to_u64()
             if pos < flins.len() { flins[pos] = lin } else { flins.push(lin) }
         }

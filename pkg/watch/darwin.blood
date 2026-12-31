@@ -10,12 +10,15 @@
 /// come back as the one name `FSEvents` will ever say), and every record is matched against that
 /// prefix, filtered through the shared `walk.Ignore` engine, and fed into the shared `Coalescer`.
 ///
-/// Two `FSEvents` quirks decide the kind mapping. `ItemCreated` is sticky: macOS sets
+/// Three `FSEvents` quirks decide the kind mapping. `ItemCreated` is sticky: macOS sets
 /// `ItemCreated | ItemModified` (`0x19100`) both on a file born while watching and on the first
 /// write to a file that already existed, so the file's own birth time, measured against the
-/// stream's start, is what separates a create from an update. And `RootChanged` says the watched
-/// directory itself moved, which ends that stream: the root is reported once as an overflow and its
-/// stream is retired instead of draining a ring that will never fill again.
+/// stream's start, is what separates a create from an update. On a busy machine a new file can be
+/// announced by the extended attribute macOS gives it (`0x18000`), before the record with
+/// `ItemCreated`: the first record about a newborn file is its create, whatever the flags. And
+/// `RootChanged` says the watched directory itself moved, which ends that stream: the root is
+/// reported once as an overflow and its stream is retired instead of draining a ring that will never
+/// fill again.
 namespace watch
 
 /// One rooted stream: the public root id, the pinned context its callback writes into, and the
@@ -92,13 +95,14 @@ priv fn darwin_needs_case_check(flags: u32) -> bool {
 }
 
 /// Maps one event's flags to the kind the shared coalescer records, disambiguating the way
-/// `@parcel/watcher` does. An event whose flags carry exactly one action is that action. An event
-/// that carries several is ambiguous — macOS sets `ItemCreated | ItemModified` (`0x19100`) both on
-/// a file born while watching and on the first write to a file that existed before the stream
-/// started, and keeps `ItemRenamed` on a path whose last recorded change was a rename — so it is
-/// decided by the filesystem and by what this watcher has announced: a path that is gone is a
-/// delete, a path shaped like an existing name is an update, and a path this watcher has never seen
-/// is a create only when the entry was born after the stream started or arrived by a rename.
+/// `@parcel/watcher` does. An event whose flags carry exactly one action is that action, except that
+/// the first thing said about a newborn path is its create. An event that carries several is
+/// ambiguous: macOS sets `ItemCreated | ItemModified` (`0x19100`) both on a file born while watching
+/// and on the first write to a file that existed before the stream started, and keeps `ItemRenamed`
+/// on a path whose last recorded change was a rename. So it is decided by the filesystem and by what
+/// this watcher has announced: a path that is gone is a delete, a path shaped like an existing name
+/// is an update, and a path this watcher has never seen is a create only when the entry was born
+/// after the stream started or arrived by a rename.
 priv fn darwin_kind_of(flags: u32, sighted: DarwinSighted) -> Option<Kind> {
     let removed: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_REMOVED) != 0u32
     let created: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_CREATED) != 0u32
@@ -107,7 +111,9 @@ priv fn darwin_kind_of(flags: u32, sighted: DarwinSighted) -> Option<Kind> {
     if !(removed || created || modified || renamed) { return .None }
     if removed && !(created || modified || renamed) { return .Some(Kind.Delete) }
     if created && !(removed || modified || renamed) { return .Some(Kind.Create) }
-    if modified && !(created || removed || renamed) { return .Some(Kind.Update) }
+    if modified && !(created || removed || renamed) {
+        return .Some(if sighted is .Newborn { Kind.Create } else { Kind.Update })
+    }
     match sighted {
         DarwinSighted.Gone => .Some(Kind.Delete),
         DarwinSighted.Known => .Some(Kind.Update),

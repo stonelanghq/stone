@@ -20,9 +20,12 @@
 | `vial-ci sync MAIN UPSTREAM --branch NAME --now SECONDS` | Merges Anomaly's new commits towards `main` through one pull request. This and the next five are described in [Keeping up with Anomaly](sync.md). |
 | `vial-ci gate MAIN --on COMMAND` | Has another machine benchmark the open sync against `main`, and posts the result as `speed` does. |
 | `vial-ci speed HEAD TABLE --exit-code CODE` | Posts a benchmark of the open sync. If no row got slower and its checks have passed, it puts that commit at the front of the merge queue. |
-| `vial-ci landing REF MIRROR --live URL` | Fails if `HEAD`, which the merge queue built on the branch `REF`, brings commits of Anomaly's without a benchmark that vialhq posted and that found them level. It knows them by our `MIRROR` of their branch, and asks `URL` only about commits GitHub made that the mirror lacks. |
+| `vial-ci landing REF MIRROR --live URL` | Fails if `HEAD`, which the merge queue built on the branch `REF`, brings commits of Anomaly's without a benchmark that stonelangbot posted and that found them level. It knows them by our `MIRROR` of their branch, and asks `URL` only about commits GitHub made that the mirror lacks. |
 | `vial-ci readme` | Commits the newest Blood release that `HEAD` contains to the [README](../../.github/README.md), if that names another one. |
 | `vial-ci release --now SECONDS` | Opens an issue when Anomaly's newest release is over 12 hours old and doesn't build Vial yet. |
+| `vial-ci release-plan MAIN COMMIT` | Prints the tag for a [seed release](releases.md) of `COMMIT`. Fails unless it's on `MAIN` and passed the merge queue. |
+| `vial-ci release-notes COMMIT UPSTREAM --adds TEXT --run URL` | Prints the notes for that release. |
+| `vial-ci release-publish TAG --macos FOLDER` | Adds the macOS file to that release, publishes it and prints the `seed.json` that uses it. |
 | `vial-ci pace MAIN UPSTREAM --now SECONDS --day DAY [--header]` | Prints the week's commits on both sides and how long theirs took to reach `main`, as a Markdown table row. |
 
 Build and try it from the repository root:
