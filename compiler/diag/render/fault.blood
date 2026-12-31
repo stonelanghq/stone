@@ -55,9 +55,9 @@ pub fn strip_caret_lines(s: str) -> str {
 /// Render a resolved span snippet: full `^^^` carets and inline `label` under `Tty`,
 /// caret-free numbered source lines under `Compact` (callers append `label` to the site
 /// header when not already present, matching causal and duplicate spans).
-priv fn render_fault_snippet(r: ResolvedSpan, label: str, fmt: RenderFormat) -> str {
-    if fmt is RenderFormat.Compact { strip_caret_lines(render_resolved_snippet(r, "")) }
-    else { render_resolved_snippet(r, label) }
+priv fn render_fault_snippet(source: str, r: ResolvedSpan, label: str, fmt: RenderFormat) -> str {
+    if fmt is RenderFormat.Compact { strip_caret_lines(render_resolved_snippet(source, r, "")) }
+    else { render_resolved_snippet(source, r, label) }
 }
 
 /// Set key for one causal span site + message: distinct tags keep every `Site` and
@@ -191,7 +191,7 @@ priv fn render_causal_snippets(why: blood.drive.Why, ctx: DiagSpanContext, pres:
         if resolve_site_ctx(ctx, cs.site) is .Some(causal) {
             if out.len > 0 { out.push("\n") }
             let suffix = if fmt is RenderFormat.Compact && cs.message != "" { ": ${cs.message}" } else { "" }
-            out.push("${render_site_at(causal, cs.site)}$suffix\n${render_fault_snippet(causal, cs.message, fmt)}")
+            out.push("${render_site_at(causal, cs.site)}$suffix\n${render_fault_snippet(ctx.source(), causal, cs.message, fmt)}")
         }
     }
     out
@@ -273,21 +273,22 @@ priv fn dup_collect_in_ctx(
     ctx: DiagSpanContext,
     target_sym: str,
     cur_path: str,
-    mut out: Vec<ResolvedSpan>,
+    peer: Option<str>,
+    mut out: Vec<PriorPlace>,
     mut seen: Set<str>,
 ) {
     match ctx {
-        .Text { path, source, default_ns, .. } => {
-            if source != "" && path != "" {
-                dup_collect_in_file(q, DupFile { path, source, default_ns }, target_sym, cur_path, mut out, mut seen)
+        .Text { path, source, default_ns, .. } if source != "" && path != "" => {
+            for (lo, hi) in dup_spans_in_file(q, DupFile { path, source, default_ns }, target_sym, cur_path, mut seen) {
+                out.push(PriorPlace { res: resolved_span_at(path, source, lo, hi), peer: peer.clone() })
             }
         }
-        .Presented { path, source, .. } => {
-            if source != "" && path != "" {
-                dup_collect_in_file(q, DupFile { path, source, default_ns: "" }, target_sym, cur_path, mut out, mut seen)
+        .Presented { path, source, .. } if source != "" && path != "" => {
+            for (lo, hi) in dup_spans_in_file(q, DupFile { path, source, default_ns: "" }, target_sym, cur_path, mut seen) {
+                out.push(PriorPlace { res: resolved_span_at(path, source, lo, hi), peer: peer.clone() })
             }
         }
-        DiagSpanContext.Store { .. } => ()
+        _ => ()
     }
 }
 
@@ -345,7 +346,7 @@ priv struct DupQuery {
     priv prim_is_zero: bool
 }
 
-/// Borrowed file inputs for `dup_collect_in_file` (avoids cloning `path`, `source`, and `default_ns`).
+/// Borrowed file inputs for `dup_spans_in_file` (avoids cloning `path`, `source`, and `default_ns`).
 @derive(Copy)
 priv struct DupFile {
     priv path: view str
@@ -353,16 +354,45 @@ priv struct DupFile {
     priv default_ns: view str
 }
 
-priv fn dup_collect_in_file(
+/// Where `it` of `source` starts, and where its name or its first line ends.
+priv fn dup_decl_range(source: str, it: blood.SurfaceItem) -> (u64, u64) {
+    let lo = clamped_item_head_lo(it)
+    if clamped_item_name_hi(it, lo) is .Some(hi) { return (lo, hi) }
+    let line_hi = line_end_from(source, lo)
+    (lo, if line_hi > lo { line_hi } else { it.span.hi.to_u64() })
+}
+
+/// Where a name was declared first: in the file of the error, or in the one `peer` names.
+priv struct PriorPlace { priv res: ResolvedSpan, priv peer: Option<str> = .None }
+
+/// The text a place points into: the error's own, or that of the file `peer` names.
+priv fn source_at(peer: Option<str>, ctx: DiagSpanContext, peers: Map<str, DiagSpanContext>) -> view str from { ctx, peers } {
+    let .Some(key) = peer else { return ctx.source() }
+    match peers.get_view(key) { .Some(c) => { let named: view DiagSpanContext = c; named.source() }, .None => "" }
+}
+
+/// The declaration at `span` of `source`. Parsing only that much keeps a file with thousands of
+/// duplicates from being parsed once for each.
+priv fn dup_decl_at(path: str, source: str, lines: blood.drive_core.LineStarts, span: blood.TextSpan) -> Option<ResolvedSpan> {
+    let (from, to) = (span.lo.to_u64(), span.hi.to_u64())
+    if from >= to || to > source.len() || !std.text.is_char_boundary(source, from) || !std.text.is_char_boundary(source, to) { return .None }
+    let text = source[from..to]
+    let surf = parse_surface_for_path(path, text)?
+    if surf.items.len() == 0 { return .None }
+    let (lo, hi) = dup_decl_range(text, surf.items[0])
+    .Some(resolved_span_at(path, source, from + lo, from + hi, lines))
+}
+
+/// Where `file` declares `target_sym`, apart from the place the error is about: two places for an
+/// error without one, else the first.
+priv fn dup_spans_in_file(
     q: DupQuery,
     file: DupFile,
     target_sym: str,
     cur_path: str,
-    mut out: Vec<ResolvedSpan>,
     mut seen: Set<str>,
-) {
-    if file.source == "" { return }
-    let .Some(surf) = parse_surface_for_path(file.path, file.source, file.default_ns.to_owned()) else { return }
+) -> Vec<(u64, u64)> {
+    let .Some(surf) = parse_surface_for_path(file.path, file.source, file.default_ns.to_owned()) else { return [] }
     let want = blood.ingest.vis_label(target_sym)
     let claimed_items = surface_derive_claimed_items(surf, file.path, want)
     let norm_file = dup_norm_path_key(q.flavor, file.path)
@@ -383,25 +413,13 @@ priv fn dup_collect_in_file(
                 continue
             }
         }
-        let decl_lo = clamped_item_head_lo(it)
-        let decl_hi = match clamped_item_name_hi(it, decl_lo) {
-            Option.Some(hi) => hi
-            Option.None => {
-                let line_hi = line_end_from(file.source, decl_lo)
-                if line_hi > decl_lo { line_hi } else { it.span.hi.to_u64() }
-            }
-        }
+        let (decl_lo, decl_hi) = dup_decl_range(file.source, it)
         let key = "$norm_file:$decl_lo"
         if seen.insert(key) {
             spans.push((decl_lo, decl_hi))
         }
     }
-    if spans.len() > 0 {
-        let owned_path = file.path.to_owned()
-        let owned_src = file.source.to_owned()
-        out.push(resolved_span_at(owned_path, owned_src, spans[0].0, spans[0].1))
-        if q.prim_is_zero && spans.len() > 1 { out.push(resolved_span_at(owned_path, owned_src, spans[1].0, spans[1].1)) }
-    }
+    spans
 }
 
 priv fn dup_prior_spans(
@@ -409,16 +427,23 @@ priv fn dup_prior_spans(
     ctx: DiagSpanContext,
     item_name: str,
     peers: Map<str, DiagSpanContext>,
-) -> Vec<ResolvedSpan> {
+) -> Vec<PriorPlace> {
     if !(d.code is blood.Code.DuplicateDefinition) { return [] }
+    let sites = blood.declaration_sites(d)
+    if sites is .Some(known) && known.first == known.second && known.first_span is .Some(span)
+        && ctx is .Text { path, source, lines, .. } && dup_decl_at(path, source, lines, span) is .Some(r)
+    {
+        return [PriorPlace { res: r }]
+    }
     let primary = resolve_site_ctx_item(ctx, d.site, item_name)
-    if duplicate_offsets(d) is .Some((lo, hi)) {
+    // Known sites can end in two numbers of their own, the first declaration's place.
+    if sites is .None && duplicate_offsets(d) is .Some((lo, hi)) {
         let start = sat_u32(lo)
         let end = if hi > lo { sat_u32(hi) } else { sat_add_u32(start, dup_token_len_in_ctx(ctx, lo)) }
-        if resolve_site_ctx(ctx, blood.Site.Text { lo: start, hi: end }) is .Some(r) { return [r] }
+        if resolve_site_ctx(ctx, blood.Site.Text { lo: start, hi: end }) is .Some(r) { return [PriorPlace { res: r }] }
         return []
     }
-    let .Some(pair) = blood.declaration_sites(d) else { return [] }
+    let .Some(pair) = sites else { return [] }
     if pair.label == "" { return [] }
     let cur_path = match ctx {
         DiagSpanContext.Text { path, .. } | DiagSpanContext.Presented { path, .. } => path.clone()
@@ -432,15 +457,14 @@ priv fn dup_prior_spans(
         Option.None => Option<u64>.None,
     }
     let q = DupQuery { flavor, primary_start, diag_site: d.site, prim_is_zero }
-    let out: Vec<ResolvedSpan> = []
+    let out: Vec<PriorPlace> = []
     let seen: Set<str> = Set.new()
     if prim_is_zero || same_pair {
-        dup_collect_in_ctx(q, ctx, pair.label, cur_path, mut out, mut seen)
-        if !prim_is_zero && out.len() > 0 { return out }
+        dup_collect_in_ctx(q, ctx, pair.label, cur_path, .None, mut out, mut seen)
     }
     if !same_pair {
         if peers.get_view(pair.first) is .Some(pctx) {
-            dup_collect_in_ctx(q, pctx, pair.label, cur_path, mut out, mut seen)
+            dup_collect_in_ctx(q, pctx, pair.label, cur_path, .Some(pair.first.clone()), mut out, mut seen)
         } else {
             let want_key = dup_norm_path_key(flavor, pair.first)
             let keys = peers.keys_view()
@@ -455,7 +479,7 @@ priv fn dup_prior_spans(
             }
             if best is .Some(bi) {
                 if peers.get_view(keys[bi]) is .Some(pctx) {
-                    dup_collect_in_ctx(q, pctx, pair.label, cur_path, mut out, mut seen)
+                    dup_collect_in_ctx(q, pctx, pair.label, cur_path, .Some(keys[bi].clone()), mut out, mut seen)
                 }
             }
         }
@@ -476,20 +500,20 @@ priv fn dup_primary_site(why: blood.drive.Why) -> Option<blood.Site> {
     if diags.len() > 0 && diags[0].code is blood.Code.DuplicateDefinition { .Some(diags[0].site) } else { .None }
 }
 
-priv fn dup_why_prior_spans(why: blood.drive.Why, ctx: DiagSpanContext, item_name: str, peers: Map<str, DiagSpanContext>) -> Vec<ResolvedSpan> {
+priv fn dup_why_prior_spans(why: blood.drive.Why, ctx: DiagSpanContext, item_name: str, peers: Map<str, DiagSpanContext>) -> Vec<PriorPlace> {
     let blood.drive.Why.Rejected { diags } = why else { return [] }
     if diags.len() > 0 && diags[0].code is blood.Code.DuplicateDefinition { dup_prior_spans(diags[0], ctx, item_name, peers) } else { [] }
 }
 
-priv fn dup_headline_suffix(why: blood.drive.Why, primary: Option<ResolvedSpan>, priors: Vec<ResolvedSpan>) -> str {
+priv fn dup_headline_suffix(why: blood.drive.Why, primary: Option<ResolvedSpan>, priors: Vec<PriorPlace>) -> str {
     if priors.len() == 0 { return "" }
     let .Some(site) = dup_primary_site(why) else { return "" }
     let prim_zero = is_prim_zero_site(site)
     if prim_zero && priors.len() >= 2 {
-        let locs = [format_resolved_location(p) for p in priors]
+        let locs = [format_resolved_location(p.res) for p in priors]
         return " (declared at ${std.text.join(locs, " and ")})"
     }
-    let first_loc = format_resolved_location(priors[0])
+    let first_loc = format_resolved_location(priors[0].res)
     match primary {
         .Some(sec) if !prim_zero => {
             let sec_loc = format_resolved_location(sec)
@@ -499,7 +523,7 @@ priv fn dup_headline_suffix(why: blood.drive.Why, primary: Option<ResolvedSpan>,
     }
 }
 
-priv fn dup_prior_snippets(why: blood.drive.Why, priors: Vec<ResolvedSpan>, fmt: RenderFormat) -> str {
+priv fn dup_prior_snippets(why: blood.drive.Why, priors: Vec<PriorPlace>, ctx: DiagSpanContext, peers: Map<str, DiagSpanContext>, fmt: RenderFormat) -> str {
     if priors.len() == 0 { return "" }
     let .Some(site) = dup_primary_site(why) else { return "" }
     let prim_zero = is_prim_zero_site(site)
@@ -510,7 +534,7 @@ priv fn dup_prior_snippets(why: blood.drive.Why, priors: Vec<ResolvedSpan>, fmt:
         let p = priors[i]
         if out.len > 0 { out.push("\n") }
         let suffix = if fmt is RenderFormat.Compact { ": $label" } else { "" }
-        out.push(" at ${format_resolved_location(p)}$suffix\n${render_fault_snippet(p, label, fmt)}")
+        out.push(" at ${format_resolved_location(p.res)}$suffix\n${render_fault_snippet(source_at(p.peer, ctx, peers), p.res, label, fmt)}")
     }
     out
 }
@@ -653,10 +677,10 @@ priv fn is_neg_int_lit_tok(tok: str) -> bool {
 /// negative zero (`-0`) to `high = 0, low = 0`. Refine `Code.UntypedLiteral` wording from the
 /// resolved source token so ASCII chars never get numeric-suffix or out-of-range advice and `-0`
 /// never receives a rejected `-0u64` suggestion.
-priv fn source_untyped_literal_diag(d: blood.Diag, resolved: Option<ResolvedSpan>) -> Option<blood.Diag> {
+priv fn source_untyped_literal_diag(d: blood.Diag, source: str, resolved: Option<ResolvedSpan>) -> Option<blood.Diag> {
     if !(d.code is blood.Code.UntypedLiteral) { return Option.None }
     let Option.Some(res) = resolved else { return Option.None }
-    let tok = strip_outer_parens(span_text(res.source, res.span.start, res.span.end))
+    let tok = strip_outer_parens(span_text(source, res.span.start, res.span.end))
     if tok.len == 0u64 { return Option.None }
     let word: Option<str> = if d.args.len() == 1u64 && d.args[0] is blood.DiagArg.Word { text } {
         Option.Some(text.clone())
@@ -698,7 +722,7 @@ priv fn source_untyped_literal_diag(d: blood.Diag, resolved: Option<ResolvedSpan
 priv fn source_untyped_literal_why(why: blood.drive.Why, ctx: DiagSpanContext, item_name: str) -> Option<blood.drive.Why> {
     let blood.drive.Why.Rejected { diags } = why else { return Option.None }
     if diags.len() == 0u64 || !(diags[0].code is blood.Code.UntypedLiteral) { return Option.None }
-    let Option.Some(rewritten) = source_untyped_literal_diag(diags[0], resolve_site_ctx_item(ctx, diags[0].site, item_name)) else { return Option.None }
+    let Option.Some(rewritten) = source_untyped_literal_diag(diags[0], ctx.source(), resolve_site_ctx_item(ctx, diags[0].site, item_name)) else { return Option.None }
     let out = diags.clone()
     out[0] = move rewritten
     Option.Some(blood.drive.Why.Rejected { diags: out })
@@ -720,26 +744,26 @@ priv fn render_why_human_ctx_peers(
         blood.drive_core.diag_row(why, names)
     }
     let extra = ctx_hint(ctx)
-    let dup_priors: Vec<ResolvedSpan> = dup_why_prior_spans(why, ctx, item_name, peers)
+    let dup_priors: Vec<PriorPlace> = dup_why_prior_spans(why, ctx, item_name, peers)
     let .Some(site) = r.site else {
         let base_msg = "${blood.drive_core.diag_row_message(r)}${dup_headline_suffix(why, Option.None, dup_priors)}"
         if why is blood.drive.Why.MissingDef { .. } && extra != "" {
             return ("$base_msg; $extra", "", Option<str>.None)
         }
         let hint = combine_fix_hint(fault_hint(why, names), extra)
-        return (base_msg, "", opt_snip_with_hint(dup_prior_snippets(why, dup_priors, fmt), hint))
+        return (base_msg, "", opt_snip_with_hint(dup_prior_snippets(why, dup_priors, ctx, peers, fmt), hint))
     }
     let causal = render_causal_snippets(why, ctx, names.pres, fmt)
-    let dup_snip = dup_prior_snippets(why, dup_priors, fmt)
+    let dup_snip = dup_prior_snippets(why, dup_priors, ctx, peers, fmt)
     if dup_snip != "" {
         if causal.len > 0 { causal.push("\n$dup_snip") } else { causal = dup_snip }
     }
     let primary_opt = resolve_site_ctx_item(ctx, site, item_name)
-    let hint = combine_fix_hint(fault_hint_resolved(why, names, primary_opt), extra)
+    let hint = combine_fix_hint(fault_hint_resolved(why, names, ctx.source(), primary_opt), extra)
     let msg = "${blood.drive_core.diag_row_message(r)}${dup_headline_suffix(why, primary_opt, dup_priors)}"
     match primary_opt {
         .Some(res) => {
-            let snippet = render_fault_snippet(res, r.label, fmt)
+            let snippet = render_fault_snippet(ctx.source(), res, r.label, fmt)
             if causal.len > 0 { snippet.push("\n$causal") }
             if hint != "" { snippet.push("\n  hint: $hint") }
             let site_line = render_site_at(res, site)
@@ -796,12 +820,12 @@ pub fn hydrate_fault_with_names(
     }
     let span: Option<ws.FileSpan> = match ctx {
         Option.Some(c) => match primary_opt {
-            Option.Some(res) => Option<ws.FileSpan>.Some(resolved_to_file_span(res, ctx_anchor(c))),
+            Option.Some(res) => Option<ws.FileSpan>.Some(resolved_to_file_span(c.source(), res, ctx_anchor(c))),
             Option.None => store_whole_file_span(c, r.site),
         },
         Option.None => Option<ws.FileSpan>.None,
     }
-    let dup_priors: Vec<ResolvedSpan> = match ctx {
+    let dup_priors: Vec<PriorPlace> = match ctx {
         .Some(c) => dup_why_prior_spans(f.why, c, f.item, peers)
         _ => []
     }
@@ -817,10 +841,10 @@ pub fn hydrate_fault_with_names(
         let prim_zero = if dup_primary_site(f.why) is .Some(site) { is_prim_zero_site(site) } else { false }
         if prim_zero && dup_priors.len() >= 2 {
             for p in dup_priors {
-                notes.push("declared here: at ${format_resolved_location(p)}")
+                notes.push("declared here: at ${format_resolved_location(p.res)}")
             }
         } else {
-            let first_loc = format_resolved_location(dup_priors[0])
+            let first_loc = format_resolved_location(dup_priors[0].res)
             match primary_opt {
                 .Some(sec) if !prim_zero => notes.push("first declared here: at $first_loc (duplicate at ${format_resolved_location(sec)})"),
                 _ => notes.push("first declared here: at $first_loc"),
@@ -831,7 +855,7 @@ pub fn hydrate_fault_with_names(
     let extra = ctx_extra_hint(ctx)
     if extra != "" { notes.push(extra.clone()) }
     let fix_extra = match ctx { .Some(DiagSpanContext.Store { .. }) => "", _ => move extra }
-    let hint = combine_fix_hint(fault_hint_resolved(f.why, names, primary_opt), move fix_extra)
+    let hint = combine_fix_hint(fault_hint_resolved(f.why, names, opt_ctx_source(ctx), primary_opt), move fix_extra)
     let base_fix = std.mem.take(mut r.fix) ?? ""
     let fix = blood.drive_core.opt_non_empty(combine_fix_hint(move base_fix, move hint))
     ws.Diagnostic { code: move r.code, stage: ws_stage(f.stage), symbol: blood.drive_core.opt_non_empty(blood.ingest.vis_label(f.item)), message: msg, span, fix, blocked_callers, notes }

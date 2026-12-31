@@ -434,8 +434,7 @@ priv fn expr_let_continues(c: Ctx, body: blood.SurfaceExprId) -> bool {
 }
 
 /// Resolve blocks, lets, pattern lets, and ifs. Walk sequential lets, pattern lets, and
-/// intervening statement blocks iteratively, charging one wire level per frame and advancing
-/// scope only at each binding.
+/// intervening statement blocks iteratively, advancing scope only at each binding.
 fn expr_control(mut c: Ctx, scope: Scope, e: blood.SurfaceExprId, idx: u64, span: blood.TextSpan) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
     match c.s.exprs[idx].kind {
         blood.SurfaceExprKind.Block { stmts, tail } => {
@@ -513,7 +512,7 @@ priv fn expr_let_pat(
 }
 
 /// Walk sequential `let`s, pattern `let`s, and intervening non-empty statement blocks without
-/// recursing on the native stack, charging one wire level per open frame. Callers must hold one
+/// recursing on the native stack, charging wire levels per `body_frame_level`. Callers must hold one
 /// `enter_depth` step for `e` (as `expr` does), and `e` must be a `Let` or `LetPat` so at least
 /// one frame is pushed.
 priv fn expr_let_chain(
@@ -523,6 +522,7 @@ priv fn expr_let_chain(
     span: blood.TextSpan,
 ) -> std.meta.Expr fails { blood.Rejected, blood.Unsupported } {
     let frames: Vec<WhileBodyFrame> = []
+    let level: u64 = 0
     let (outer_lo, outer_hi) = (c.expr_offset, c.expr_end)
     let base_wire_extra = c.wire_extra
     defer { c.expr_offset = outer_lo; c.expr_end = outer_hi; c.wire_extra = base_wire_extra }
@@ -534,14 +534,15 @@ priv fn expr_let_chain(
             fail gap(span, blood.Feature.Construct { what: blood.Construct.Malformed })
         }
         let lspan = c.s.exprs[cidx].span
-        if expr_let_tail(c, cidx) is .Some((stmts_len, rest)) {
-            if c.depth + base_wire_extra + frames.len() >= MAX_WIRE_RESOLVE_DEPTH {
-                fail depth_reject(lspan)
-            }
+        let tail_block = expr_let_tail(c, cidx)
+        if tail_block is .None && !expr_is_let_head(c, cidx) { break }
+        level = body_frame_level(frames, level, c.s.exprs[cidx].kind is .LetPat)
+        if c.depth + base_wire_extra + level >= MAX_WIRE_RESOLVE_DEPTH { fail depth_reject(lspan) }
+        if tail_block is .Some((stmts_len, rest)) {
             c.expr_offset = lspan.lo
             c.expr_end = lspan.hi
             let bid = reserve_expr(mut c)
-            c.wire_extra = base_wire_extra + frames.len()
+            c.wire_extra = base_wire_extra + level
             let out = control_exprs_at(mut c, cur_scope, cidx, stmts_len, lspan)?
             c.wire_extra = base_wire_extra
             frames.push(.Block { id: bid, stmts: out })
@@ -550,15 +551,12 @@ priv fn expr_let_chain(
         }
         match c.s.exprs[cidx].kind {
             .Let { name: ln, ty: lw, value: lv, body: lb } => {
-                if c.depth + base_wire_extra + frames.len() >= MAX_WIRE_RESOLVE_DEPTH {
-                    fail depth_reject(lspan)
-                }
                 c.expr_offset = lspan.lo
                 c.expr_end = lspan.hi
                 let nm = ln.clone()
                 let lid = reserve_expr(mut c)
                 let t = control_ty(mut c, lw, blood.Open.LetType { expr: lid.id.to_u32() })?
-                c.wire_extra = base_wire_extra + frames.len()
+                c.wire_extra = base_wire_extra + level
                 let empty: Option<std.meta.Expr> = match lw {
                     .Some(w) => expr_empty_collection(mut c, cur_scope, w, t, lv)?
                     .None => .None
@@ -571,14 +569,11 @@ priv fn expr_let_chain(
                 cur_e = lb
             }
             .LetPat { pat: lp, ty: lw, value: lv, otherwise, body: lb } => {
-                if c.depth + base_wire_extra + frames.len() >= MAX_WIRE_RESOLVE_DEPTH {
-                    fail depth_reject(lspan)
-                }
                 c.expr_offset = lspan.lo
                 c.expr_end = lspan.hi
                 let head = LetPatHead { pat: lp, ty: lw, value: lv, otherwise }
                 let frame = control_let_pat_frame(
-                    mut c, mut cur_scope, head, base_wire_extra + frames.len(),
+                    mut c, mut cur_scope, head, base_wire_extra + level,
                 )?
                 frames.push(.LetPat { frame })
                 cur_e = lb
@@ -587,7 +582,7 @@ priv fn expr_let_chain(
         }
     }
     // The first frame already spent one level on entry to expr.
-    c.wire_extra = base_wire_extra + frames.len() - 1
+    c.wire_extra = base_wire_extra + level
     let tail = expr(mut c, cur_scope, cur_e)?
     body_frames_unwind(mut c, move frames, tail)
 }

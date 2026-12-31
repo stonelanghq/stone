@@ -27,6 +27,7 @@ priv enum TypeReadWork {
     Tuple { left: u64, items: Vec<std.meta.Ty> }
     Binders { left: u64, items: Vec<std.meta.Binder>, is_fn: bool, has_ceiling: bool }
     BinderFinish { tag: u8 }
+    Shared
     ClosureFinish { params: Vec<std.meta.Binder>, has_ceiling: bool }
     FnFinish { params: Vec<std.meta.Binder> }
 }
@@ -138,6 +139,15 @@ priv fn push_compound_ty(tag: u8, tag_at: u64, bs: [u8], mut r: Reader, mut d: b
             }
             true
         }
+        TY_TAG_SHARED => {
+            if !r.in_body { fail Malformed { at: tag_at } }
+            work.push(TypeReadWork.Shared); true
+        }
+        TY_TAG_AGAIN => {
+            let k = read_le(bs, mut r, 4)?
+            if !r.in_body || k >= r.shared.len() { fail Malformed { at: tag_at } }
+            tys.push(std.meta.Ty { id: r.shared.keys_view()[k] }); false
+        }
         TY_TAG_BUF => { work.push(TypeReadWork.Wrap { op: TypeWrapOp.Buf }); true }
         TY_TAG_VIEW => { work.push(TypeReadWork.Wrap { op: TypeWrapOp.View }); true }
         TY_TAG_MUT => { work.push(TypeReadWork.Wrap { op: TypeWrapOp.Mut }); true }
@@ -178,7 +188,7 @@ priv fn read_type_any(bs: [u8], mut r: Reader, mut d: blood.Def, allow_root_ceil
             let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
             work.push(TypeReadWork.Named { def, left: 0, args: Vec.with_capacity<std.meta.Ty>(1) })
             let have_ty = push_compound_ty(a_tag, a_at, bs, mut r, mut d, mut work, mut tys)?
-            let init_depth: u64 = if have_ty { 2 } else { 1 }
+            let init_depth: u64 = if have_ty && a_tag != TY_TAG_SHARED { 2 } else { 1 }
             return read_type_loop(have_ty, init_depth, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
         }
         let work: Vec<TypeReadWork> = Vec.with_capacity<TypeReadWork>(8)
@@ -197,13 +207,13 @@ priv fn read_type_any(bs: [u8], mut r: Reader, mut d: blood.Def, allow_root_ceil
         let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
         work.push(TypeReadWork.Wrap { op })
         let have_ty = push_compound_ty(e_tag, e_at, bs, mut r, mut d, mut work, mut tys)?
-        let init_depth: u64 = if have_ty { 2 } else { 1 }
+        let init_depth: u64 = if have_ty && e_tag != TY_TAG_SHARED { 2 } else { 1 }
         return read_type_loop(have_ty, init_depth, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
     }
     let work: Vec<TypeReadWork> = Vec.with_capacity<TypeReadWork>(8)
     let tys: Vec<std.meta.Ty> = Vec.with_capacity<std.meta.Ty>(4)
     let have_ty = push_compound_ty(first_tag, first_at, bs, mut r, mut d, mut work, mut tys)?
-    let init_depth: u64 = if have_ty { 1 } else { 0 }
+    let init_depth: u64 = if have_ty && first_tag != TY_TAG_SHARED { 1 } else { 0 }
     read_type_loop(have_ty, init_depth, bs, mut r, mut d, allow_root_ceiling, mut bad_ceiling, mut work, mut tys)?
 }
 
@@ -219,7 +229,7 @@ priv fn read_type_loop(init_have_ty: bool, init_depth: u64, bs: [u8], mut r: Rea
                 .Some(value) => { tys.push(value); have_ty = false }
                 .None => {
                     let deeper = push_compound_ty(tag, tag_at, bs, mut r, mut d, mut work, mut tys)?
-                    if deeper {
+                    if deeper && tag != TY_TAG_SHARED {
                         if depth >= MAX_WIRE_DEPTH { fail Malformed { at: tag_at } }
                         depth += 1
                     }
@@ -234,6 +244,12 @@ priv fn read_type_loop(init_have_ty: bool, init_depth: u64, bs: [u8], mut r: Rea
                 let elem = tys.pop() ?? fail Malformed { at: r.at }
                 tys.push(push_ty_node(mut d, move wrap_ty_node(op, elem)))
                 depth -= 1
+            }
+            TypeReadWork.Shared => {
+                let ty = tys.pop() ?? fail Malformed { at: r.at }
+                if !share_type(d, mut r.shared, ty.id) { fail Malformed { at: r.at } }
+                d.shared_types.push(ty.id)
+                tys.push(ty)
             }
             TypeReadWork.Array { len } => {
                 let elem = tys.pop() ?? fail Malformed { at: r.at }
@@ -299,7 +315,55 @@ priv fn read_type_loop(init_have_ty: bool, init_depth: u64, bs: [u8], mut r: Rea
         continue
     }
     if tys.len() != 1 { fail Malformed { at: r.at } }
-    tys.pop() ?? fail Malformed { at: r.at }
+    let ty = tys.pop() ?? fail Malformed { at: r.at }
+    if r.shared.len() != 0 && type_height(d, r.shared, ty.id) > MAX_WIRE_DEPTH { fail Malformed { at: r.at } }
+    ty
+}
+
+/// How many types deep row `root` nests: 0 for one that holds no other. `shared` answers for the rows it holds, so a type that
+/// holds copies of a shared one costs no more than what it adds.
+priv fn type_height(d: blood.Def, shared: Map<u64, u64>, root: u64) -> u64 {
+    let deepest: u64 = 0
+    let work: Vec<(u64, u64)> = [(root, 0)]
+    loop {
+        let (id, depth) = work.pop() ?? break
+        if shared.get_cloned(id) is .Some(height) {
+            deepest = std.num.max(deepest, depth + height)
+            continue
+        }
+        deepest = std.num.max(deepest, depth)
+        for child in type_children(d.types[id]) { work.push((child, depth + 1)) }
+    }
+    deepest
+}
+
+priv fn type_children(n: std.meta.TyNode) -> Vec<u64> {
+    match n {
+        std.meta.TyNode.Named { args, .. } => [a.id for a in args]
+        std.meta.TyNode.Tuple { items } => [t.id for t in items]
+        std.meta.TyNode.Slice { elem } | std.meta.TyNode.Buf { elem } | std.meta.TyNode.Array { elem, .. }
+        | std.meta.TyNode.View { elem } | std.meta.TyNode.Mut { elem } => [elem.id]
+        std.meta.TyNode.Fn { ty } => callable_children(ty.params, ty.ret)
+        std.meta.TyNode.Closure { ty } | std.meta.TyNode.ClosureFrom { ty, .. } => callable_children(ty.params, ty.ret)
+        _ => []
+    }
+}
+
+priv fn callable_children(params: Vec<std.meta.Binder>, ret: std.meta.Ty) -> Vec<u64> {
+    let out: Vec<u64> = [ret.id]
+    for p in params {
+        out.push(match p { std.meta.Binder.View { ty } | std.meta.Binder.Mut { ty } | std.meta.Binder.Move { ty } => ty.id })
+    }
+    out
+}
+
+/// Row `id` is written, so the rest of the body may point back to it. `false` when it already could
+/// or nests too deep.
+priv fn share_type(d: blood.Def, mut shared: Map<u64, u64>, id: u64) -> bool {
+    if shared.contains(id) { return false }
+    let height = type_height(d, shared, id)
+    shared.insert(id, height)
+    height <= MAX_WIRE_DEPTH
 }
 
 @derive(Copy)
@@ -310,16 +374,47 @@ priv enum TypePutWork {
     Bool { b: bool }
     ClosureCeiling { parent: u64 }
     FnFrom { parent: u64 }
+    Shared { id: u64 }
+}
+
+/// The shared types a body has written so far, each with its height. Outside a body every type is
+/// written in full.
+priv struct SharedOut {
+    in_body: bool = false
+    written: Map<u64, u64> = Map.new()
+}
+
+@derive(Copy)
+priv enum SharedStep { Plain, First, Again }
+
+/// Opens row `id` when it's shared, or points back to it when the body has already written it.
+priv fn put_shared_step(d: blood.Def, id: u64, depth: u64, mut out: Vec<u8>, shared: SharedOut) -> SharedStep fails { Unsupported } {
+    if (d.shared_types.binary_search(id) ?? d.shared_types.len()) == d.shared_types.len() { return .Plain }
+    let .Some(k) = shared.written.index_of_opt(id) else {
+        out.push(TY_TAG_SHARED)
+        return .First
+    }
+    if depth + shared.written.values_view()[k] > MAX_WIRE_DEPTH { fail Unsupported { what: "type nesting limit" } }
+    out.push(TY_TAG_AGAIN)
+    put_le(mut out, k, 4)
+    .Again
 }
 
 /// A type that is not a parameter's own: it writes no ceiling, at its root or below.
 pub fn put_type(d: blood.Def, ty: std.meta.Ty, mut out: Vec<u8>) fails { Unsupported, Malformed } {
-    put_type_any(d, def_type_params(d), ty, false, mut out)?
+    put_type_with(d, def_type_params(d), ty, mut out)?
 }
 
 @inline
 priv fn put_type_with(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, mut out: Vec<u8>) fails { Unsupported, Malformed } {
-    put_type_any(d, type_param_count, ty, false, mut out)?
+    let whole = SharedOut {}
+    put_type_any(d, type_param_count, ty, false, mut out, mut whole)?
+}
+
+/// [[put_type_with]] in a body.
+@inline
+priv fn put_body_type(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, mut out: Vec<u8>, mut shared: SharedOut) fails { Unsupported, Malformed } {
+    put_type_any(d, type_param_count, ty, false, mut out, mut shared)?
 }
 
 /// A parameter's binder, whose type alone may be a closure type with a ceiling
@@ -331,7 +426,8 @@ priv fn put_param_binder_with(d: blood.Def, type_param_count: u64, x: std.meta.B
         if out[tag_at] == BINDER_TAG_MUT { fail Malformed { at: tag_at } }
         out[tag_at] = out[tag_at] | BINDER_HAS_DEFAULT
     }
-    put_type_any(d, type_param_count, std.meta.Ty { id: tid }, true, mut out)?
+    let whole = SharedOut {}
+    put_type_any(d, type_param_count, std.meta.Ty { id: tid }, true, mut out, mut whole)?
 }
 
 priv fn put_param_binder(d: blood.Def, type_param_count: u64, x: std.meta.Binder, mut out: Vec<u8>) fails { Unsupported, Malformed } {
@@ -413,12 +509,15 @@ priv fn try_put_shallow_ty(d: blood.Def, type_param_count: u64, ntypes: u64, id:
 /// Stackless type writer; depth counts active compound type ancestors (capped at `MAX_WIRE_DEPTH`
 /// and `d.types.len()` for cycle termination) so DAG sharing only fails when a path exceeds the cap.
 /// `own`: the root may write a ceiling. Nothing under a root ever may.
-priv fn put_type_any(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, own: bool, mut out: Vec<u8>) fails { Unsupported, Malformed } {
+priv fn put_type_any(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, own: bool, mut out: Vec<u8>, mut shared: SharedOut) fails { Unsupported, Malformed } {
     let ntypes = d.types.len()
     if ty.id >= ntypes { fail Malformed { at: ty.id } }
-    if try_put_leaf_ty(d, type_param_count, ty.id, mut out)? { return () }
-    if try_put_shallow_ty(d, type_param_count, ntypes, ty.id, mut out)? { return () }
-    let max_depth = if ntypes < MAX_WIRE_DEPTH { ntypes } else { MAX_WIRE_DEPTH }
+    let sharing = d.shared_types.len() != 0 && shared.in_body
+    if !sharing {
+        if try_put_leaf_ty(d, type_param_count, ty.id, mut out)? { return () }
+        if try_put_shallow_ty(d, type_param_count, ntypes, ty.id, mut out)? { return () }
+    }
+    let max_depth = if ntypes < MAX_WIRE_DEPTH && !sharing { ntypes } else { MAX_WIRE_DEPTH }
     let work: Vec<TypePutWork> = Vec.with_capacity<TypePutWork>(8)
     let cur_id = ty.id
     let cur_depth: u64 = 0
@@ -429,6 +528,13 @@ priv fn put_type_any(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, own: 
             let id = cur_id; let depth = cur_depth
             if id >= ntypes { fail Malformed { at: id } }
             if d.types[id] is std.meta.TyNode.ClosureFrom && !(own && depth == 0) { fail Malformed { at: out.len() } }
+            if sharing {
+                match put_shared_step(d, id, depth, mut out, shared)? {
+                    .Plain => ()
+                    .First => work.push(TypePutWork.Shared { id })
+                    .Again => continue
+                }
+            }
             if try_put_leaf_ty(d, type_param_count, id, mut out)? { continue }
             if depth >= max_depth { fail Unsupported { what: "type nesting limit" } }
             let nd = depth + 1
@@ -518,6 +624,7 @@ priv fn put_type_any(d: blood.Def, type_param_count: u64, ty: std.meta.Ty, own: 
                     _ => fail Malformed { at: out.len() }
                 }
             }
+            TypePutWork.Shared { id } => if !share_type(d, mut shared.written, id) { fail Unsupported { what: "type nesting limit" } }
             TypePutWork.Bool { b } => put_flag(mut out, b)
             TypePutWork.ClosureCeiling { parent } => match d.types[parent] {
                 std.meta.TyNode.ClosureFrom { from, .. } => put_from_clause(from, CEILING_ARITY, mut out)?

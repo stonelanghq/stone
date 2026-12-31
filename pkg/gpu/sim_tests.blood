@@ -558,3 +558,147 @@ test "SimDepList deduplicates accurately before, across, and past the 16-entry S
     }
     assert d.items.len() == 99u64
 }
+
+/// Records one 16-byte `src -> dst` copy into a finished, unsubmitted command buffer.
+priv fn record_copy16(src: Buffer, dst: Buffer) -> CommandBuffer needs { Gpu } fails { Error } {
+    let enc = Gpu.begin_encoder()?
+    let copy = try { Gpu.copy_buffer(mut enc, src, 0u64, dst, 0u64, 16u64)?; Option<Error>.None } catch { e => Option.Some(e) }
+    if copy is .Some(e) { Gpu.discard_encoder(move enc); fail e }
+    Gpu.finish(move enc)?
+}
+
+/// Records and submits one 16-byte `src -> dst` copy; returns the pending fence.
+priv fn submit_copy16(src: Buffer, dst: Buffer) -> Fence needs { Gpu } fails { Error } {
+    let cmd = record_copy16(src, dst)?
+    Gpu.submit(move cmd)?
+}
+
+priv fn refused_write(mut b: Buffer) -> bool needs { Gpu } {
+    let four: [u8; 4] = [9u8; 4]
+    try { Gpu.write_buffer(mut b, 0u64, four)?; false } catch { e => e is .InvalidUsage }
+}
+
+priv fn refused_read(b: Buffer) -> bool needs { Gpu } {
+    let four: [u8; 4] = [0u8; 4]
+    try { let _ = Gpu.read_buffer(b, 0u64, mut four)?; false } catch { e => e is .InvalidUsage }
+}
+
+priv fn run_pending_copy_access() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    SimGpuTape.set_auto_complete(false)
+    let rw = BufferUsage.from_bits(BUF_COPY_DST | BUF_COPY_SRC)
+    let src = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    defer Gpu.destroy_buffer(move src)
+    let dst = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    defer Gpu.destroy_buffer(move dst)
+    let idle = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    defer Gpu.destroy_buffer(move idle)
+    let ones: [u8; 16] = [1u8; 16]
+    Gpu.write_buffer(mut src, 0u64, ones)?
+
+    let fence = submit_copy16(src, dst)?
+    if Gpu.poll_fence(fence) { return 1u32 }
+    if !refused_write(mut src) { return 2u32 }
+    if !refused_write(mut dst) { return 3u32 }
+    if !refused_read(src) { return 4u32 }
+    if !refused_read(dst) { return 5u32 }
+    // A buffer the submission doesn't use stays usable.
+    if refused_write(mut idle) || refused_read(idle) { return 6u32 }
+
+    Gpu.wait_fence(fence)?
+    let out: [u8; 16] = [0u8; 16]
+    if Gpu.read_buffer(dst, 0u64, mut out)? != 16u64 { return 7u32 }
+    for i in 0..16 { if out[i] != 1u8 { return 8u32 } }
+    let twos: [u8; 4] = [2u8; 4]
+    Gpu.write_buffer(mut src, 0u64, twos)?
+    0u32
+}
+
+test "Gpu.Sim refuses host reads and writes of buffers a pending copy uses until its fence" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_pending_copy_access()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+priv fn run_pending_dispatch_access() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    SimGpuTape.set_auto_complete(false)
+    let sh = Gpu.compile_shader(.Wgsl, b"@compute @workgroup_size(1) fn main() {}")?
+    defer Gpu.destroy_shader(move sh)
+    let pipe = Gpu.create_compute_pipeline(sh, "main")?
+    defer Gpu.destroy_compute_pipeline(move pipe)
+    let usage = BufferUsage.from_bits(BUF_STORAGE | BUF_COPY_DST | BUF_COPY_SRC)
+    let data = Gpu.create_buffer(BufferDesc { size: 256u64, usage })?
+    defer Gpu.destroy_buffer(move data)
+
+    let bg = Gpu.begin_bind_group()?
+    let bound = try { Gpu.bind_buffer(mut bg, 0u32, data, 0u64, 256u64)?; Option<Error>.None } catch { e => Option.Some(e) }
+    let group = Gpu.build_bind_group(move bg)?
+    defer Gpu.destroy_bind_group(move group)
+    if bound is .Some(e) { fail e }
+
+    let enc = Gpu.begin_encoder()?
+    let pass = Gpu.begin_compute(move enc)?
+    let recorded = try {
+        Gpu.set_compute_pipeline(mut pass, pipe)?
+        Gpu.set_compute_bind_group(mut pass, 0u32, group)?
+        Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)?
+        Option<Error>.None
+    } catch { e => Option.Some(e) }
+    let enc2 = Gpu.end_compute(move pass)?
+    let cmd = Gpu.finish(move enc2)?
+    let fence = Gpu.submit(move cmd)?
+    if recorded is .Some(e) { fail e }
+
+    if !refused_write(mut data) { return 1u32 }
+    if !refused_read(data) { return 2u32 }
+    if !SimGpuTape.complete_fence(fence) { return 3u32 }
+    if refused_write(mut data) || refused_read(data) { return 4u32 }
+    0u32
+}
+
+test "Gpu.Sim refuses host access to a bound storage buffer while its dispatch is pending" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_pending_dispatch_access()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+priv fn run_pending_destroy() -> u32 needs { Gpu, SimGpuTape } fails { Error } {
+    SimGpuTape.set_auto_complete(false)
+    let rw = BufferUsage.from_bits(BUF_COPY_DST | BUF_COPY_SRC)
+    let a = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    defer Gpu.destroy_buffer(move a)
+    let b = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    let pending: Result<(Fence, Fence), Error> = try { Result.Ok((submit_copy16(a, b)?, submit_copy16(a, b)?)) } catch { e => Result.Err(e) }
+    // Commands recorded before the destroy must not reach the buffer through its stale ID.
+    let late: Result<CommandBuffer, Error> = try { Result.Ok(record_copy16(a, b)?) } catch { e => Result.Err(e) }
+    // Destroying a buffer two pending copies use frees it only after both complete.
+    Gpu.destroy_buffer(move b)
+    let late_cmd = late?
+    let late_refused = try { let _ = Gpu.submit(move late_cmd)?; false } catch { e => e is .InvalidHandle }
+    let (first, second) = pending?
+    if !late_refused { return 6u32 }
+    if SimGpuTape.live_buffers() != 2u64 { return 1u32 }
+    if !SimGpuTape.complete_fence(first) || SimGpuTape.live_buffers() != 2u64 { return 2u32 }
+    if !SimGpuTape.complete_fence(second) || SimGpuTape.live_buffers() != 1u64 { return 3u32 }
+
+    // Device loss ends every pending submission, so a buffer destroyed meanwhile is freed then.
+    let c = Gpu.create_buffer(BufferDesc { size: 16u64, usage: rw })?
+    let lost: Result<Fence, Error> = try { Result.Ok(submit_copy16(a, c)?) } catch { e => Result.Err(e) }
+    Gpu.destroy_buffer(move c)
+    let _ = lost?
+    if SimGpuTape.live_buffers() != 2u64 { return 4u32 }
+    SimGpuTape.trigger_device_loss()
+    if SimGpuTape.live_buffers() != 1u64 { return 5u32 }
+    0u32
+}
+
+test "Gpu.Sim frees a buffer destroyed while pending only when its last submission ends" {
+    provide { Gpu.Sim } {
+        let res: Result<u32, Error> = try { Result.Ok(run_pending_destroy()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert SimGpuTape.live_buffers() == 0u64
+    }
+}

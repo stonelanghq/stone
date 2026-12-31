@@ -69,11 +69,30 @@ priv struct CounterScanState {
     priv cand_sites: Vec<CounterSite>
     priv cand_writes: Vec<CounterWrite>
     priv loop_proved: Vec<u32>
+    /// [[CounterStride]] of the loop [[verify_counter_index_steps]] last accepted.
+    priv stride: CounterStride = CounterStride.Unit
 }
+
+/// How a counted loop's header compares its counter with the bound.
+@derive(Copy)
+priv enum CounterTest {
+    /// `i < bound`: in the body `i <= MAX - 1`, so a counter `c <= i` steps without wrapping.
+    Below,
+    /// `i <= bound`: in the body `i` may be `MAX`, so a counter needs `c < i` ([[counter_init_fits]]),
+    /// and the latch's `i + k` must be checked or proved no-wrap.
+    AtMost,
+}
+
+/// How each latch steps the loop counter: `+1`, or some constant `k >= 1` on at least one latch.
+/// Proofs that count `bound - i` passes need `Unit`; the no-wrap proof only needs `i` to grow by at
+/// least one a pass.
+@derive(Copy)
+priv enum CounterStride { Unit, Wider }
 
 @derive(Copy)
 priv struct CounterHeader {
     priv header: u64
+    priv guard: CounterTest = CounterTest.Below
     priv then_bb: u64
     priv else_bb: u64
     priv i_slot: u32
@@ -209,7 +228,12 @@ priv fn match_counter_header(f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx:
     if cond.to_u64() >= ctx.defs.len() { return .None }
     let .Some(cd) = ctx.defs[cond.to_u64()] else { return .None }
     if cd.block != h { return .None }
-    let BirOp.Binary { op: BirBinOp.Lt, operand_ty: i_ty, lhs: i_lhs, rhs: limit_reg, .. } = ops[cd.flat] else { return .None }
+    let BirOp.Binary { op: cmp, operand_ty: i_ty, lhs: i_lhs, rhs: limit_reg, .. } = ops[cd.flat] else { return .None }
+    let guard = match cmp {
+        BirBinOp.Lt => CounterTest.Below
+        BirBinOp.Le => CounterTest.AtMost
+        _ => return .None
+    }
     let .Some(sc_i) = unsigned_scalar_of(m, i_ty) else { return .None }
     if i_lhs.to_u64() >= ctx.defs.len() { return .None }
     let .Some(ild) = ctx.defs[i_lhs.to_u64()] else { return .None }
@@ -222,7 +246,7 @@ priv fn match_counter_header(f: BirFunction, m: BirModule, ops: Vec<BirOp>, ctx:
     let .Some(i_slot_sc) = unsigned_scalar_of(m, f.slots[isu].ty) else { return .None }
     let bw_i = bit_width(sc_i)
     if bit_width(i_slot_sc) != bw_i { return .None }
-    .Some(CounterHeader { header: h, then_bb: tb, else_bb: eb, i_slot, bw_i, cond_flat: cd.flat, limit_reg, i_load_flat: ild.flat })
+    .Some(CounterHeader { header: h, guard, then_bb: tb, else_bb: eb, i_slot, bw_i, cond_flat: cd.flat, limit_reg, i_load_flat: ild.flat })
 }
 
 /// Charges each DFS backedge entry before reading `h_latches`, seeds the natural-loop body up to
@@ -355,6 +379,7 @@ priv fn verify_counter_index_steps(f: BirFunction, m: BirModule, ops: Vec<BirOp>
         }
     }
     if st.i_writes.len() != st.latches.len() { return .Skip }
+    st.stride = CounterStride.Unit
     let i_latch_gen = st.i_latch_mark.alloc(ctx.nb, 1u64, ctx.nb)
     let i_ok = for w in st.i_writes {
         let BirOp.StorePlace { place: wp, src: i_src } = ops[w] else { break false }
@@ -366,11 +391,45 @@ priv fn verify_counter_index_steps(f: BirFunction, m: BirModule, ops: Vec<BirOp>
             body_mark: st.body_mark, body_gen,
             sw_mark: st.sw_mark, sw_gen, sw_count: st.sw_count, sw_flat: st.sw_flat,
         }
-        if !latch_steps_unit(ops, f, m, latch_state, hdr, wb, w, i_src) { break false }
+        match latch_step(ops, f, m, latch_state, hdr, wb, w, i_src) {
+            // A wrapping step can carry `i` back below where it started, so `i` grows by its step a
+            // pass only when the add can't wrap: checked (it traps), or proved no-wrap. The one
+            // wrapping step that can't wrap is `+1` below a `<` bound, as before.
+            .Some((k, BirBinOp.IntAddWrap)) if !(k == 1u64 && hdr.guard is CounterTest.Below) => break false
+            .Some((1u64, _)) => ()
+            .Some(_) => st.stride = CounterStride.Wider
+            .None => break false
+        }
         st.i_latch_mark.set(wb, i_latch_gen)
     } else { true }
     if !i_ok { return .Skip }
     .Ok
+}
+
+/// The constant the last write to `slot` in entry block `p` stores, if that write is a whole store
+/// of a constant.
+priv fn entry_store_const(f: BirFunction, ops: Vec<BirOp>, ctx: CounterIndex, p: u64, slot: u32, bw: u64) -> Option<u64> {
+    let base = ctx.start.get(p)
+    loop (k: u64 = f.blocks[p].insts.len()) {
+        if k == 0u64 { break .None }
+        if ops[base + k - 1u64] is BirOp.StorePlace { place, src } && place.root == slot && place.projections.len() == 0 {
+            break reg_uconst_bw(ops, ctx.defs, src, bw)
+        }
+        continue(k - 1u64)
+    }
+}
+
+/// Whether a candidate entering at `c0` can't wrap, with the counter entering at `i0` (`None`
+/// when not a constant). Each pass steps `c` at most once and `i` by its constant step, at least
+/// one, through an add that can't wrap: checked, proved no-wrap, or a wrapping step of 1 under
+/// `<` (see [[verify_counter_index_steps]]). So `c - i <= c0 - i0` at the header. Below
+/// `i < bound <= MAX`, `c <= i` is enough: `c0 == 0`, or `c0 <= i0`. At most `i <= bound <= MAX`
+/// needs `c < i`: `c0 < i0`. Then `c + 1 <= MAX` either way.
+priv fn counter_init_fits(guard: CounterTest, c0: u64, i0: Option<u64>) -> bool {
+    match guard {
+        .Below => c0 == 0u64 || (match i0 { .Some(v) => c0 <= v, .None => false })
+        .AtMost => match i0 { .Some(v) => c0 < v, .None => false }
+    }
 }
 
 /// Collects candidate `IntAddChecked(load(c), 1)` slots and sites inside `order` in one pass.
@@ -413,15 +472,17 @@ priv fn collect_counter_candidates(f: BirFunction, m: BirModule, ops: Vec<BirOp>
     .Ready { cand_gen }
 }
 
-/// Verifies each candidate is stored `0` as its last write before every non-loop edge into `h`,
+/// Verifies each candidate's last write before every non-loop edge into the header stores a
+/// constant that [[counter_init_fits]] accepts against the counter's own entry value on that edge,
 /// scanning each entry predecessor backward at most once across all candidates.
-priv fn filter_zero_init_candidates(f: BirFunction, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState, cand_gen: u32, mut cand_bad: buf<bool>) -> CounterAliveStep {
+priv fn filter_init_candidates(f: BirFunction, ops: Vec<BirOp>, ctx: CounterIndex, mut st: CounterScanState, hdr: CounterHeader, cand_gen: u32, mut cand_bad: buf<bool>) -> CounterAliveStep {
     let nc = st.cand_bw.len()
     let alive = nc
     for p in st.entry_preds {
         if alive == 0u64 || st.body_scan_rem == 0u64 { break }
         let ep_gen = st.entry_seen_cand.alloc(nc, 1u64, nc)
         let rem = alive
+        let i0 = entry_store_const(f, ops, ctx, p, hdr.i_slot, hdr.bw_i)
         let base = ctx.start.get(p)
         let len = f.blocks[p].insts.len()
         loop (k: u64 = len) {
@@ -435,7 +496,11 @@ priv fn filter_zero_init_candidates(f: BirFunction, ops: Vec<BirOp>, ctx: Counte
                     if !cand_bad.get(ci) && st.entry_seen_cand.get(ci) != ep_gen {
                         st.entry_seen_cand.set(ci, ep_gen)
                         rem -= 1u64
-                        if !(reg_uconst_bw(ops, ctx.defs, src, st.cand_bw[ci]) is .Some(0)) {
+                        let fits = match reg_uconst_bw(ops, ctx.defs, src, st.cand_bw[ci]) {
+                            .Some(c0) => counter_init_fits(hdr.guard, c0, i0)
+                            .None => false
+                        }
+                        if !fits {
                             cand_bad.set(ci, true)
                             alive -= 1u64
                         }
@@ -616,7 +681,7 @@ priv fn prove_counter_nowrap_loop(
     }
     let nc = st.cand_bw.len()
     let cand_bad = std.buf.filled<bool>(nc, false)
-    let alive = match filter_zero_init_candidates(f, ops, ctx, mut st, cand_gen, mut cand_bad) {
+    let alive = match filter_init_candidates(f, ops, ctx, mut st, hdr, cand_gen, mut cand_bad) {
         .Alive { count } => count
         .Skip => return .Skip
         .Exhausted => return .Exhausted
@@ -724,7 +789,8 @@ pub fn bounded_loop_counters_full(
                 _ => ()
             }
         }
-        if ctx.has_buf_push && !ctx.has_setjmp && st.nofull_rem > 0u64 {
+        // The no-grow proof counts `bound - i` passes, which only a `<` header gives.
+        if hdr.guard is CounterTest.Below && st.stride is CounterStride.Unit && ctx.has_buf_push && !ctx.has_setjmp && st.nofull_rem > 0u64 {
             collect_nofull_pushes(f, m, ops, ctx, mut st, hdr, order, body_gen, with_cap_defs, eff_own, mut nofull_pushes)
         }
         if !ctx.has_checked_add && st.nofull_rem == 0u64 { break }
