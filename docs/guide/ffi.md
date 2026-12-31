@@ -57,7 +57,7 @@ pub struct Quad {
 `blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, adds `--export-memory`). 1 thread (`Tasks.width() == 1`, `PoolTasks` inline). WASI: `std.sys.Stdio` only. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `wasm.ld_flags`: `--allow-undefined`, `--export-memory` (both fail natively in `common`), `--export-table`, `-L<dir>`; linker: `BLOOD_WASM_LD`.
 
 - Imports: `extern service` + `ffi.symbols`; `wasm: Link { ld_flags: ["--allow-undefined"] }` (own pkg).
-- JS calling a closure lent to an import: with `"--export-table"` (off by default), `(fns[i] ??= e.__indirect_function_table.get(i))(x, ctx)`, one `fns` per instance (`get` costs more than the call), only until the import returns. Keep the table and `exports` private: whoever holds them can call in with any arguments.
+- Calling a closure lent to JS: with `"--export-table"`, `(fns[i] ??= e.__indirect_function_table.get(i))(x, ctx)` until that import returns. Later calls trap, or read a dead `ctx` during another import. Keep `exports` and the table private: its holder can call or replace any function; only callbacks refuse calls after a trap.
 - Buffers: `[T]`/`mut [T]`, `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` `x >>> 0`, `u64` `BigInt`; refresh views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0=fail; unzeroed on reuse), `e.blood_free(p, n)`; run `__wasm_call_ctors()` once if exported.
 - Host `bool`: `0`/`1` (`@export`/`@c_fn`, by-val unpadded 1-leaf record: bit 0; import/cb/scalar `mut bool`: low byte != 0; struct/array/slice in memory: `0`/`1` or trap); narrow ints/tags cut to width.
