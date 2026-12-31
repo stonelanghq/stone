@@ -246,6 +246,19 @@ priv fn key_may_hold_view(dh: blood.Hash, types: blood.Types, env: blood.Sigs, m
     false
 }
 
+/// Whether the path at `ix` is a position under one of `cut_roots` whose type may hold a handle
+/// (`BodyDomains.path_past_repeat`). A position that holds none (a `str` field) keeps no loan.
+priv fn path_is_past_repeat(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut memo: TypeMemo, tree: OwnPathTree, cut_roots: Vec<OwnPathId>, ix: u64,
+) -> bool {
+    if tree.paths[ix].steps.len() == 0 { return false }
+    let .Some(root) = own_path_root_opt(tree, tree.paths[ix].root) else { return false }
+    if !cut_roots.contains(root) { return false }
+    let ty = flow_root_ty(g, tree.paths[ix].root) ?? return false
+    let key = own_project_key(g.header.hash, g.types, env, mut memo, ty, tree.paths[ix].steps) ?? return true
+    key_may_hold_view(g.header.hash, g.types, env, mut memo, key.home, key.ty)
+}
+
 priv fn open_view_nominal(ctx: ViewWalkCtx, mut m: TypeMemo, a: ArgKey, pos: ViewWalkPos, stack: Vec<ViewVisit>) -> OpenNominal {
     let id = try { tm_open(ctx.dh, ctx.types, ctx.env, 0, mut m, a)? } catch { blood.Unsupported => return .Cut }
     if view_visited(stack, id, pos.seen_elem) { return .Recursive }
@@ -339,11 +352,15 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
             if pos.fold is .Collapsed { view_push_unique(mut found.cut_slots, prefix) }
             if !pos.seen_elem { prefix.push(blood.PathStep.Element) }
             let next_fold = pos.next_elem_fold()
+            let repeats_before = found.repeats.len()
             let child = collect_view_paths_walk_with(ctx, mut m, ViewWalkPos { home: a.home, ty: elem, seen_elem: true, in_cl_own: false, depth: next_depth, fold: next_fold }, cl_refused, mut prefix, mut stack, mut found)
             if !pos.seen_elem { prefix.truncate(prefix.len() - 1) }
             if !(child is .Clean) {
                 cut = .Slotted
-                if child is .Unslotted { view_push_unique(mut found.cut_slots, prefix) }
+                // An inner slice's elements share its slot (`a[][]` is on `a[]`), so it folds them even
+                // where a repeat further down has a slot of its own.
+                let shares_slot = pos.seen_elem && found.repeats.len() > repeats_before
+                if child is .Unslotted || shares_slot { view_push_unique(mut found.cut_slots, prefix) }
             }
         }
         ViewNode.Elem { elem } => {
@@ -368,7 +385,22 @@ priv fn collect_view_paths_walk_with(ctx: ViewWalkCtx, mut m: TypeMemo, pos: Vie
         ViewNode.Nominal => {
             match open_view_nominal(ctx, mut m, a, pos, stack) {
                 .Cut => cut = pos.fold.direct_cut()
-                .Recursive => cut = if key_may_hold_view(ctx.dh, ctx.types, ctx.env, mut m, a.home, a.ty) { pos.fold.direct_cut() } else { .Clean }
+                // A repeat that can't hold a borrow leaves nothing untracked.
+                .Recursive => if key_may_hold_view(ctx.dh, ctx.types, ctx.env, mut m, a.home, a.ty) {
+                    cut = pos.fold.direct_cut()
+                    // The slot above a node behind a handle (`up: Option<view Node>`, a slice) is the
+                    // handle's: its loan is on the node, so what the node holds gets a slot here, which
+                    // then covers the cut. A node that is the element of a collapsed slice has no place
+                    // apart from the slice's own slot, and that one folds it.
+                    if !found.paths.contains(prefix) && found.paths.any({ above => sg_steps_prefix(above, prefix) }) {
+                        found.paths.push(prefix.clone())
+                        found.repeats.push(prefix.clone())
+                        // `cut_slots` lists nothing behind a `view`; there, being a non-root `Storage`
+                        // slot is what makes this one fold (`flow_fold_slot`).
+                        if !(pos.fold is .BehindView) { view_push_unique(mut found.cut_slots, prefix) }
+                        cut = .Slotted
+                    }
+                }
                 .ScopeRef => { found.paths.push(prefix.clone()); return .Clean }
                 .Ready { id, row } => {
                     let scope = m.keys[id.to_u64()].scope
@@ -429,12 +461,14 @@ priv fn collect_view_paths_walk(ctx: ViewWalkCtx, mut m: TypeMemo, pos: ViewWalk
 }
 
 /// Result of `collect_view_paths_with`: collected view paths, uncut non-root closure-own
-/// aggregate prefixes, cut/collapsed prefixes, whether any branch was cut, and whether a
-/// non-`view` cut reached the root without a slot (`root_cut`).
+/// aggregate prefixes, cut/collapsed prefixes, the prefixes where a type repeats behind a handle
+/// (`BodyDomains.repeat_slots`), whether any branch was cut, and whether a non-`view` cut reached
+/// the root without a slot (`root_cut`).
 priv struct ViewPaths {
     priv paths: Vec<Vec<blood.PathStep>> = []
     priv uncut_cl: Vec<Vec<blood.PathStep>> = []
     priv cut_slots: Vec<Vec<blood.PathStep>> = []
+    priv repeats: Vec<Vec<blood.PathStep>> = []
     priv cut: bool = false
     priv root_cut: bool = false
 }

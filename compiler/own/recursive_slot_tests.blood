@@ -1,0 +1,358 @@
+/// Loans held inside a type that contains itself, past the level where it repeats
+/// (`flow/repeats.blood`): a read down there never counts as holding none, and what lies down there is
+/// never taken for a loan on the storage above it.
+namespace blood.own;
+
+priv const RS_DEFS: str = """
+enum List { Nil, Cons { v: [u64], next: List } }
+enum Expr { Lit { v: [u64] }, Neg { e: Expr }, Add { a: Expr, b: Expr } }
+enum Views { Nil, Cons { v: view Vec<u64>, next: Views } }
+enum Named { Nil, Cons { v: [u64], name: str, next: Named } }
+struct Scope { v: [u64], up: Option<view Scope> }
+struct Tree { v: [u64], kids: Vec<Tree> }
+fn second(l: List, d: [u64]) -> [u64] { match l { .Cons { next } => match next { .Cons { v } => v, .Nil => d }, .Nil => d } }
+fn write_both(mut a: [u64], mut b: [u64]) { a[0] = 1; b[0] = 2 }
+"""
+
+/// Types and functions for bodies over `std.Vec` with `clone`, `for` loops and calls of themselves.
+priv const RS_CALL_DEFS: str = """
+struct Tree { v: [u64], kids: std.Vec<Tree> }
+struct Row { v: std.Vec<[u64]>, kids: std.Vec<Row> }
+struct Count { v: [u64], n: u64, kids: std.Vec<Count> }
+struct Open<T> { v: T, n: u64, kids: std.Vec<Open<T>> }
+struct Pairs { v: [u64], n: u64, kids: std.Vec<(u64, Pairs)> }
+struct Nested { v: [u64], n: u64, kids: std.Vec<std.Vec<Nested>> }
+struct Text { v: view str, n: u64, kids: std.Vec<Text> }
+fn put(mut t: Tree, x: [u64]) { t.kids[0].kids[0].v = x }
+fn put_row(mut t: Row, x: [u64]) { t.kids[0].kids[0].kids[0].v[0] = x }
+fn four(d: [u64]) -> Tree { Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: d, kids: [] }] }] }] } }
+"""
+
+priv fn rs_verdict(src: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    compile_probe_closed("${ASR_STD}${RS_DEFS}${src}", ".f")?.verdict
+}
+
+/// Verdict for a body that returns a `[u64]` out of an arena block, where `a` is arena storage and
+/// `d` is the caller's.
+priv fn rs_arena_verdict(body: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    rs_verdict("fn f(d: [u64]) -> [u64] { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(64, 1)\n ${body} } }")?
+}
+
+/// The cases that are not accepted, as `name=verdict`.
+priv fn rs_not_accepted(cases: [(str, str)]) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let out = ""
+    for (name, src) in cases {
+        let got = rs_verdict(src)?
+        if got != "accepted" { out.push("${name}=${got} ") }
+    }
+    out
+}
+
+/// Verdict for `.f`, which may call itself, over `RS_CALL_DEFS`.
+priv fn rs_call_verdict(src: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, SccGap } {
+    try {
+        let _ = sw_solve_sig("${RS_CALL_DEFS}${src}", ".f")?
+        "accepted"
+    } catch {
+        SccRejected { diags, .. } => blood.code_name(diags[0].code)
+        _ => ?
+    }
+}
+
+/// Verdict for a `.f` that calls `.walk`, a function that calls itself.
+priv fn rs_walk_verdict(src: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, SccRejected, SccGap } {
+    let full = "${RS_CALL_DEFS}${src}"
+    sw_check_with_sig(full, sw_solve_sig(full, ".walk")?, ".f")?
+}
+
+/// The cases of `rs_call_verdict` that do not get `want`, as `name=verdict`.
+priv fn rs_call_misses(want: str, cases: [(str, str)]) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, SccGap } {
+    let out = ""
+    for (name, src) in cases {
+        let got = rs_call_verdict(src)?
+        if got != want { out.push("${name}=${got} ") }
+    }
+    out
+}
+
+test "a borrow stored two levels into a recursive enum stays tracked" {
+    let list = "let l = List.Cons { v: d, next: List.Cons { v: a, next: List.Nil } }\n"
+    assert rs_arena_verdict("${list}second(l, d)")? == "view_escapes"
+    assert rs_arena_verdict("${list}match l { .Cons { next } => match next { .Cons { v } => v, .Nil => d }, .Nil => d }")? == "region_escape_return"
+}
+
+test "a borrow stored in a nested expression tree stays tracked" {
+    assert rs_arena_verdict("let t = Expr.Neg { e: Expr.Lit { v: a } }\n match t { .Neg { e } => match e { .Lit { v } => v, _ => d }, _ => d }")? == "region_escape_return"
+    assert rs_arena_verdict("let t = Expr.Add { a: Expr.Lit { v: d }, b: Expr.Lit { v: a } }\n match t { .Add { b } => match b { .Lit { v } => v, _ => d }, _ => d }")? == "region_escape_return"
+}
+
+test "a view of a Vec stored two levels into a recursive enum stays tracked" {
+    assert rs_verdict("fn f(d: view Vec<u64>) -> view Vec<u64> { let own: Vec<u64> = [1]\n let l = Views.Cons { v: d, next: Views.Cons { v: own, next: Views.Nil } }\n match l { .Cons { next } => match next { .Cons { v } => v, .Nil => d }, .Nil => d } }")? == "view_escapes"
+}
+
+test "a borrow stored in an enum that contains itself through a struct stays tracked" {
+    let src = "fn std.slice.new<T>(len: u64, init: T) -> [T] needs { std.mem.Arena } = @intrinsic(\"region_slice_new\")\nenum Link { End, At { n: LinkNode } }\nstruct LinkNode { v: [u64], next: Link }\nfn f(d: [u64]) -> [u64] { provide { std.mem.Arena } { let a: [u64] = std.slice.new<u64>(64, 1)\n let leaf = LinkNode { v: a, next: Link.End }\n let top = LinkNode { v: d, next: Link.At { n: leaf } }\n match top.next { .At { n } => n.v, .End => d } } }"
+    assert pv_compile_group(src, ".f")?.verdict == "region_escape_return"
+}
+
+test "a borrow held by a parent scope stays tracked when read through the view of it" {
+    assert rs_arena_verdict("let root = Scope { v: a, up: .None }\n let inner = Scope { v: d, up: .Some(root) }\n match inner.up { .Some(u) => u.v, .None => d }")? == "region_escape_return"
+}
+
+test "a borrow stored three levels into a tree of Vecs stays tracked" {
+    let tree = "let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: a, kids: [] }] }] }\n"
+    assert rs_arena_verdict("${tree}t.kids[0].kids[0].v")? == "region_escape_return"
+    assert rs_arena_verdict("${tree}let s = t.kids[0..1]\n s[0].kids[0].v")? == "region_escape_return"
+    assert rs_arena_verdict("let t = Tree { v: d, kids: [] }\n t.kids = [Tree { v: d, kids: [Tree { v: a, kids: [] }] }]\n t.kids[0].kids[0].v")? == "region_escape_return"
+}
+
+test "a borrow stored two levels into a type stays tracked however the type contains itself" {
+    let boxed = "struct Cell<T> { at: buf<T> }\nstruct Boxed { v: [u64], next: std.Option<Cell<Boxed>> }\nfn cell<T>(move x: T) -> Cell<T> { let at = std.buf_new<T>()\n std.buf_push<T>(mut at, move x)\n Cell<T> { at } }\n"
+    for (defs, value, read) in [
+        ("", "Open<[u64]> { v: d, n: 0, kids: [Open<[u64]> { v: d, n: 0, kids: [Open<[u64]> { v: DEEP, n: 0, kids: [] }] }] }", "t.kids[0].kids[0].v"),
+        ("", "Row { v: [d], kids: [Row { v: [d], kids: [Row { v: [DEEP], kids: [] }] }] }", "t.kids[0].kids[0].v[0]"),
+        ("struct Maybe { v: std.Option<[u64]>, kids: std.Vec<Maybe> }\n", "Maybe { v: .None, kids: [Maybe { v: .None, kids: [Maybe { v: .Some(DEEP), kids: [] }] }] }", "match t.kids[0].kids[0].v { .Some(s) => s, .None => d }"),
+        (boxed, "Boxed { v: d, next: .Some(cell(Boxed { v: d, next: .Some(cell(Boxed { v: DEEP, next: .None })) })) }", "match t.next { .Some(p) => match p.at[0].next { .Some(q) => q.at[0].v, .None => d }, .None => d }"),
+    ] {
+        for (deep, want) in [("d", "accepted"), ("own[0..1]", "view_escapes")] {
+            let got = rs_call_verdict("${defs}fn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = ${value.replace("DEEP", deep)}\n ${read} }")?
+            std.r#test.assert_msg(got == want, "${value}: ${got}")
+        }
+    }
+    let pair = "struct A { v: [u64], b: std.Vec<B> }\nstruct B { v: [u64], a: std.Vec<A> }\nfn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = A { v: d, b: [B { v: d, a: [A { v: d, b: [B { v: DEEP, a: [] }] }] }] }\n t.b[0].a[0].b[0].v }"
+    assert pv_compile_group(pair.replace("DEEP", "d"), ".f")?.verdict == "accepted"
+    assert pv_compile_group(pair.replace("DEEP", "own[0..1]"), ".f")?.verdict == "view_escapes"
+}
+
+test "a borrow stored deep in a tree stays tracked when read through a view of the tree" {
+    let tree = "let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: a, kids: [] }] }] }\n let w: view Tree = t\n"
+    assert rs_arena_verdict("${tree}w.kids[0].kids[0].v")? == "region_escape_return"
+    assert rs_arena_verdict("${tree}let k: view Tree = w.kids[0]\n k.kids[0].v")? == "region_escape_return"
+}
+
+test "a borrow stored deep in a list stays tracked when the list is walked through a view" {
+    let list = "let l = List.Cons { v: d, next: List.Cons { v: d, next: List.Cons { v: a, next: List.Nil } } }\n let w: view List = l\n"
+    assert rs_arena_verdict("${list}match w { .Cons { next } => match next { .Cons { next: n } => match n { .Cons { v } => v, .Nil => d }, .Nil => d }, .Nil => d }")? == "live_view"
+}
+
+test "a borrow stored deep in a tree stays tracked through a slice taken from a view" {
+    assert rs_arena_verdict("let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: a, kids: [] }] }] }\n let w: view Tree = t\n let k = w.kids[0..1]\n k[0].kids[0].v")? == "live_view"
+}
+
+test "a borrow in a list stored into an array element stays tracked" {
+    assert rs_arena_verdict("let r: [List; 1] = [List.Nil]\n r[0] = List.Cons { v: d, next: List.Cons { v: a, next: List.Nil } }\n match r[0] { .Cons { next } => match next { .Cons { v } => v, .Nil => d }, .Nil => d }")? == "region_escape_return"
+}
+
+test "a borrow a call stores deep in a tree stays tracked when the tree is moved or cloned" {
+    let start = "fn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = four(d)\n put(mut t.kids[0], own[0..1])\n"
+    assert rs_call_verdict("${start}let c = move t\n c.kids[0].kids[0].kids[0].v }")? == "view_escapes"
+    assert rs_call_verdict("${start}let c = t.clone()\n c.kids[0].kids[0].kids[0].v }")? == "view_escapes"
+    let ins = "fn walk(mut t: Tree, x: [u64], n: u64) { if n == 0 { t.v = x } else { walk(mut t.kids[0], x, n - 1) } }\nfn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: d, kids: [] }] }] }\n walk(mut t, own[0..1], 2)\n"
+    assert rs_walk_verdict("${ins}let c = move t\n c.kids[0].kids[0].v }")? == "view_escapes"
+    assert rs_walk_verdict("${ins}let c = t.kids.clone()\n c[0].kids[0].v }")? == "view_escapes"
+}
+
+test "a borrow a call stores in a list of lists stays tracked when a walk down the tree reads it" {
+    let calls = "fn set(mut t: Nested, x: [u64]) { t.kids[0][0].v = x }\nfn walk(t: Nested, n: u64) -> [u64] { if n == 0 { return t.v }\n walk(t.kids[0][0], n - 1) }\n"
+    let start = "let own: std.Vec<u64> = [7]\n let t = Nested { v: d, n: 0, kids: [[Nested { v: d, n: 0, kids: [[Nested { v: d, n: 0, kids: [[]] }]] }]] }\n"
+    assert rs_walk_verdict("${calls}fn f(d: [u64]) -> [u64] { ${start}set(mut t.kids[0][0], own[0..1])\n walk(t, 2) }")? == "view_escapes"
+    assert rs_walk_verdict("${calls}fn f(d: [u64]) -> u64 { ${start}set(mut t.kids[0][0], own[0..1])\n let s = walk(t, 2)\n own = []\n s[0] }")? == "live_view"
+    assert rs_walk_verdict("${calls}fn f(d: [u64]) -> [u64] { ${start}set(mut t.kids[0][0], d)\n walk(t, 2) }")? == "accepted"
+}
+
+test "a borrow below a deep node stays tracked in a clone of that node" {
+    assert rs_call_verdict("fn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = Row { v: [d], kids: [Row { v: [d], kids: [Row { v: [d], kids: [Row { v: [d], kids: [] }] }] }] }\n put_row(mut t, own[0..1])\n let c = t.kids[0].kids[0].clone()\n c.kids[0].v[0] }")? == "view_escapes"
+    assert rs_call_verdict("fn fill(mut t: Nested, x: [u64]) { t.kids[0][0].kids[0][0].v = x }\nfn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = Nested { v: d, n: 0, kids: [[Nested { v: d, n: 0, kids: [[Nested { v: d, n: 0, kids: [[Nested { v: d, n: 0, kids: [[]] }]] }]] }]] }\n fill(mut t.kids[0][0], own[0..1])\n let c = t.kids[0][0].kids[0][0].clone()\n c.kids[0][0].v }")? == "view_escapes"
+    assert rs_call_verdict("fn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: d, kids: [] }] }] }\n std.Vec.push<Tree>(mut t.kids[0].kids[0].kids, Tree { v: own[0..1], kids: [] })\n let c = t.kids[0].kids[0].clone()\n c.kids[0].v }")? == "view_escapes"
+}
+
+test "a borrow a call takes from deep in a tree and stores stays tracked" {
+    let defs = "fn put(x: [u64], mut o: std.Vec<[u64]>) { std.Vec.push<[u64]>(mut o, x) }\nfn put_of(t: Tree, mut o: std.Vec<[u64]>) { std.Vec.push<[u64]>(mut o, t.v) }\n"
+    let misses = ""
+    for call in ["put(t.kids[0].kids[0].v, mut o)", "put_of(t.kids[0].kids[0], mut o)"] {
+        for (deep, want) in [("d", "accepted"), ("own[0..1]", "live_view")] {
+            let got = rs_call_verdict("${defs}fn f(d: [u64]) -> u64 { let own: std.Vec<u64> = [7]\n let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: ${deep}, kids: [] }] }] }\n let o: std.Vec<[u64]> = []\n ${call}\n own = []\n o[0][0] }")?
+            if got != want { misses.push("${call} of ${deep}: ${got}; ") }
+        }
+    }
+    std.r#test.assert_msg(misses == "", misses)
+}
+
+test "an owner cannot be written while a borrow of it read out of a moved tree is in use" {
+    assert rs_call_verdict("fn f(d: [u64]) -> u64 { let own: std.Vec<u64> = [1]\n let t = four(d)\n put(mut t.kids[0], own[0..1])\n let c = move t\n let s = c.kids[0].kids[0].kids[0].v\n own[0] = 2\n s[0] }")? == "live_view"
+}
+
+test "a tree can be changed by a walk over its child lists" {
+    assert rs_call_misses("accepted", [
+        ("visit", "fn f(mut t: Tree) { for k in mut t.kids { f(mut k) } }"),
+        ("count", "fn f(mut t: Count) { t.n = t.n + 1\n for k in mut t.kids { f(mut k) } }"),
+        ("write", "fn f(mut t: Tree) { t.v[0] = 1\n for k in mut t.kids { f(mut k) } }"),
+        ("store", "fn f(mut t: Tree, x: [u64]) { t.v = x\n for k in mut t.kids { f(mut k, x) } }"),
+        ("generic", "fn f<T>(mut t: Open<T>) { t.n = t.n + 1\n for k in mut t.kids { f<T>(mut k) } }"),
+        ("pairs", "fn f(mut t: Pairs) { t.n = t.n + 1\n for k in mut t.kids { f(mut k.1) } }"),
+        ("lists", "fn f(mut t: Nested) { t.n = t.n + 1\n for ks in mut t.kids { for k in mut ks { f(mut k) } } }"),
+        ("text", "fn f(mut t: Text) { t.n = t.n + 1\n for k in mut t.kids { f(mut k) } }"),
+        ("list", "fn f(mut ks: std.Vec<Tree>) { for k in mut ks { f(mut k.kids) } }"),
+        ("slice", "fn f(mut ks: [Tree]) { for k in mut ks { f(mut std.buf.slice_mut<Tree>(mut k.kids.items, 0, std.Vec.len<Tree>(k.kids))) } }"),
+        ("two_loops", "fn f(mut t: Count) { for k in mut t.kids { for j in mut k.kids { j.n = 1 } } }"),
+        ("moved", "fn f(move t: Count) { for k in mut t.kids { for j in mut k.kids { j.n = 1 } } }"),
+    ])? == ""
+}
+
+test "a child of a type that contains itself through another can be handed to a writer" {
+    let src = "struct A { v: [u64], b: std.Vec<B> }\nstruct B { v: [u64], a: std.Vec<A> }\nfn set_below(mut t: B, x: [u64]) { t.a.items[0].b.items[0].v = x }\nfn f(mut t: A, x: [u64]) { set_below(mut t.b.items[0], x) }"
+    assert pv_compile_group(src, ".f")?.verdict == "accepted"
+}
+
+test "a deep slice can be handed back through several functions" {
+    let get = "fn get(t: Tree) -> [u64] { t.kids[0].kids[0].v }\nfn first(t: Tree) -> [u64] { get(t) }\nfn keep(t: Tree, mut out: std.Vec<[u64]>) { std.Vec.push<[u64]>(mut out, get(t)) }\n"
+    let tree = "let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: d, kids: [] }] }] }\n"
+    assert rs_call_misses("accepted", [
+        ("return", "${get}fn f(d: [u64]) -> [u64] { ${tree}first(t) }"),
+        ("store", "${get}fn f(d: [u64]) -> [u64] { ${tree}let out: std.Vec<[u64]> = []\n keep(t, mut out)\n out[0] }"),
+        ("move", "${get}fn give(move t: Tree) -> [u64] { get(t) }\nfn f(d: [u64]) -> [u64] { ${tree}give(move t) }"),
+        ("outlive", "${get}fn f(d: [u64]) -> u64 { ${tree}let s = first(t)\n t.kids = []\n s[0] }"),
+    ])? == ""
+    assert rs_call_verdict("${get}fn f(d: [u64]) -> [u64] { let own: std.Vec<u64> = [7]\n let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: own[0..1], kids: [] }] }] }\n first(t) }")? == "view_escapes"
+    assert rs_call_verdict("${get}fn f(move t: Tree) -> u64 { let s = get(t)\n t.kids[0].kids[0].v[0] = 2\n s[0] }")? == "live_view"
+}
+
+test "a local tree of read-only slices can be walked and counted" {
+    assert rs_walk_verdict("fn walk(mut t: Count) { t.n = t.n + 1\n for k in mut t.kids { walk(mut k) } }\nfn f(e: [u64]) { let t = Count { v: e, n: 0, kids: [Count { v: e, n: 0, kids: [Count { v: e, n: 0, kids: [] }] }] }\n walk(mut t)\n for k in mut t.kids { walk(mut k)\n for j in mut k.kids { walk(mut j)\n j.n = 2 } } }")? == "accepted"
+}
+
+test "a walk that writes elements is refused on a tree of read-only slices" {
+    let walk = "fn walk(mut t: Tree) { t.v[0] = 1\n for k in mut t.kids { walk(mut k) } }\n"
+    let deep = "Tree { v: m, kids: [Tree { v: m, kids: [Tree { v: e, kids: [] }] }] }"
+    assert rs_walk_verdict("${walk}fn f(e: [u64], mut m: [u64]) { let t = ${deep}\n walk(mut t) }")? == "cannot_mutate_immutable_borrow"
+    assert rs_walk_verdict("${walk}fn f(t: Tree) { let u = t.kids[0].kids[0].clone()\n for k in mut u.kids { walk(mut k) } }")? == "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("fn set(mut t: Tree, x: [u64]) { for k in mut t.kids { for j in mut k.kids { j.v = x } } }\nfn f(mut e: [u64], r: [u64]) { let t = Tree { v: e, kids: [Tree { v: e, kids: [Tree { v: e, kids: [] }] }] }\n set(mut t, r)\n t.kids[0].kids[0].v[0] = 1 }")? == "cannot_mutate_immutable_borrow"
+}
+
+test "a clone of a node deep in a read-only tree stays read-only in a list" {
+    let clone = "let b: std.Vec<Tree> = [t.kids[0].kids[0].clone()]\n for k in mut b { k.kids[0].v[0] = 1 }"
+    assert rs_call_verdict("fn f(t: Tree) { ${clone} }")? == "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("fn f(move t: Tree) { ${clone} }")? == "accepted"
+}
+
+test "a slice stored into a tree of two types is in one place of it" {
+    let defs = "struct Inner<T> { v: [u64], outs: std.Vec<T> }\nstruct Outer { v: [u64], ins: std.Vec<Inner<Outer>> }\nfn walk(mut t: Outer) { t.ins[0].v[0] = 1 }\n"
+    let f = "fn f(mut a: [u64], mut b: [u64], mut c: [u64], mut d: [u64], mut x: [u64])"
+    // The slice at the bottom lies past the level where `Inner` repeats, so the root keeps its loan.
+    let tree = "Outer { v: a, ins: [Inner { v: b, outs: [Outer { v: c, ins: [Inner { v: BOTTOM, outs: [] }] }] }] }"
+    assert rs_walk_verdict("${defs}${f} { let t = ${tree.replace("BOTTOM", "d")}\n t.ins[0].v = x\n walk(mut t) }")? == "accepted"
+    assert rs_walk_verdict("${defs}${f} { let t = ${tree.replace("BOTTOM", "x")}\n t.ins[0].v = x\n walk(mut t) }")? == "live_view"
+}
+
+test "an array of trees that hold a writable slice can be passed on as a slice" {
+    let src = "fn fill(mut s: [Tree]) { s[0].kids[0].v[0] = 1 }\nfn f(mut e: [u64]) -> u64 { let own: Vec<u64> = [1]\n let ts = [Tree { v: [], kids: [Tree { v: e, kids: [] }] }]\n"
+    assert rs_verdict("${src}fill(mut ts[..])\n 0 }")? == "accepted"
+    assert rs_verdict("${src}ts[0] = Tree { v: [], kids: [Tree { v: own[0..1], kids: [] }] }\n own = []\n ts[0].kids[0].v[0] }")? == "live_view"
+}
+
+test "a slice of the child list of an item in a list borrows from the list" {
+    let slice = "let k = o[0]\n std.buf.slice<Tree>(k.kids.items, 0, 1)"
+    assert rs_call_verdict("fn f(o: std.Vec<Tree>) -> [Tree] { ${slice} }")? == "accepted"
+    assert rs_call_verdict("fn f(d: [u64]) -> [Tree] { let o: std.Vec<Tree> = [four(d)]\n ${slice} }")? == "view_escapes"
+}
+
+test "a constant held deep in a tree cannot be written through a slice of the tree" {
+    let src = "const RO: [u64] = [1, 2]\nfn fill(mut s: [u64]) { s[0] = 9 }\n"
+    let slice = "let s = std.buf.slice_mut<Tree>(mut t.kids.items, 0, 1)\n"
+    let tree = "let t = Tree { v: RO, kids: [Tree { v: RO, kids: [Tree { v: RO, kids: [] }] }] }\n"
+    assert rs_call_verdict("${src}fn f() { ${tree}${slice}fill(mut s[0].kids[0].v) }")? == "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("${src}fn f() { ${tree}${slice}s[0].kids[0].v[0] = 9 }")? == "cannot_mutate_immutable_borrow"
+    assert rs_call_verdict("${src}fn f(mut t: Tree) { ${slice}s[0].kids[0].v[0] = 9 }")? == "accepted"
+}
+
+test "a borrow stored deep in a type that also holds a task scope stays tracked" {
+    let defs = "namespace std.tasks;\nstruct ScopeFrame { x: u64 }\nnamespace std;\nstruct Job { v: [u64], f: std.tasks.ScopeFrame, kids: std.Vec<Job> }\n"
+    // A literal, because all that a call returns out of a moved scope counts as borrowed.
+    let frame = "f: std.tasks.ScopeFrame { x: 0 }"
+    let jobs = "let own: std.Vec<u64> = [7]\n let t = Job { v: d, ${frame}, kids: [Job { v: d, ${frame}, kids: [Job { v: d, ${frame}, kids: [] }] }] }\n"
+    let store = "t.kids[0].kids[0].v = own[0..1]\n"
+    assert rs_call_verdict("${defs}fn f(d: [u64]) -> [u64] { ${jobs}${store}t.kids[0].kids[0].v }")? == "view_escapes"
+    assert rs_call_verdict("${defs}fn f(d: [u64]) -> [u64] { ${jobs}${store}let w: view Job = t\n w.kids[0].kids[0].v }")? == "view_escapes"
+    assert rs_call_verdict("${defs}fn f(mut t: Job) -> [u64] { let own: std.Vec<u64> = [7]\n ${store}t.kids[0].kids[0].v }")? == "view_escapes"
+    assert rs_call_verdict("${defs}fn f(d: [u64]) -> [u64] { ${jobs}for k in mut t.kids { k.kids[0].v = own[0..1] }\n t.kids[0].kids[0].v }")? == "view_escapes"
+    assert rs_call_verdict("${defs}fn f(d: [u64]) -> [u64] { ${jobs}t.kids[0].kids[0].v = d\n let w: view Job = t\n w.kids[0].kids[0].v }")? == "accepted"
+    assert rs_call_verdict("${defs}fn f(d: [u64]) -> [u64] { ${jobs}for k in mut t.kids { k.kids[0].v = d }\n t.kids[0].kids[0].v }")? == "accepted"
+}
+
+test "a task's loan deep in a tree goes to the handle of the tree" {
+    let src = "struct Job { v: [u64], frame: ScopeFrame, kids: std.Vec<Job> }\nstruct Holder { job: view Job }\nservice Make { fn mk() -> Holder }\nfn sink(s: str) { let _ = s }\nfn f() needs { Tasks, Make } { let data = make_str(); let b = Make.mk(); let t = Tasks.fork(b.job.kids[0].kids[0].frame) { => sink(data) }; cancel(move t) }"
+    let p = compile_probe_closed_home(sft_src(src), ".f")?
+    let d = build_body_domains_with(p.cfg, p.env, p.callees)?
+    // `job.kids[].kids[]`: past the level where `Job` repeats, with no slot, and a frame in it.
+    let below: OwnPathId = for ix in 0..d.tree.paths.len() {
+        let at: OwnPathId = blood.Ordinal.of(ix)
+        if d.path_view_slot[ix] is .None && path_has_scope_frame(d, at)
+            && d.repeat_slots.any({ level => own_path_covers(d.tree, level, at) }) { break at }
+    } else { fail NotFound {} }
+    let loans = ne_empty_loans()
+    let _ = flow_mint(mut loans, .None, [], .View, blood.Ordinal.of(0), .BlockEntry { block: blood.Ordinal.of(0) }, .Static, .Use)
+    let held = origin_scratch_new(d.view_slots.len().to_u32(), 1)
+    flow_add_frame_bits(d, loans, mut held, below, [], [1])
+    let handle = flow_holder_base(d, below)
+    assert flow_is_frame_handle(d, handle)
+    assert flow_path_any(d, held, handle, false)
+}
+
+test "a child list cannot be replaced while a slice of it taken in a walk is in use" {
+    assert rs_call_verdict("fn f(mut t: Tree) { for k in mut t.kids { let ks = std.buf.slice_mut<Tree>(mut k.kids.items, 0, 1)\n k.kids = []\n ks[0].v[0] = 1 } }")? == "live_view"
+}
+
+test "a body cannot leave the lender of a deep borrow out of its from row" {
+    assert rs_verdict("fn f(l: List, d: [u64]) -> [u64] from { d } { match l { .Cons { next } => match next { .Cons { v } => v, .Nil => d }, .Nil => d } }")? == "view_escapes"
+    assert rs_verdict("fn f(s: Scope, d: [u64]) -> [u64] from { d } { match s.up { .Some(u) => u.v, .None => d } }")? == "view_escapes"
+}
+
+test "a function that calls itself on a child says its result borrows from the tree" {
+    let sig = sw_solve_sig("struct Tree { v: [u64], kids: std.Vec<Tree> }\nfn f(t: Tree, d: [u64], n: u64) -> [u64] { if n > 0 { let x = f(t.kids.items[0], d, n - 1)\n return d }\n let w: view Tree = t\n w.kids.items[0].kids.items[0].v }", ".f")?
+    assert sig.result_origins.any({ exit => exit.any({ row => row.sources.contains(.Held { input: 0, steps: [] }) }) })
+}
+
+test "an owner cannot be replaced while a deep borrow of it is in use" {
+    assert rs_verdict("fn f(d: [u64]) -> u64 { let own: Vec<u64> = [1]\n let l = List.Cons { v: d, next: List.Cons { v: own[0..1], next: List.Nil } }\n let q = second(l, d)\n own = []\n q[0] }")? == "live_view"
+}
+
+test "a slice read from past the repeating level stays read-only" {
+    assert rs_verdict("fn f(move l: List) { match move l { .Cons { next } => match move next { .Cons { v } => { let w = v\n write_both(mut v, mut w) }, .Nil => () }, .Nil => () } }")? == "cannot_mutate_immutable_borrow"
+    assert rs_verdict("fn f(mut t: Tree) { let a = t.kids[0].kids[0].v\n let b = t.kids[0].kids[0].v\n write_both(mut a, mut b) }")? == "cannot_mutate_immutable_borrow"
+}
+
+test "recursive values that hold only the caller's borrows can be read, moved apart and returned" {
+    let list = "let l = List.Cons { v: d, next: List.Cons { v: d, next: List.Nil } }\n"
+    let tree = "let t = Tree { v: d, kids: [Tree { v: d, kids: [Tree { v: d, kids: [] }] }] }\n"
+    let refused = rs_not_accepted([
+        ("list", "fn f(d: [u64]) -> [u64] { ${list}match l { .Cons { next } => match next { .Cons { v } => v, .Nil => d }, .Nil => d } }"),
+        ("list_call", "fn f(d: [u64]) -> [u64] { ${list}second(l, d) }"),
+        ("expr", "fn f(d: [u64]) -> [u64] { let t = Expr.Neg { e: Expr.Lit { v: d } }\n match t { .Neg { e } => match e { .Lit { v } => v, _ => d }, _ => d } }"),
+        ("scope", "fn f(d: [u64]) -> [u64] { let root = Scope { v: d, up: .None }\n let inner = Scope { v: d, up: .Some(root) }\n match inner.up { .Some(u) => u.v, .None => d } }"),
+        ("tree", "fn f(d: [u64]) -> [u64] { ${tree}t.kids[0].kids[0].v }"),
+        ("tree_slice", "fn f(d: [u64]) -> [u64] { ${tree}let s = t.kids[0..1]\n s[0].kids[0].v }"),
+        ("tail_twice", "fn f(move l: List) -> List { match move l { .Cons { next } => match move next { .Cons { next } => next, .Nil => List.Nil }, .Nil => List.Nil } }"),
+        ("write_deep", "fn f(mut t: Tree) { t.kids[0].kids[0].v[0] = 1 }"),
+    ])?
+    assert refused == ""
+}
+
+test "a recursive value that borrows a local can be built, walked and dropped" {
+    let list = "let own: Vec<u64> = [1]\n let l = List.Cons { v: d, next: List.Cons { v: d, next: List.Cons { v: own[0..1], next: List.Nil } } }\n"
+    let refused = rs_not_accepted([
+        ("head", "fn f(d: [u64]) -> u64 { ${list}match l { .Cons { v } => v[0], .Nil => 0 } }"),
+        ("walk", "fn f(d: [u64]) -> u64 { ${list}let sum: u64 = 0\n loop { match move l { .Nil => break, .Cons { v, next } => { sum = sum + v[0]\n l = move next } } }\n sum }"),
+        ("push", "fn f(d: [u64]) -> u64 { let own: Vec<u64> = [1]\n let l = List.Nil\n for i in 0..3 { l = List.Cons { v: own[0..1], next: move l } }\n match l { .Cons { v } => v[0], .Nil => 0 } }"),
+        ("name", "fn f(d: [u64]) -> str { let own: Vec<u64> = [1]\n let l = Named.Cons { v: d, name: \"a\", next: Named.Cons { v: own[0..1], name: \"b\", next: Named.Nil } }\n match move l { .Cons { next } => match move next { .Cons { name } => name, .Nil => \"\" }, .Nil => \"\" } }"),
+    ])?
+    assert refused == ""
+}
+
+test "a slice of a local buffer held deep in a tree can be written and popped" {
+    let start = "fn std.buf.slice_mut<T>(mut b: buf<T>, at: u64, n: u64) -> [T] = @intrinsic(\"buf_slice_mut\")\nfn put(mut s: [u64]) { s[0] = 1 }\nfn f(mut e: [u64]) -> u64 { let own = std.buf_new<u64>()\n std.buf_push<u64>(mut own, 1)\n let m = std.buf.slice_mut<u64>(mut own, 0, 1)\n let t = Tree { v: e, kids: [Tree { v: e, kids: [Tree { v: m, kids: [] }] }] }\n"
+    let refused = rs_not_accepted([
+        ("write", "${start}put(mut t.kids[0].kids[0].v)\n t.kids[0].kids[0].v[0] }"),
+        ("pop", "${start}let k = std.buf_pop<Tree>(mut t.kids[0].kids.items)\n k.v[0] }"),
+    ])?
+    assert refused == ""
+}
