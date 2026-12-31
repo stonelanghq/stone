@@ -1,0 +1,159 @@
+namespace bsqlite;
+
+/// One run of `sql` with the per-row runner's outer windows on or off: rows
+/// (or the error kind) and the windows read after the first.
+priv fn win_run(mut db: Database, sql: str, windows: bool) -> (str, u64) needs { std.sys.Fs } {
+    let extra: u64 = 0
+    let r = try {
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let q = parse_select(sql)?
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key, no_outer_windows: !windows }
+        let rel = relation()
+        let out = Output.memory()
+        let res = try { run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut out)? }
+        extra = env.outer_windows
+        if res is .Err(e) { fail e }
+        let text: str = ""
+        for row in rel.rows {
+            for c in 0..row.vals.len() {
+                if c > 0 { text.push(",") }
+                match row.vals[c] {
+                    .Null => text.push("NULL"),
+                    .Int(i) => text.push("$i"),
+                    .Real(f) => text.push("$f"),
+                    .Text(b) => text.push(std.text.from_utf8_slice(b.view_of()) ?? "?"),
+                    .Blob(b) => text.push("x${b.len()}"),
+                }
+            }
+            text.push(";")
+        }
+        text
+    }
+    match r {
+        .Ok(text) => (text, extra),
+        .Err(e) => ("ERR:${tp_err(e)}", extra),
+    }
+}
+
+/// w(a, g, s): rowids -300..-1, 1..1000 without multiples of 11, and the
+/// 256 rowids up to i64::MAX (1,466 rows, windows of 256 then 512 then
+/// 1,024). s is JSON except at 777.
+priv fn ow_fill(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE w(a INTEGER PRIMARY KEY, g INT, s TEXT); BEGIN;")?
+    let st = db.prepare("INSERT INTO w VALUES (?1, abs(?1 % 13), CASE WHEN ?1 = 777 THEN 'bad' ELSE '[' || (?1 % 1000) || ']' END);")?
+    let filled = try {
+        for i in -300i64..1001 {
+            if i == 0 || (i > 0 && i % 11 == 0) { continue }
+            st.reset(mut db)?
+            st.bind(1, .Int(i))?
+            let _ = st.step(mut db)?
+        }
+        for k in 0i64..256 {
+            st.reset(mut db)?
+            st.bind(1, .Int(std.i64.MAX - 255 + k))?
+            let _ = st.step(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if filled is .Err(e) { fail e }
+    let _ = db.exec("COMMIT;")?
+}
+
+test "a per-row runner reads its outer rows in windows with the same rows and errors" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/outer-windows.db", "/")?
+        defer Database.close(move db)
+        cw_fill(mut db)?
+        ow_fill(mut db)?
+        let wide: [str] = [
+            // The child reads the same table the outer scan walks.
+            "SELECT count(*), sum(d.a) FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a > d.a AND x.a < d.a + 3 AND x.g = (d.g + 1) % 13)",
+            "SELECT group_concat(d.a) FROM w d WHERE (SELECT count(*) FROM w x WHERE x.a BETWEEN d.a - 2 AND d.a + 2) < 5",
+            "SELECT d.a, (SELECT max(x.g) FROM w x WHERE x.a > d.a AND x.a <= d.a + 4) FROM w d WHERE d.a % 97 = 0",
+            // LIMIT and OFFSET across window edges, and stopping early.
+            "SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) LIMIT 300 OFFSET 250",
+            "SELECT d.a, (SELECT count(*) FROM w x WHERE x.a < d.a + 2 AND x.a > d.a - 2) FROM w d LIMIT 10 OFFSET 500",
+            "SELECT d.a FROM w d WHERE d.a > 200 AND EXISTS (SELECT 1 FROM w x WHERE x.a = d.a * 2) LIMIT 3",
+            "SELECT count(*) FROM (SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) LIMIT 512)",
+            // An error on row 777: same error either way, and no error when a
+            // LIMIT stops before it.
+            "SELECT count(*) FROM w d WHERE (SELECT json(x.s) FROM w x WHERE x.a = d.a + 0) IS NOT NULL",
+            "SELECT d.a, (SELECT json(x.s) FROM w x WHERE x.a = d.a + 0) FROM w d LIMIT 5 OFFSET 770",
+            "SELECT d.a FROM w d WHERE (SELECT json(x.s) FROM w x WHERE x.a = d.a + 0) IS NOT NULL LIMIT 3 OFFSET 700",
+            // Read whole: descending rowid order, ORDER BY, an index-free join.
+            "SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) ORDER BY d.a DESC LIMIT 4",
+            "SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) ORDER BY d.g, d.a LIMIT 4",
+            // Negative rowids, gaps and the top of the rowid range.
+            "SELECT count(*), min(d.a), max(d.a) FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a > d.a AND x.a < d.a + 3)",
+            "SELECT group_concat(d.a) FROM w d WHERE d.a < -295 OR d.a > 9223372036854775800 AND EXISTS (SELECT 1 FROM w x WHERE x.a >= d.a)",
+            "SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.g = d.g AND x.a > d.a) LIMIT 5 OFFSET 1200",
+            "SELECT count(*) FROM w d WHERE (SELECT count(*) FROM w x WHERE x.a BETWEEN d.a - 11 AND d.a + 11) < 22",
+        ]
+        let extra_total: u64 = 0
+        for sql in wide {
+            let (whole, _) = win_run(mut db, sql, false)
+            let (win, extra) = win_run(mut db, sql, true)
+            assert "$sql => $win" == "$sql => $whole"
+            extra_total += extra
+        }
+        assert extra_total >= 10
+        // The 120-row correlated set fits one window; it must not change either.
+        for sql in [
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)",
+            "SELECT d.g, count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 50) GROUP BY d.g HAVING count(*) > 2 ORDER BY 2 DESC, 1",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a) LIMIT 4 OFFSET 3",
+            "SELECT d.a, (SELECT count(*) FROM u WHERE u.k < d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 105)",
+        ] {
+            let (whole, _) = win_run(mut db, sql, false)
+            let (win, _) = win_run(mut db, sql, true)
+            assert "$sql => $win" == "$sql => $whole"
+        }
+    }
+}
+
+/// Rows (or the error kind) and the retained bytes left after the run, with
+/// the scope starting at `start` retained bytes.
+priv fn ow_run_from(mut db: Database, sql: str, start: u64) -> (str, u64) needs { std.sys.Fs } {
+    let left: u64 = start
+    let r = try {
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let q = parse_select(sql)?
+        let env = Scope { tables: [], retained: start, statements: 0, params: [], hash_key: db.session.hash_key }
+        let rel = relation()
+        let out = Output.memory()
+        let res = try { run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut out)? }
+        left = env.retained
+        if res is .Err(e) { fail e }
+        "${rel.rows.len()}"
+    }
+    match r {
+        .Ok(n) => (n, left),
+        .Err(e) => (if e is .ResourceLimit { "ERR:ResourceLimit" } else { "ERR:${tp_err(e)}" }, left),
+    }
+}
+
+test "a per-row runner releases every window's charge, also when a window's charge fails" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/outer-windows-cap.db", "/")?
+        defer Database.close(move db)
+        ow_fill(mut db)?
+        // Start ever closer to MAX_RETAINED: early runs finish, later ones
+        // fail on some window's charge. Either way the scope must end with
+        // exactly the bytes it started with.
+        let sql = "SELECT d.a, (SELECT x.s FROM w x WHERE x.a > d.a AND x.a < d.a + 3) FROM w d"
+        let ok: u64 = 0
+        let limited: u64 = 0
+        for k in 0u64..160 {
+            let start: u64 = MAX_RETAINED - 400_000 + k * 2_500
+            let (res, left) = ow_run_from(mut db, sql, start)
+            assert "$k: $left" == "$k: $start"
+            if res == "ERR:ResourceLimit" { limited += 1 } else {
+                assert res == "1466"
+                ok += 1
+            }
+        }
+        assert ok > 0 && limited > 0
+    }
+}

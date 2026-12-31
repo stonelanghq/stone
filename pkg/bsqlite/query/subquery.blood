@@ -2487,6 +2487,12 @@ priv fn reset_per_row_state(
     }
 }
 
+/// Outer rows a per-row runner reads in its first window (see win_ok); each
+/// later window doubles, up to OUTER_WINDOW_MAX, so a long scan re-plans
+/// rarely while the rows held at once stay bounded.
+priv const OUTER_WINDOW: u64 = 256
+priv const OUTER_WINDOW_MAX: u64 = 8192
+
 priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     let mat = relation()
     // Compute while q.order is still unpinned so pinning absorbed constants cannot mask subtype stripping.
@@ -2497,6 +2503,17 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let kept: Vec<ExprId> = []
     if q.filter is .Some(fe) { split_per_row_conjuncts(q, fe, mut deferred, mut kept, 0) }
     let row_filter: Option<ExprId> = if deferred.len() > 0 { q.filter } else { .None }
+    // A forward rowid scan of a stored table runs in windows of
+    // OUTER_WINDOW rows (rowid >= lo), so the outer rows held at once stay
+    // flat however many the scan reads. Anything else (an index, ORDER BY,
+    // descending rowid order, a join or derived source) is read whole.
+    let win_ok: bool = !env.no_outer_windows && t.root != 0 && !t.without_rowid && index is .None &&
+        ids.len() == 0 && q.order.len() == 0 && !(q.row_order is .Some(true))
+    let win_q: Option<Query> = .None
+    let win_lo_e: u32 = 0
+    let win_left: Option<u64> = .None
+    let win_cap: u64 = OUTER_WINDOW
+    let win_lim: u64 = OUTER_WINDOW
     let scan_out: Outcome = {
         let q_saved_o = std.mem.replace(mut q.outer, .None)
         let q_saved_e = std.mem.replace(mut q.outer_extra, [])
@@ -2584,6 +2601,28 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         q_scan.need = t.cols.len
         q_scan.need_cmp = t.cols.len
         q_scan.resident = resident_slots(q_scan, t)
+        if win_ok && q_scan.skip_proj == 0 {
+            // rowid >= lo as a folded comparison: cheap per row, and
+            // narrow_bound turns it into the scan's starting rowid.
+            let ge_e = push_node(mut q_scan, ExprKind.CmpCol(CmpCol { col: ROWID_COL, op: CMP_GE, lit: Val.Int(std.i64.MIN), aff: .Integer, coll: .Binary }))
+            q_scan.facts.push(ExprFacts {})
+            q_scan.filter = .Some(match q_scan.filter {
+                .Some(f) => {
+                    let and_e = push_node(mut q_scan, ExprKind.And(f, ge_e))
+                    q_scan.facts.push(ExprFacts {})
+                    and_e
+                }
+                .None => ge_e,
+            })
+            win_lo_e = ge_e.raw
+            // A pushed LIMIT spans the windows; a pushed OFFSET only the first.
+            win_left = match q_scan.limit { .Some(n) => .Some(n), .None => .None }
+            win_lim = match win_left { .Some(n) => std.num.min(n, OUTER_WINDOW), .None => OUTER_WINDOW }
+            q_scan.limit = .Some(win_lim)
+            let wq: Query = q_scan.clone()
+            wq.offset = 0
+            win_q = .Some(move wq)
+        }
         let msink = Output.memory()
         let scan_mode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
         run_plan(mut p, mut q_scan, t, s, mut env, ids, index, scan_mode, mut mat, mut msink)?
@@ -2591,6 +2630,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let mat_charge: u64 = mat.retained
     if mat_charge > 0 { charge(mut env.retained, mat_charge)? }
     defer { env.retained -= mat_charge }
+    let scan_plan: Plan = scan_out.plan
 
     q.filter = .None
     q.defer_filter = .None
@@ -2637,6 +2677,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
     let loop_res = try {
         let row_bytes = std.bytes.Bytes.new()
         let lend_vals: Vec<Val> = Vec.with_capacity(t.cols.len)
+        while true {
         for ri in 0..mat.rows.len() {
             if acc.stopped { break }
             let rvals = mat.rows[ri].vals.view_of()
@@ -2805,6 +2846,36 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
             emit(mut p, q, rv, no_tail(), mut acc, mut out)?
             reset_per_row_state(mut q, mut env, mut pinned, base_lits, base_sets, mut set_charge, saved_orefs)
         }
+        // Next window: rows after the last one read, while the scan isn't done.
+        let .Some(wq0) = win_q else { break }
+        let got: u64 = mat.rows.len()
+        if acc.stopped || got == 0 { break }
+        if win_left is .Some(n) {
+            if got >= n { break }
+            win_left = .Some(n - got)
+        }
+        if got < win_lim { break }
+        let last_rid: i64 = match mat.rows[got - 1].vals[0] { .Int(n) => n, _ => fail Error.Corrupt }
+        if last_rid == std.i64.MAX { break }
+        let wq: Query = wq0.clone()
+        wq.exprs[win_lo_e].kind = ExprKind.CmpCol(CmpCol { col: ROWID_COL, op: CMP_GE, lit: Val.Int(last_rid + 1), aff: .Integer, coll: .Binary })
+        win_cap = std.num.min(win_cap * 2, OUTER_WINDOW_MAX)
+        win_lim = match win_left { .Some(n) => std.num.min(n, win_cap), .None => win_cap }
+        wq.limit = .Some(win_lim)
+        env.retained -= mat_charge
+        mat_charge = 0
+        mat = relation()
+        let wsink = Output.memory()
+        let wmode = Run { destination: .Typed, depth: mode.depth + 1, header: false, pull: false, exists_only: false, trusted_indexes: mode.trusted_indexes }
+        env.outer_windows += 1
+        let wout: Outcome = run_plan(mut p, mut wq, t, s, mut env, [], .None, wmode, mut mat, mut wsink)?
+        scan_plan = wout.plan
+        // Charge first: the defer releases mat_charge, so it may only hold
+        // bytes that were actually charged.
+        let next_charge: u64 = mat.retained
+        if next_charge > 0 { charge(mut env.retained, next_charge)? }
+        mat_charge = next_charge
+        }
     }
     if env.statements > max_stmts { max_stmts = env.statements }
     if env.spec_work > max_spec { max_spec = env.spec_work }
@@ -2834,7 +2905,7 @@ priv fn run_correlated_rows(mut p: Pager, mut q: Query, t: TableRef, s: Schema, 
         env.min_outer_depth = saved_min_d
     }
     if loop_res is .Err(e) { fail e }
-    let done = finish(q, t, scan_out.plan, mode, move acc, mut rel, mut out)?
+    let done = finish(q, t, scan_plan, mode, move acc, mut rel, mut out)?
     if mat.skipped > 0 && (mode.destination is .Typed) {
         rel.skipped += mat.skipped
         done.rows += mat.skipped
