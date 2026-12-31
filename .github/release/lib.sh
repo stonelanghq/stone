@@ -86,6 +86,9 @@ validate_seed_manifest() {
   local path="${1:-$(seed_manifest_path)}"
   command -v jq > /dev/null 2>&1 || die "jq is required to read $path."
   [ -f "$path" ] || die "Missing seed manifest: $path."
+  # jq keeps the last of two equal keys, and another reader may take the first.
+  jq -n -e --stream '[inputs | if length == 2 then .[0] else .[0][:-1] end] | length == (unique | length)' \
+    "$path" > /dev/null || die "Invalid seed manifest, or one with a key twice: $path."
   jq -e '
     type == "object" and
     (keys - ["repo"] == ["sha256", "tag"]) and
