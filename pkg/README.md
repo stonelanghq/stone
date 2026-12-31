@@ -7,9 +7,11 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 ## Data formats
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
+- `bibtex` (early): BibTeX database reader
 - `cbor` (early): CBOR encoding and decoding
 - `config`: settings from `.env` (dotenv) and TOML, secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
+- `epub` (early): EPUB container reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
 - `md`: Markdown and GFM to HTML or terminal text
@@ -52,6 +54,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
+- `s3.sigv4` (early): AWS SigV4 request signing
 - `tls`, `tls.io`: TLS 1.3 service and certificate checks; only `tls.io` uses sockets
 - `tls.awslc` (early): AWS-LC `tls.Tls`
 
