@@ -153,29 +153,42 @@ pub struct Diag { code: Code, site: Site, args: Vec<DiagArg> }
 
 /// An R1 duplicate carries the literal display name and both paths. Intra-item
 /// duplicates instead carry a word and two byte offsets. Reading the paths
-/// directly keeps a third package with the same name out of the diagnostic.
-pub struct DeclarationSites { label: str, first: str, second: str, pub detail: Option<str> = .None }
+/// directly keeps a third package with the same name out of the diagnostic. `first_span` is the
+/// first declaration's place in its file, when the stage that found the duplicate knows it.
+pub struct DeclarationSites { label: str, first: str, second: str, pub detail: Option<str> = .None, pub first_span: Option<TextSpan> = .None }
 
 pub fn DeclarationSites.diagnostic(s: DeclarationSites, at: Site) -> Diag {
     let args: Vec<DiagArg> = [.Word { text: s.label.clone() }, .Word { text: s.first.clone() }, .Word { text: s.second.clone() }]
     if s.detail is .Some(text) && text != "" {
         args.push(.Word { text: text.clone() })
     }
+    if s.first_span is .Some(span) { args.append_move([.Num { n: span.lo.to_u64() }, .Num { n: span.hi.to_u64() }]) }
     Diag { code: .DuplicateDefinition, site: at, args }
 }
 
 pub fn declaration_sites(d: Diag) -> Option<DeclarationSites> {
     if !(d.code is .DuplicateDefinition) { return .None }
-    let detail: Option<str> = if d.args.len() == 3 {
+    let n = d.args.len()
+    let first_span: Option<TextSpan> = if n >= 5 && d.args[n - 2] is .Num { n: lo } && d.args[n - 1] is .Num { n: hi } && lo <= hi && hi <= std.u32.MAX.to_u64() {
+        .Some(TextSpan { lo: lo.to_u32(), hi: hi.to_u32() })
+    } else { .None }
+    let words = if first_span is .Some { n - 2 } else { n }
+    let detail: Option<str> = if words == 3 {
         .None
-    } else if d.args.len() == 4 && d.args[3] is .Word { text } {
+    } else if words == 4 && d.args[3] is .Word { text } {
         if text != "" { .Some(text.clone()) } else { .None }
     } else {
         return .None
     }
     if d.args[0] is .Word { text: label } && d.args[1] is .Word { text: first } && d.args[2] is .Word { text: second } {
-        .Some(DeclarationSites { label: label.clone(), first: first.clone(), second: second.clone(), detail })
+        .Some(DeclarationSites { label: label.clone(), first: first.clone(), second: second.clone(), detail, first_span })
     } else { .None }
+}
+
+/// How many of `d`'s arguments a report lists. The two numbers at the end of a duplicate that knows the
+/// first declaration's place are for the renderers: the report shows that place itself.
+pub fn shown_arg_count(d: Diag) -> u64 {
+    if declaration_sites(d) is .Some(sites) && sites.first_span is .Some { d.args.len() - 2 } else { d.args.len() }
 }
 
 /// A construct a stage does not handle yet. The funnel ranks these; each is one piece of work.
@@ -225,6 +238,9 @@ pub enum Construct {
     /// check: a layer step that is more than closed data or one call of a function over the
     /// layer's earlier state: a provider writes each step from the layer's signature
     LayerStep
+    /// check: no memory could hold a value of this type, or the types inferred in one definition are
+    /// too many to store
+    TypeSize
 }
 
 /// Link refusals travel through diagnostics and receipts as `Feature.Link`, including their reason.
@@ -480,14 +496,29 @@ priv fn outside_rule_fix(d: Diag) -> str {
     fix_unless_word(d, "this value never fits the type's `where` rule: pass one that does, or change the rule")
 }
 
+/// Message for `Code.PrivacyViolation` at `Site.Decl { part: .Header }` when a `priv impl` (or
+/// `@derive priv impl`) names only public declarations in its head.
+pub const PRIV_IMPL_PUBLIC_HEAD_MSG: str = "`priv impl` requires a `priv` trait, type argument, target type, or generic bound"
+
 /// A sealed use attaches a label for what it uses (a name, or `priv struct literal`), which starts the
 /// sentence. Only an operation that a `layer` or `impl` writes is refused at its declaration, and a
 /// place in the source text attaches a whole sentence of its own.
 priv fn sealed_use_fix(d: Diag) -> str {
     if d.site is .Text { return "" }
     let used = fix_word(d, 0) ?? "this `priv` or `linear` member"
+    if d.site is .Decl { part: .Header } && used == PRIV_IMPL_PUBLIC_HEAD_MSG {
+        return "$used: omit `priv` to write a bare `impl`, or wrap the target in a `priv` newtype"
+    }
     let way = if d.site is .Decl { part: .Op } {
         "only a `layer` or `impl` there can write it. If it has a default body, leave it out here"
+    } else if d.site is .Decl { part: .Header } {
+        if used.starts_with("@sealed trait") {
+            "only an `impl` there (or its own same-home primary `@deriver`) can implement it"
+        } else if used.starts_with("@sealed service") {
+            "only a `layer` there can implement it"
+        } else {
+            "only a declaration there can implement it"
+        }
     } else {
         "call a function from there that does this"
     }
@@ -728,6 +759,7 @@ pub fn unsupported_fix(f: Feature) -> str {
     else if f is Feature.Construct { what: Construct.FieldDefault } { "a field or parameter default must be a closed value (a literal, `const`, list, `[x; n]`, `std.buf.new<T>()`, struct/enum initializer, or `fn` call with no `needs` or `fails`): simplify the default, wrap it in a helper `fn`, or supply the value explicitly" }
     else if f is .Construct { what: .Requires } { "a `requires` or `ensures` rule only reads: it moves nothing, allows only integer-to-integer casts, and has no closure, loop, assignment, `mut`, `return`, `fail`, `?`, `defer`, `assert`, `.clone()`, new string or enum value built like `.Some(3)` (to compare with one, write `is .Some(3)`). A function it calls must borrow its arguments, have no `needs` or `fails`, and take no argument containing a callable (`fn` or closure) type, including inside a struct, enum, tuple or collection (even if never called). Put a longer check in a function that returns `bool`, with `for x in xs` over a `Vec`, slice or array instead of a closure" }
     else if f is .Construct { what: .Totality } { "a `where` rule must always give an answer, and the compiler can't show that for this one. A loop, a `move` argument and a call to a generic function (`.is_some()`, or `.is_empty()` on a `Vec`) belong in a function without type parameters that the rule calls. $NOT_TOTAL" }
+    else if f is .Construct { what: .TypeSize } { "this type is too large: a tuple or generic struct holding the same value twice doubles in size each time, as in `let b = (a, a)`. Keep the values in a `Vec`, or give the repeated part a `struct` of its own without type parameters" }
     else if f is .Link { stop: .NominalDepth } { "nominal type expansion hit its depth, size, or recursive-group limit (for example, polymorphic recursion such as `Node<Vec<T>>` growing type arguments at each step, or an overly large/deep recursive type graph): keep recursive type arguments fixed across cycles or break large recursive groups with `Box` or `Vec`" }
     else { "" }
 }
@@ -1245,7 +1277,7 @@ priv fn package_caps_hint(layer: str, missing: u32, is_test: bool, external: boo
         "`.Unsafe` is reserved for `std` and the compiler. A package of your own can use it with `ffi: Ffi {}` in its `package.blood` and `allow_ffi: true` on every `Dep` that leads to it. The program's `main` or a test opens it with `provide { std.Unsafe } { .. }`, and its package needs `ffi` too"
     } else if layer == "std.os.Libc" {
         let grant = if external {
-            "with `allow_ffi: true` on every `Dep` that leads to it when direct, or on each `Dep` naming it plus a root `Grant { via: [...], allow_ffi: true }` when transitive"
+            "with `allow_ffi: true` on every `Dep` that leads to it when direct, or on each `Dep` naming it plus a root `Grant { via: [...], source: ..., allow_ffi: true }` when transitive"
         } else {
             "with `allow_ffi: true` on every `Dep` that leads to this package"
         }

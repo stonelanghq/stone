@@ -1,0 +1,250 @@
+/// Tests for the byte-count loop idiom ([[idiom_match_count]]): which loops match, and what the emitted
+/// code answers at every length around its 16-, 32- and 8128-byte steps.
+namespace compiler;
+
+/// `for i in from..to { if source[i] <compare> key { count += 1 } }`, or one of its other spellings.
+@derive(Copy)
+priv struct CountCase {
+    priv text: bool = false
+    /// The text is copied each time around, not lent.
+    priv text_copied: bool = false
+    priv compare: BirBinOp = .Eq
+    /// `source[i] & 0xC0` instead of `source[i]`.
+    priv masked: bool = false
+    /// The key when it isn't the `key` parameter.
+    priv literal: Option<u64> = .None
+    priv swapped: bool = false
+    priv in_else: bool = false
+    priv count_ty: u32 = 1
+    /// The next index waits in a slot until the latch, as in a `for`.
+    priv via_latch: bool = false
+    priv step: u64 = 1
+    priv add: u64 = 1
+    /// Something no idiom may leave out: a second store in the counting arm.
+    priv extra_store: bool = false
+    /// The count is stored twice: `count = 1`, then `count = count + 1`.
+    priv reset: bool = false
+    priv count_param: bool = false
+    priv second_read: bool = false
+    /// Returns `count + i`, as code after a `while` may read its index.
+    priv index_after: bool = false
+    /// Reads `source[base + i]`.
+    priv base: u64 = 0
+}
+
+priv fn count_case_fn(cfg: CountCase) -> BirFunction {
+    let source_ty: u32 = if cfg.text { 23 } else { 8 }
+    let count_sc: BirScalar = if cfg.count_ty == 1 { .U64 } else if cfg.count_ty == 5 { .U32 } else { .U8 }
+    let params: Vec<BirParam> = [
+        BirParam { name: "source", slot: 0, ty: source_ty, convention: .Read },
+        BirParam { name: "key", slot: 1, ty: 3, convention: .Read },
+        BirParam { name: "from", slot: 2, ty: 1, convention: .Read },
+        BirParam { name: "to", slot: 3, ty: 1, convention: .Read },
+        BirParam { name: "before", slot: 4, ty: cfg.count_ty, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "source", ty: source_ty, kind: .ParamBorrow },
+        BirSlot { id: 1, name: "key", ty: 3, kind: .ParamValue },
+        BirSlot { id: 2, name: "from", ty: 1, kind: .ParamValue },
+        BirSlot { id: 3, name: "to", ty: 1, kind: .ParamValue },
+        BirSlot { id: 4, name: "before", ty: cfg.count_ty, kind: .ParamValue },
+        BirSlot { id: 5, name: "i", ty: 1, kind: .Local },
+        BirSlot { id: 6, name: "count", ty: cfg.count_ty, kind: .Local },
+        BirSlot { id: 7, name: "next", ty: 1, kind: .Temp },
+        BirSlot { id: 8, name: "other", ty: 1, kind: .Local },
+        BirSlot { id: 9, name: "unit", ty: 0, kind: .Temp },
+    ]
+    let count_slot: u32 = if cfg.count_param { 4 } else { 6 }
+    let rt: Vec<u32> = []
+    let start: Vec<BirOp> = []
+    let from = li_test_reg(mut rt, 1)
+    start.push(li_test_ld(from, li_test_whole(2)))
+    start.push(li_test_st(li_test_whole(5), from))
+    if !cfg.count_param {
+        let before = li_test_reg(mut rt, cfg.count_ty)
+        start.push(li_test_ld(before, li_test_whole(4)))
+        start.push(li_test_st(li_test_whole(6), before))
+    }
+    let zero = li_test_reg(mut rt, 1)
+    start.push(li_test_c(zero, .U64, 0))
+    start.push(li_test_st(li_test_whole(8), zero))
+
+    let at = li_test_reg(mut rt, 1)
+    let to = li_test_reg(mut rt, 1)
+    let more = li_test_reg(mut rt, 2)
+    let head: Vec<BirOp> = [li_test_ld(at, li_test_whole(5)), li_test_ld(to, li_test_whole(3)), .Binary { dst: more, operand_ty: 1, op: .Lt, lhs: at, rhs: to }]
+
+    let i = li_test_reg(mut rt, 1)
+    let step = li_test_reg(mut rt, 1)
+    let next = li_test_reg(mut rt, 1)
+    let advance: Vec<BirOp> = [
+        li_test_ld(i, li_test_whole(5)), li_test_c(step, .U64, cfg.step),
+        .Binary { dst: next, operand_ty: 1, op: .IntAddChecked, lhs: i, rhs: step }, li_test_st(li_test_whole(if cfg.via_latch { 7 } else { 5 }), next),
+    ]
+    let body: Vec<BirOp> = if cfg.via_latch { advance.clone() } else { [] }
+    let idx = li_test_reg(mut rt, 1)
+    let byte = li_test_reg(mut rt, 3)
+    body.push(li_test_ld(idx, li_test_whole(5)))
+    if cfg.base != 0 {
+        let base = li_test_reg(mut rt, 1)
+        let sum = li_test_reg(mut rt, 1)
+        body.push(li_test_c(base, .U64, cfg.base))
+        body.push(.Binary { dst: sum, operand_ty: 1, op: .IntAddChecked, lhs: idx, rhs: base })
+        idx = sum
+    }
+    if cfg.text {
+        let text = li_test_reg(mut rt, 23)
+        body.push(li_test_ld(text, li_test_whole(0)))
+        body.push(.StrByte { dst: byte, src: text, index: idx, bounds: .Checked })
+    } else { body.push(li_test_ld(byte, li_test_idx(0, idx, 3))) }
+    if cfg.second_read { body.push(li_test_ld(li_test_reg(mut rt, 3), li_test_idx(0, idx, 3))) }
+    if cfg.masked {
+        let mask = li_test_reg(mut rt, 3)
+        let kept = li_test_reg(mut rt, 3)
+        body.push(li_test_c(mask, .U8, 0xC0))
+        body.push(.Binary { dst: kept, operand_ty: 3, op: .BitAnd, lhs: byte, rhs: mask })
+        byte = kept
+    }
+    let key = li_test_reg(mut rt, 3)
+    body.push(match cfg.literal { .Some(value) => li_test_c(key, .U8, value), .None => li_test_ld(key, li_test_whole(1)) })
+    let hit = li_test_reg(mut rt, 2)
+    body.push(.Binary { dst: hit, operand_ty: 3, op: cfg.compare, lhs: if cfg.swapped { key } else { byte }, rhs: if cfg.swapped { byte } else { key } })
+
+    let count = li_test_reg(mut rt, cfg.count_ty)
+    let one = li_test_reg(mut rt, cfg.count_ty)
+    let counted = li_test_reg(mut rt, cfg.count_ty)
+    let unit = li_test_reg(mut rt, 0)
+    let arm: Vec<BirOp> = [
+        li_test_ld(count, li_test_whole(count_slot)), li_test_c(one, count_sc, cfg.add),
+        .Binary { dst: counted, operand_ty: cfg.count_ty, op: .IntAddChecked, lhs: count, rhs: one }, li_test_st(li_test_whole(count_slot), counted),
+        .Const { dst: unit, value: .Unit }, li_test_st(li_test_whole(9), unit),
+    ]
+    if cfg.reset { arm = [li_test_c(one, count_sc, 1), li_test_st(li_test_whole(count_slot), one), arm[0].clone(), arm[2].clone(), arm[3].clone()] }
+    if cfg.extra_store { arm.push(li_test_st(li_test_whole(8), idx)) }
+    let latch: Vec<BirOp> = if cfg.via_latch {
+        let waiting = li_test_reg(mut rt, 1)
+        [li_test_ld(waiting, li_test_whole(7)), li_test_st(li_test_whole(5), waiting)]
+    } else { advance }
+    let answer = li_test_reg(mut rt, cfg.count_ty)
+    let exit: Vec<BirOp> = [li_test_ld(answer, li_test_whole(count_slot))]
+    if cfg.index_after {
+        let last = li_test_reg(mut rt, 1)
+        let sum = li_test_reg(mut rt, 1)
+        exit.push(li_test_ld(last, li_test_whole(5)))
+        exit.push(.Binary { dst: sum, operand_ty: 1, op: .IntAddWrap, lhs: answer, rhs: last })
+        answer = sum
+    }
+    let (yes, no): (u32, u32) = if cfg.in_else { (5, 4) } else { (4, 5) }
+    let f = li_test_mk_fn(params, slots, cfg.count_ty, rt, [
+        BirBlock { id: 0, label: "", insts: insts_of(start), term: .Jump { target: 1 }, loop_origin: .None },
+        BirBlock { id: 1, label: "", insts: insts_of(head), term: .Branch { cond: more, then_bb: 2, else_bb: 3, weights: .None }, loop_origin: .None },
+        BirBlock { id: 2, label: "", insts: insts_of(body), term: .Branch { cond: hit, then_bb: yes, else_bb: no, weights: .None }, loop_origin: .None },
+        BirBlock { id: 3, label: "", insts: insts_of(exit), term: .Return { value: answer, origin: .None }, loop_origin: .None },
+        BirBlock { id: 4, label: "", insts: insts_of(arm), term: .Jump { target: 6 }, loop_origin: .None },
+        BirBlock { id: 5, label: "", insts: [], term: .Jump { target: 6 }, loop_origin: .None },
+        BirBlock { id: 6, label: "", insts: insts_of(latch), term: .Jump { target: 1 }, loop_origin: .None },
+    ], false)
+    if cfg.text && !cfg.text_copied {
+        for i in 0..f.blocks[2].insts.len() {
+            if f.blocks[2].insts[i].op is .LoadPlace { dst, place } && place.root == 0 {
+                f.blocks[2].insts[i].ownership = .Some(.Read { dst, access: .Root { at: place.clone() }, loan: 0 })
+                break
+            }
+        }
+    }
+    f
+}
+
+test "a loop that counts bytes passing one comparison matches in every spelling, on targets with byte lanes" {
+    let spellings: Vec<CountCase> = [
+        CountCase {}, CountCase { text: true }, CountCase { via_latch: true }, CountCase { compare: .Ne, masked: true, literal: .Some(0x80) },
+        CountCase { compare: .Lt, swapped: true, in_else: true }, CountCase { count_ty: 5, compare: .Gt, literal: .Some(127) }, CountCase { base: 3 },
+    ]
+    for cfg in spellings {
+        for target in [LlvmTarget.Aarch64MacOs, .X86_64Linux] {
+            let found = li_test_plan(target, [], count_case_fn(cfg))?
+            assert found.len() == 1 && found[0].header == 1 && found[0].kind is .Count
+        }
+        assert li_test_plan(.Wasm32Unknown, [], count_case_fn(cfg))?.len() == 0
+    }
+}
+
+test "a loop that does anything more than count stays as it is" {
+    let others: Vec<CountCase> = [
+        CountCase { step: 2 }, CountCase { add: 2 }, CountCase { extra_store: true }, CountCase { count_param: true },
+        CountCase { compare: .BitAnd }, CountCase { reset: true }, CountCase { second_read: true }, CountCase { text: true, text_copied: true },
+    ]
+    for cfg in others { assert li_test_plan(.Aarch64MacOs, [], count_case_fn(cfg))?.len() == 0 }
+}
+
+/// Runs each loop over every length to 99 and those around 128, 192, 256, 8128 and 16256 bytes: all bytes
+/// passing, none, a mix. Also with the count about to overflow and the end past the last byte, where it
+/// must trap for the same reason as a plain loop.
+priv const COUNT_HARNESS_C: str = "#include <setjmp.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\ntypedef uint64_t u64;\nextern u64 count_eq(const uint8_t *, u64, uint8_t, u64, u64, u64), count_masked(const uint8_t *, u64, uint8_t, u64, u64, u64);\nextern u64 count_above(const uint8_t *, u64, uint8_t, u64, u64, u64), count_else(const uint8_t *, u64, uint8_t, u64, u64, u64);\nextern u64 count_text(const uint8_t *, u64, uint8_t, u64, u64, u64), count_offset(const uint8_t *, u64, uint8_t, u64, u64, u64), count_index(const uint8_t *, u64, uint8_t, u64, u64, u64);\ntypedef u64 (*counter)(const uint8_t *, u64, uint8_t, u64, u64, u64);\nstatic jmp_buf trapped;\n_Noreturn void __blood_trap_bounds(const void *site, u64 index, u64 len) { (void)site; (void)index; (void)len; longjmp(trapped, 1); }\n_Noreturn void __blood_trap_integer_overflow(const void *site) { (void)site; longjmp(trapped, 2); }\nstatic int passes(int which, uint8_t b, uint8_t key) {\n  switch (which) { case 1: return (b & 0xC0) != 0x80; case 2: return b > 127; case 3: return !(key < b); default: return b == key; }\n}\nstatic void check(int which, counter f, const uint8_t *p, u64 len, uint8_t key, u64 from, u64 to, u64 before) {\n  u64 most = which == 2 ? UINT32_MAX : UINT64_MAX, want = before, got = 0;\n  u64 base = which == 5 ? 3 : 0;\n  int want_trap = 0, trap = 0;\n  for (u64 i = from; i < to && !want_trap; i++) {\n    if (base + i >= len) want_trap = 1;\n    else if (passes(which, p[base + i], key)) { if (want == most) want_trap = 2; else want++; }\n  }\n  if (which == 6) want += from < to ? to : from;\n  trap = setjmp(trapped);\n  if (!trap) got = f(p, len, key, from, to, before);\n  if (trap != want_trap || (!trap && got != want)) {\n    printf(\"loop %d, bytes %llu to %llu of %llu, count from %llu: got %llu trap %d, want %llu trap %d\\n\", which, (unsigned long long)from, (unsigned long long)to,\n           (unsigned long long)len, (unsigned long long)before, (unsigned long long)got, trap, (unsigned long long)want, want_trap);\n    exit(1);\n  }\n}\nint main(void) {\n  static const u64 longer[] = {127, 128, 129, 191, 192, 193, 255, 256, 257, 8127, 8128, 8129, 8159, 8160, 8161, 8175, 8191, 8192, 8193, 16255, 16256, 16257, 16287, 16288, 16289, 20000};\n  static const counter loops[] = {count_eq, count_masked, count_above, count_else, count_text, count_offset, count_index};\n  for (int which = 0; which < 7; which++) for (int fill = 0; fill < 4; fill++) for (u64 k = 0; k < 100 + sizeof longer / sizeof *longer; k++) {\n    u64 n = k < 100 ? k : longer[k - 100];\n    uint8_t *p = malloc(n + 1);\n    uint32_t seed = 7;\n    for (u64 i = 0; i < n; i++) { seed = seed * 1103515245 + 12345; p[i] = fill == 0 ? 200 : fill == 1 ? 129 : fill == 2 ? (seed >> 16) % 3 + 127 : seed >> 16; }\n    uint8_t key = fill == 0 ? 200 : 128;\n    u64 most = which == 2 ? UINT32_MAX : UINT64_MAX;\n    check(which, loops[which], p, n, key, 0, n, 0);\n    if (n > 3) check(which, loops[which], p, n, key, 0, n - 3, 0);\n    check(which, loops[which], p, n, key, 1, n, 5);\n    check(which, loops[which], p, n, key, n / 3, n - n / 5, most - n);\n    check(which, loops[which], p, n, key, 0, n, most - n / 2);\n    check(which, loops[which], p, n, key, 0, n, most);\n    check(which, loops[which], p, n, key, 0, n + 1, 0);\n    check(which, loops[which], p, n, key, 0, 48, 0);\n    check(which, loops[which], p, n, key, n + 40, n + 80, 0);\n    check(which, loops[which], p, n, key, n, 0, 3);\n    free(p);\n  }\n  return 0;\n}\n"
+
+test "counting loops answer and trap like the plain loop at every length" {
+    provide { std.os.Libc } {
+        if std.os.target_os() == 2 { return }
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-count-loops")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/main.c", COUNT_HARNESS_C)?
+        let args: Vec<str> = ["-O3", "-Wno-override-module", "$dir/main.c", "-o", "$dir/run"]
+        let cases: Vec<(str, CountCase)> = [
+            ("count_eq", CountCase {}),
+            ("count_masked", CountCase { compare: .Ne, masked: true, literal: .Some(0x80), via_latch: true }),
+            ("count_above", CountCase { count_ty: 5, compare: .Gt, literal: .Some(127) }),
+            ("count_else", CountCase { compare: .Lt, swapped: true, in_else: true }),
+            ("count_text", CountCase { text: true }),
+            ("count_offset", CountCase { base: 3 }),
+            ("count_index", CountCase { index_after: true }),
+        ]
+        for i in 0..cases.len() {
+            let (name, cfg) = cases[i]
+            let id = 0xE300 + i
+            let ir = std.text.replace(li_test_emit(id, ir_judge_host_target(), .Off, false, false, 0, count_case_fn(cfg))?, " = external hidden constant i8", " = internal constant i8 0")
+            assert ir.contains("lc_vec_")
+            let count_ty = if cfg.count_ty == 5 { "i32" } else { "i64" }
+            ir.push("\ndefine i64 @$name(ptr %p, i64 %len, i8 %key, i64 %from, i64 %to, i64 %before) {\n  %start = trunc i64 %before to $count_ty\n")
+            if count_ty == "i64" { ir = std.text.replace(ir, "%start = trunc i64 %before to i64", "%start = add i64 %before, 0") }
+            let source = if cfg.text {
+                // A borrowed text: its bytes, its length, and a capacity that says someone else owns them.
+                ir.push("  %text = alloca { ptr, i64, i64 }\n  store ptr %p, ptr %text\n  %lp = getelementptr i8, ptr %text, i64 8\n  store i64 %len, ptr %lp\n  %cp = getelementptr i8, ptr %text, i64 16\n  store i64 ${str_cap_borrowed_word()}, ptr %cp\n")
+                "ptr %text"
+            } else { "ptr %p, i64 %len" }
+            ir.push("  %r = call fastcc $count_ty ${fn_symbol(tsym(id))}($source, i8 %key, i64 %from, i64 %to, $count_ty %start)\n")
+            ir.push(if count_ty == "i64" { "  ret i64 %r\n}\n" } else { "  %w = zext i32 %r to i64\n  ret i64 %w\n}\n" })
+            shard_test_write("$dir/$name.ll", ir)?
+            args.push("$dir/$name.ll")
+        }
+        run_clang_checked(cc, args, "count_loops")?
+        let run = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
+        if !(run.status is .Code { code: 0 }) { std.os.print(run.stdout)? }
+        assert run.status is .Code { code: 0 }
+    }
+}
+
+priv const COUNTING_SOURCE: str = """
+namespace counts;
+
+fn over_slice(bytes: [u8]) -> u64 { let n: u64 = 0; for b in bytes { if b == 10 { n += 1 } }; n }
+fn by_index(bytes: [u8], key: u8) -> u64 { let n: u64 = 0; for i in 0..bytes.len { if (bytes[i] & 0xC0) != key { n += 1 } }; n }
+fn in_range(bytes: [u8], from: u64, to: u64) -> u32 { let n: u32 = 0; for i in from..to { if bytes[i] > 127 { n += 1 } }; n }
+fn while_loop(bytes: [u8]) -> u64 { let n: u64 = 0; let i: u64 = 0; while i < bytes.len { if bytes[i] == ' ' { n += 1 }; i += 1 }; n }
+fn entry(seed: u64) -> u64 {
+    let bytes: [u8; 3] = [97, 32, 98]
+    let few = in_range(bytes, 0, 2)
+    if few > 1 { return seed }
+    over_slice(bytes) + by_index(bytes, 128) + while_loop(bytes)
+}
+"""
+
+test "counting loops match as people write them" {
+    let m = blood.check.check_k2_link([], COUNTING_SOURCE, "counts.entry", 0)?
+    let matched: u64 = 0
+    for entry in m.functions {
+        for found in plan_idiom_module(m, .Aarch64MacOs, [], entry.function)? { if found.kind is .Count { matched += 1 } }
+    }
+    assert matched == 4
+}

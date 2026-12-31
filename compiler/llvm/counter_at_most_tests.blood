@@ -1,0 +1,74 @@
+namespace compiler
+
+/// `cond_count_fn` over `u8` with its header `i < n` written as `guard`, and its latch's `i + 1`
+/// written as `load(i) <add> step`.
+priv fn counter_fn_with(init_c: u64, init_i: u64, guard: BirBinOp, step: u64, add: BirBinOp, shape: CountLoopShape) -> BirFunction {
+    let f = cond_count_fn(init_c, init_i, 4, .U8, 4, .U8, shape)
+    // DoubleInc puts its second `c + 1` ahead of the latch's own four ops.
+    let at: u64 = if shape is .DoubleInc { 4 } else { 0 }
+    f.blocks[1].insts[2].op = BirOp.Binary { dst: 4, operand_ty: 4, op: guard, lhs: 2, rhs: 3 }
+    f.blocks[4].insts[at + 1].op = BirOp.Const { dst: 10, value: BirLiteral.Scalar { scalar: BirScalar.U8, bits: step } }
+    f.blocks[4].insts[at + 2].op = BirOp.Binary { dst: 11, operand_ty: 4, op: add, lhs: 9, rhs: 10 }
+    f
+}
+
+priv fn counter_fn(init_c: u64, init_i: u64, guard: BirBinOp, step: u64) -> BirFunction {
+    counter_fn_with(init_c, init_i, guard, step, .IntAddNoWrap, .Valid)
+}
+
+test "a counter that steps at most once a pass is proved against a '<' or '<=' header from where both start" {
+    let m = counter_module()
+    // `c` steps at most once a pass and `i` by its step through an add that can't wrap, so `c - i`
+    // never grows past `c0 - i0`. Below `i < n`, `c <= i` keeps `c + 1` in range; with `i <= n`,
+    // `i` may be 255, so it takes `c < i`.
+    assert checked_counter_regs(m, counter_fn(0, 0, .Lt, 1))? == [8u32]
+    assert checked_counter_regs(m, counter_fn(3, 3, .Lt, 1))? == [8u32]
+    assert checked_counter_regs(m, counter_fn(0, 1, .Le, 1))? == [8u32]
+    // The sieve's second loop: `count = 1; n = 3; while n <= limit { ...; n += 2 }`.
+    assert checked_counter_regs(m, counter_fn(1, 3, .Le, 2))? == [8u32]
+    assert checked_counter_regs(m, counter_fn(0, 0, .Lt, 2))? == [8u32]
+    // A checked latch traps instead of wrapping, so it counts too.
+    assert checked_counter_regs(m, counter_fn_with(1, 3, .Le, 2, .IntAddChecked, .Valid))? == [8u32]
+    // `c` could catch `i`: equal starts under `<=` (from 0 and 0, `c` reaches 255 when `n` is 255),
+    // 3 and 3 under `<=`, and 4 above 3 under `<`.
+    assert checked_counter_regs(m, counter_fn(0, 0, .Le, 1))?.len() == 0
+    assert checked_counter_regs(m, counter_fn(3, 3, .Le, 2))?.len() == 0
+    assert checked_counter_regs(m, counter_fn(4, 3, .Lt, 1))?.len() == 0
+}
+
+test "a wrapping, zero, unknown or doubled latch step proves no counter" {
+    let m = counter_module()
+    // A wrapping `+1` below a `<` bound can't wrap, as on main.
+    assert checked_counter_regs(m, counter_fn_with(0, 0, .Lt, 1, .IntAddWrap, .Valid))? == [8u32]
+    // `i = i.wrapping_add(2)` under `i < 255` runs 0, 2, ..., 254, 0, ...: the loop never ends and
+    // `c` would wrap on pass 256.
+    assert checked_counter_regs(m, counter_fn_with(0, 0, .Lt, 2, .IntAddWrap, .Valid))?.len() == 0
+    // `i = i.wrapping_add(1)` under `i <= 255` wraps from 255 to 0.
+    assert checked_counter_regs(m, counter_fn_with(0, 1, .Le, 1, .IntAddWrap, .Valid))?.len() == 0
+    // `i + 0` never moves `i`.
+    assert checked_counter_regs(m, counter_fn(0, 1, .Le, 0))?.len() == 0
+    // A step read from a slot isn't a constant.
+    let unknown = counter_fn(0, 1, .Le, 1)
+    unknown.blocks[4].insts[1].op = load_reg(10, 2)
+    assert checked_counter_regs(m, unknown)?.len() == 0
+    // A second `c + 1` in the same pass breaks `c` stepping at most once, under `<=` and with a
+    // wider step too.
+    assert checked_counter_regs(m, counter_fn_with(0, 1, .Le, 1, .IntAddNoWrap, .DoubleInc))?.len() == 0
+    assert checked_counter_regs(m, counter_fn_with(1, 3, .Le, 2, .IntAddNoWrap, .DoubleInc))?.len() == 0
+}
+
+test "a second write to the loop counter in the body proves no counter" {
+    let m = counter_module()
+    let f = counter_fn(0, 1, .Le, 1)
+    // `i = c + 1` in the block that steps `c`, besides the latch's `i = i + 1`.
+    f.blocks[3].insts.push(BirInst { op: BirOp.StorePlace { place: BirPlace { root: 0, projections: [] }, src: 8 }, origin: Option.None, body_start: 0, body_len: 0 })
+    let counted = std.mem.replace(mut f.counted, Option.None)
+    match move counted {
+        Option.Some(own) => {
+            own.blocks[3].insts.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] })
+            f.counted = Option.Some(own)
+        }
+        Option.None => ()
+    }
+    assert checked_counter_regs(m, f)?.len() == 0
+}

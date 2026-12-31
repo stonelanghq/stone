@@ -13,6 +13,14 @@ priv fn missing_header_fails(
     concrete && (m.functions.len() > 0 || call_headers is .Required)
 }
 
+/// Whether `node` is an enum of exactly `n` variants, none with a field.
+priv fn is_unit_enum(m: compiler.BirModule, abi: compiler.AbiMemo, node: compiler.BirTypeNode, n: u64) -> bool {
+    let compiler.BirTypeNode.Enum { def } = node else { return false }
+    let .Some(row) = compiler.memo_enum_row(abi, def) else { return false }
+    let variants = m.enums[row.to_u64()].variants
+    variants.len() == n && variants.all({ v => v.fields.len() == 0 })
+}
+
 /// Exhaustive structural type-rule check over one `BirOp`.
 /// `concrete` is true for monomorphized emission verification (`verify_unit_with_memo`) and false
 /// for `plan_unit` (`infer_and_verify_unit`), which also checks abstract generic templates where
@@ -292,20 +300,9 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
         compiler.BirOp.CurrentTid { dst } => req_rule(compiler.node_has_scalar(m.types[type_idx_rule(m, regs[dst.to_u64()], compiler.VerifyRule.LoadType)?], compiler.BirScalar.U64), compiler.VerifyRule.LoadType)?
         compiler.BirOp.TargetOs { dst } => {
             let dt = m.types[type_idx_rule(m, regs[dst.to_u64()], compiler.VerifyRule.LoadType)?]
-            let is_os_enum: bool = match dt {
-                compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(abi, def) {
-                    Option.Some { value: ei } => {
-                        let e = m.enums[ei.to_u64()]
-                        if e.variants.len() != 4 { false } else {
-                            for v in e.variants { if v.fields.len() != 0 { break false } } else { true }
-                        }
-                    }
-                    Option.None => false
-                }
-                _ => false
-            }
-            req_rule(compiler.node_has_scalar(dt, compiler.BirScalar.U8) || is_os_enum, compiler.VerifyRule.LoadType)?
+            req_rule(compiler.node_has_scalar(dt, compiler.BirScalar.U8) || is_unit_enum(m, abi, dt, 4), compiler.VerifyRule.LoadType)?
         }
+        compiler.BirOp.TargetArch { dst } => req_rule(is_unit_enum(m, abi, m.types[type_idx_rule(m, regs[dst.to_u64()], compiler.VerifyRule.LoadType)?], 3), compiler.VerifyRule.LoadType)?
         compiler.BirOp.RtSlicePtr { dst, src } => {
             req_rule(m.types[type_idx_rule(m, regs[src.to_u64()], compiler.VerifyRule.LoadType)?] is compiler.BirTypeNode.Slice, compiler.VerifyRule.LoadType)?
             req_rule(compiler.node_has_scalar(m.types[type_idx_rule(m, regs[dst.to_u64()], compiler.VerifyRule.LoadType)?], compiler.BirScalar.U64), compiler.VerifyRule.LoadType)?
@@ -410,12 +407,16 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                     req_rule(at is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 16u32 } && bt is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 16u32 }, compiler.VerifyRule.BinaryRight)?
                 }
                 compiler.LaneOpKind.Madd => {
-                    let ok = tn is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I32, width: w } && (w == 4u32 || w == 8u32)
-                    req_rule(ok && dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 2 && place is Option.None, compiler.VerifyRule.BinaryResult)?
-                    let w2 = match tn { compiler.BirTypeNode.Simd { width, .. } => width * 2u32, _ => 0u32 }
+                    // `i16` pairs add up in `i32`, and `u8` times `i8` pairs in `i16`.
+                    let (left, right, w2) = match tn {
+                        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I32, width } if width == 4 || width == 8 => (compiler.BirScalar.I16, compiler.BirScalar.I16, width * 2)
+                        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I16, width } if width == 8 || width == 16 => (compiler.BirScalar.U8, compiler.BirScalar.I8, width * 2)
+                        _ => fail compiler.InvalidBir { rule: compiler.VerifyRule.BinaryResult }
+                    }
+                    req_rule(dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 2 && place is Option.None, compiler.VerifyRule.BinaryResult)?
                     let at = m.types[type_idx_rule(m, regs[args[0].to_u64()], compiler.VerifyRule.BinaryLeft)?]
                     let bt = m.types[type_idx_rule(m, regs[args[1].to_u64()], compiler.VerifyRule.BinaryRight)?]
-                    req_rule(at is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I16, width: aw } && aw == w2 && bt is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I16, width: bw } && bw == w2, compiler.VerifyRule.BinaryRight)?
+                    req_rule(at is compiler.BirTypeNode.Simd { lane: al, width: aw } && al == left && aw == w2 && bt is compiler.BirTypeNode.Simd { lane: bl, width: bw } && bl == right && bw == w2, compiler.VerifyRule.BinaryRight)?
                 }
                 compiler.LaneOpKind.WidenU8 | compiler.LaneOpKind.WidenI8 => {
                     let ok = tn is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I16, width: w } && simd_width_ok(w)
@@ -601,7 +602,11 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
         }
         compiler.BirOp.BufCopyBytes { place, at, src, from, count, .. } => {
             let elem = vb_write_buf_elem(m, f, place)?
-            if concrete { req_rule(!compiler.owns_buf(m, elem, mut abi), compiler.VerifyRule.StoreType)? }
+            if concrete {
+                let plain = !compiler.owns_buf(m, elem, mut abi)
+                    && !compiler.owned_interior_mut(m, mut abi, elem)
+                req_rule(plain, compiler.VerifyRule.StoreType)?
+            }
             if src is Option.Some { value } {
                 req_rule(vb_range_source(m, m.types[reg_ty_idx(m, regs, value, compiler.VerifyRule.StoreType)?], elem), compiler.VerifyRule.StoreType)?
             }
