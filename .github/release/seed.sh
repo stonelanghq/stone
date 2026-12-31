@@ -3,12 +3,10 @@
 # checks its SHA-256 and puts `blood` on PATH. Build jobs only, plus contributors bootstrapping
 # from source.
 #
-# The archive is a GitHub Release asset. Sources, tried in order:
-#   1. $BLOOD_RELEASE_REPO when set; otherwise this repository ($GITHUB_REPOSITORY) and then the
-#      public anomalyco/blood.
-#   2. For each, plain unauthenticated `curl` first, so fork pull requests and contributors
-#      without `gh` or a token can bootstrap. When that fails and GH_TOKEN (or GITHUB_TOKEN) is
-#      set, `gh release download` covers a repository whose releases are private.
+# The archive is a GitHub Release asset of the "repo" in seed.json, which is anomalyco/blood when it
+# has none. Plain unauthenticated `curl` comes first, so fork pull requests and contributors without
+# `gh` or a token can bootstrap. When that fails and GH_TOKEN (or GITHUB_TOKEN) is set, `gh release
+# download` covers a repository whose releases are private.
 # Whatever the source, the archive must match the SHA-256 in seed.json before it is unpacked.
 #
 # In Actions the seed lands in $RUNNER_TEMP/seed and its directory is appended to $GITHUB_PATH.
@@ -27,7 +25,7 @@ sha256=$(jq -er --arg p "$platform" '.sha256[$p]' "$manifest") ||
   die "$manifest has no sha256 for $platform."
 is_sha256 "$sha256" || die "Invalid sha256 for $platform in $manifest."
 
-archive="blood-${tag#v}-$platform.tar.gz"
+archive="blood-$(seed_tag_version "$tag")-$platform.tar.gz"
 if [ -n "${BLOOD_SEED_DIR:-}" ]; then
   dir="$BLOOD_SEED_DIR"
 elif [ -n "${RUNNER_TEMP:-}" ]; then
@@ -50,17 +48,7 @@ done
   die "Invalid seed directory."
 token="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
 
-if [ -n "${BLOOD_RELEASE_REPO:-}" ]; then
-  is_repo_slug "$BLOOD_RELEASE_REPO" || die "Invalid BLOOD_RELEASE_REPO '$BLOOD_RELEASE_REPO' (expected owner/repo)."
-  repos=("$BLOOD_RELEASE_REPO")
-else
-  repos=()
-  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
-    is_repo_slug "$GITHUB_REPOSITORY" || die "Invalid GITHUB_REPOSITORY '$GITHUB_REPOSITORY' (expected owner/repo)."
-    repos+=("$GITHUB_REPOSITORY")
-  fi
-  if [ "${GITHUB_REPOSITORY:-}" != anomalyco/blood ]; then repos+=(anomalyco/blood); fi
-fi
+repo=$(jq -r '.repo // "anomalyco/blood"' "$manifest")
 
 umask go-w
 [ ! -L "$dir" ] || die "Seed directory $dir must not be a symlink."
@@ -75,20 +63,15 @@ cd -P -- "$dir" || exit 1
 [ -O . ] || die "Seed directory $dir is not owned by the current user."
 chmod go-w . || die "Could not clear group/other write bits on $dir (check directory ownership)."
 rm -f "$archive"
-from=
-for repo in "${repos[@]}"; do
-  url="https://github.com/$repo/releases/download/$tag/$archive"
-  if curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 -o "$archive" "$url"; then
-    from=$url
-    break
-  fi
-  if [ -n "$token" ] && command -v gh > /dev/null 2>&1 &&
-    GH_TOKEN=$token gh release download "$tag" -R "$repo" -p "$archive" --clobber; then
-    from="gh release download $tag -R $repo"
-    break
-  fi
-done
-[ -n "$from" ] || die "Could not fetch $archive from the $tag release of: ${repos[*]}."
+url="https://github.com/$repo/releases/download/$tag/$archive"
+if curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 --retry-delay 2 -o "$archive" "$url"; then
+  from=$url
+elif [ -n "$token" ] && command -v gh > /dev/null 2>&1 &&
+  GH_TOKEN=$token gh release download "$tag" -R "$repo" -p "$archive" --clobber; then
+  from="gh release download $tag -R $repo"
+else
+  die "Could not fetch $archive from the $tag release of $repo."
+fi
 
 actual=$(sha256_of "$archive")
 if [ "$actual" != "$sha256" ]; then
