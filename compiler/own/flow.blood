@@ -116,6 +116,12 @@ pub struct LoanTable {
     metas: Vec<LoanMeta>
     lender_pool: Vec<OwnPathId>
     parent_words: Vec<u64>
+    /// One bit per loan that some `parent_words` row holds, so closing over a loan nothing
+    /// descends from costs no scan (`flow_close_parents_from`). Empty when not tracked.
+    priv ancestors: Vec<u64> = []
+    /// One bit per loan whose own `parent_words` row holds any, so expanding a set skips the rest
+    /// (`live_expand`). Empty when not tracked.
+    priv descendants: Vec<u64> = []
     entry_param_loans: Vec<Option<blood.cfg.LoanId>>
     use_loan: Vec<Option<blood.cfg.LoanId>>
     read_loan: Vec<Option<blood.cfg.LoanId>>
@@ -255,11 +261,21 @@ pub struct FlowSlabs {
     origin_word_pool: Vec<u64>
     block_vacancies: Vec<Vec<Vacancy>>
 }
+/// One block's view slots and the loans each holds, `words[slot_off[slot]..]` per touched slot.
 pub struct OriginScratch {
     word_stride: u32
     slot_off: Vec<u32>
     touched: Vec<ViewSlotId>
     words: Vec<u64>
+    /// Words before this offset are `FlowSlabs.origin_word_pool`'s own rows, which blocks and slots
+    /// share: `origin_row_own` copies one before its first write. Zero when every row is this
+    /// scratch's (`w <= 1`, or no pool lent or mirrored).
+    priv shared: u32 = 0u32
+    /// Where in `words` this scratch's own rows start: at `shared` while the shared rows lie before
+    /// them, at 0 once the solver has taken those back (`origin_rows_return`).
+    priv own_from: u32 = 0u32
+    /// How many of `touched` came with the block, ascending by slot.
+    priv loaded: u32 = 0u32
     /// Loans stored where no slot tracks them (an owned `str` inside a struct, tuple, enum or
     /// buffer has none): a `CopiedStrParam` among them means its parameter is kept.
     lost: Vec<u64> = []
@@ -404,17 +420,59 @@ priv fn flow_origin_touch(mut sc: OriginScratch, slot: ViewSlotId) -> u64 {
         sc.slot_off[i] = sc.words.len().to_u32()
         sc.touched.push(slot)
         for w in 0..sc.word_stride.to_u64() { sc.words.push(0u64) }
+        return sc.slot_off[i].to_u64()
     }
-    sc.slot_off[i].to_u64()
+    origin_row_own(mut sc, i)
 }
-priv fn origin_scratch_load_block(mut sc: OriginScratch, slabs: FlowSlabs, block: blood.cfg.BlockId) {
+/// The offset of touched slot `i`'s row for writing, copied out of the shared rows on first use.
+@inline
+priv fn origin_row_own(mut sc: OriginScratch, i: u64) -> u64 {
+    let off = sc.slot_off[i]
+    if off >= sc.shared { return off.to_u64() }
+    let own = sc.words.len()
+    for k in 0..sc.word_stride.to_u64() {
+        let word = sc.words[off.to_u64() + k]
+        sc.words.push(word)
+    }
+    sc.slot_off[i] = own.to_u32()
+    own
+}
+/// The index in `sc.words` of the row at `off`, one of `sc`'s own (`off >= sc.shared`).
+@inline
+priv fn origin_own_at(sc: OriginScratch, off: u32) -> u64 { (off - sc.shared + sc.own_from).to_u64() }
+/// Mirrors the solved rows of `slabs` into `sc` once, so each later `origin_scratch_load_block`
+/// from the same `slabs` points at rows instead of copying them. The rows must not change after.
+priv fn origin_scratch_mirror(mut sc: OriginScratch, slabs: FlowSlabs) {
+    if sc.word_stride <= 1u32 { return }
+    origin_scratch_clear(mut sc)
+    sc.words = slabs.origin_word_pool.clone()
+    sc.shared = sc.words.len().to_u32()
+    sc.own_from = sc.shared
+}
+priv fn origin_scratch_clear(mut sc: OriginScratch) {
     while sc.touched.len() > 0 {
         let v = sc.touched.pop() ?? break
         sc.slot_off[blood.Ordinal.index(v)] = std.u32.MAX
     }
-    sc.words.truncate(0)
+    sc.loaded = 0u32
+}
+/// Points `sc` at one block's `rows` among the shared ones, copying none.
+priv fn origin_scratch_point(mut sc: OriginScratch, rows: Vec<SlotOrigin>) {
+    for row in rows {
+        sc.slot_off[blood.Ordinal.index(row.slot)] = row.word_off
+        sc.touched.push(row.slot)
+    }
+    sc.loaded = rows.len().to_u32()
+}
+priv fn origin_scratch_load_block(mut sc: OriginScratch, slabs: FlowSlabs, block: blood.cfg.BlockId) {
+    origin_scratch_clear(mut sc)
+    sc.words.truncate(sc.shared.to_u64())
     let w = sc.word_stride.to_u64()
     if sc.slot_off.len() == 0 || w == 0 { return }
+    if sc.shared > 0u32 {
+        origin_scratch_point(mut sc, slabs.block_origins[blood.Ordinal.index(block)])
+        return
+    }
     for row in slabs.block_origins[blood.Ordinal.index(block)] {
         sc.slot_off[blood.Ordinal.index(row.slot)] = sc.words.len().to_u32()
         sc.touched.push(row.slot)
@@ -791,7 +849,8 @@ priv fn flow_seed_entry_block(ctx: FlowSolveCtx, loans: LoanTable, entry_b: u64,
 priv fn flow_solve_single_block_origins(ctx: FlowSolveCtx, mut loans: LoanTable, slabs: FlowSlabs, entry_b: u64, state_w: u64, fw: u64, w: u64, mut cur: StateCursor) {
     let changed_parents: Vec<blood.cfg.LoanId> = []
     loop {
-        flow_load_origin_cursor(mut cur, slabs, ctx.g.entry, state_w, fw, w)
+        flow_load_origin_cursor(mut cur, slabs, ctx.g.entry, state_w, fw)
+        origin_scratch_load_block(mut cur.origins, slabs, ctx.g.entry)
         for id in ctx.g.blocks.rows[entry_b].ops { flow_step(ctx.g, ctx.domains, ctx.mode, ctx.oracle, loans, mut cur, id) }
         if cur.parent_edge_lids.len() == 0 { break }
         changed_parents.truncate(0)
@@ -818,6 +877,7 @@ priv fn flow_collect_effects(ctx: FlowSolveCtx, loans: LoanTable, slabs: FlowSla
     cur.discover = false
     cur.origins.lost.truncate(0)
     cur.origins.behind_slots.truncate(0)
+    origin_scratch_mirror(mut cur.origins, slabs)
     cur.collect_behind = true
     let store_actions: Map<blood.cfg.OpId, blood.cfg.StoreAction> = Map.new()
     let maybe_stores: Set<blood.cfg.OpId> = Set.new()
