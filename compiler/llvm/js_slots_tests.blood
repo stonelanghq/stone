@@ -1,0 +1,121 @@
+/// Runs the slot functions behind `std.js.Value` (`compiler/llvm/runtime/js_slots.blood`) against a
+/// model in JavaScript, at `-O0`, `-O3` and ThinLTO.
+namespace compiler;
+
+/// Exports each slot function as `h_NAME`.
+priv fn js_slots_harness() -> str {
+    let out = "target datalayout = \"${shard_layout(.Wasm32Unknown)}\"\ntarget triple = \"wasm32-unknown-unknown\"\n"
+    let pins: Vec<str> = []
+    for (name, ret, param, callee) in [
+        ("h_alloc", "i32", "", "__vial_js_slot_alloc"),
+        ("h_clone", "i32", "i32", "__vial_js_slot_clone"),
+        ("h_drop", "void", "i32", "__vial_js_slot_drop"),
+        ("h_flush", "void", "", "__vial_js_flush"),
+        ("h_live", "i32", "", "__vial_js_live"),
+        ("h_new", "i32", "target(\"wasm.externref\")", "__vial_js_slot_new"),
+        ("h_take", "target(\"wasm.externref\")", "i32", "__vial_js_slot_take"),
+    ] {
+        let arg = if param == "" { "" } else { "$param %a" }
+        let (res, back) = if ret == "void" { ("", "void") } else { ("%r = ", "$ret %r") }
+        out.push("declare hidden $ret @${callee}($param) nounwind\n")
+        out.push("define $ret @${name}($arg) \"wasm-export-name\"=\"$name\" #0 {\n  ${res}call $ret @${callee}($arg)\n  ret $back\n}\n")
+        pins.push("ptr @$name")
+    }
+    out.push("@llvm.used = appending global [${pins.len()} x ptr] [${std.text.join(pins, ", ")}], section \"llvm.metadata\"\n")
+    out.push("attributes #0 = { nounwind \"target-features\"=\"+reference-types\" }\n")
+    out
+}
+
+priv const JS_SLOTS_MODEL: str = """
+const fs = require('node:fs');
+const fail = why => { console.error(process.argv.slice(2) + ': ' + why); process.exit(1); };
+for (const path of process.argv.slice(2)) {
+  const H = [null, undefined, true, false], live = new Map();
+  let memory, calls = 0, seed = 7;
+  const rnd = n => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0, (seed >>> 8) % n);
+  const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(path)), { 'vial:js': {
+    copy: (a, b) => { H[b] = H[a]; },
+    put: (v, a) => { H[a] = v; },
+    get: a => H[a],
+    clear: (at, n) => {
+      calls++;
+      for (const i of new Uint32Array(memory.buffer, at, n)) {
+        if (live.has(i)) fail('cleared live slot ' + i);
+        H[i] = undefined;
+      }
+    },
+  } }).exports;
+  memory = e.memory;
+  const own = (i, v) => { if (i < 4 || live.has(i)) fail('slot ' + i + ' given out twice'); live.set(i, v); };
+  const pick = () => [...live.keys()][rnd(live.size)];
+  let most = 0;
+  for (let step = 0; step < 60000; step++) {
+    // Swings between filling and draining, so the free list both grows and empties.
+    const filling = (step / 3000 | 0) % 2 === 0, op = rnd(10);
+    if (live.size === 0 || op < (filling ? 5 : 2)) {
+      const v = { step };
+      if (op & 1) { const i = e.h_alloc(); own(i, v); H[i] = v; } else own(e.h_new(v), v);
+    } else if (op < (filling ? 7 : 3)) {
+      if (live.size < 400) { const i = pick(); own(e.h_clone(i), live.get(i)); }
+    } else {
+      const i = pick(), v = live.get(i);
+      live.delete(i);
+      if (op === 9) { if (e.h_take(i) !== v) fail('take gave another value'); } else e.h_drop(i);
+    }
+    if (live.size > most) most = live.size;
+    if (step % 97 === 0) {
+      if (e.h_live() !== live.size) fail('live() is ' + e.h_live() + ', want ' + live.size);
+      for (const [i, v] of live) if (H[i] !== v) fail('slot ' + i + ' lost its value');
+      const held = H.filter((v, i) => i > 3 && v !== undefined && !live.has(i)).length;
+      if (held > 63) fail(held + ' dropped values still held');
+    }
+  }
+  if (H.length > most + 5) fail(H.length + ' slots for at most ' + most + ' values');
+  for (let i = 0; i < 4; i++) {
+    if (e.h_clone(i) !== i) fail('cloned fixed slot ' + i);
+    e.h_drop(i);
+    if (e.h_take(i) !== [null, undefined, true, false][i]) fail('took the wrong constant ' + i);
+  }
+  if (e.h_new(null) < 4) fail('new reused a fixed slot');
+  if (e.h_live() !== live.size + 1) fail('a fixed slot was freed');
+  for (const i of live.keys()) e.h_drop(i);
+  live.clear();
+  e.h_flush();
+  if (H.slice(4).filter(v => v !== undefined && v !== null).length) fail('flush left values');
+  const before = calls;
+  e.h_flush();
+  if (calls !== before) fail('flush called out with nothing to clear');
+}
+"""
+
+test "js slots: never shared, cleared 64 at a time, and reused before new ones are made" {
+    provide { std.os.Libc } {
+        let (cc, wasm_ld, js) = (ir_judge_cc(), wasm_find_ld(), wasm_find_js_runner())
+        if cc == "" || wasm_ld == "" || js == "" { std.test.skip("requires clang, wasm-ld and node or bun"); return }
+        let dir = std.os.temp_dir("/tmp", "vial-js-slots")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let rt = RtInput { js_slots: .Thrown, ..wasm_rt_input(.Library) }
+        shard_test_write("$dir/rt.ll", rt.emit_wasm_rt_ir()?)?
+        shard_test_write("$dir/h.ll", js_slots_harness())?
+        let modules: Vec<str> = []
+        for (tag, opt, lto) in [("o0", "-O0", "-fno-lto"), ("o3", "-O3", "-fno-lto"), ("lto", "-O3", "-flto=thin")] {
+            for unit in ["rt", "h"] {
+                wasm_run_checked(cc, ["--target=wasm32-unknown-unknown", "-x", "ir", opt.clone(), lto.clone(), "-Werror", "-Wno-override-module", "-c", "$dir/$unit.ll", "-o", "$dir/${unit}_$tag.o"])?
+            }
+            let module = "$dir/$tag.wasm"
+            wasm_run_checked(wasm_ld, ["--no-entry", "--gc-sections", "--stack-first", "-z", "stack-size=1048576", "--export-memory", "$dir/h_$tag.o", "$dir/rt_$tag.o", "-o", module.clone()])?
+            modules.push(module)
+        }
+        shard_test_write("$dir/model.cjs", JS_SLOTS_MODEL)?
+        let args: Vec<str> = ["$dir/model.cjs"]
+        args.append_move(modules)
+        wasm_run_checked(js, args)?
+    }
+}
+
+test "js slots: a program that throws nothing has no externref, and one without std.js has no slots" {
+    let absent = wasm_rt_input(.Library).emit_wasm_rt_ir()?
+    let used = RtInput { js_slots: .Used, ..wasm_rt_input(.Library) }.emit_wasm_rt_ir()?
+    assert !absent.contains("__vial_js_")
+    assert used.contains("@__vial_js_slot_alloc") && !used.contains("externref") && !used.contains("__vial_js_slot_new")
+}
