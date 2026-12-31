@@ -57,6 +57,7 @@ other HEAD findings report as non-blocking with base_refusal set.
 
 Options for --ratchet lint:
   --blood BIN        Blood compiler binary (default: blood; live mode only)
+  --base-blood BIN   Compiler for the BASE side, when --blood can't read it (default: --blood)
   --db-dir DIR       Directory for scratch Blood stores (default: temp dir)
   --scope DIR        Restrict selected .blood files (and JSON findings) to DIR (repeatable)
   --include-advice   Ratchet advice findings in addition to warnings
@@ -169,7 +170,7 @@ priv enum LintSeverity {
 }
 
 priv enum LintSource {
-    Live { blood_bin: str, db_dir: Option<str> },
+    Live { blood_bin: str, base_blood: Option<str>, db_dir: Option<str> },
     Json { head_path: str, base_path: Option<str> },
 }
 
@@ -2169,6 +2170,7 @@ priv fn LintOptions.run_live_inner(
     mut worktree: LintWorktree,
     db_root: str,
     blood_abs: str,
+    base_abs: Option<str>,
     resolved: ResolvedDiff,
     scopes: [str],
     filter: LintFilter,
@@ -2180,7 +2182,9 @@ priv fn LintOptions.run_live_inner(
         .Commit { rev } => {
             if worktree.add(rev, "head") is .Err(e) { return .Err(e) }
             let shared_db: str = std.path.join_in(flavor, db_root, "shared-db")
-            (worktree.path.clone(), shared_db.clone(), shared_db)
+            // A store belongs to one compiler.
+            let base_db: str = if base_abs is .Some { std.path.join_in(flavor, db_root, "base-db") } else { shared_db.clone() }
+            (worktree.path.clone(), shared_db, base_db)
         },
         .Worktree => (
             worktree.root_abs.clone(),
@@ -2213,7 +2217,7 @@ priv fn LintOptions.run_live_inner(
     // `query-v2` `load`/`check` `V2Report` refusal), BASE is not comparable: record `base_refusal`
     // instead of exiting 2. All other BASE errors remain fail-closed.
     match LintOptions.run_live_side(
-        blood_abs, worktree.path, base_db, resolved.plan, scopes, filter, .Base,
+        base_abs ?? blood_abs, worktree.path, base_db, resolved.plan, scopes, filter, .Base,
     ) {
         .Ok(base_findings) => .Ok(LintLivePair { base: base_findings, head: head_findings, base_refusal: .None }),
         .Err(.SourceRefusal { msg }) => .Ok(LintLivePair { base: [], head: head_findings, base_refusal: .Some(msg) }),
@@ -2232,6 +2236,7 @@ priv fn LintOptions.run_live(
     resolved: ResolvedDiff,
     scopes: [str],
     blood_bin: str,
+    base_blood: Option<str>,
     db_dir: Option<str>,
     filter: LintFilter,
 ) -> Result<LintLivePair, str>
@@ -2243,6 +2248,13 @@ priv fn LintOptions.run_live(
     let blood_abs: str = match ci_resolve_tool_bin(blood_bin) {
         .Ok(path) => path,
         .Err(e) => return .Err(e),
+    }
+    let base_abs: Option<str> = match base_blood {
+        .Some(bin) => match ci_resolve_tool_bin(bin) {
+            .Ok(path) => .Some(path),
+            .Err(e) => return .Err(e),
+        },
+        .None => .None,
     }
     let root_abs: str = match ci_resolve_canonical(root) {
         .Ok(path) => path,
@@ -2271,7 +2283,7 @@ priv fn LintOptions.run_live(
         registered: false,
     }
     let res: Result<LintLivePair, str> = LintOptions.run_live_inner(
-        mut worktree, db_root, blood_abs, resolved, scopes, filter,
+        mut worktree, db_root, blood_abs, base_abs, resolved, scopes, filter,
     )
     let cleanup_error: Option<str> = if worktree.registered { worktree.remove() } else { .None }
     ci_remove_tree_quiet(tmp)
@@ -2357,8 +2369,8 @@ priv fn LintOptions.run(
         .Err(e) => return .Err(e),
     }
     let pair: LintLivePair = match options.source {
-        .Live { blood_bin, db_dir } => match LintOptions.run_live(
-            req.root, resolved, options.scopes.view_of(), blood_bin, db_dir, options.filter,
+        .Live { blood_bin, base_blood, db_dir } => match LintOptions.run_live(
+            req.root, resolved, options.scopes.view_of(), blood_bin, base_blood, db_dir, options.filter,
         ) {
             .Ok(p) => p,
             .Err(e) => return .Err(e),
@@ -2525,6 +2537,7 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
     let mode: RatchetDiffMode = .Enforce
     let format: OutputFormat = .Human
     let blood_bin: Option<str> = .None
+    let base_blood: Option<str> = .None
     let db_dir: Option<str> = .None
     let head_json: Option<str> = .None
     let base_json: Option<str> = .None
@@ -2568,6 +2581,11 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
             match CliOptions.take_value(args, tok, "--blood", mut i) {
                 .Err(msg) => return .Err { msg },
                 .Ok(.Some(v)) => { blood_bin = .Some(v); continue },
+                .Ok(.None) => {},
+            }
+            match CliOptions.take_value(args, tok, "--base-blood", mut i) {
+                .Err(msg) => return .Err { msg },
+                .Ok(.Some(v)) => { base_blood = .Some(v); continue },
                 .Ok(.None) => {},
             }
             match CliOptions.take_value(args, tok, "--db-dir", mut i) {
@@ -2622,7 +2640,7 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
         }
     }
     if base_ref.len() == 0u64 { return .Err { msg: "--base REF is required" } }
-    let has_lint_only_flag: bool = blood_bin is .Some(_) || db_dir is .Some(_)
+    let has_lint_only_flag: bool = blood_bin is .Some(_) || base_blood is .Some(_) || db_dir is .Some(_)
         || head_json is .Some(_) || base_json is .Some(_)
         || severity == .IncludeAdvice
         || enforce_rules.len() > 0u64
@@ -2648,8 +2666,8 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
     } else if ratchet == LINT_RATCHET_RULE {
         let source: LintSource = match head_json {
             .Some(head_path) => {
-                if blood_bin is .Some(_) || db_dir is .Some(_) {
-                    return .Err { msg: "--head-json cannot be combined with --blood or --db-dir" }
+                if blood_bin is .Some(_) || base_blood is .Some(_) || db_dir is .Some(_) {
+                    return .Err { msg: "--head-json cannot be combined with --blood, --base-blood or --db-dir" }
                 }
                 .Json { head_path, base_path: base_json }
             },
@@ -2657,7 +2675,7 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
                 if base_json is .Some(_) {
                     return .Err { msg: "--base-json requires --head-json" }
                 }
-                .Live { blood_bin: blood_bin ?? "blood", db_dir }
+                .Live { blood_bin: blood_bin ?? "blood", base_blood, db_dir }
             },
         }
         ci_sort_dedup(mut scopes)
