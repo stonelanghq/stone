@@ -6,13 +6,14 @@ To compare Vial with Blood instead, see [Vial against Blood](performance.md).
 
 ## Gated suites
 
-The gate has six suites. They're meant for macOS and Linux, but so far have only been run on macOS (arm64). One covers the compiler and five cover the runtime:
+The gate has seven suites. They're meant for macOS and Linux. One covers the compiler and six cover the runtime:
 
 | Suite | Kind | Subsystem | Rivals | Parity gate |
 | --- | --- | --- | --- | --- |
 | `blood-test` | `blood-test` | Compiler (`check`, `emit`, `link`, `test_run`, cold/warm/edit-1) | Optional (`--rivals`: `cargo`, `go`, `zig`, `bun`) | Exact pass/exec/cache counts |
 | `ui` | `blood-pkg` | Multi-shard (`k > 1`) headless UI engine (`pkg/ui`) | None (`self-only`) | Layout `size_of` pins, node/quad/run counts, `digest`, `sink`, `warm_allocs == 0` |
 | `compress` | `blood-pkg` | Codecs (`std.compress.{zstd,gzip}`, `pkg/brotli`) | `zstd`, `gzip` (interop + separate CLI reference) | Byte-exact round-trip + `zstd -t/-dc` / `gzip -t/-dc` + `crc32` |
+| `hash` | `blood-pkg` | One-shot `std.hash.blake3` at 64 B, 1 KiB, 8 KiB and 16 KiB (`bench/hash`) | None (`self-only`) | `crc32` of every digest |
 | `bsqlite` | `bsqlite` | 23-family SQL/storage engine (`pkg/bsqlite` C ABI) | `libsqlite3` (`sq_stock`, `sq_tuned`, `sq_mmap`) | 4-layer result digest + `PRAGMA integrity_check` |
 | `cli-bgrep` | `cli-suite` | Literal/regex search, 1T + MT (`apps/bgrep`) | `rg` | SHA-256 pre-gate + `bbench` BLAKE3 parity |
 | `cli-bjq` | `cli-suite` | NDJSON / 15 MB JSON array queries (`apps/bjq`) | `jq` (optional `jaq`) | SHA-256 pre-gate + `bbench` BLAKE3 parity |
@@ -35,6 +36,7 @@ The gate has six suites. They're meant for macOS and Linux, but so far have only
 | `blood-test` | `median_ms`, `min_ms`, `max_ms`, `phases_ms.{check,emit,link,test_run,select,dispatch}` | `peak_rss_mib` (separate untimed probe) | Cache-hit counts (`passed`, `executed`, `cached`) |
 | `ui` | `median_ns`, `p95_ns`, `min_ns` (AB/BA loops) | `peak_rss_mib` | `warm_allocs` and `projection_allocs` (`std.perf.heap_allocs()`, hard-gated via `@budget(max_heap_allocs: 0)`); `insts_per_iter` (Linux PMU) |
 | `compress` | `ns` (median of 9 after 3 warmups), `mb_per_s` | `peak_rss_mib` | `plain`, `coded`, `crc32`; `retired_insns` (Linux PMU) |
+| `hash` | `ns` (median of 9 after 3 warmups), `mb_per_s` | `peak_rss_mib` | `crc32`; `retired_insns` (Linux PMU) |
 | `bsqlite` | `median_ns`, `min_ns`, per-family `bsqlite_geomean_ns`, `geomean_ratio` | — | Per-cell 64-bit result digest (`sqlite.mutex` mode recorded) |
 | `cli-bgrep`, `cli-bjq` | `median_ms`, `mean_ms`, `speedup.ratio` (`bbench` ABBA, `>= 6` runs) | `peak_rss_mib` (`wait4`) | Linux `--collect-counters`: 1-shot untimed `libcnt.so` (`malloc`, `calloc`, `realloc`, `free`, `allocB`, `memcpy`, `memcpyB`, `memmove`, `memmoveB`, `memset`, `memsetB`) |
 
@@ -46,14 +48,14 @@ Every report also records the commit and whether it had uncommitted changes (`gi
 
 | What is compared | Suites | Limit |
 | --- | --- | --- |
-| Retired instructions (Linux with hardware counters) | `ui`, `compress` | +3% |
+| Retired instructions (Linux with hardware counters) | `ui`, `compress`, `hash` | +3% |
 | Wall time | `cli-bgrep`, `cli-bjq`, `bsqlite` | +5% |
 | Wall time | `blood-test` | +10%, and more than 5 ms |
-| Wall time when there are no hardware counters, as on macOS | `ui`, `compress` | +10%, +15% |
+| Wall time when there are no hardware counters, as on macOS | `ui`, `compress`, `hash` | +10%, +15%, +15% |
 | Coded output size | `compress` | +1% |
 | Output digests, cache hits, warm allocations, layout sizes | All | No change for the worse |
 
-A row the baseline has and the new report lacks also fails. `bench-run` skips a whole suite that either report lacks, so the wrapper fails unless every gated suite was compared.
+A row the baseline has and the new report lacks also fails. `bench-run` skips a whole suite that either report lacks, so the wrapper fails unless every gated suite the baseline has was compared. A gated suite listed in `NEW_SUITES` (`tools/vial/bench/src/plan.blood`) that the baseline doesn't have is new: the wrapper names it on stderr and in the Markdown, doesn't compare it, fails unless it ran cleanly in the new report, and gates it from the first baseline that has it, so adding a gated suite doesn't fail every older baseline. Any other gated suite the baseline lacks is refused before anything runs.
 
 ### Quiet machines and sample counts
 
