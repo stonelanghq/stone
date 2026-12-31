@@ -355,7 +355,7 @@ test "pagination: repeated cursor, oversized cursor, page and item caps" {
 test "headers: Mcp-Name, x-mcp-header, legacy session expiry, and is_transient" {
     assert mcp_name_header("search") == .Some(("Mcp-Name", "search"))
     assert mcp_name_header("") is .None
-    assert mcp_name_header("bad\r\nname") is .None
+    assert mcp_name_header("bad\r\nname") == .Some(("Mcp-Name", "=?base64?YmFkDQpuYW1l?="))
 
     let c = modern_client()?
     let _ = c.request("custom/op", .None, RequestOptions { mcp_name: .Some("my-target") })?
@@ -635,9 +635,13 @@ test "review: discover, read_resource, get_prompt, strict decode, progress, and 
 }
 
 test "review: header strict types, ASCII/SP validation, dup properties, and tracker edges" {
-    assert mcp_name_header(" lead") is .None
-    assert mcp_name_header("trail ") is .None
-    assert mcp_name_header("caf\u{e9}") is .None
+    // Values from Python's base64.b64encode.
+    assert mcp_name_header(" lead") == .Some(("Mcp-Name", "=?base64?IGxlYWQ=?="))
+    assert mcp_name_header("trail ") == .Some(("Mcp-Name", "=?base64?dHJhaWwg?="))
+    assert mcp_name_header("caf\u{e9}") == .Some(("Mcp-Name", "=?base64?Y2Fmw6k=?="))
+    assert mcp_name_header("tab\there") == .Some(("Mcp-Name", "=?base64?dGFiCWhlcmU=?="))
+    assert mcp_name_header("del\u{7f}") == .Some(("Mcp-Name", "=?base64?ZGVsfw==?="))
+    assert mcp_name_header("=?base64?literal?=") == .Some(("Mcp-Name", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="))
 
     // Duplicate property key in inputSchema.properties uses last-key-wins.
     let dup_prop = mcp.JsonObject.parse(cat([
@@ -760,4 +764,134 @@ test "headers: SEP-2243 base64 encoding and null omission" {
         r#"{"s":null,"region":null,"priority":null,"verbose":null}"#,
     )?
     assert extract_mcp_headers(schema, all_null)?.is_empty()
+}
+
+test "headers: x-mcp-header on nested properties, misplaced annotations, and integer bounds" {
+    let schema = mcp.JsonObject.parse(cat([
+        r#"{"type":"object","properties":{"#,
+        r#""region":{"type":"string","x-mcp-header":"Region"},"#,
+        r#""opts":{"type":"object","properties":{"#,
+        r#""tenant":{"type":"string","x-mcp-header":"Tenant"},"#,
+        r#""deep":{"type":"object","properties":{"#,
+        r#""limit":{"type":"integer","x-mcp-header":"Limit"}}}}}}}"#,
+    ]))?
+    let params = validate_mcp_headers(schema)?
+    assert params.len() == 3
+    assert params[0].path == ["region"] && params[0].property == "region"
+    assert params[1].path == ["opts", "tenant"] && params[1].property == "tenant"
+    assert params[2].path == ["opts", "deep", "limit"] && params[2].kind is .Integer
+    let all = mcp.JsonObject.parse(r#"{"region":"eu","opts":{"tenant":"acme","deep":{"limit":5}}}"#)?
+    assert extract_mcp_headers(schema, all)? == [
+        ("Mcp-Param-Region", "eu"),
+        ("Mcp-Param-Tenant", "acme"),
+        ("Mcp-Param-Limit", "5"),
+    ]
+    // A missing step, a non-object step, or null omits the header.
+    let partial: [(str, u64); 4] = [
+        (r#"{"region":"eu"}"#, 1),
+        (r#"{"opts":"flat"}"#, 0),
+        (r#"{"opts":{"deep":null,"tenant":null}}"#, 0),
+        (r#"{"opts":{"deep":{"limit":-9007199254740991}}}"#, 1),
+    ]
+    for i in 0..partial.len() {
+        let a = mcp.JsonObject.parse(partial[i].0)?
+        assert extract_mcp_headers(schema, a)?.len() == partial[i].1
+    }
+    // Integers: ±(2^53 - 1) and 42.0 pass in canonical form; 2^53, exponents and fractions fail.
+    let int_schema = mcp.JsonObject.parse(r#"{"type":"object","properties":{"n":{"type":"integer","x-mcp-header":"N"}}}"#)?
+    let ints: [(str, str); 5] = [
+        (r#"{"n":9007199254740991}"#, "9007199254740991"),
+        (r#"{"n":-9007199254740991}"#, "-9007199254740991"),
+        (r#"{"n":42.0}"#, "42"),
+        (r#"{"n":-0}"#, "0"),
+        (r#"{"n":0}"#, "0"),
+    ]
+    for i in 0..ints.len() {
+        let a = mcp.JsonObject.parse(ints[i].0)?
+        assert extract_mcp_headers(int_schema, a)? == [("Mcp-Param-N", ints[i].1.clone())]
+    }
+    let bad_ints: [str; 5] = [
+        r#"{"n":9007199254740992}"#,
+        r#"{"n":-9007199254740992}"#,
+        r#"{"n":18446744073709551615}"#,
+        r#"{"n":4.2e1}"#,
+        r#"{"n":1.5}"#,
+    ]
+    for i in 0..bad_ints.len() {
+        let a = mcp.JsonObject.parse(bad_ints[i])?
+        assert (try extract_mcp_headers(int_schema, a)) is .Err(e) && e.kind is .InvalidMessage
+    }
+    // An annotation not reached through properties alone makes the tool invalid.
+    let misplaced: [str; 7] = [
+        r#"{"type":"object","x-mcp-header":"Root"}"#,
+        r#"{"type":"object","properties":{"xs":{"type":"array","items":{"type":"string","x-mcp-header":"X"}}}}"#,
+        r#"{"type":"object","properties":{"v":{"oneOf":[{"type":"string","x-mcp-header":"V"}]}}}"#,
+        r#"{"type":"object","properties":{"v":{"$ref":"s"}},"$defs":{"s":{"type":"string","x-mcp-header":"S"}}}"#,
+        r#"{"type":"object","if":{"properties":{"a":{"type":"string","x-mcp-header":"A"}}}}"#,
+        r#"{"type":"object","additionalProperties":{"type":"string","x-mcp-header":"Extra"}}"#,
+        r#"{"type":"object","properties":{"o":{"type":"object","patternProperties":{"^a":{"type":"string","x-mcp-header":"P"}}}}}"#,
+    ]
+    for i in 0..misplaced.len() {
+        let bad = mcp.JsonObject.parse(misplaced[i])?
+        assert (try validate_mcp_headers(bad)) is .Err(e) && e.kind is .InvalidMessage
+    }
+    // Duplicates are found across levels; data keywords and a property named x-mcp-header aren't annotations.
+    let dup_nested = mcp.JsonObject.parse(cat([
+        r#"{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"Same"},"#,
+        r#""o":{"type":"object","properties":{"b":{"type":"string","x-mcp-header":"same"}}}}}"#,
+    ]))?
+    assert (try validate_mcp_headers(dup_nested)) is .Err
+    let not_annotations = mcp.JsonObject.parse(cat([
+        r#"{"type":"object","default":{"x-mcp-header":"D"},"properties":{"#,
+        r#""x-mcp-header":{"type":"string"},"e":{"type":"string","enum":[{"x-mcp-header":"E"}]}}}"#,
+    ]))?
+    assert validate_mcp_headers(not_annotations)?.is_empty()
+}
+
+/// A schema whose only annotated property sits at path length `levels` (`p0.p1....leaf`), and
+/// arguments that fill it.
+priv fn deep_header_schema(levels: u64) -> (str, str) {
+    let schema = ""
+    let args = ""
+    for i in 0..levels - 1 {
+        schema.push("{\"type\":\"object\",\"properties\":{\"p$i\":")
+        args.push("{\"p$i\":")
+    }
+    schema.push(r#"{"type":"object","properties":{"leaf":{"type":"string","x-mcp-header":"Deep"}}}"#)
+    args.push(r#"{"leaf":"v"}"#)
+    for _ in 0..levels - 1 {
+        schema.push("}}")
+        args.push("}")
+    }
+    (schema, args)
+}
+
+test "headers: a repeated properties key counts by its last value, and the 32-level limit" {
+    // Only the last properties is the schema's, as std.json and mcp.http.Server read it.
+    let dup_props = mcp.JsonObject.parse(cat([
+        r#"{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"A"}},"#,
+        r#""properties":{"b":{"type":"string"}}}"#,
+    ]))?
+    assert validate_mcp_headers(dup_props)?.is_empty()
+    assert extract_mcp_headers(dup_props, mcp.JsonObject.parse(r#"{"a":"x"}"#)?)?.is_empty()
+    // A token in the ignored properties doesn't collide with the real one.
+    let dup_tokens = mcp.JsonObject.parse(cat([
+        r#"{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"Same"}},"#,
+        r#""properties":{"b":{"type":"string","x-mcp-header":"same"}}}"#,
+    ]))?
+    let kept = validate_mcp_headers(dup_tokens)?
+    assert kept.len() == 1 && kept[0].path == ["b"]
+    // A properties that isn't an object reaches nothing.
+    let array_props = mcp.JsonObject.parse(
+        r#"{"type":"object","properties":[{"type":"string","x-mcp-header":"Arr"}]}"#,
+    )?
+    assert (try validate_mcp_headers(array_props)) is .Err(e) && e.kind is .InvalidMessage
+    // Path length 32 is read, 33 is past the limit (and the server ignores it too).
+    let (s32, a32) = deep_header_schema(32)
+    let p32 = validate_mcp_headers(mcp.JsonObject.parse(s32)?)?
+    assert p32.len() == 1 && p32[0].path.len() == 32
+    assert extract_mcp_headers(mcp.JsonObject.parse(s32)?, mcp.JsonObject.parse(a32)?)? == [("Mcp-Param-Deep", "v")]
+    let (s33, a33) = deep_header_schema(33)
+    assert validate_mcp_headers(mcp.JsonObject.parse(s33)?)?.is_empty()
+    assert extract_mcp_headers(mcp.JsonObject.parse(s33)?, mcp.JsonObject.parse(a33)?)?.is_empty()
 }
