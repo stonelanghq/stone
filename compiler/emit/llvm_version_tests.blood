@@ -45,3 +45,88 @@ test "the version is the one of the library a release build loads" {
         assert release_llvm_version() is .None
     }
 }
+
+/// The one line that marks a unit as moving a thrown JavaScript value.
+priv const JS_THROWN_IR: str = "declare i32 @__stone_js_slot_new(target(\"wasm.externref\"))\n"
+
+priv const JS_THROWN_TARGET: str = "wasm32-unknown-unknown"
+
+priv fn js_thrown_plan(move ir: str) -> EmitPlan {
+    let unit = EmittedUnit { name: "main", bytes_hex: emit_bytes_hex(ir), ir, key: blood.Hash.def(blood.zero_hash()), shared: [] }
+    EmitPlan { target: JS_THROWN_TARGET, units: [unit], hits: 0, renders: 1 }
+}
+
+/// Why a build with `cc_path` and `cc` is refused, "" when it isn't.
+priv fn js_thrown_tools_refusal(js_slots: compiler.JsSlots, cc_path: str, cc: CcIdentity) -> str needs { std.os.Libc } {
+    let checked = try check_js_thrown_tools(js_slots, cc_path, cc)
+    if checked is .Err(EmitFault.BodyGap { item, reason }) && item == "std.js.Thrown" { reason.clone() } else { "" }
+}
+
+test "a libLLVM older than 23 is refused by name for a unit that moves a thrown JavaScript value" {
+    provide { std.os.Libc } {
+        let .Ok(l) = (try libllvm_load()) else { assert !std.os.linux(); return }
+        l.major = 22
+        let built = libllvm_compile_units_to_bytes(l, js_thrown_plan(JS_THROWN_IR.clone()).units, [0], ObjOptions { triple: JS_THROWN_TARGET, elf: false })?
+        assert built.len() == 1
+        let msg = match built[0] { .Err(msg) => msg, .Ok(_) => "" }
+        assert msg.contains("`fails { std.js.Thrown }` needs LLVM 23 or newer") && msg.contains("the libLLVM of this build is 22") && msg.contains("BLOOD_LIBLLVM")
+        assert js_thrown_refusal(.LibLlvm, 23) is .None
+    }
+}
+
+test "a clang or an LTO wasm-ld older than 23 is refused by name for a build that moves thrown JavaScript values" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let names: Vec<str> = ["BLOOD_WASM_LD", "BLOOD_CACHE_DIR"]
+        let saved = dx_save_env(names)
+        defer { dx_restore_env(names, saved) }
+        let dir = blood.drive_core.scratch_work_dir("emit-js-thrown")?
+        defer { std.os.remove_all(dir) ?? () }
+        blood.drive_core.host_setenv("BLOOD_CACHE_DIR", "$dir/cache")
+        for major in [22u32, 23] {
+            cc_test_write_script("$dir/clang-$major", "#!/bin/sh\n[ \"$$1\" = --version ] && echo 'clang version $major.1.0'\nexit 0\n", true)?
+            cc_test_write_script("$dir/wasm-ld-$major", "#!/bin/sh\necho 'LLD $major.1.0'\n", true)?
+        }
+        // A real build's `version` is the digest of its compiler.
+        let clang = CcIdentity { version: blood.zero_hash().hex(), target: JS_THROWN_TARGET, flags: ["-O2"] }
+        let old = js_thrown_tools_refusal(.Thrown, "$dir/clang-22", clang)
+        assert old.contains("needs LLVM 23 or newer") && old.contains("the clang of this build is 22") && old.contains("BLOOD_CC")
+        assert js_thrown_tools_refusal(.Used, "$dir/clang-22", clang) == ""
+        assert js_thrown_tools_refusal(.Thrown, "$dir/clang-23", clang) == ""
+
+        let lto = CcIdentity { flags: ["-O2", "-flto=thin"], ..clang.clone() }
+        blood.drive_core.host_setenv("BLOOD_WASM_LD", "$dir/wasm-ld-22")
+        let old_ld = js_thrown_tools_refusal(.Thrown, "$dir/clang-23", lto)
+        assert old_ld.contains("needs LLVM 23 or newer") && old_ld.contains("the wasm-ld of this build is 22") && old_ld.contains("BLOOD_WASM_LD")
+        // Without LTO, wasm-ld only joins objects and never reads the IR.
+        assert js_thrown_tools_refusal(.Thrown, "$dir/clang-23", clang) == ""
+        blood.drive_core.host_setenv("BLOOD_WASM_LD", "$dir/wasm-ld-23")
+        assert js_thrown_tools_refusal(.Thrown, "$dir/clang-23", lto) == ""
+    }
+}
+
+test "the script beside exported IR refuses a clang older than 23 when that IR moves a thrown JavaScript value" {
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let dir = blood.drive_core.scratch_work_dir("emit-ir-js-thrown")?
+        defer { std.os.remove_all(dir) ?? () }
+        let disk = blood.drive_core.system_disk()
+        let cc = CcIdentity { version: "clang version 23.1.0", target: JS_THROWN_TARGET, flags: ["-O3"] }
+        for (name, ir) in [("thrown", JS_THROWN_IR), ("plain", "declare i32 @f()\n")] {
+            let man = "target: $JS_THROWN_TARGET\ncflags: -O3\n"
+            let _ = emit_ir_files(mut disk, "$dir/$name", JS_THROWN_TARGET, cc, NativeLinkSpec {}, mut man, js_thrown_plan(ir.clone()).units)?
+        }
+        // A clang that answers its version and otherwise writes the empty file it's asked for.
+        let fake = "while [ \"$$1\" != -o ]; do shift; done\n: > \"$$2\"\n"
+        for major in [18u32, 23] {
+            cc_test_write_script("$dir/clang-$major", "#!/bin/sh\n[ \"$$1\" = -dumpversion ] && echo $major.1.3 && exit\n$fake", true)?
+        }
+        for (name, major, code) in [("thrown", 18u32, 1u32), ("thrown", 23, 0), ("plain", 18, 0)] {
+            let run: std.sys.Output = provide { std.sys.SystemProcess } {
+                std.sys.Process.run_status(std.sys.argv_command(["/usr/bin/env", "CC=$dir/clang-$major", "/bin/sh", "$dir/$name/bootstrap.sh"]))?
+            }
+            assert blood.drive_core.exit_code(run.status) == code
+            assert run.stderr.contains("needs LLVM 23 or newer, and $dir/clang-18 is 18.1.3.") == (code == 1)
+        }
+    }
+}

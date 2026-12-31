@@ -28,7 +28,9 @@ pub enum ExportRet {
     TargetInt { kind: CTargetIntKind, signed: bool },
 }
 
-pub struct ExportSigPlan { params: Vec<ExportParam>, ret: ExportRet }
+/// `ret` is what a call that succeeds answers. `throws` marks a function that fails with
+/// `std.js.Thrown`, whose wrapper throws the value to its JavaScript caller.
+pub struct ExportSigPlan { params: Vec<ExportParam>, ret: ExportRet, throws: bool = false }
 
 /// How deep foreign-tag checks follow records and fixed arrays: covers `FOREIGN_DEPTH`
 /// (16 nested records or arrays) plus leaf `bool`/enum and outer slice.
@@ -666,16 +668,38 @@ priv fn classify_export_ret(m: BirModule, ty: u32, c_name: str, mut idx: ExportN
     }
 }
 
+/// Whether a fallible function's result is `Ok(T)` or a lone `std.js.Thrown`: a record of one record
+/// of one `u32` slot. The checker has already matched the type itself ([[STD_JS_THROWN_ORIGIN]]).
+priv fn result_is_js_thrown(m: BirModule, result: BirEnumDef) -> bool {
+    if result.variants.len() != 2 || result.variants[0].fields.len() != 1 || result.variants[1].fields.len() != 1 { return false }
+    struct_only_field(m, result.variants[1].fields[0].ty) is .Some(value)
+        && struct_only_field(m, value) is .Some(slot)
+        && node_has_scalar(m.types[slot.to_u64()], .U32)
+}
+
+/// The type of the one field of struct `ty`, or `None` for any other type.
+pub fn struct_only_field(m: BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    let BirTypeNode.Struct { def } = m.types[ty.to_u64()] else { return .None }
+    let .Some(si) = struct_at(m, def) else { return .None }
+    let s = m.structs[si.to_u64()]
+    if s.fields.len() == 1 && s.fields[0].ty.to_u64() < m.types.len() { .Some(s.fields[0].ty) } else { .None }
+}
+
 pub fn classify_export_signature(m: BirModule, f: BirFunction, c_name: str) -> ExportSigPlan fails { ExportFault } {
     // The one rule for an `@export` symbol name, read where the wrapper is classified too: a name
     // the attribute gate already refused (`main`, `environ`, `memory`, `__blood_`) can reach BIR
     // from an older store, and the wrapper must refuse it rather than export a reserved symbol.
     if !blood.export_name_ok(c_name) { fail ExportFault { reason: "invalid @export C symbol name: $c_name" } }
-    if f.fails is Option.Some { fail export_fault(c_name, "fallible functions cannot be exported to C") }
+    let ret_ty: u32 = match f.fails {
+        .None => f.return_type
+        .Some(result) => if result_is_js_thrown(m, result) { result.variants[0].fields[0].ty }
+            else { fail export_fault(c_name, "fallible functions cannot be exported to C") }
+    }
     let idx = ExportNominalIndex {}
     let flat = DepthCache {}
     let params: Vec<ExportParam> = [classify_export_param(m, f.params[i], c_name, i, mut idx, mut flat)? for i in 0..f.params.len()]
-    ExportSigPlan { params, ret: classify_export_ret(m, f.return_type, c_name, mut idx, mut flat)? }
+    ExportSigPlan { params, ret: classify_export_ret(m, ret_ty, c_name, mut idx, mut flat)?, throws: f.fails is .Some }
 }
 
 pub fn check_export_signature(m: BirModule, f: BirFunction, c_name: str) fails { ExportFault } { let _ = classify_export_signature(m, f, c_name)? }

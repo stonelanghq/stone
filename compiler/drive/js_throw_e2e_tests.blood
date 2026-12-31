@@ -1,0 +1,242 @@
+/// JavaScript exceptions on wasm32, run in Node or Bun: an import that throws fails with
+/// `std.js.Thrown`, and an `@export` that fails with it throws the same object back out.
+namespace blood.drive;
+
+priv const JST_PACKAGE: str = """
+Package {
+    name: "thrower"
+    ffi: Ffi {
+        symbols: ["component", "greet", "touch", "fill", "create", "note", "render", "use_state", "render_twice", "greeting", "touched", "render_or_throw", "commit", "filled", "live", "created", "created_two", "keep_thrown", "let_go"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}
+"""
+
+priv const JST_RENDERER: str = """
+/// A renderer small enough to read: it calls a component that may throw, and a component may call
+/// back into it while it runs.
+namespace thrower;
+
+extern service Page {
+    fn component(count: u32) -> u32 fails { std.js.Thrown } = "component"
+    fn create(kind: u32) -> std.js.Value fails { std.js.Thrown } = "create"
+    fn note() = "note"
+    fn greet(name: [u8], scale: f64) -> f64 fails { std.js.Thrown } = "greet"
+    fn fill(mut into: [u8]) fails { std.js.Thrown } = "fill"
+    fn touch(mut out: u32) fails { std.js.Thrown } = "touch"
+}
+
+/// The component's answer, or 1000 when it threw.
+@export("render")
+pub fn render(count: u32) -> u32 needs { Page } {
+    Page.component(count) catch { std.js.Thrown { .. } => 1000 }
+}
+
+/// What a component calls while [[render]] is waiting for it.
+@export("use_state")
+pub fn use_state(count: u32) -> u32 { count * 2 }
+
+priv fn twice(count: u32) -> u32 needs { Page } fails { std.js.Thrown } {
+    Page.component(count)? + Page.component(count + 1)?
+}
+
+/// Two calls whose error `?` passes up before one place handles it.
+@export("render_twice")
+pub fn render_twice(count: u32) -> u32 needs { Page } {
+    twice(count) catch { std.js.Thrown { .. } => 2000 }
+}
+
+@export("greeting")
+pub fn greeting(scale: f64) -> f64 needs { Page } {
+    Page.greet(b"vial", scale) catch { std.js.Thrown { .. } => -1.0 }
+}
+
+/// A throw leaves the caller's own `x` as it was.
+@export("touched")
+pub fn touched() -> u32 needs { Page } {
+    let x: u32 = 7
+    let failed = try { Page.touch(mut x)?; false } catch { std.js.Thrown { .. } => true }
+    if failed { x + 100 } else { x }
+}
+
+/// Lets the component's error out, to whoever called the renderer.
+@export("render_or_throw")
+pub fn render_or_throw(count: u32) -> u32 needs { Page } fails { std.js.Thrown } {
+    Page.component(count)? + 1
+}
+
+/// An export that answers nothing and may still throw.
+@export("commit")
+pub fn commit(count: u32) needs { Page } fails { std.js.Thrown } {
+    let _ = Page.component(count)?
+}
+
+/// Has 4 KiB on the shadow stack while it throws.
+@export("filled")
+pub fn filled() -> u64 needs { Page } fails { std.js.Thrown } {
+    let page: [u8; 4096] = [0; 4096]
+    Page.fill(mut page)?
+    page[7].to_u64()
+}
+
+@export("live")
+pub fn live() -> u32 { std.js.live() }
+
+/// Creates a value and drops it, or ignores what creating it threw.
+@export("created")
+pub fn created(kind: u32) -> bool needs { Page } {
+    try { let _ = Page.create(kind)?; true } catch { std.js.Thrown { .. } => false }
+}
+
+/// Holds one value, with a call deferred, while creating the next one may throw.
+@export("created_two")
+pub fn created_two(kind: u32) needs { Page } fails { std.js.Thrown } {
+    let first = Page.create(1)?
+    defer Page.note()
+    let second = Page.create(kind)?
+    let _ = [first, second]
+}
+
+/// Keeps what creating a value threw, for [[let_go]]. 0 when nothing was thrown.
+@export("keep_thrown")
+pub fn keep_thrown(kind: u32) -> u64 needs { Page } {
+    try { let _ = Page.create(kind)?; 0 } catch { thrown => std.hot.try_box_new(thrown).ok() ?? 0 }
+}
+
+@export("let_go")
+pub fn let_go(kept: u64) -> bool { std.hot.try_box_drop<std.js.Thrown>(kept) }
+"""
+
+/// The page's side. `component` stands for any user code the renderer calls.
+priv const JST_PAGE: str = """
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+// The loader's side of std.js.Value: H holds the values, and Vial says which places are free.
+const H = [null, undefined, true, false], promise = Promise.resolve(), bug = new TypeError('boom');
+let passed = 0, mode = 'ok', now = null, x;
+let notes = 0, last;
+const env = {
+  create: (kind, out) => { if (kind === 2) throw bug; if (kind === 3) throw undefined; if (kind === 4) throw promise; H[out] = { kind } },
+  note: () => { notes++ },
+  fill: (p, n) => { new Uint8Array(x.memory.buffer, p, n)[7] = 42; if (mode !== 'ok') throw bug },
+  component: n => { if (now) return now(n); const got = x.use_state(n); if (mode === 'suspend') throw promise; if (mode === 'bug') throw bug; if (mode === 'null') throw null; if (mode === 'odd' && n & 1) throw bug; return got + 1 },
+  greet: (p, n, k) => { if (k < 0) throw bug; return new TextDecoder().decode(new Uint8Array(x.memory.buffer, p, n)) === 'vial' ? k * 2 : 0 },
+  touch: p => { new DataView(x.memory.buffer).setUint32(p, 9, true); if (mode === 'bug') throw bug },
+};
+x = new WebAssembly.Instance(mod, {
+  env,
+  'stone:js': {
+    tag: WebAssembly.JSTag,
+    put: (value, to) => { last = value; H[to] = value },
+    get: from => H[from],
+    copy: (from, to) => { H[to] = H[from] },
+    clear: (at, n) => { for (const i of new Uint32Array(x.memory.buffer, at, n)) H[i] = undefined },
+  },
+}).exports;
+const step = (name, f) => { try { f(); passed++ } catch (e) { console.log('FAIL', name, e.message.split('\\n')[0]); process.exitCode = 1 } };
+step('a hook calls back in mid-render', () => assert.equal(x.render(5), 11));
+step('a thrown promise is caught, same object', () => { mode = 'suspend'; assert.equal(x.render(5), 1000); assert.equal(last, promise) });
+step('a thrown error is caught, same object', () => { mode = 'bug'; assert.equal(x.render(5), 1000); assert.equal(last, bug) });
+step('a thrown null is still a throw', () => { mode = 'null'; assert.equal(x.render(5), 1000) });
+step('it renders again afterwards', () => { mode = 'ok'; assert.equal(x.render(7), 15) });
+step('? passes the error up from the second call', () => { mode = 'odd'; assert.equal(x.render_twice(4), 2000); mode = 'ok'; assert.equal(x.render_twice(4), 20) });
+step('a slice and a float cross, and can throw', () => { assert.equal(x.greeting(1.5), 3); assert.equal(x.greeting(-1), -1) });
+step('a throw leaves an out-parameter alone', () => { mode = 'ok'; assert.equal(x.touched(), 9); mode = 'bug'; assert.equal(x.touched(), 107) });
+step('10,000 throws leave it working', () => { for (let i = 0; i < 1e4; i++) assert.equal(x.render(1), 1000); mode = 'ok'; assert.equal(x.render(1), 3) });
+
+const thrown = f => { try { f() } catch (e) { return [e] } return [] };
+class Overflow { constructor(cause) { this.cause = cause } }
+// V8 and Safari raise a RangeError when the stack runs out, Firefox an InternalError.
+const isOverflow = e => e instanceof RangeError || (typeof InternalError !== 'undefined' && e instanceof InternalError);
+const recurse = () => recurse() + 1, user = f => () => { try { return f() } catch (e) { throw isOverflow(e) ? new Overflow(e) : e } };
+const outer = n => { const [e] = thrown(() => x.render_or_throw(n)); return e };
+step('an export throws the same object, stack and all', () => { mode = 'bug'; const stack = bug.stack; assert.equal(outer(1), bug); assert.equal(bug.stack, stack) });
+for (const [kind, v] of Object.entries({ error: bug, 'plain object': { a: 1 }, 'frozen object': Object.freeze({}), promise, null: null, undefined, number: 7, string: 's' }))
+  step(`identity: $${kind}`, () => { now = () => { throw v }; const got = thrown(() => x.render_or_throw(1)); now = null; assert.equal(got.length, 1); assert.ok(Object.is(got[0], v)) });
+step('a stack overflow arrives in the loader wrapper, holding the original', () => { let original; now = user(() => { try { recurse() } catch (e) { original = e; throw e } }); const e = outer(1); now = null; assert.ok(e instanceof Overflow); assert.equal(e.cause, original); assert.ok(isOverflow(original)) });
+// Each kind of user code a renderer calls, as the React loader calls it: inside `user`.
+class Page { componentDidMount() { return this.go() } }
+const kinds = {
+  component: f => () => f(), reducer: f => () => [1].reduce(() => f(), 0), 'state initializer': f => () => (typeof f === 'function' ? f() : f),
+  effect: f => () => { f() }, cleanup: f => () => { const effect = () => () => f(); effect()() }, ref: f => () => { const ref = node => f(node); ref({}) },
+  'class lifecycle': f => () => { const page = new Page(); page.go = f; page.componentDidMount() }, handler: f => () => { const onClick = event => f(event); onClick({ type: 'click' }) },
+};
+for (const [kind, call] of Object.entries(kinds)) {
+  step(`$${kind}: a throw comes back as the same object`, () => { for (const v of [bug, promise, { a: 1 }]) { now = user(call(() => { throw v })); assert.ok(Object.is(outer(1), v)) } now = null });
+  step(`$${kind}: a stack overflow comes back in the wrapper`, () => { let original; now = user(call(() => { try { recurse() } catch (e) { original = e; throw e } })); const e = outer(1); now = null; assert.ok(e instanceof Overflow && e.cause === original); mode = 'ok'; assert.equal(x.render(7), 15) });
+}
+step('an export that answers nothing throws and returns', () => { mode = 'bug'; assert.equal(thrown(() => x.commit(1))[0], bug); mode = 'ok'; assert.equal(x.commit(1), undefined) });
+step('nested: the inner export catches, the outer goes on', () => { let depth = 0; mode = 'ok'; now = () => { if (depth++) throw bug; return x.render(1) }; assert.equal(x.render_or_throw(1), 1001); now = null });
+step('nested: the inner export lets it out, the outer catches', () => { let depth = 0; now = () => { if (depth++) throw bug; return x.render_or_throw(1) }; assert.equal(x.render(1), 1000); now = null });
+step('nested: let out twice, still the same object', () => { let depth = 0; now = () => { if (depth++) throw promise; return x.render_or_throw(1) }; assert.equal(outer(1), promise); now = null });
+step('20,000 throws past a 4 KiB frame leak no stack', () => { mode = 'bug'; for (let i = 0; i < 2e4; i++) assert.equal(thrown(() => x.filled())[0], bug); mode = 'ok'; assert.equal(x.filled(), 42n) });
+step('it still renders', () => { mode = 'ok'; assert.equal(x.render(7), 15) });
+
+const holds = (name, f) => step(`no slot is left behind: $${name}`, () => { const start = x.live(); for (let i = 0; i < 300; i++) f(); assert.equal(x.live(), start) });
+holds('ignored', () => { mode = 'bug'; assert.equal(x.render(1), 1000) });
+holds('passed up by ?', () => { mode = 'odd'; assert.equal(x.render_twice(4), 2000); mode = 'ok' });
+holds('thrown from an import that returns a value', () => { assert.equal(x.created(1), 1); assert.equal(x.created(2), 0); assert.equal(x.created(3), 0) });
+holds('a promise thrown from an import that returns a value', () => { assert.equal(x.created(4), 0); assert.ok(Object.is(last, promise)); assert.ok(Object.is(thrown(() => x.created_two(4))[0], promise)) });
+holds('a defer runs and the value held before is dropped', () => { const was = notes; assert.equal(thrown(() => x.created_two(2))[0], bug); assert.equal(notes, was + 1); x.created_two(1) });
+holds('kept in std.hot, then dropped', () => { const kept = x.keep_thrown(2); assert.notEqual(kept, 0n); assert.equal(x.let_go(kept), 1); assert.equal(x.keep_thrown(1), 0n) });
+holds('thrown out of an export', () => { mode = 'bug'; assert.equal(thrown(() => x.render_or_throw(1))[0], bug); mode = 'ok' });
+if (!process.exitCode) console.log('passed', passed);
+"""
+
+priv fn jst_write_tool(path: str, body: str) needs { std.os.Libc } fails { std.os.Errno } {
+    hot_build_write(path, "#!/bin/sh\n$body\n")?
+    let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+    defer { std.os.close_quiet(move fd) }
+    std.os.fchmod(fd.raw, 493u32)?
+}
+
+/// Builds the renderer as `cmd` asks and runs the page against it.
+priv fn jst_page_passes(dir: str, js: str, cmd: Command, out: str, mut std_lib: QueryStd, std_id: blood.emit.BinaryIdentity) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.os.Errno, std.sys.IoError } {
+    let rep = tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?
+    if rep.code != 0u8 { std.os.eprint(rep.text)?; return false }
+    let ran = std.sys.Process.run_status(std.sys.argv_command([js.clone(), "$dir/page.mjs", out.clone()]))?
+    if blood.drive_core.exit_code(ran.status) == 0u32 { return true }
+    std.os.eprint(ran.stdout)?
+    std.os.eprint(ran.stderr)?
+    false
+}
+
+test "drive build: a JavaScript throw is caught as std.js.Thrown and thrown back out as the same object" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { std.test.skip("requires non-Windows host and wasm-ld"); return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let .Some(js) = bt_js_runtime() else { bt_skip_no_js(dir); return }
+        std.os.mkdir_all("$dir/thrower")?
+        let (std_lib, std_id, mounted) = drive_stage_std(dir)?
+        hot_build_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"thrower\"] }\n" } else { "Workspace { members: [\"thrower\", \"std\"] }\n" })?
+        hot_build_write("$dir/thrower/package.blood", JST_PACKAGE)?
+        hot_build_write("$dir/thrower/thrower.blood", JST_RENDERER)?
+        hot_build_write("$dir/page.mjs", JST_PAGE)?
+
+        let out = "$dir/thrower.wasm"
+        // ThinLTO is the default for a wasm32 release.
+        let release = Command.Build { entry: "thrower.render", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib }
+        assert jst_page_passes(dir, js, release, out, mut std_lib, std_id)?
+        let full = Command.Build { entry: "thrower.render", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, lto: .Some(.Full) }
+        assert jst_page_passes(dir, js, full, out, mut std_lib, std_id)?
+        let dev = Command.Build { entry: "thrower.render", out: out.clone(), target: "wasm32-unknown-unknown", kind: .CDylib, dev: true }
+        assert jst_page_passes(dir, js, dev, out, mut std_lib, std_id)?
+
+        // The objects of these builds are cached by now, and an old tool is still refused.
+        let saved = bp_save_env(["BLOOD_WASM_LD", "BLOOD_CC", "BLOOD_RELEASE_CC", "BLOOD_DEV_CC"])
+        defer { bp_restore_env(saved) }
+        let clang = blood.drive_core.cc_program()
+        jst_write_tool("$dir/wasm-ld-22", "echo 'LLD 22.1.0'")?
+        jst_write_tool("$dir/clang-22", "[ \"$$1\" = --version ] && { '$clang' --version | sed 's/version [0-9]*/version 22/'; exit; }\nexec '$clang' \"$$@\"")?
+        blood.drive_core.host_setenv("BLOOD_WASM_LD", "$dir/wasm-ld-22")
+        assert tgt_run_with_std(tgt_inv("$dir/db", release), dir, mut std_lib, std_id)?.text.contains("the wasm-ld of this build is 22")
+        bp_restore_env(saved)
+        for name in ["BLOOD_RELEASE_CC", "BLOOD_DEV_CC"] { blood.drive_core.host_setenv(name, "clang") }
+        blood.drive_core.host_setenv("BLOOD_CC", "$dir/clang-22")
+        for cmd in [release, dev] {
+            assert tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?.text.contains("the clang of this build is 22")
+        }
+    }
+}

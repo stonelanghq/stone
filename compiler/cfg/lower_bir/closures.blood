@@ -150,13 +150,48 @@ priv fn lower_foreign_fallible(mut g: Cfg, mut env: WriteEnv, id: BlockId, call:
     lower_set_block(mut g, c.to, bad_ops, g.blocks.rows[bad_at].term.clone())?
 }
 
+/// A call that can throw a JavaScript value sets a register to the value's slot, 0 when it
+/// returned. The failure block builds `std.js.Thrown` around that slot, which it now owns.
+priv fn lower_js_fallible(source: Cfg, sigs: blood.Sigs, mut g: Cfg, mut env: WriteEnv, id: BlockId, call: OpId, move sig: compiler.CSignature, ok: BlockId, failures: Vec<Catch>) fails { blood.Unsupported } {
+    if failures.len() != 1 { fail cfg_malformed() }
+    let c = failures[0]
+    let bad_at = blood.Ordinal.index(c.to)
+    if bad_at >= g.blocks.rows.len() { fail cfg_malformed() }
+    let thrown_ty = lower_error_ty(source, sigs, mut env, c.def)?
+    try { blood.put(mut g.temps, c.error, thrown_ty)? } catch { NotFound {} => fail cfg_malformed() }
+    let value_bir = compiler.struct_only_field(env.module, lower_type(env, thrown_ty)?) ?? fail cfg_malformed()
+    let slot_bir = compiler.struct_only_field(env.module, value_bir) ?? fail cfg_malformed()
+    if !compiler.node_has_scalar(env.module.types[slot_bir.to_u64()], .U32) { fail cfg_malformed() }
+    let slot_ty = lower_ty_of_bir(mut env, slot_bir)
+    let value_ty = lower_ty_of_bir(mut env, value_bir)
+    let bool_ty = lower_bool(mut env)
+    let slot: TempId = blood.push_id(mut g.temps, slot_ty)
+    let none: TempId = blood.push_id(mut g.temps, slot_ty)
+    let threw: TempId = blood.push_id(mut g.temps, bool_ty)
+    let value: TempId = blood.push_id(mut g.temps, value_ty)
+    let at = blood.Ordinal.index(call)
+    let span: Option<u32> = if at < g.spans.rows.len() { g.spans.rows[at] } else { .None }
+    let ops = g.block_view(id).ops.clone()
+    let cei = env_ensure_op(mut env, call)
+    env.ops[cei].extern_call = .Some(ExternCall { sig, errno_reg: .Some(slot) })
+    ops.push(cfg_append_op(mut g, Op.Pure { dst: none, scalar: Scalar.Lit { bits: 0 }, args: [], traps: false }, span))
+    ops.push(cfg_append_op(mut g, Op.Pure { dst: threw, scalar: Scalar.Binary { op: std.meta.BinOp.Ne }, args: [Arg.Temp { temp: slot }, Arg.Temp { temp: none }], traps: false }, span))
+    lower_set_block(mut g, id, ops, Term.Branch { cond: threw, yes: c.to, no: ok })?
+    let bad_ops: Vec<OpId> = [
+        cfg_append_op(mut g, Op.Make { dst: value, shape: Shape.Struct, parts: [slot] }, span),
+        cfg_append_op(mut g, Op.Make { dst: c.error, shape: Shape.Struct, parts: [value] }, span),
+    ]
+    bad_ops.append_cloned(g.blocks.rows[bad_at].ops)
+    lower_set_block(mut g, c.to, bad_ops, g.blocks.rows[bad_at].term.clone())?
+}
+
 priv fn lower_plain_extern_calls(extern_sigs: Map<OpId, compiler.CSignature>, g: Cfg, mut env: WriteEnv) fails { blood.Unsupported } {
     if extern_sigs.len() == 0 { return }
     for i in 0..g.ops.rows.len() {
         let oi: OpId = blood.Ordinal.of(i)
         if !op_has_extern(env, oi) && g.ops.rows[i] is Op.Call {
             if extern_sigs.lookup(oi) is Option.Some(sig) {
-                if sig.errno { fail cfg_malformed() }
+                if !(sig.failure is .Never) { fail cfg_malformed() }
                 let ei = env_ensure_op(mut env, oi)
                 env.ops[ei].extern_call = Option.Some(ExternCall { sig, errno_reg: Option.None })
             }

@@ -38,6 +38,8 @@ pub enum ForeignNeed {
     /// `fails { E }`: one error record holding one `i32`, and a signed 32- or 64-bit result
     /// that C makes negative.
     Errno,
+    /// `fails { std.js.Thrown }`, alone, on a plain import that takes no record by value.
+    JsThrown,
     /// The runtime's argument lookup is exactly `u64 -> Option<str>` and cannot fail.
     RuntimeArg,
     /// Objective-C `@objc("sel:")` selector arity / receiver or `@objc_class("Cls")` shape.
@@ -77,7 +79,7 @@ pub enum ForeignRet { C { ret: compiler.CRet }, Record }
 pub struct ForeignCallback { params: Vec<ForeignParam>, ret: ForeignRet, ctx_param: Option<u8>, forwards_fails: bool }
 pub struct ForeignSig {
     symbol: str, kind: compiler.FfiKind, params: Vec<ForeignParam>, ret: ForeignRet,
-    errno: bool, variadic_from: Option<u8>, callbacks: Vec<ForeignCallback> = [], ctx_param: Option<u8> = .None,
+    failure: compiler.CFailure, variadic_from: Option<u8>, callbacks: Vec<ForeignCallback> = [], ctx_param: Option<u8> = .None,
     target_mask: u8 = 255,
 }
 
@@ -159,9 +161,11 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
     }
     let ret = c_abi_ret_seen(env, row, sig.types, op.ret, CrossingDir.Extern, 0, mut seen)?
     if cb_forwards && op.fails.len() == 0 { fail ForeignRefused { at: ForeignAt.Failure, need: ForeignNeed.Callback } }
-    let errno = op.fails.len() != 0 && !cb_forwards
-    if address { foreign_symbol_address(symbol, params, ret, errno, op.variadic_from, cb_forwards)? }
-    if errno { foreign_errno(env, row, op.fails, ret)? }
+    let failure: compiler.CFailure = if op.fails.len() == 0 || cb_forwards { .Never }
+        else if foreign_fails_js_thrown(env, row, op.fails) { .JsThrown }
+        else { .Errno }
+    if address { foreign_symbol_address(symbol, params, ret, failure, op.variadic_from, cb_forwards)? }
+    if failure is .Errno { foreign_errno(env, row, op.fails, ret)? }
     let kind: compiler.FfiKind = if address {
         compiler.FfiKind.Address
     } else if binding is blood.FfiBinding.ObjcBlock {
@@ -169,7 +173,7 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
             fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Block }
         }
         if params.len() != 1 || !(params[0] is ForeignParam.C { param: compiler.CParam.Callback { index: 0 } })
-            || op.variadic_from is Option.Some || errno || cb_forwards
+            || op.variadic_from is Option.Some || !(failure is .Never) || cb_forwards
             || !(ret is ForeignRet.C { ret: compiler.CRet.Handle { nullable: false } })
             || callbacks[0].ctx_param is Option.Some
             || !foreign_block_holder(env, row, sig.types, op.ret, bkind, op.params[0].ty)
@@ -182,11 +186,19 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
         if params.len() == 0 || !(params[0] is ForeignParam.C { param: compiler.CParam.Int { scalar: compiler.BirScalar.U64 } }) { fail ForeignRefused { at: ForeignAt.Param { index: 0 }, need: ForeignNeed.Indirect } }
         if op.variadic_from is Option.Some { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Indirect } }
         compiler.FfiKind.Indirect
-    } else { match foreign_check_objc(binding, symbol, params, ret, errno, op.variadic_from)? {
+    } else { match foreign_check_objc(binding, symbol, params, ret, failure, op.variadic_from)? {
         .Some(value) => value
         .None => if symbol == FOREIGN_RUNTIME_ARG { compiler.FfiKind.RuntimeArg } else if blood.c_symbol_ok(symbol) { compiler.FfiKind.Plain } else { fail whole }
     } }
-    if kind is compiler.FfiKind.RuntimeArg && !foreign_runtime_arg(params, ret, errno, op.variadic_from) { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.RuntimeArg } }
+    if failure is .JsThrown {
+        if op.fails.len() != 1 || !(kind is .Plain) || op.variadic_from is .Some {
+            fail ForeignRefused { at: .Failure, need: .JsThrown }
+        }
+        for i in 0..params.len() {
+            if params[i] is .Record { fail ForeignRefused { at: .Param { index: i.to_u32() }, need: .JsThrown } }
+        }
+    }
+    if kind is compiler.FfiKind.RuntimeArg && !foreign_runtime_arg(params, ret, failure, op.variadic_from) { fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.RuntimeArg } }
     // Match `blood.prove.c_shapes` and `c_plan_cb_ctx`: each non-block callback taking
     // `std.ffi.Ctx` consumes one outer `std.ffi.Ctx` (excess outer `Ctx` lowers to `null`).
     let ctx_count: u64 = if ctx_param is .Some { 1u64 } else { 0u64 }
@@ -202,7 +214,7 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
         }
     }
     let bare: str = blood.ffi_csig_symbol(symbol)
-    ForeignSig { symbol: bare, kind, params, ret, errno, variadic_from: op.variadic_from, callbacks, ctx_param, target_mask: op.target_mask }
+    ForeignSig { symbol: bare, kind, params, ret, failure, variadic_from: op.variadic_from, callbacks, ctx_param, target_mask: op.target_mask }
 }
 
 /// `@c_symbol("name")` is C symbol `name`'s address, which only a typed C pointer holds: a
@@ -210,10 +222,10 @@ pub fn foreign_signature(env: blood.Sigs, row: u32, op: blood.SigOp) -> ForeignS
 /// struct wl_interface wl_compositor_interface`), its `T` one C can name. A legal C symbol, no
 /// parameters, no `fails` row, not variadic, not a callback's, and a non-null result (the sealed
 /// `u64` word each crosses as). No other handle is minted from a symbol's address.
-priv fn foreign_symbol_address(symbol: str, params: Vec<ForeignParam>, ret: ForeignRet, errno: bool, variadic_from: Option<u8>, forwards_fails: bool) fails { ForeignRefused } {
+priv fn foreign_symbol_address(symbol: str, params: Vec<ForeignParam>, ret: ForeignRet, failure: compiler.CFailure, variadic_from: Option<u8>, forwards_fails: bool) fails { ForeignRefused } {
     let name = blood.ffi_binding_name(symbol, blood.FfiBinding.Address)
     let holds = ret is ForeignRet.C { ret: compiler.CRet.Handle { nullable: false } }
-    if !holds || params.len() != 0 || errno || forwards_fails || variadic_from is Option.Some || !blood.c_symbol_ok(name) {
+    if !holds || params.len() != 0 || !(failure is .Never) || forwards_fails || variadic_from is Option.Some || !blood.c_symbol_ok(name) {
         fail ForeignRefused { at: ForeignAt.Op, need: ForeignNeed.Address }
     }
 }
@@ -685,6 +697,15 @@ priv fn c_abi_ret_seen(env: blood.Sigs, row: u32, types: blood.Types, ty: blood.
             } else { fail refused }
         }
     }
+}
+
+/// Whether `std.js.Thrown` is among an op's errors.
+priv fn foreign_fails_js_thrown(env: blood.Sigs, row: u32, fails: Vec<blood.SlotPath>) -> bool {
+    for path in fails {
+        if foreign_row(env, row, path) is .Some(e)
+            && env.sig_view(e.to_u64()).node is blood.SigNode.Struct { origin, .. }
+            && origin == blood.STD_JS_THROWN_ORIGIN { break true }
+    } else { false }
 }
 
 /// `fails { E }` on a C call reads `errno` when the result is negative, into `E`'s one `i32`.

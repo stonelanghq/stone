@@ -1,0 +1,175 @@
+/// JavaScript exceptions on wasm32: calls that can throw (`CFailure.JsThrown`), and `@export`s that
+/// throw (`ExportSigPlan.throws`).
+///
+/// LLVM's own Wasm catch handles only the C++ and longjmp tags, so the call is inline assembly: a
+/// `try_table` around the one `call`, whose catch arm puts the thrown reference in a new slot. The
+/// functions it names are symbol operands, which keeps them visible to LTO and `--gc-sections`.
+namespace compiler;
+
+/// Imports `WebAssembly.JSTag`, which the host passes as `tag` of module `stone:js`.
+priv const JS_TAG_ASM: str = ".tagtype __stone_js_tag externref\\0A.import_module __stone_js_tag, \\22stone:js\\22\\0A.import_name __stone_js_tag, tag\\0A"
+
+/// What follows a call that leaves wasm32: nothing, the trap latch's check, or that check with the
+/// thrown value's slot (0 when the call returned) set in `slot`.
+@derive(Copy)
+pub enum WasmLeave { Unguarded, Checked { call_id: u64 }, Catching { call_id: u64, slot: view str } }
+
+/// The Wasm value type an LLVM type crosses as, or `None` for one that needs more than one value.
+priv fn js_wasm_type(lty: str) -> Option<str> {
+    match lty {
+        "i1" | "i8" | "i16" | "i32" | "ptr" => .Some("i32")
+        "i64" => .Some("i64")
+        "float" => .Some("f32")
+        "double" => .Some("f64")
+        _ => if lty.starts_with("<") { .Some("v128") } else { .None }
+    }
+}
+
+/// The LLVM type `c_emit_call_inst` gives the call's result, or `""` when the call answers nothing.
+priv fn js_result_type(c: FnCtx, m: BirModule, mut memo: EmitMemo, ret: CRet, ret_word: Option<CB32Word>) -> str fails { BodyGap } {
+    match ret {
+        .Void | .Js => ""
+        .Int { scalar } | .Float { scalar } => match ret_word {
+            .Some(.Size) => "i32"
+            .Some(.Ptr) => "ptr"
+            .None => llvm_scalar(scalar)
+        }
+        .TargetInt { kind, signed } => llvm_scalar(c_target_int_scalar(c.target, kind, signed))
+        .Handle { .. } | .NullableCStr => "ptr"
+        .StructVal { def } => {
+            let a = c_aggregate(m, mut memo, c.target, def)?
+            if c_in_memory(a) || a.pass is .ZeroSized { "" } else { a.ret.clone() }
+        }
+    }
+}
+
+/// The result the catch arm leaves, which nothing reads. A handle's is 1 so its null check passes.
+priv fn js_unread_result(wasm_ty: str, ret: CRet) -> str {
+    if wasm_ty == "v128" { return "i32.const 0\\0Ai32x4.splat\\0A" }
+    let bits = if wasm_ty == "f32" || wasm_ty == "f64" { "0.0" } else if ret is .Handle { nullable: false } { "1" } else { "0" }
+    "$wasm_ty.const $bits\\0A"
+}
+
+/// The callee text for a call to `sym` that can throw. It stands where `(types) @sym(operands)`
+/// does after `call <type>`.
+pub fn js_catching_callee(mut out: str, fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, s: CSite, sig: CSignature, sym: str, ret_word: Option<CB32Word>, call_id: u64) -> str fails { BodyGap } {
+    if !target_is_wasm(c.target) {
+        fail BodyGap { reason: "`$sym` can fail with std.js.Thrown, so only a wasm32 build can call it" }
+    }
+    let ret_ty = js_result_type(c, m, mut memo, sig.ret, ret_word)?
+    let block_ty: str = if ret_ty == "" { "" } else {
+        js_wasm_type(ret_ty) ?? fail BodyGap { reason: "`$sym` can throw and returns `$ret_ty`, which is not one Wasm value" }
+    }
+    let first: u64 = if ret_ty == "" { 0 } else { 1 }
+    let n = s.operands.len()
+    let sp: str = if block_ty == "" { "" } else { " " }
+
+    let text = "${JS_TAG_ASM}block$sp$block_ty\\0Ablock externref\\0Atry_table$sp$block_ty (catch __stone_js_tag 0)\\0A"
+    let constraints: str = if first == 0 { "" } else { "=r," }
+    let args = ""
+    for i in 0..n {
+        let op = s.operands[i]
+        let lty = s.types[i]
+        if op.contains("byval(") {
+            fail BodyGap { reason: "`$sym` can throw and takes a record by value; lend the record instead" }
+        }
+        let value = op[op.len() - js_operand_value_len(op)..op.len()]
+        text.push("local.get $$"); text.push_u64(first + i); text.push("\\0A")
+        constraints.push("r,")
+        if lty == "i1" || lty == "i8" || lty == "i16" {
+            // Assembly operands carry no extension attribute, so widen as the C ABI would.
+            let ext = if op.contains("signext") { "sext" } else { "zext" }
+            emit_ir4(mut out, fe, "  %jsa~0_~n = ~1 ~2 ~3 to i32\n", call_id, ir_id("", i), ext, lty, value)
+            args.push("i32 %jsa${i}_$call_id, ")
+        } else {
+            args.push("$lty $value, ")
+        }
+    }
+    let at = first + n
+    text.push("call $$$at\\0Aend_try_table\\0Abr 1\\0Aend_block\\0Acall $$${at + 1}\\0Acall $$${at + 2}\\0A")
+    if first == 1 { text.push(js_unread_result(block_ty, sig.ret)) }
+    text.push("end_block")
+    if first == 1 { text.push("\\0Alocal.set $$0") }
+    "asm sideeffect \"$text\", \"${constraints}s,s,s,~{memory}\"(${args}ptr @$sym, ptr ${JsSlotFn.New.symbol()}, ptr @__blood_wasm_js_threw)"
+}
+
+/// The length of the value an operand (`type attributes value`) ends with.
+priv fn js_operand_value_len(op: str) -> u64 {
+    let n: u64 = 0
+    while n < op.len() && op.byte(op.len() - 1 - n) != ' ' { n += 1 }
+    n
+}
+
+/// Opens the trap latch for a call that can throw, as `@__blood_wasm_host_enter` does. A function
+/// that calls out always runs inside a latched entry ([[export_op_is_scope_free]] frames its export),
+/// so bit 0 is set and adding 3 both clears it and counts the call. Were bit 0 ever clear, the tag
+/// would read 3: `@__blood_wasm_enter` traps when JavaScript calls back in, and
+/// `@__blood_wasm_js_thrown` traps and names the reason when it throws.
+pub fn js_catching_enter(mut out: str, fe: FnEmitter, call_id: u64) {
+    emit_ir0(mut out, fe, "  fence syncscope(\"singlethread\") seq_cst\n  %whprev_~n = load volatile i32, ptr @__blood_wasm_latch, align 4\n  %whnext_~n = add i32 %whprev_~n, 3\n  store volatile i32 %whnext_~n, ptr @__blood_wasm_latch, align 4\n", call_id)
+}
+
+/// Closes the latch after a call that can throw and sets `slot`. A throw changes the latch, so the
+/// check every host call already makes is the only one a call that returns pays for. It subtracts
+/// from the loaded word, which leaves only `%whprev` for V8 to keep on the stack across the call.
+///
+/// A call that answers a `std.js.Value` has taken a slot for it before it's made. A throw leaves the
+/// slot in the result's register, and the failure edge drops it like any owner it doesn't use.
+priv fn js_catching_leave(mut out: str, fe: FnEmitter, call_id: u64, slot: str) {
+    emit_ir1(mut out, fe, "  %whcur_~n = load volatile i32, ptr @__blood_wasm_latch, align 4\n  %whwas_~n = sub i32 %whcur_~n, 3\n  %whok_~n = icmp eq i32 %whwas_~n, %whprev_~n\n  br i1 %whok_~n, label %whret_~n, label %whthrew_~n~E\nwhthrew_~n:~r  %whslot_~n = call i32 @__blood_wasm_js_thrown(i32 %whprev_~n)\n  br label %whdone_~n\nwhret_~n:~r  store volatile i32 %whprev_~n, ptr @__blood_wasm_latch, align 4\n  fence syncscope(\"singlethread\") seq_cst\n  br label %whdone_~n\nwhdone_~n:~r  ~0 = phi i32 [ 0, %whret_~n ], [ %whslot_~n, %whthrew_~n ]\n", call_id, slot)
+}
+
+/// Emits what `leave` asks for, straight after the call.
+pub fn c_emit_wasm_leave(mut out: str, fe: FnEmitter, leave: WasmLeave) {
+    match leave {
+        .Unguarded => ()
+        .Checked { call_id } => emit_ir0(mut out, fe, "  call void @__blood_wasm_host_leave(i32 %whprev_~n)\n", call_id)
+        .Catching { call_id, slot } => js_catching_leave(mut out, fe, call_id, slot)
+    }
+}
+
+/// Declares what a call that can throw refers to.
+pub fn push_js_catching_decls(mut traps: TrapSiteTable, rt_mode: RtMode) {
+    let link = rt_visibility(rt_mode)
+    if trap_has_site_key(mut traps, "@__blood_wasm_js_thrown") { return }
+    trap_push_site(mut traps, decl_row("@__blood_wasm_js_thrown", "declare ${link}i32 @__blood_wasm_js_thrown(i32) cold nounwind"))
+    trap_push_site(mut traps, decl_row("@__blood_wasm_js_threw", "declare ${link}void @__blood_wasm_js_threw(i32) nounwind"))
+    push_js_slot_decl(mut traps, rt_mode, .New)
+    trap_push_site(mut traps, external_global_row("@__blood_wasm_latch", "@__blood_wasm_latch = external ${link}global i32, align 4"))
+}
+
+/// The internal function that runs a throwing export's body, named after the export.
+pub fn js_export_body_sym(c_name: str) -> str { "@__blood_js_body_$c_name" }
+
+/// The exported half of an `@export` that can throw. The body leaves the slot of the value to throw
+/// in `@__blood_wasm_js_slot`; by then its frame is closed and its defers have run. The throw is here
+/// because Wasm doesn't restore the stack pointer: a function that throws with a stack frame of its
+/// own leaks it, so this one has none and the body must stay `noinline`.
+pub fn js_throwing_export(header: str, c_ret: str, c_name: str, params: Vec<str>, mut traps: TrapSiteTable, rt_mode: RtMode) -> str {
+    push_js_in_flight_decl(mut traps, rt_mode)
+    push_js_slot_decl(mut traps, rt_mode, .Take)
+    let bind: str = if c_ret == "void" { "" } else { "%r = " }
+    let ret: str = if c_ret == "void" { "ret void" } else { "ret $c_ret %r" }
+    let out: str = ""
+    push_ir_fn(mut out, header, [
+        ("entry", [
+            "${bind}call ccc $c_ret ${js_export_body_sym(c_name)}(${c_join(params)})",
+            "%slot = load i32, ptr @__blood_wasm_js_slot, align 4",
+            "%threw = icmp ne i32 %slot, 0",
+            "br i1 %threw, label %throw, label %done${cold_branch_prof(.Then)}",
+        ]),
+        ("throw", [
+            "store i32 0, ptr @__blood_wasm_js_slot, align 4",
+            "call void asm sideeffect \"${JS_TAG_ASM}local.get $$0\\0Acall $$1\\0Athrow __stone_js_tag\", \"r,s,~{memory}\"(i32 %slot, ptr ${JsSlotFn.Take.symbol()})",
+            "unreachable",
+        ]),
+        ("done", [ret]),
+    ])
+    out
+}
+
+/// Declares the slot a thrown value travels in.
+pub fn push_js_in_flight_decl(mut traps: TrapSiteTable, rt_mode: RtMode) {
+    if trap_has_site_key(mut traps, "@__blood_wasm_js_slot") { return }
+    trap_push_site(mut traps, external_global_row("@__blood_wasm_js_slot", "@__blood_wasm_js_slot = external ${rt_visibility(rt_mode)}global i32, align 4"))
+}

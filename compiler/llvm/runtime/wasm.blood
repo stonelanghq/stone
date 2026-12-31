@@ -82,10 +82,10 @@ priv const WASM_LATCH_RETIRE_IR: str = "store volatile i32 2, ptr @__blood_wasm_
 /// Bit 0 marks an active Blood frame (stays set if a trap or engine exception unwinds out of Blood
 /// code while no host call is open); bit 1 permanently retires the instance; bits 2..31 count
 /// nested foreign/host calls (step 4) so returning from an outer host call catches an inner trap or
-/// abandoned deeper host call. Without Wasm exception handling, `host_enter` clears bit 0 and adds
-/// 4 before calling out, so a host import throwing straight out of the outermost export leaves the
-/// latch at 4 (indistinguishable from a live re-entrant callback); hosts must discard the instance
-/// whenever any trap or exception escapes an export. Volatile accesses and single-thread compiler
+/// abandoned deeper host call. `host_enter` clears bit 0 and adds 4 before calling out, so an import
+/// declared without `fails { std.js.Thrown }` that throws straight out of the outermost export leaves
+/// the latch at 4 (indistinguishable from a live re-entrant callback); hosts must discard the
+/// instance whenever a trap, or an exception from such an import, escapes an export. Volatile accesses and single-thread compiler
 /// fences keep LLVM and ThinLTO from folding or reordering memory operations across `enter`/`leave`
 /// and `nounwind` calls (with zero emitted Wasm instructions for the fence).
 priv fn ensure_wasm_latch_runtime(mut out: str, link: str) {
@@ -139,6 +139,54 @@ priv fn ensure_wasm_latch_runtime(mut out: str, link: str) {
             "store volatile i32 %prev, ptr @__blood_wasm_latch, align 4",
             "fence syncscope(\"singlethread\") seq_cst",
             "ret void",
+        ]),
+    ])
+    push_wasm_js_throw_runtime(mut out, link)
+}
+
+/// Bit 31 of the latch marks a JavaScript throw caught by a host call ([[js_catching_callee]]). The
+/// nesting count in bits 2..31 can't reach it: Wasm runs out of stack millions of calls sooner.
+priv const WASM_LATCH_THREW: str = "-2147483648"
+
+/// Emit the two halves of a caught throw. `js_threw` runs in the catch arm: it keeps the slot and
+/// marks the latch, so the caller's own check fails. `js_thrown` then tells that mark from a trap:
+/// when only the mark differs from what the call left, it restores the latch and answers the slot.
+/// Anything else is a trap or an abandoned frame inside the call, which retires the instance. A
+/// `%prev` with bit 0 clear means the call was made outside any latched entry, a compiler bug.
+priv fn push_wasm_js_throw_runtime(mut out: str, link: str) {
+    let unframed = "a JavaScript import was called outside an exported frame"
+    // The slot of a thrown value on its way in or out, 0 when there is none.
+    out.push("@__blood_wasm_js_slot = ${link}global i32 0, align 4\n")
+    out.push("@.wasm_unframed_site = private constant { i32, i32, [${unframed.len() + 1} x i8] } { i32 8, i32 -1, [${unframed.len() + 1} x i8] c\"$unframed\\00\" }, align 4\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_wasm_js_threw(i32 %slot) #0", [
+        ("entry", [
+            "store i32 %slot, ptr @__blood_wasm_js_slot, align 4",
+            "%s = load volatile i32, ptr @__blood_wasm_latch, align 4",
+            "%marked = xor i32 %s, $WASM_LATCH_THREW",
+            "store volatile i32 %marked, ptr @__blood_wasm_latch, align 4",
+            "ret void",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_js_thrown(i32 %prev) cold noinline #0", [
+        ("entry", [
+            "%frame = and i32 %prev, 1",
+            "%framed = icmp ne i32 %frame, 0",
+            "br i1 %framed, label %check, label %unframed",
+        ]),
+        ("unframed", ["call void @__blood_trap_assertion_failed(ptr @.wasm_unframed_site) #1", "unreachable"]),
+        ("check", [
+            "%cur = load volatile i32, ptr @__blood_wasm_latch, align 4",
+            "%open = add i32 %prev, 3",
+            "%want = xor i32 %open, $WASM_LATCH_THREW",
+            "%ok = icmp eq i32 %cur, %want",
+            "br i1 %ok, label %restore, label %dead",
+        ]),
+        ("dead", [WASM_LATCH_RETIRE_IR, "call void @llvm.trap()", "unreachable"]),
+        ("restore", [
+            "store volatile i32 %prev, ptr @__blood_wasm_latch, align 4",
+            "%slot = load i32, ptr @__blood_wasm_js_slot, align 4",
+            "store i32 0, ptr @__blood_wasm_js_slot, align 4",
+            "ret i32 %slot",
         ]),
     ])
 }
