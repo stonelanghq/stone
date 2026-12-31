@@ -1,0 +1,356 @@
+namespace bsqlite;
+
+/// A recursive CTE body, as SQLite runs one: a setup arm that doesn't read
+/// the CTE, then arms that each read it once, directly in their FROM,
+/// joined by UNION ALL or by UNION.
+priv struct RecursivePlan {
+    /// The recursive arms, parsed once; each run gets a clone.
+    priv arms: Vec<Query>,
+    /// UNION: a row seen before is neither returned nor queued again.
+    priv dedup: bool,
+    /// One recursive arm whose only source is the CTE, row by row (no
+    /// DISTINCT, GROUP BY or window), and no ORDER BY on the body: one run
+    /// over every queued row gives the rows that one run per row would, in
+    /// the same order.
+    priv batch: bool,
+    /// The leading arms that don't read the CTE.
+    priv setup: u64,
+}
+
+/// Whether `sql` has `name` as a token: the cheap test before parsing arms.
+priv fn sql_mentions(sql: str, name: str) -> bool {
+    let b: [u8] = sql
+    let t: Token = lex_at(b, 0)
+    while t.kind != TK_END && t.kind != TK_BAD {
+        if is_ident_token(t) && name_eq(span_text(b, t), name) { return true }
+        t = lex_at(b, tok_after(t))
+    }
+    false
+}
+
+/// References to the CTE `name` among `q`'s own FROM sources.
+priv fn cte_refs(q: Query, name: str) -> u64 {
+    for c in q.ctes { if name_eq(c.name, name) { return 0 } }
+    let n: u64 = 0
+    for src in q.sources {
+        if src.sql.len == 0 && src.tvf_kind is .None && !src.in_main && name_eq(src.name, name) { n += 1 }
+    }
+    n
+}
+
+/// `name` in a subquery, derived source or CTE of `q`: SQLite allows the
+/// recursive table only directly in a recursive arm's FROM.
+priv fn nested_mentions(q: Query, name: str) -> bool {
+    for sub in q.subqueries { if sql_mentions(sub.sql, name) { return true } }
+    for src in q.sources { if src.sql.len > 0 && sql_mentions(src.sql, name) { return true } }
+    for c in q.ctes { if sql_mentions(c.sql, name) { return true } }
+    false
+}
+
+/// The recursive plan for a CTE named `name` whose body is `body`, or
+/// `.None` when no arm reads the CTE (an ordinary body).
+priv fn recursive_plan(mut env: Scope, body: Query, name: str, sql: str) -> Option<RecursivePlan> fails { Error } {
+    if body.arms.len() < 2 || !sql_mentions(sql, name) { return .None }
+    let arms: Vec<Query> = []
+    let first_rec: Option<u64> = .None
+    for ai in 0..body.arms.len() {
+        let a = body.arms[ai]
+        let aq: Query = child_query(mut env, a.sql, a.base)?
+        let refs: u64 = cte_refs(aq, name)
+        if refs == 0 {
+            if nested_mentions(aq, name) && first_rec is .None && ai > 0 { fail Error.Unsupported }
+            // A setup arm after a recursive one: SQLite runs the setup first.
+            if first_rec is .Some { fail Error.Unsupported }
+            continue
+        }
+        if first_rec is .None { first_rec = .Some(ai) }
+        // sqlite3: "multiple references to recursive table", "recursive
+        // aggregate queries not supported".
+        if refs > 1 || aq.agg_args.len() > 0 || has_win_syntax(aq) { fail Error.Sql { at: 0 } }
+        if nested_mentions(aq, name) { fail Error.Unsupported }
+        arms.push(aq)
+    }
+    let .Some(fr) = first_rec else { return .None }
+    // sqlite3: "circular reference" when no setup arm comes first.
+    if fr == 0 { fail Error.Sql { at: 0 } }
+    let union: bool = body.arms[fr].op is .Union
+    for ai in fr..body.arms.len() {
+        let op = body.arms[ai].op
+        if !(op is .Union | .UnionAll) || (op is .Union) != union { fail Error.Unsupported }
+    }
+    // Several setup arms: joined by UNION ALL, or by UNION under a UNION
+    // recursion (the queue drops their repeats then too).
+    for ai in 1..fr {
+        let op = body.arms[ai].op
+        if !(op is .UnionAll || (union && op is .Union)) { fail Error.Unsupported }
+    }
+    if body.bounds.len() > 0 { fail Error.Unsupported }
+    let one: Query = arms[0]
+    let batch: bool = arms.len() == 1 && body.order.len() == 0 && one.sources.len() == 1 &&
+        !one.distinct && one.group_by.len() == 0 && one.order.len() == 0 && one.limit is .None
+    .Some(RecursivePlan { arms, dedup: union, batch, setup: fr })
+}
+
+/// The output column an ORDER BY key of the body names, by number or name.
+priv fn recursive_order_col(body: Query, k: OrderKey, cols: [ColSpec]) -> u64 fails { Error } {
+    let node = body.exprs[k.expr.raw]
+    if node.collate is .Some(c) && !(c is .Binary) { fail Error.Unsupported }
+    if k.is_ord {
+        if k.ord < 1 || k.ord.to_u64() > cols.len { fail Error.Sql { at: k.ord_at.to_u64() } }
+        return k.ord.to_u64() - 1
+    }
+    let .Name(span) = node.kind else { fail Error.Unsupported }
+    if node.qualifier is .Some { fail Error.Unsupported }
+    let nm: str = span_str(body.lits.view_of(), span)
+    for i in 0..cols.len { if name_eq(cols[i].name, nm) { return i } }
+    // sqlite3: "1st ORDER BY term does not match any column in the result
+    // set" (the setup arm's names, not the CTE's column list).
+    fail Error.Sql { at: 0 }
+}
+
+/// The queue: FIFO, or ordered by the body's ORDER BY (ties first in).
+priv struct RecQueue {
+    priv rows: Vec<OutRow> = [],
+    priv head: u64 = 0,
+    /// ORDER BY: a binary heap of indexes into `rows`.
+    priv heap: Vec<u64> = [],
+    priv keys: Vec<(u64, bool, NullPlacement)> = [],
+}
+
+priv fn rq_len(q: RecQueue) -> u64 {
+    if q.keys.len() > 0 { q.heap.len() } else { q.rows.len() - q.head }
+}
+
+priv fn rq_less(q: RecQueue, a: u64, b: u64) -> bool {
+    for k in q.keys {
+        let (col, desc, nulls) = k
+        let ord = compare_owned_term(nulls, desc, .Binary, q.rows[a].vals[col], q.rows[b].vals[col])
+        if ord is .Less { return true }
+        if ord is .Greater { return false }
+    }
+    a < b
+}
+
+priv fn rq_push(mut q: RecQueue, move row: OutRow) {
+    q.rows.push(move row)
+    if q.keys.len() == 0 { return }
+    let i: u64 = q.rows.len() - 1
+    q.heap.push(i)
+    let at: u64 = q.heap.len() - 1
+    while at > 0 {
+        let up: u64 = (at - 1) / 2
+        if !rq_less(q, q.heap[at], q.heap[up]) { break }
+        q.heap.swap(at, up)
+        at = up
+    }
+}
+
+priv fn rq_pop(mut q: RecQueue) -> OutRow {
+    if q.keys.len() == 0 {
+        let i: u64 = q.head
+        q.head += 1
+        let row: OutRow = std.mem.replace(mut q.rows[i], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
+        if q.head == q.rows.len() {
+            q.rows.clear()
+            q.head = 0
+        }
+        return row
+    }
+    let top: u64 = q.heap[0]
+    let last: u64 = q.heap.len() - 1
+    q.heap.swap(0, last)
+    q.heap.truncate(last)
+    let at: u64 = 0
+    loop {
+        let l: u64 = 2 * at + 1
+        if l >= q.heap.len() { break }
+        let r: u64 = l + 1
+        let m: u64 = if r < q.heap.len() && rq_less(q, q.heap[r], q.heap[l]) { r } else { l }
+        if !rq_less(q, q.heap[m], q.heap[at]) { break }
+        q.heap.swap(m, at)
+        at = m
+    }
+    std.mem.replace(mut q.rows[top], OutRow { vals: [], keys: [], ord: 0, bytes: 0 })
+}
+
+/// A row's UNION key: equal values (1 and 1.0, or texts equal under the
+/// column's collation) make the same key.
+priv fn rec_row_key(row: OutRow, cols: [ColSpec], mut key: std.bytes.Bytes) {
+    key.clear()
+    for j in 0..cols.len {
+        let v: OwnedVal = row.vals[j]
+        let slice: [u8] = match v { .Text(s) => s.view_of(), .Blob(s) => s.view_of(), _ => b"" }
+        let coll: Collation = if cols[j].has_coll { cols[j].coll } else { .Binary }
+        append_key(owned_ref(v, 0, .Literals), Buf { row: b"", lits: slice, agg: b"" }, coll, mut key)
+    }
+}
+
+/// The scope a CTE body sees outer columns through, as eval_derived_with_outer gives it.
+priv fn rec_outer(mut q: Query, env: Scope) {
+    if q.outer is .None {
+        q.outer = env.outer.clone()
+        q.outer_extra = env.outer_extra.clone()
+    }
+}
+
+/// Bytes a queued or returned row is charged: what a relation row is.
+priv fn rec_row_bytes(row: OutRow) -> u64 { row.bytes }
+
+/// Runs a recursive CTE as SQLite does: the setup arm's rows go into a
+/// queue; each row taken from it is returned (past the body's OFFSET,
+/// up to its LIMIT) and handed alone to every recursive arm as the CTE's
+/// content, whose rows join the queue (under UNION, only rows not seen
+/// before). Queued and returned rows are charged to `env.retained`, so a
+/// recursion that never ends stops at the scope's memory limit.
+priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body: Query, plan: RecursivePlan,
+                       columns: [str], depth: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    let table: u64 = env.bindings[id.raw].table
+    // An outer `SELECT ... FROM <this CTE> LIMIT n` wants only its first rows.
+    let cap: Option<u64> = match env.rec_cap { .Some((b, n)) => if b == id.raw { .Some(n) } else { .None }, .None => .None }
+    env.rec_cap = .None
+    let saved_statements: u64 = env.statements
+    let out: Relation = relation()
+    for ai in 0..plan.setup {
+        let setup: Query = child_query(mut env, body.arms[ai].sql, body.arms[ai].base)?
+        rec_outer(mut setup, env)
+        let got: Relation = relation()
+        let sink = Output.memory()
+        let _ = run_query(mut p, mut setup, s, mut env, Run { destination: .Typed, depth }, mut got, mut sink)?
+        if ai == 0 {
+            out = move got
+        } else {
+            // sqlite3: "SELECTs to the left and right of UNION ALL do not
+            // have the same number of result columns".
+            if got.cols.len() != out.cols.len() { fail Error.Sql { at: 0 } }
+            for row in move got.rows { out.rows.push(move row) }
+        }
+    }
+    let width: u64 = out.cols.len()
+    let queue = RecQueue {}
+    for k in body.order {
+        queue.keys.push((recursive_order_col(body, k, out.cols.view_of())?, k.desc, k.nulls))
+    }
+    name_relation(mut out, columns, env.hash_key)?
+    let seen = std.SecureMap.with_key<Vec<u8>, u8>(env.hash_key)
+    let key = std.bytes.Bytes.new()
+    let charged: u64 = 0
+    defer { env.retained -= charged }
+    let first: Vec<OutRow> = std.mem.replace(mut out.rows, [])
+    out.retained = 0
+    for row in move first {
+        if plan.dedup {
+            rec_row_key(row, out.cols.view_of(), mut key)
+            if (try seen.index_of_slice(key.view_of())).ok() is .Some { continue }
+            charge(mut env.retained, key.len() + 64)?
+            charged += key.len() + 64
+            seen.insert(own_bytes(key.view_of()), 1)
+        }
+        let b: u64 = rec_row_bytes(row)
+        charge(mut env.retained, b)?
+        charged += b
+        rq_push(mut queue, move row)
+    }
+    let skip_left: u64 = body.offset
+    let lim: Option<u64> = body.limit
+    let emitted: u64 = 0
+    defer { env.tables[table] = relation() }
+    while rq_len(queue) > 0 {
+        if lim is .Some(l) && emitted >= l { break }
+        if cap is .Some(c) && emitted >= c {
+            env.rec_capped = true
+            break
+        }
+        // Rows taken this round: one, or under `batch` as many as are queued
+        // and still wanted.
+        let take: u64 = if plan.batch {
+            let n: u64 = rq_len(queue)
+            let want: Option<u64> = match (lim, cap) {
+                (.Some(l), .Some(c)) => .Some(std.num.min(l, c)),
+                (.Some(l), .None) => .Some(l),
+                (.None, .Some(c)) => .Some(c),
+                (.None, .None) => .None,
+            }
+            match want {
+                .Some(w) => std.num.min(n, skip_left + (w - emitted)),
+                .None => n,
+            }
+        } else { 1 }
+        let cur = relation()
+        cur.cols = out.cols.clone()
+        let stop: bool = false
+        for _ in 0..take {
+            let row: OutRow = rq_pop(mut queue)
+            let b: u64 = rec_row_bytes(row)
+            if skip_left > 0 {
+                skip_left -= 1
+            } else {
+                out.rows.push(row.clone())
+                out.retained += b
+                charge(mut env.retained, b)?
+                charged += b
+                emitted += 1
+                if lim is .Some(l) && emitted >= l { stop = true }
+                if cap is .Some(c) && emitted >= c {
+                    stop = true
+                    env.rec_capped = true
+                }
+            }
+            charged -= b
+            env.retained -= b
+            cur.rows.push(move row)
+            if stop { break }
+        }
+        if stop { break }
+        env.tables[table] = move cur
+        env.bindings[id.raw].state = .Ready
+        for arm in plan.arms {
+            let aq: Query = arm.clone()
+            rec_outer(mut aq, env)
+            let got: Relation = relation()
+            let asink = Output.memory()
+            // Each run is a step of this CTE, not another statement.
+            env.statements = saved_statements
+            let r = try { run_query(mut p, mut aq, s, mut env, Run { destination: .Typed, depth }, mut got, mut asink)? }
+            if r is .Err(e) {
+                env.bindings[id.raw].state = .Resolving
+                fail e
+            }
+            // sqlite3: "SELECTs to the left and right of UNION ALL do not
+            // have the same number of result columns".
+            if got.cols.len() != width {
+                env.bindings[id.raw].state = .Resolving
+                fail Error.Sql { at: 0 }
+            }
+            for row in move got.rows {
+                if plan.dedup {
+                    rec_row_key(row, out.cols.view_of(), mut key)
+                    if (try seen.index_of_slice(key.view_of())).ok() is .Some { continue }
+                    charge(mut env.retained, key.len() + 64)?
+                    charged += key.len() + 64
+                    seen.insert(own_bytes(key.view_of()), 1)
+                }
+                let b: u64 = rec_row_bytes(row)
+                charge(mut env.retained, b)?
+                charged += b
+                rq_push(mut queue, move row)
+            }
+        }
+        env.bindings[id.raw].state = .Resolving
+    }
+    out
+}
+
+/// The row cap for a query that only reads the first rows of one CTE:
+/// `SELECT cols FROM c LIMIT n [OFFSET m]`, no WHERE, join, grouping,
+/// ordering, DISTINCT, window or subquery. SQLite stops a recursive CTE
+/// there, so one that never ends on its own still answers.
+priv fn rec_cap_for(q: Query, env: Scope) -> Option<(u64, u64)> {
+    let .Some(n) = q.limit else { return .None }
+    if q.sources.len() != 1 || q.arms.len() > 0 || q.filter is .Some || q.group_by.len() > 0 || q.agg_args.len() > 0 ||
+        q.order.len() > 0 || q.distinct || has_win_syntax(q) || q.subqueries.len() > 0 || q.bounds.len() > 0 { return .None }
+    let src = q.sources[0]
+    if src.sql.len > 0 || !(src.tvf_kind is .None) || src.in_main { return .None }
+    let .Some(id) = lookup_cte(env, src.name) else { return .None }
+    let want: u64 = if n > std.u64.MAX - q.offset { std.u64.MAX } else { n + q.offset }
+    .Some((id.raw, want))
+}

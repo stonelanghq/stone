@@ -1,0 +1,92 @@
+namespace bsqlite;
+
+/// Rows of `sql` as "a,b;c,d", or "ERR:<kind>".
+priv fn rq_rows(mut db: Database, sql: str, params: [OwnedVal]) -> str needs { std.sys.Fs } {
+    let r = try {
+        let rs = db.query_params(sql, params)?
+        let out: str = ""
+        for i in 0..rs.rows.len() {
+            if i > 0 { out.push(";") }
+            for c in 0..rs.rows[i].vals.len() {
+                if c > 0 { out.push(",") }
+                match rs.rows[i].vals[c] {
+                    .Null => out.push("NULL"),
+                    .Int(n) => out.push("$n"),
+                    .Real(f) => out.push("$f"),
+                    .Text(b) => out.push(std.text.from_utf8_slice(b.view_of()) ?? "?"),
+                    .Blob(b) => out.push("x${b.len()}"),
+                }
+            }
+        }
+        out
+    }
+    match r { .Ok(s) => s, .Err(e) => "ERR:${tp_err(e)}" }
+}
+
+priv fn rq_fill(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE e(a, b); INSERT INTO e VALUES (1,2),(2,3),(3,1),(3,4),(4,5),(5,NULL),(6,6); CREATE TABLE emp(id INTEGER PRIMARY KEY, boss, name TEXT); INSERT INTO emp VALUES (1,NULL,'Ann'),(2,1,'bob'),(3,1,'Cy'),(4,2,'dee'),(5,2,'Ed'),(6,4,'fay'),(7,3,'gus'); CREATE TABLE t(x); INSERT INTO t VALUES (1),(2),(3);")?
+}
+
+test "a recursive CTE gives sqlite3's rows: counting, graphs, UNION cycles, the queue's ORDER BY, LIMIT and OFFSET" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/recursive.db", "/")?
+        defer Database.close(move db)
+        rq_fill(mut db)?
+        // sqlite3 3.55.0's answers (rdiff.sh).
+        let cases: [(str, str)] = [
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<5) SELECT group_concat(i) FROM c", "1,2,3,4,5"),
+            // Without RECURSIVE too.
+            ("WITH c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<3) SELECT group_concat(i) FROM c", "1,2,3"),
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<100000) SELECT count(*), sum(i) FROM c", "100000,5000050000"),
+            // e has a cycle 1 -> 2 -> 3 -> 1: UNION stops it.
+            ("WITH RECURSIVE r(n) AS (SELECT 1 UNION SELECT b FROM e, r WHERE e.a = r.n) SELECT group_concat(n) FROM r", "1,2,3,4,5"),
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION SELECT i % 3 + 1 FROM c) SELECT group_concat(i) FROM c", "1,2,3"),
+            ("WITH RECURSIVE c(i) AS (SELECT 1.0 UNION SELECT 1 FROM c) SELECT group_concat(i) FROM c", "1.0"),
+            // The queue's ORDER BY: depth-first down the tree.
+            ("WITH RECURSIVE sub(id, name, lvl) AS (SELECT id, name, 0 FROM emp WHERE boss IS NULL UNION ALL SELECT emp.id, emp.name, lvl+1 FROM emp JOIN sub ON emp.boss = sub.id ORDER BY 3 DESC) SELECT group_concat(name || lvl) FROM sub", "Ann0,bob1,dee2,fay3,Ed2,Cy1,gus2"),
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c ORDER BY 1 DESC LIMIT 5) SELECT group_concat(i) FROM c", "1,2,3,4,5"),
+            // Two recursive arms take each row in turn.
+            ("WITH RECURSIVE c(i, d) AS (SELECT 1, 0 UNION ALL SELECT i*2, d+1 FROM c WHERE d < 3 UNION ALL SELECT i*2+1, d+1 FROM c WHERE d < 3) SELECT group_concat(i) FROM c", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"),
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT i+2 FROM c WHERE i<5) SELECT group_concat(i) FROM c", "1,2,3,4,5,6"),
+            // LIMIT and OFFSET on the body; OFFSET rows still recurse.
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c LIMIT 3 OFFSET 1) SELECT group_concat(i) FROM c", "2,3,4"),
+            // No end of its own: an outer LIMIT stops it, as in SQLite.
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT i FROM c LIMIT 3 OFFSET 2", "3;4;5"),
+            // Outer columns in the body.
+            ("SELECT x, (WITH RECURSIVE c(i) AS (SELECT x UNION ALL SELECT i+1 FROM c WHERE i < x + 2) SELECT group_concat(i) FROM c) FROM t", "1,1,2,3;2,2,3,4;3,3,4,5"),
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<5) SELECT * FROM (SELECT i FROM c LIMIT 2), (SELECT count(*) FROM c)", "1,5;2,5"),
+            // Read twice: the capped read doesn't stand in for the whole CTE.
+            ("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 3) SELECT a.i, b.i FROM c a JOIN c b ON b.i >= a.i ORDER BY 1, 2", "1,1;1,2;1,3;2,2;2,3;3,3"),
+        ]
+        for i in 0..cases.len {
+            let (sql, want) = cases[i]
+            assert "$sql => ${rq_rows(mut db, sql, [])}" == "$sql => $want"
+        }
+        assert rq_rows(mut db, "WITH RECURSIVE c(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM c WHERE i < ?2) SELECT group_concat(i) FROM c", [.Int(3), .Int(6)]) == "3,4,5,6"
+    }
+}
+
+test "a recursive CTE refuses what sqlite3 refuses, and stops a recursion that never ends at the memory limit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/recursive-err.db", "/")?
+        defer Database.close(move db)
+        rq_fill(mut db)?
+        // sqlite3 3.55.0: multiple references to recursive table; recursive
+        // aggregate queries not supported; circular reference (twice); the
+        // two sides of UNION ALL differ in columns; ORDER BY names a column
+        // the setup arm doesn't have.
+        for sql in [
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c, c AS c2 WHERE i<3) SELECT * FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT max(i)+1 FROM c WHERE i<3) SELECT * FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT i+1 FROM c UNION ALL SELECT 1) SELECT * FROM c LIMIT 3",
+            "WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM b WHERE n<5), b(n) AS (SELECT n FROM a) SELECT * FROM a",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1, 2 FROM c WHERE i<3) SELECT * FROM c",
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i < 3 ORDER BY i DESC) SELECT group_concat(i) FROM c",
+        ] {
+            assert "$sql => ${rq_rows(mut db, sql, [])}".starts_with("$sql => ERR:")
+        }
+        // sqlite3 never returns from these; here they stop with an error.
+        assert (try db.query("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c) SELECT count(*) FROM c")) is .Err(.ResourceLimit)
+        assert (try db.query("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i FROM c) SELECT count(*) FROM c")) is .Err(.ResourceLimit)
+    }
+}
