@@ -65,3 +65,44 @@ test "a statement CTE that can vary, and a WITH inside a trigger body, are refus
         assert (try db.exec("CREATE TABLE log(m); CREATE TRIGGER tz AFTER INSERT ON z BEGIN WITH c AS (SELECT 1) INSERT INTO log SELECT * FROM c; END;")) is .Err(.Sql(_))
     }
 }
+
+test "a WITH write statement: a CTE named REPLACE, parameters, RETURNING, and CTEs SQLite runs once refused" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/with-dml-review.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE z(q INTEGER PRIMARY KEY, v); CREATE TABLE t(k, n); INSERT INTO t VALUES (1, 1), (2, 2), (3, 3); CREATE TABLE u(k, w); CREATE VIEW rv AS SELECT random() r;")?
+        // REPLACE may name a CTE: these are reads (sqlite3 3.55.0: 1, 2).
+        assert cw_tsv(mut db, "WITH replace(x) AS (SELECT 1) SELECT x FROM replace")? == "1\n"
+        assert cw_tsv(mut db, "WITH c AS (SELECT 1), replace(x) AS (SELECT 2) SELECT x FROM replace")? == "2\n"
+        // A subquery in a CTE body isn't one in the VALUES list.
+        let _ = db.exec("WITH c AS (SELECT (SELECT 1)) INSERT INTO z(v) VALUES (1), (2);")?
+        assert cw_tsv(mut db, "SELECT count(*) FROM z")? == "2\n"
+        let _ = db.exec("DELETE FROM z;")?
+        assert cw_tsv(mut db, "WITH c AS (SELECT 1) INSERT INTO z VALUES (40, 'r') RETURNING q")? == "40\n"
+        assert cw_tsv(mut db, "WITH c AS (SELECT 1) INSERT INTO z VALUES (40, 's') ON CONFLICT(q) DO UPDATE SET v = 'u' RETURNING v")? == "u\n"
+        // Bare `?` numbers left to right across the CTE list and the source.
+        let st = db.prepare("WITH c(i) AS (SELECT ?) INSERT INTO z SELECT ?, i FROM c;")?
+        let ran = try {
+            st.bind(1, .Int(7))?
+            st.bind(2, .Int(31))?
+            let _ = st.step(mut db)?
+        }
+        checked_finish(move st, mut db)?
+        if ran is .Err(e) { fail e }
+        assert cw_tsv(mut db, "SELECT q, v FROM z WHERE q = 31")? == "31\t7\n"
+        // SQLite evaluates a CTE used twice once per statement; here each
+        // subquery runs it, so a body whose result can change mid-statement
+        // is refused: one that reads the target (sqlite3 gives 6,6,6 here)...
+        assert (try db.exec("WITH c AS (SELECT sum(n) s FROM t) UPDATE t SET n = (SELECT s FROM c WHERE t.k > 0) + (SELECT s FROM c WHERE t.k > 0) * 0;")) is .Err(.Unsupported)
+        // ... one that reads a view (rv calls random()) ...
+        assert (try db.exec("WITH c AS MATERIALIZED (SELECT r FROM rv) UPDATE z SET v = (SELECT r FROM c) - (SELECT r FROM c);")) is .Err(.Unsupported)
+        // ... and any, when a trigger or a foreign key action on the target
+        // writes another table mid-statement.
+        let _ = db.exec("CREATE TRIGGER tz AFTER UPDATE ON z BEGIN INSERT INTO u VALUES (new.q, 1); END;")?
+        assert (try db.exec("WITH c AS (SELECT count(*) m FROM u) UPDATE z SET v = (SELECT m FROM c) + (SELECT m FROM c);")) is .Err(.Unsupported)
+        let _ = db.exec("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE ch(pid REFERENCES p(id) ON DELETE CASCADE); INSERT INTO p VALUES (1), (2); INSERT INTO ch VALUES (1), (2);")?
+        assert (try db.exec("WITH c AS (SELECT count(*) m FROM ch) DELETE FROM p WHERE id < (SELECT m FROM c) + (SELECT m FROM c);")) is .Err(.Unsupported)
+        // The same shapes without the risk still run: t isn't written here.
+        let _ = db.exec("WITH c AS (SELECT sum(n) s FROM t) UPDATE u SET w = (SELECT s FROM c) + (SELECT s FROM c);")?
+    }
+}

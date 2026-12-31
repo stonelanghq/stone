@@ -250,11 +250,11 @@ priv fn is_dml_verb(b: [u8], t: Token) -> bool {
     tok_is(b, t, "INSERT") || tok_is(b, t, "REPLACE") || tok_is(b, t, "UPDATE") || tok_is(b, t, "DELETE")
 }
 
-/// The statement's verb: `t` itself, or for a leading WITH the first
-/// SELECT, VALUES, INSERT, REPLACE, UPDATE or DELETE outside the CTE
-/// list's parentheses (the list has only names, AS, NOT, MATERIALIZED,
-/// RECURSIVE, commas and parenthesized columns and bodies at that level).
-/// An unbalanced `)`, a `;` or the end comes back as is.
+/// The statement's verb: `t` itself, or for a leading WITH the token after
+/// the CTE list, which ends at a depth-0 `)` that neither `,` (another CTE)
+/// nor `AS` (after a column list) follows. A CTE may be named REPLACE or
+/// VALUES, so a verb is never taken from inside the list. An unbalanced `)`,
+/// a `;` or the end comes back as is.
 priv fn statement_verb(b: [u8], t: Token) -> Token {
     if !tok_is(b, t, "WITH") { return t }
     let depth: u64 = 0
@@ -264,12 +264,45 @@ priv fn statement_verb(b: [u8], t: Token) -> Token {
         else if tok_punct(b, u, ')') {
             if depth == 0 { return u }
             depth -= 1
-        } else if depth == 0 {
-            if tok_punct(b, u, ';') || tok_is(b, u, "SELECT") || tok_is(b, u, "VALUES") || is_dml_verb(b, u) { return u }
-        }
+            if depth == 0 {
+                let n: Token = lex_at(b, tok_after(u))
+                if !tok_punct(b, n, ',') && !tok_is(b, n, "AS") { return n }
+            }
+        } else if depth == 0 && tok_punct(b, u, ';') { return u }
         u = lex_at(b, tok_after(u))
     }
     u
+}
+
+/// is_read, for a statement whose verb the caller already has.
+priv fn read_verb(b: [u8], t: Token, verb: Token) -> bool {
+    if tok_is(b, t, "WITH") { return !is_dml_verb(b, verb) }
+    tok_is(b, t, "SELECT") || tok_is(b, t, "VALUES")
+}
+
+/// Whether `sql` has an identifier token naming `name`.
+priv fn sql_has_name(sql: str, name: str) -> bool {
+    let b: [u8] = sql
+    let t: Token = lex_at(b, 0)
+    while t.kind != TK_END && t.kind != TK_BAD {
+        if is_ident_token(t) && name_eq(span_text(b, t), name) { return true }
+        t = lex_at(b, tok_after(t))
+    }
+    false
+}
+
+/// A statement CTE an UPDATE or DELETE can't run the way SQLite does.
+/// SQLite runs a CTE used once inside the subquery that uses it (again for
+/// each row of a correlated one), as here, but evaluates a CTE used twice
+/// once per statement. The two agree unless the body can give another
+/// result between runs: it calls random() or a change counter, reads the
+/// table being written, or reads a view (which may do either). Triggers and
+/// foreign-key actions on the target, which write other tables, are checked
+/// when the statement runs (statement_ctes_settled).
+priv fn statement_cte_risky(cat: Catalog, sql: str, target: str) -> bool {
+    if cte_body_varies(sql) || sql_has_name(sql, target) { return true }
+    for v in cat.schema.views { if sql_has_name(sql, v.name) { return true } }
+    false
 }
 
 /// A write statement's own `WITH` list, parsed into CommonTables whose
@@ -406,7 +439,7 @@ priv fn scan_extent(sql: [u8], main: Token, mut out: TokenSink) -> SqlExtent fai
             depth += 1
             prev = .LParen
         } else {
-            let in_body = conflict is .None && ret is .None
+            let in_body = conflict is .None && ret is .None && t.off >= verb.off
             if in_body {
                 match prev {
                     .LParen => if depth >= 2 && is_read(sql, t) { has_subquery = true },
@@ -683,7 +716,7 @@ priv fn compile_change(sql: [u8], cat: Catalog, update: bool, slots: Option<Slot
     q.projected = q.exprs.len()
     if p.consume("WHERE") { q.filter = .Some(parse_expr(mut p, mut q, 0)?) }
     if q.subqueries.len() > 0 {
-        for c in with { if cte_body_varies(c.sql) { fail Error.Unsupported } }
+        for c in with { if statement_cte_risky(cat, c.sql, name) { fail Error.Unsupported } }
     }
     attach_statement_ctes(mut q, with.view_of())
     let deferred: bool = q.subqueries.len() != 0 && (dest is .Table(_) || dest is .Virtual(_))
@@ -898,7 +931,8 @@ priv fn compile(sql: str, cat: Catalog, params: [OwnedVal]) -> Program fails { E
 priv fn compile_session(sql: str, cat: Catalog, params: [OwnedVal], views: [ViewSource]) -> Program fails { Error } {
     let b: [u8] = sql
     let t = lex_at(b, 0)
-    if is_read(b, t) {
+    let verb = statement_verb(b, t)
+    if read_verb(b, t, verb) {
         let q = statement_with_key(sql, params, cat.schema.hash_key)?
         let holes: Vec<Hole> = []
         let kind = SS_SELECT
@@ -912,7 +946,6 @@ priv fn compile_session(sql: str, cat: Catalog, params: [OwnedVal], views: [View
         }
     }
     if params.len != 0 { fail Error.Usage }
-    let verb = statement_verb(b, t)
     if tok_is(b, verb, "INSERT") || tok_is(b, verb, "REPLACE") { return compile_insert(sql, cat, .None, .None, views)? }
     if tok_is(b, verb, "UPDATE") { return compile_change(sql, cat, true, .None, views)? }
     if tok_is(b, verb, "DELETE") { return compile_change(sql, cat, false, .None, views)? }
@@ -936,6 +969,7 @@ priv fn ss_program_bytes(prog: Program) -> u64 {
         .Select(q) => n += ss_query_bytes(q)
         .Update(m) | .Delete(m) => {
             n += ss_query_bytes(m.query) + m.targets.len() * 8 + m.indexes.len() * 4
+            for sub in m.query.subqueries { n += cte_list_bytes(sub.with.view_of()) }
             if m.alias is .Some(a) { n += a.len }
             for name in m.mentioned { n += name.len + 32 }
             if m.returning is .Some(r) { n += ss_query_bytes(r) }
@@ -945,7 +979,18 @@ priv fn ss_program_bytes(prog: Program) -> u64 {
             if i.upsert is .Some(plan) { n += upsert_bytes(plan) }
             if i.input is .Select(q) { n += ss_query_bytes(q) }
             if i.returning is .Some(r) { n += ss_query_bytes(r) }
+            n += cte_list_bytes(i.with.view_of())
         }
+    }
+    n
+}
+
+/// Bytes a statement's WITH list adds to a cached program.
+priv fn cte_list_bytes(with: [CommonTable]) -> u64 {
+    let n: u64 = 0
+    for c in with {
+        n += 64 + c.name.len + c.sql.len + c.definition.len
+        for col in c.columns { n += col.len + 24 }
     }
     n
 }
@@ -1011,7 +1056,7 @@ priv fn cache_match_with(cache: Programs, sql: str, epoch: Epoch, params: [Owned
     let first: u8 = 0
     let second: u8 = 0
     let verb = statement_verb(b, t)
-    if is_read(b, t) { first = SS_SELECT; second = SS_POINT }
+    if read_verb(b, t, verb) { first = SS_SELECT; second = SS_POINT }
     else if tok_is(b, verb, "INSERT") || tok_is(b, verb, "REPLACE") { first = SS_INSERT }
     else if tok_is(b, verb, "UPDATE") || tok_is(b, verb, "DELETE") { first = SS_CHANGE; second = SS_OPERAND }
     if ss_match_kind(cache, sql, epoch, params, first, mut key)? is .Some(id) { return .Some(id) }

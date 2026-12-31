@@ -140,6 +140,36 @@ priv fn mu_next_id(mut p: Pager, primary: TreeSpec, name: str, mut d: Decode) ->
     fail Error.ResourceLimit
 }
 
+/// An UPDATE or DELETE whose subqueries read a statement CTE, on a target
+/// with a trigger or a foreign key action that this statement fires: those
+/// write other tables mid-statement, which a CTE body may read (see
+/// statement_cte_risky). An UPDATE OR REPLACE also deletes.
+priv fn statement_ctes_settled(cat: Catalog, prog: Program) fails { Error } {
+    let update: bool = prog.body is .Update
+    let m: Mutation = match prog.body { .Update(m) | .Delete(m) => m, _ => return }
+    let any: bool = for sub in m.query.subqueries { if sub.with.len() > 0 { break true } } else { false }
+    if !any { return }
+    let .Some(objects) = cat.objects else { return }
+    let deletes: bool = !update || m.policy == .Some(.Replace)
+    let target: ObjectRef = match m.target {
+        .Table(id) => table_object(cat, id)?,
+        .View(o) | .Virtual(o) => o,
+    }
+    for rule in objects.triggers {
+        if rule.target != target { continue }
+        if (update && rule.verb is .Update) || (deletes && rule.verb is .Delete) { fail Error.Unsupported }
+    }
+    if m.target is .Table(id) {
+        let name: str = cat.schema.tables[id.raw].name
+        for r in objects.references {
+            if !name_eq(r.parent_name, name) { continue }
+            if (update && !(r.update is .NoAction | .Restrict)) || (deletes && !(r.remove is .NoAction | .Restrict)) {
+                fail Error.Unsupported
+            }
+        }
+    }
+}
+
 priv fn mu_source(mut p: Pager, cat: Catalog, query: Query, with: [CommonTable], arity: u64, input: DmlInput, mut e: ExecScratch, mut rows: Spool) needs { std.sys.Fs } fails { Error } {
     // Freeze the input before editing, including a self-insert. Physical
     // scans feed the spool one row at a time instead of building a RowSet.
@@ -1137,6 +1167,7 @@ priv fn execute_dml(mut p: Pager, cat: Catalog, prog: Program, sql: [u8], src: D
     } else if !p.trusted_schema {
         prepare_triggers(mut p, cat, mut state, prog)?
     }
+    statement_ctes_settled(cat, prog)?
     let (returning, single_insert) = match prog.body {
         .Select(_) => fail Error.Usage,
         .Insert(ins) => {
