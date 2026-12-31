@@ -21,8 +21,8 @@ fn item(move node: std.js.Value) -> Item { Item { node: move node, done: std.js.
 
 ## The loader
 
-Vial never sees the JavaScript value itself. The loader keeps values in an array, `H`, and a `Value`
-is an index into it. **Every import that takes or returns a `Value` must go through `H`:**
+Your code never sees the JavaScript value. The loader keeps values in an array, `H`, and a `Value` is
+an index into it. **Every import that takes or returns a `Value` must go through `H`:**
 
 - An argument is the value's index: read `H[i]`. Don't keep the index after the call returns.
 - A result gets an index of its own, passed as one more last argument. Store the result there and
@@ -35,7 +35,7 @@ export function load(bytes) {
   const H = [null, undefined, true, false]
   let memory
   const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
-    'vial:js': {
+    'stone:js': {
       copy: (from, to) => { H[to] = H[from] },
       clear: (at, n) => { for (const i of new Uint32Array(memory.buffer, at, n)) H[i] = undefined },
     },
@@ -48,7 +48,7 @@ export function load(bytes) {
 }
 ```
 
-A module that uses `std.js` imports `copy` and `clear` from `vial:js`. Your own ops come from `env`
+A module that uses `std.js` imports `copy` and `clear` from `stone:js`. Your own ops come from `env`
 under their C names, and need `ffi.symbols` and `wasm: Link { ld_flags: ["--allow-undefined"] }`.
 
 See also: `blood guide ffi`, `blood guide ownership`.
