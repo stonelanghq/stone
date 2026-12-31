@@ -2250,6 +2250,183 @@ runChecks(we, (n, a) => { bump = (bump + a - 1) & ~(a - 1); const p = bump; bump
     }
 }
 
+/// Uses `std.js.Value` in every place an owner can live, and drops it in every order.
+priv const JS_VALUES_SRC: str = """
+namespace jsv
+
+extern service Page {
+    fn make(n: u32) -> std.js.Value = "make"
+    fn number(v: std.js.Value) -> u32 = "number"
+    fn is(a: std.js.Value, b: std.js.Value) -> bool = "is"
+}
+
+struct Row { name: std.js.Value, id: u32 }
+enum Cell { Empty, One(std.js.Value), Two { a: std.js.Value, b: std.js.Value } }
+
+@export("jsv_churn")
+pub fn churn(n: u32) -> u32 {
+    provide { Page } { for i in 0..n { let _v = Page.make(i) } }
+    std.js.live()
+}
+
+@export("jsv_moves")
+pub fn moves() -> u32 {
+    provide { Page } {
+        let first = Page.make(7)
+        let second = first.clone()
+        let list: Vec<std.js.Value> = []
+        list.push(move first)
+        list.push(second.clone())
+        let row = Row { name: move second, id: 1 }
+        let back = list.pop() ?? std.js.null()
+        if std.js.live() != 3 || !Page.is(back, row.name) || !Page.is(list[0], row.name) { return 0 }
+        Page.number(row.name)
+    }
+}
+
+/// Three owners of one JavaScript value, dropped in order `order`, then the last one read.
+@export("jsv_order")
+pub fn order(order: u32) -> u32 {
+    provide { Page } {
+        let a = Page.make(40 + order)
+        let list = [a.clone()]
+        let row = Row { name: a.clone(), id: order }
+        match order {
+            0 => { drop(move a); drop(move list); Page.number(row.name) }
+            1 => { drop(move a); drop(move row); Page.number(list[0]) }
+            2 => { drop(move list); drop(move a); Page.number(row.name) }
+            3 => { drop(move list); drop(move row); Page.number(a) }
+            4 => { drop(move row); drop(move a); Page.number(list[0]) }
+            _ => { drop(move row); drop(move list); Page.number(a) }
+        }
+    }
+}
+
+fn drop<T>(move _v: T) {}
+
+/// Holds `_v` until here: an owner drops after its last use.
+fn keep<T>(_v: T) {}
+
+/// Assigning over a value drops the old one, and an enum drops only the variant it holds.
+@export("jsv_assign")
+pub fn assign(n: u32) -> u32 {
+    provide { Page } {
+        let row = Row { name: Page.make(1), id: 0 }
+        let cell = Cell.Empty
+        for i in 0..n {
+            row.name = Page.make(i)
+            cell = if i % 2 == 0 { Cell.One(Page.make(i)) } else { Cell.Two { a: Page.make(i), b: row.name.clone() } }
+        }
+        let held = std.js.live()
+        if cell is .Two { b, .. } && !Page.is(b, row.name) { return 0 }
+        keep(row)
+        keep(cell)
+        held
+    }
+}
+
+/// A clone of a struct or a list clones each value it holds, and early returns drop what they own.
+@export("jsv_nested")
+pub fn nested(stop: bool) -> u32 {
+    provide { Page } {
+        let rows: Vec<Row> = [Row { name: Page.make(5), id: 1 }, Row { name: std.js.null(), id: 2 }]
+        let twice = rows.clone()
+        if stop {
+            let held = std.js.live()
+            keep(rows)
+            keep(twice)
+            return held
+        }
+        rows.clear()
+        Page.number(twice[0].name)
+    }
+}
+
+@export("jsv_live") pub fn live() -> u32 { std.js.live() }
+@export("jsv_flush") pub fn flush() { std.js.flush() }
+"""
+
+priv const JS_VALUES_CHECKS: str = """
+const fs = require('node:fs');
+const eq = (what, got, want) => { if (got !== want) { console.error(what + ': got ' + got + ', want ' + want); process.exit(1); } };
+const H = [null, undefined, true, false];
+let memory, copies = 0, clears = 0;
+const jsv = new WebAssembly.Module(fs.readFileSync(process.argv.at(-1)));
+const e = new WebAssembly.Instance(jsv, {
+  'vial:js': {
+    copy: (from, to) => { copies++; H[to] = H[from]; },
+    clear: (at, n) => { clears++; for (const slot of new Uint32Array(memory.buffer, at, n)) H[slot] = undefined; },
+  },
+  env: {
+    make: (n, out) => { made(out); H[out] = { n }; },
+    number: v => slot(v).n,
+    is: (a, b) => Object.is(slot(a), slot(b)) ? 1 : 0,
+  },
+  wasi_snapshot_preview1: { proc_exit: () => {} },
+}).exports;
+memory = e.memory;
+// Arguments are slot numbers, never the values, and a result has a slot of its own to go to.
+function slot(i) { eq('argument is a live slot', Number.isInteger(i) && i >= 0 && i < H.length, true); return H[i]; }
+function made(i) { eq('result slot is not a fixed one', Number.isInteger(i) && i > 3, true); }
+eq('moves', e.jsv_moves(), 7);
+eq('moves copies twice', copies, 2);
+eq('live after moves', e.jsv_live(), 0);
+for (let i = 0; i < 6; i++) { eq('order ' + i, e.jsv_order(i), 40 + i); eq('live after order ' + i, e.jsv_live(), 0); }
+eq('assign odd', e.jsv_assign(9), 2);
+eq('assign even', e.jsv_assign(10), 3);
+eq('live after assign', e.jsv_live(), 0);
+eq('early return', e.jsv_nested(1), 2);
+eq('nested', e.jsv_nested(0), 5);
+eq('live after nested', e.jsv_live(), 0);
+const slots = H.length;
+eq('a million rounds', e.jsv_churn(1000000), 0);
+eq('a million rounds reuse slots', H.length, slots);
+e.jsv_flush();
+eq('values left after flush', H.slice(4).filter(v => v !== undefined).length, 0);
+clears = 0;
+e.jsv_flush();
+eq('a second flush has nothing to clear', clears, 0);
+// An import that returns its value instead of storing it gives Vial nothing.
+const astray = new WebAssembly.Instance(jsv, {
+  'vial:js': { copy() {}, clear() {} },
+  env: { make: n => ({ n }), number: v => (H[v] === undefined ? 0 : 1), is: () => 0 },
+  wasi_snapshot_preview1: { proc_exit: () => {} },
+}).exports;
+eq('a returned value is dropped', astray.jsv_order(0), 0);
+"""
+
+@timeout(secs: 240)
+test "drive build: std.js.Value moves, clones and drops its slot in JS, and a native build refuses it" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { std.test.skip("requires non-Windows host and wasm-ld"); return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        hot_build_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"jsv\"\n    version: \"0.1.0\"\n    src: \"src\"\n    ffi: Ffi { symbols: [\"jsv_*\", \"make\", \"number\", \"is\"], wasm: Link { ld_flags: [\"--allow-undefined\"] } }\n}\n")?
+        hot_build_write("$dir/src/main.blood", JS_VALUES_SRC)?
+
+        for (triple, dev) in [("wasm32-unknown-unknown", false), ("wasm32-unknown-unknown", true), ("wasm32-wasip1", false)] {
+            let out = "$dir/jsv.wasm"
+            let cmd = Command.Build { entry: "jsv", out: out.clone(), target: triple.clone(), kind: .CDylib, dev }
+            let rep = tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?
+            if rep.code != 0 { std.os.eprint(rep.text)? }
+            assert rep.code == 0
+            let .Some(js) = bt_js_runtime() else { bt_skip_no_js(dir); return }
+            let ran = std.sys.Process.run_status(std.sys.argv_command([js, "-e", JS_VALUES_CHECKS, out]))?
+            if blood.drive_core.exit_code(ran.status) != 0 { std.os.eprint("$triple dev=$dev: ${ran.stderr}")? }
+            assert blood.drive_core.exit_code(ran.status) == 0
+        }
+
+        let host = blood.drive_core.host_target_triple()
+        let native = Command.Build { entry: "jsv", out: "$dir/jsv.native", target: host.clone(), kind: .CDylib }
+        let refused = tgt_run_with_std(tgt_inv("$dir/db", native), dir, mut std_lib, std_id)?
+        assert refused.code != 0
+        assert refused.text.contains("std.js.Value holds a JavaScript value, which exists only on wasm32, and is reachable on $host")
+    }
+}
+
 priv const PKG_IMAGE_WASM_SRC: str = """
 namespace img_wasm
 
