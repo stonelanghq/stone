@@ -1,0 +1,96 @@
+namespace bsqlite;
+
+/// One run of `sql` with the per-row runner's outer windows on or off: rows
+/// (or the error kind) and the windows read after the first.
+priv fn win_run(mut db: Database, sql: str, windows: bool) -> (str, u64) needs { std.sys.Fs } {
+    let extra: u64 = 0
+    let r = try {
+        fresh_catalog(mut db.session)?
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let q = parse_select(sql)?
+        let env = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: db.session.hash_key, no_outer_windows: !windows }
+        let rel = relation()
+        let out = Output.memory()
+        let res = try { run_query(mut db.session.pager, mut q, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut out)? }
+        extra = env.outer_windows
+        if res is .Err(e) { fail e }
+        let text: str = ""
+        for row in rel.rows {
+            for c in 0..row.vals.len() {
+                if c > 0 { text.push(",") }
+                match row.vals[c] {
+                    .Null => text.push("NULL"),
+                    .Int(i) => text.push("$i"),
+                    .Real(f) => text.push("$f"),
+                    .Text(b) => text.push(std.text.from_utf8_slice(b.view_of()) ?? "?"),
+                    .Blob(b) => text.push("x${b.len()}"),
+                }
+            }
+            text.push(";")
+        }
+        text
+    }
+    match r {
+        .Ok(text) => (text, extra),
+        .Err(e) => ("ERR:${tp_err(e)}", extra),
+    }
+}
+
+test "a per-row runner reads its outer rows in windows with the same rows and errors" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/outer-windows.db", "/")?
+        defer Database.close(move db)
+        cw_fill(mut db)?
+        // 1,000 outer rows: four windows of 256. w.s is JSON except at 777.
+        let _ = db.exec("CREATE TABLE w(a INTEGER PRIMARY KEY, g INT, s TEXT); BEGIN;")?
+        let st = db.prepare("INSERT INTO w VALUES (?1, ?1 % 13, CASE WHEN ?1 = 777 THEN 'bad' ELSE '[' || ?1 || ']' END);")?
+        let filled = try {
+            for i in 1i64..1001 {
+                st.reset(mut db)?
+                st.bind(1, .Int(i))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        let wide: [str] = [
+            // The child reads the same table the outer scan walks.
+            "SELECT count(*), sum(d.a) FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a > d.a AND x.a < d.a + 3 AND x.g = (d.g + 1) % 13)",
+            "SELECT group_concat(d.a) FROM w d WHERE (SELECT count(*) FROM w x WHERE x.a BETWEEN d.a - 2 AND d.a + 2) < 5",
+            "SELECT d.a, (SELECT max(x.g) FROM w x WHERE x.a > d.a AND x.a <= d.a + 4) FROM w d WHERE d.a % 97 = 0",
+            // LIMIT and OFFSET across window edges, and stopping early.
+            "SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) LIMIT 300 OFFSET 250",
+            "SELECT d.a, (SELECT count(*) FROM w x WHERE x.a < d.a + 2 AND x.a > d.a - 2) FROM w d LIMIT 10 OFFSET 500",
+            "SELECT d.a FROM w d WHERE d.a > 200 AND EXISTS (SELECT 1 FROM w x WHERE x.a = d.a * 2) LIMIT 3",
+            "SELECT count(*) FROM (SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) LIMIT 512)",
+            // An error on row 777: same error either way, and no error when a
+            // LIMIT stops before it.
+            "SELECT count(*) FROM w d WHERE (SELECT json(x.s) FROM w x WHERE x.a = d.a + 0) IS NOT NULL",
+            "SELECT d.a, (SELECT json(x.s) FROM w x WHERE x.a = d.a + 0) FROM w d LIMIT 5 OFFSET 770",
+            "SELECT d.a FROM w d WHERE (SELECT json(x.s) FROM w x WHERE x.a = d.a + 0) IS NOT NULL LIMIT 3 OFFSET 700",
+            // Read whole: descending rowid order, ORDER BY, an index-free join.
+            "SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) ORDER BY d.a DESC LIMIT 4",
+            "SELECT d.a FROM w d WHERE EXISTS (SELECT 1 FROM w x WHERE x.a = d.a + 1) ORDER BY d.g, d.a LIMIT 4",
+        ]
+        let extra_total: u64 = 0
+        for sql in wide {
+            let (whole, _) = win_run(mut db, sql, false)
+            let (win, extra) = win_run(mut db, sql, true)
+            assert "$sql => $win" == "$sql => $whole"
+            extra_total += extra
+        }
+        assert extra_total >= 10
+        // The 120-row correlated set fits one window; it must not change either.
+        for sql in [
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)",
+            "SELECT d.g, count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 50) GROUP BY d.g HAVING count(*) > 2 ORDER BY 2 DESC, 1",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a) LIMIT 4 OFFSET 3",
+            "SELECT d.a, (SELECT count(*) FROM u WHERE u.k < d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 105)",
+        ] {
+            let (whole, _) = win_run(mut db, sql, false)
+            let (win, _) = win_run(mut db, sql, true)
+            assert "$sql => $win" == "$sql => $whole"
+        }
+    }
+}
