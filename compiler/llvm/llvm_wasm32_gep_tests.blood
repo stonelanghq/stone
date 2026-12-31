@@ -549,16 +549,20 @@ test "Wasm32 Buf* element offsets are plain getelementptr i32 while B64 keeps in
         fe32.ptr_width = PtrWidth.B32
         let out = ""
         push_buf_append(mut out, mut fe32, c, m, mut memo, place, 0)?
-        assert out.contains("%bpwepi_0 = trunc i64 %bp0_l to i32")
-        assert out.contains("%bpwep_0 = getelementptr i64, ptr %bpwh_0, i32 %bpwepi_0") && !out.contains("getelementptr nuw")
+        let h32 = site_row_text(fe32.traps.sites, "@__blood_buf_push_slot")
+        assert h32.contains("%off = mul nuw i64 %l, %elem_size")
+        assert h32.contains("%epi = trunc i64 %off to i32")
+        assert h32.contains("%ep = getelementptr i8, ptr %wh, i32 %epi") && !h32.contains("getelementptr nuw")
+        assert h32.contains("  store i64 0, ptr %p, align 8\n  store ptr %gh, ptr %p, align 4\n")
     }
     {
         let place = BirPlace { root: 0, projections: [] }
         let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
         let out = ""
         push_buf_append(mut out, mut fe, c, m, mut memo, place, 0)?
-        assert out.contains("%bpwep_0 = getelementptr inbounds i64, ptr %bpwh_0, i64 %bp0_l")
-        assert !out.contains("%bpwepi_")
+        let h64 = site_row_text(fe.traps.sites, "@__blood_buf_push_slot")
+        assert h64.contains("%ep = getelementptr inbounds i8, ptr %wh, i64 %off")
+        assert !h64.contains("%epi") && !h64.contains("store i64 0, ptr %p")
     }
     // BufSlice's view starts at `start`, checked against the buffer's length.
     {
@@ -849,7 +853,7 @@ test "Wasm32 PtrWidth.B32 buf handle load/store/cow unpacks and keeps zeroed pad
     assert !st32.contains("store i64 0")
     let cow32 = ""
     let cd = buf_cow_copy(mut cow32, mut fe32, BufCowSpec { tag: "k", p: "%p", ptr: "%d", len: "%l", cap: "%c", sym: "@cow_fn", site: "%site" })
-    assert cd == "%kco_h" && !cow32.contains("store i64 0")
+    assert cd == "%kwd" && !cow32.contains("store i64 0") && !cow32.contains("%buf_cow_tmp")
     assert cow32.contains("  store { ptr, i32, i64, i64 } %kcs_v3, ptr %p, align 8\n")
     let bn32 = ""
     push_buf_op(mut bn32, mut fe32, c32, m32, mut memo32, BirOp.BufNew { dst: 0, elem_ty: 0 })?
@@ -885,27 +889,64 @@ test "Wasm32 PtrWidth.B32 buf handle load/store/cow unpacks and keeps zeroed pad
         ir.push("${DECL_ASSUME}\n")
         ir.push("declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n")
         ir.push("declare fastcc { i64, i64, i64 } ${regrow_sym}(i64, i64, i64, i64, i64, i1, i64)\n")
-        ir.push("declare ptr ${cow_sym}(ptr, i64, i64, ptr)\n")
+        ir.push("declare i64 ${cow_sym}(ptr, i64, ptr)\n")
         ir.push("declare void @__blood_drop_${drop_tag}(ptr)\n")
-        ir.push("declare ptr @cow_fn(ptr, i64, i64, ptr)\n")
+        ir.push("declare i64 @cow_fn(ptr, i64, ptr)\n")
         push_sorted_defs(mut ir, rfe.traps.sites)
         push_sorted_defs(mut ir, rfe.traps.allocs)
         ir.push("define void @store_pad(ptr noalias %p, ptr %d, i64 %l, i64 %c) {\n${st32}  ret void\n}\n")
-        ir.push("define ptr @cow_pad(ptr noalias %p, ptr %d, i64 %l, i64 %c, ptr %site) {\n  %buf_cow_tmp = alloca { ptr, i64, i64 }, align 8\n${cow32}  ret ptr ${cd}\n}\n")
-        ir.push("define i64 @reserve_str(ptr noalias nonnull align 8 dereferenceable(24) %slot_0, i64 %want) {\nentry:\n  %buf_cow_tmp = alloca { ptr, i64, i64 }, align 8\n${res_ir}  ret i64 %used\n}\n")
+        ir.push("define ptr @cow_pad(ptr noalias %p, ptr %d, i64 %l, i64 %c, ptr %site) {\n${cow32}  ret ptr ${cd}\n}\n")
+        ir.push("define i64 @reserve_str(ptr noalias nonnull align 8 dereferenceable(24) %slot_0, i64 %want) {\nentry:\n${res_ir}  ret i64 %used\n}\n")
         ir.push("${COLD_PROF_THEN_ROW}${COLD_PROF_ELSE_ROW}")
         let asm = gep_clang_asm(cc, "wasm32-unknown-unknown", ir)?
         assert gep_fn_body(asm, "store_pad").contains("i32.store\t4")
         let cow_body = gep_fn_body(asm, "cow_pad")
         let cow_call = ub_at(cow_body, "call\tcow_fn")
-        assert cow_call < cow_body.len()
-        // Check after `call cow_fn` so this matches the destination `%p` pad store, not the temp.
+        assert cow_call < cow_body.len() && !cow_body.contains("__stack_pointer")
         assert cow_body[cow_call..cow_body.len()].contains("i32.store\t4")
         let res_body = gep_fn_body(asm, "reserve_str")
         // `regrow_sym` (tcallee(1)) stays live while the truncate COW and drop loop fold away.
         assert res_body.len() > 0 && res_body.contains("01000000000000000000000000000000")
         assert res_body.contains("i32.store\t4") && !res_body.contains("\tloop")
         assert !res_body.contains("__blood_drop_") && !res_body.contains("__blood_buf_cow_")
+    }
+}
+
+// Moving the stack pointer costs a list's every push and write, and only growing or copying its block
+// needs a temporary.
+test "a push or a write to a list needs no frame on Wasm32" {
+    let place = BirPlace { root: 0, projections: [] }
+    let (c, fe, memo, m) = buf_op_ctx()
+    memo = emit_memo_at(m, .B32)
+    c.target = .Wasm32Unknown
+    c.f.slots[0].kind = .ParamInout
+    fe.ptr_width = .B32
+    fe.frame.regs = ["%v"]
+    let push = ""
+    push_buf_append(mut push, mut fe, c, m, mut memo, place, 0)?
+    let write = ""
+    push_buf_op(mut write, mut fe, c, m, mut memo, BirOp.BufSet { place: place.clone(), index: 0, elem: 0, bounds: .Proved, taken: false })?
+    let (cow_sym, _) = buf_cow_at(mut fe, c, m, mut memo, 1)?
+    let grow_sym = rt_symbol_in(m, memo, "std.rt.buf_grow_val")?
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let ir: str = "target triple = \"wasm32-unknown-unknown\"\n"
+        ir.push("@.fn_01000000000000000000000000000000 = internal constant i8 0\n")
+        ir.push("${DECL_ASSUME}\n${DECL_TRAP}\n")
+        ir.push("declare fastcc { i64, i64 } ${grow_sym}(i64, i64, i64, i64, i64)\ndeclare i64 ${cow_sym}(ptr, i64, ptr)\n")
+        push_sorted_defs(mut ir, fe.traps.sites)
+        push_sorted_defs(mut ir, fe.traps.allocs)
+        ir.push("define void @push(ptr noalias nonnull align 8 dereferenceable(24) %slot_0, i64 %v) {\nentry:\n${push}  ret void\n}\n")
+        ir.push("define void @write(ptr noalias nonnull align 8 dereferenceable(24) %slot_0, i64 %v) {\nentry:\n${write}  ret void\n}\n")
+        ir.push("${COLD_PROF_THEN_ROW}${COLD_PROF_ELSE_ROW}")
+        let asm = gep_clang_asm(cc, "wasm32-unknown-unknown", ir)?
+        for (name, helper) in [("push", "__blood_buf_grow_pack"), ("write", "__blood_buf_cow_")] {
+            let body = gep_fn_body(asm, name)
+            assert body.contains("call\t$helper")
+            assert !body.contains("__stack_pointer")
+        }
     }
 }
 

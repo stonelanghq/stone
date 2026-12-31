@@ -649,7 +649,40 @@ priv fn narrow_bound(q: Query, t: TableRef, e: ExprId, values: [OwnedVal], mut r
         } else if x.lit is .Int(n) { restrict_rows(mut range, x.op, n) }
     } else if kind is .Between(b) && !b.negated && is_rowid_expr(q, t, b.operand) {
         if edge_bound(q, b.lo, values) is .Some(lo) { restrict_rowid(mut range, CMP_GE, lo) }
+        else if fold_int(q, b.lo, 0) is .Some(lo) { restrict_rows(mut range, CMP_GE, lo) }
         if edge_bound(q, b.hi, values) is .Some(hi) { restrict_rowid(mut range, CMP_LE, hi) }
+        else if fold_int(q, b.hi, 0) is .Some(hi) { restrict_rows(mut range, CMP_LE, hi) }
+    } else if kind is .Bin(b) && rowid_op(b.op) {
+        // rowid against integer arithmetic on literals, such as `x.a < d.a + 4`
+        // once a per-row subquery has the outer row's value. The conjunct
+        // stays in the filter; this only narrows the scan.
+        if is_rowid_expr(q, t, b.lhs) && fold_int(q, b.rhs, 0) is .Some(n) { restrict_rows(mut range, b.op, n) }
+        else if is_rowid_expr(q, t, b.rhs) && fold_int(q, b.lhs, 0) is .Some(n) { restrict_rows(mut range, flip_cmp(b.op), n) }
+    }
+}
+
+/// An integer that `e` evaluates to on every row: integer literals under
+/// unary minus or plus and checked `+`, `-`, `*`. Anything else, including
+/// overflow (which SQLite turns into REAL), gives `.None`.
+/// Affinity and collation can't change the bound: arithmetic yields a value
+/// with no affinity, so comparing it with the INTEGER rowid applies none, and
+/// a collation only orders text. A COLLATE on any node still bails out, so the
+/// folded value is exactly what the comparison sees.
+priv fn fold_int(q: Query, e: ExprId, depth: u32) -> Option<i64> {
+    if depth >= 16 { return .None }
+    let n: ExprNode = q.exprs[e.raw]
+    if n.collate is .Some || (n.hint & (EXPR_HINT_SCALAR_SUB | EXPR_HINT_LIFTED_IN)) != 0 { return .None }
+    match n.kind {
+        .Lit(v) => if v is .Int(i) { .Some(i) } else { .None },
+        .Neg(a) => match fold_int(q, a, depth + 1) { .Some(i) => neg_i(i), .None => .None },
+        .Positive(a) => fold_int(q, a, depth + 1),
+        .Bin(b) => {
+            if b.op != OP_ADD && b.op != OP_SUB && b.op != OP_MUL { return .None }
+            let .Some(x) = fold_int(q, b.lhs, depth + 1) else { return .None }
+            let .Some(y) = fold_int(q, b.rhs, depth + 1) else { return .None }
+            if b.op == OP_ADD { add_i(x, y) } else if b.op == OP_SUB { sub_i(x, y) } else { mul_i(x, y) }
+        }
+        _ => .None,
     }
 }
 

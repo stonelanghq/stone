@@ -127,7 +127,7 @@ priv fn eval_derived_with_outer(mut p: Pager, s: Schema, mut env: Scope, move ch
     child_result(mut p, s, mut env, depth, move c, pushed)?
 }
 
-priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, body: CteBody, depth: u64) -> (Result<Relation, Error>, CteOuterMeta) needs { std.sys.Fs } {
+priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body: CteBody, depth: u64) -> (Result<Relation, Error>, CteOuterMeta) needs { std.sys.Fs } {
     let caller = env.visible
     let saved_used: bool = env.used_outer
     let saved_min_nt: u32 = env.min_non_trig_depth
@@ -142,7 +142,14 @@ priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, body: CteBody, de
     env.min_outer_depth = std.u32.MAX
     let res = try {
         let child = child_query(mut env, body.sql, body.base)?
-        let rel = eval_derived_with_outer(mut p, s, mut env, move child, depth, .Absent)?
+        let plan: Option<RecursivePlan> = if child.arms.len() < 2 { .None } else {
+            let name: str = env.bindings[id.raw].name.clone()
+            recursive_plan(mut env, child, name, body.sql)?
+        }
+        let rel = match move plan {
+            .Some(plan) => eval_recursive(mut p, s, mut env, id, child, plan, body.columns.view_of(), depth)?,
+            .None => eval_derived_with_outer(mut p, s, mut env, move child, depth, .Absent)?,
+        }
         name_relation(mut rel, body.columns.view_of(), env.hash_key)?
         rel
     }
@@ -175,9 +182,24 @@ priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, body: CteBody, de
 
 priv fn declare_ctes(mut q: Query, mut env: Scope) fails { Error } {
     if q.ctes.len() == 0 { return }
-    if q.ctes.len() > 128 - env.statements { fail Error.ResourceLimit }
-    let head = CteId { raw: env.bindings.len() + q.ctes.len() - 1 }
-    while (try q.ctes.pop()).ok() is .Some(cte) {
+    let list: Vec<CommonTable> = std.mem.replace(mut q.ctes, [])
+    declare_cte_list(move list, mut env)?
+}
+
+/// A write statement's own WITH, declared in the scope its subqueries or
+/// INSERT source run in, below their own WITH: a statement CTE's body sees
+/// only the statement's list, and an inner CTE of the same name shadows it.
+priv fn declare_statement_ctes(with: [CommonTable], mut env: Scope) fails { Error } {
+    if with.len == 0 { return }
+    let list: Vec<CommonTable> = Vec.with_capacity(with.len)
+    for c in with { list.push(c.clone()) }
+    declare_cte_list(move list, mut env)?
+}
+
+priv fn declare_cte_list(move ctes: Vec<CommonTable>, mut env: Scope) fails { Error } {
+    if ctes.len() > 128 - env.statements { fail Error.ResourceLimit }
+    let head = CteId { raw: env.bindings.len() + ctes.len() - 1 }
+    while (try ctes.pop()).ok() is .Some(cte) {
         let CommonTable { name, columns, sql, base, .. } = move cte
         // Reserve in the declaring query. A child's scratch tables go
         // away when it returns, but a CTE first used there must survive.
@@ -224,7 +246,16 @@ priv fn materialize_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, dept
     let body = enter_cte(mut env.bindings[id.raw])?
     let saved_nondet: bool = env.used_nondet
     env.used_nondet = false
-    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
+    let (res, meta) = eval_cte_body(mut p, s, mut env, id, body, depth)
+    let capped: bool = env.rec_capped
+    env.rec_capped = false
+    if capped && res is .Ok {
+        // Only an outer LIMIT's first rows: for this reference alone.
+        env.used_nondet = saved_nondet
+        restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+        let .Ok(rel) = move res else { fail Error.Corrupt }
+        return store_table(mut env, move rel)?
+    }
     let cte_nondet: bool = env.used_nondet
     // An uncorrelated CTE cached as .Ready freezes its rows across reuses, so
     // only an uncached outer-dependent volatile CTE propagates nondeterminism.
@@ -279,7 +310,15 @@ priv fn describe_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, depth: 
         return table
     }
     let body = enter_cte(mut env.bindings[id.raw])?
-    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
+    let (res, meta) = eval_cte_body(mut p, s, mut env, id, body, depth)
+    let capped: bool = env.rec_capped
+    env.rec_capped = false
+    if capped && res is .Ok {
+        // Only an outer LIMIT's first rows: for this reference alone.
+        restore_cte_state(mut env.bindings[id.raw], prior_kind, move body)
+        let .Ok(rel) = move res else { fail Error.Corrupt }
+        return store_table(mut env, move rel)?
+    }
     match move res {
         .Ok(rel) => {
             if env.lexical_probe is .Active { env.bindings[id.raw].syntax_checked = true }

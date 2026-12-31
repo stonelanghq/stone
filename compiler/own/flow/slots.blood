@@ -62,10 +62,16 @@ priv fn flow_add_storage_tree_loans(d: BodyDomains, loans: LoanTable, mut cur: S
 }
 @inline
 priv fn flow_slot_clear(mut sc: OriginScratch, slot: ViewSlotId) {
-    let off = sc.slot_off[blood.Ordinal.index(slot)]
+    let i = blood.Ordinal.index(slot)
+    let off = sc.slot_off[i]
     if off == std.u32.MAX { return }
     let ws = sc.word_stride.to_u64()
     if ws == 1 { sc.words[off.to_u64()] = 0; return }
+    if off < sc.shared {
+        sc.slot_off[i] = sc.words.len().to_u32()
+        for _ in 0..ws { sc.words.push(0u64) }
+        return
+    }
     for k in 0..ws { sc.words[off.to_u64() + k] = 0 }
 }
 @inline
@@ -219,8 +225,9 @@ priv fn flow_read_path(d: BodyDomains, path: OwnPathId) -> OwnPathId {
 /// (`flow_path_add_tree`); a `BodyDomains.cut_slots` entry (including a `Slice` or `Mut` handle
 /// covering a recursive or `MAX_TYPE_DEPTH` cut, matching `extra_slot_folded`) or a non-root
 /// `Storage` slot (a `MAX_TYPE_DEPTH` prefix or collapsed container) folds what lies under it.
-/// Anywhere else a position with no slot holds no handle, and `None` keeps a read of it from taking
-/// a whole value's loans.
+/// The root of a recursive value also keeps loans on its own storage, so a read past it has to say
+/// which it wants: that one is `flow_root_repeat_slot`, and `flow_keeping_slot` finds either. A
+/// position under neither holds no handle.
 priv fn flow_fold_slot(d: BodyDomains, at: OwnPathId) -> Option<OwnPathId> {
     if d.path_view_slot[blood.Ordinal.index(at)] is Option.Some { return Option<OwnPathId>.None }
     let ix = blood.Ordinal.index(at)
@@ -312,15 +319,23 @@ priv fn flow_path_walk(d: BodyDomains, sc: OriginScratch, path: OwnPathId, span:
     .ScanTouched
 }
 
-priv fn flow_touched_under_sub(d: BodyDomains, sc: OriginScratch, pi: u64, mut keys: Vec<u64>) {
+/// Orders touched slot `slot`, whose row is at `off`, as `sc.touched` does. Rows are appended in
+/// touch order, but a slot loaded with the block may point at a shared row or at a later copy of
+/// it, so it goes by its place among the loaded slots.
+priv fn origin_touch_key(sc: OriginScratch, slot: ViewSlotId, off: u32) -> u64 {
+    if sc.shared == 0u32 { return off.to_u64() }
+    let loaded = sc.loaded.to_u64()
+    std.slice.binary_search_by(sc.touched.view_of()[0..loaded], { v => v.cmp(slot) }) ?? loaded + off.to_u64()
+}
+priv fn flow_touched_under_sub(d: BodyDomains, sc: OriginScratch, pi: u64, mut keys: Vec<(u64, ViewSlotId)>) {
     if d.path_view_slot[pi] is Option.Some(slot) {
         let off = sc.slot_off[blood.Ordinal.index(slot)]
-        if off != std.u32.MAX { keys.push((off.to_u64() << 32) | blood.Ordinal.index(slot)) }
+        if off != std.u32.MAX { keys.push((origin_touch_key(sc, slot, off), slot)) }
     }
     for ch in d.tree.child_lists[pi] { flow_touched_under_sub(d, sc, blood.Ordinal.index(ch), mut keys) }
 }
 /// The touched slots at or under `path`, in `sc.touched` order. A subtree smaller than
-/// `sc.touched` is walked and its hits sorted by `slot_off`, which grows in touch order, so a
+/// `sc.touched` is walked and its hits sorted into touch order (`origin_touch_key`), so a
 /// block that lends one slot per element costs the subtree each time, not every slot touched so far.
 priv fn flow_touched_under(d: BodyDomains, sc: OriginScratch, path: OwnPathId) -> Vec<ViewSlotId> {
     let out: Vec<ViewSlotId> = []
@@ -329,10 +344,10 @@ priv fn flow_touched_under(d: BodyDomains, sc: OriginScratch, path: OwnPathId) -
         .Skip => ()
         .Single(slot) => if sc.slot_off[blood.Ordinal.index(slot)] != std.u32.MAX { out.push(slot) }
         .Recurse => {
-            let keys: Vec<u64> = []
+            let keys: Vec<(u64, ViewSlotId)> = []
             flow_touched_under_sub(d, sc, blood.Ordinal.index(path), mut keys)
             keys.sort()
-            for k in keys { out.push(blood.Ordinal.of(k & 0xFFFF_FFFFu64)) }
+            for (_, slot) in keys { out.push(slot) }
         }
         .ScanTouched => {
             for v in sc.touched {
@@ -454,8 +469,9 @@ priv fn flow_path_add_tree(d: BodyDomains, mut sc: OriginScratch, path: OwnPathI
     }
     if held {
         // The positions under `path` a type cut left without a slot are held by the catch-all
-        // above it (`flow_fold_slot`): `o.w = w3` puts `w3.e`'s loans on `o`'s root too.
-        if flow_fold_slot(d, path) is .Some(fold) { flow_path_add(d, mut sc, fold, bits, record) }
+        // above it (`flow_keeping_slot`): `o.w = w3` puts `w3.e`'s loans on `o`'s root too, and
+        // `t.kids = k` those of `k[0].kids[0].v` on `t`'s.
+        if flow_keeping_slot(d, path) is .Some(above) { flow_path_add(d, mut sc, above, bits, record) }
         // An unslotted multi-`Element` path whose subtree carries a deeper extra slot must still
         // deposit onto its collapsed single-`Element` type slots (such as `c[].s` for `c[][]`).
         if d.path_view_slot[pi] is .None
@@ -472,6 +488,8 @@ priv fn flow_path_add_tree(d: BodyDomains, mut sc: OriginScratch, path: OwnPathI
         .Exact(read) if read != path => {
             if flow_has_slot(d, read) {
                 flow_path_add_tree(d, mut sc, read, bits, record)
+                // A function that walks down a tree reads its repeat slot, not the slot of this place.
+                if flow_root_repeat_slot(d, path) is .Some(above) { flow_path_add(d, mut sc, above, bits, record) }
                 return
             }
             up = d.tree.paths[blood.Ordinal.index(read)].up
@@ -514,6 +532,20 @@ priv fn flow_path_clear(d: BodyDomains, mut sc: OriginScratch, path: OwnPathId) 
         }
     }
 }
+/// What the slots under `place` hold, each at its position under `into`, when `place` is read at its
+/// collapsed path `read`: their own steps still count every `Element`, so they only line up from here.
+priv fn flow_rows_below(d: BodyDomains, sc: OriginScratch, place: OwnPathId, read: OwnPathId, into: OwnPathId) -> Vec<(OwnPathId, Vec<u64>)> {
+    let rows: Vec<(OwnPathId, Vec<u64>)> = []
+    if place == read || !flow_has_slot(d, place) { return rows }
+    let prefix = d.tree.paths[blood.Ordinal.index(place)].steps.len()
+    for v in sc.touched {
+        let path = d.view_slots[blood.Ordinal.index(v)]
+        if !own_path_covers(d.tree, place, path) { continue }
+        let at = flow_extend_catch(d, into, d.tree.paths[blood.Ordinal.index(path)].steps, prefix)
+        rows.push((at, flow_path_words(d, sc, path, false)))
+    }
+    rows
+}
 priv fn flow_copy_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut sc: OriginScratch, from_place: OwnPathId, into: OwnPathId, strong: bool) {
     if sc.touched.len() == 0 { return }
     // A place under a collapsed nested container is read where its loans were stored
@@ -525,8 +557,10 @@ priv fn flow_copy_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut 
     // strict ancestor fold slot fills every slot of `into` instead of letting the ancestor's own
     // child slots (such as `sl[].s` on `sl: [Node]`) shadow the folded loans on `from`.
     let folded = flow_folded_rows(g, d, loans, sc, col, into, Option<OwnPathId>.None)
+    let below = flow_rows_below(d, sc, from_place, from, into)
     flow_copy_slots(d, mut sc, from, into, strong)
     for row in folded { flow_path_add(d, mut sc, row.0, row.1) }
+    for row in below { flow_path_add_tree(d, mut sc, row.0, row.1) }
     // For `.Prefix`, `flow_copy_slots` stayed at `p` instead of copying the enclosing holder via
     // `flow_path_add_tree`, so mirror its deposit onto `into`'s own fold slot when one exists.
     if col is .Prefix && folded.len() > 0 && flow_fold_slot(d, into) is .Some(df) {
@@ -538,7 +572,7 @@ priv fn flow_copy_paths(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, mut 
 @inline
 priv fn flow_slot_folds_sub(d: BodyDomains, sp: OwnPathId, in_catch: bool) -> bool {
     let pi = blood.Ordinal.index(sp)
-    in_catch || d.cut_slots.contains(sp)
+    in_catch || d.cut_slots.contains(sp) || flow_is_repeat_slot(d, sp)
         || d.tree.paths[pi].steps.len() >= MAX_TYPE_DEPTH.to_u64()
         || (d.tree.paths[pi].has_element && d.tree.paths[pi].up is .Some && path_handle(d, sp) == HandleKind.Storage)
 }
@@ -578,10 +612,10 @@ priv fn flow_folded_rows(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, sc:
     let fx = blood.Ordinal.index(from)
     let prefix_holder: Option<OwnPathId> = .None
     if is_prefix {
-        let h = flow_fold_or_self(d, col)
-        if d.path_view_slot[blood.Ordinal.index(h)] is .None || !flow_path_any(d, sc, h, false) { return rows }
+        let h = if d.path_view_slot[fx] is .Some { from } else { flow_keeping_slot(d, from) ?? return rows }
+        if !flow_path_any(d, sc, h, false) { return rows }
         prefix_holder = .Some(h)
-    } else if !d.tree.paths[fx].has_element && flow_fold_slot(d, from) is .None {
+    } else if !d.tree.paths[fx].has_element && flow_keeping_slot(d, from) is .None {
         let in_catch = d.catch_all_roots.len() > 0 && flow_root(d, d.tree.paths[fx].root) is .Some(root) && d.catch_all_roots.contains(root)
         let tin = d.tree.paths[fx].tin.to_u64()
         let tout = d.tree.paths[fx].tout.to_u64()
@@ -609,14 +643,12 @@ priv fn flow_folded_rows(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, sc:
         for c in d.tree.child_lists[ai] { work.push(c) }
         if d.path_view_slot[ai] is Option.None { continue }
         if skip is Option.Some(kept) && kept == at { continue }
-        let holder = if prefix_holder is .Some(h) {
-            h
-        } else {
-            let landed = flow_extend_catch(d, from, d.tree.paths[ai].steps, prefix)
-            if d.path_view_slot[blood.Ordinal.index(landed)] is Option.Some { landed } else { flow_fold_slot(d, landed) ?? continue }
-        }
+        let landed = if is_prefix { from } else { flow_extend_catch(d, from, d.tree.paths[ai].steps, prefix) }
+        let holder = if prefix_holder is .Some(h) { h }
+            else if d.path_view_slot[blood.Ordinal.index(landed)] is .Some { landed }
+            else { flow_keeping_slot(d, landed) ?? continue }
         if !flow_path_any(d, sc, holder, false) { continue }
-        let bits = flow_path_words(d, sc, holder, false)
+        let bits = flow_kept_words(g, d, loans, sc, holder, landed)
         let shallower = is_prefix
         if !shallower {
             let extra: u64 = 0
@@ -668,6 +700,16 @@ priv fn flow_copy_collect_wn(d: BodyDomains, sc: OriginScratch, pi: u64, into: O
     }
     for ch in d.tree.child_lists[pi] { flow_copy_collect_wn(d, sc, blood.Ordinal.index(ch), into, src_len, ws, mut dsts, mut flat_words) }
 }
+/// Puts `bits`, copied from `from` or a slot under it, at `at`, a position at or under `into` with no slot
+/// of its own. What the root of a recursive value keeps goes to the root that keeps `into`'s
+/// (`flow_root_repeat_slot`) and to no field under `into`: those have slots, copied on their own.
+priv fn flow_land_copy(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, into: OwnPathId, at: OwnPathId, bits: Vec<u64>) {
+    if at == into && d.unslotted_cut_roots.contains(from) && flow_root_repeat_slot(d, into) is .Some(keeper) {
+        flow_path_add(d, mut sc, keeper, bits)
+        return
+    }
+    flow_path_add_tree(d, mut sc, at, bits)
+}
 /// `flow_copy_paths`' slot-by-slot copy: each slot at or under `from` lands on its position under
 /// `into` (`flow_extend_catch`).
 priv fn flow_copy_slots(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, into: OwnPathId, strong: bool) {
@@ -693,7 +735,7 @@ priv fn flow_copy_slots(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, 
                                 let doff = flow_origin_touch(mut sc, dv)
                                 sc.words[doff] = sc.words[doff] | word
                             }
-                            Option.None => flow_path_add_tree(d, mut sc, into, [word])
+                            Option.None => flow_land_copy(d, mut sc, from, into, into, [word])
                         }
                     }
                     return
@@ -716,7 +758,7 @@ priv fn flow_copy_slots(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, 
                             sc.words[doff + k] = sc.words[doff + k] | sw
                         }
                     }
-                    Option.None => flow_path_add_tree(d, mut sc, into, [sc.words[so + k] for k in 0..ws])
+                    Option.None => flow_land_copy(d, mut sc, from, into, into, [sc.words[so + k] for k in 0..ws])
                 }
                 return
             }
@@ -749,7 +791,7 @@ priv fn flow_copy_slots(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, 
                     let doff = flow_origin_touch(mut sc, dv)
                     sc.words[doff] = sc.words[doff] | word
                 }
-                Option.None => flow_path_add_tree(d, mut sc, dsts[ri], [word])
+                Option.None => flow_land_copy(d, mut sc, from, into, dsts[ri], [word])
             }
         }
         return
@@ -781,7 +823,7 @@ priv fn flow_copy_slots(d: BodyDomains, mut sc: OriginScratch, from: OwnPathId, 
                 let doff = flow_origin_touch(mut sc, dv)
                 for k in 0..ws { sc.words[doff + k] = sc.words[doff + k] | flat_words[base + k] }
             }
-            Option.None => flow_path_add_tree(d, mut sc, dsts[ri], [flat_words[base + k] for k in 0..ws])
+            Option.None => flow_land_copy(d, mut sc, from, into, dsts[ri], [flat_words[base + k] for k in 0..ws])
         }
     }
 }
@@ -825,6 +867,7 @@ priv fn flow_cursor(g: blood.cfg.Cfg, d: BodyDomains, slabs: FlowSlabs, block: b
     let b = blood.Ordinal.index(block)
     let w = slabs.leaf_words_stride.to_u64()
     let origins = origin_scratch_new(slabs.num_view_slots, slabs.loan_words_stride)
+    origin_scratch_mirror(mut origins, slabs)
     origin_scratch_load_block(mut origins, slabs, block)
     StateCursor { leaves: [slabs.block_leaves[b * w + k] for k in 0..w], origins, vacancies: if slabs.has_element_take { slabs.block_vacancies[b].clone() } else { [] } }
 }
@@ -1062,6 +1105,12 @@ priv fn flow_sigma(
                     cursor = d.tree.paths[blood.Ordinal.index(up)].up
                 }
             }
+            let binder = check_arg_binder(g, oracle, id, input, args.len())
+            if held {
+                flow_free_own_place(loans, mut out)
+                // What a callee hands back out of an argument it may not empty is a copy.
+                if binder == .View { flow_bound_deep_words(d, loans, mut out) }
+            }
             // `Held`: the lenders the argument already holds are the result's, and its own
             // place stays free. Only shared lenders can stand in: they keep what they lend
             // unwritten while they live. A writable one (a `mut` handle, a slice taken to
@@ -1069,7 +1118,6 @@ priv fn flow_sigma(
             // the loan on the argument's place, as a `Storage` source does.
             // Likewise for a borrow handed out from behind a moved handle (`flow_seed_moved`): a
             // handle backed only by shared loans cannot be mutated through another copy.
-            let binder = check_arg_binder(g, oracle, id, input, args.len())
             let moved = binder == .Move
             let moved_anc = moved && flow_moved_needs_ancestors(d, path, read)
             let anc: Vec<u64> = if moved_anc {

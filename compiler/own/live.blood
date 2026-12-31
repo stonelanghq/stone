@@ -19,9 +19,17 @@ pub struct LiveResult {
     /// where the shell owns no storage the plan states it as a drop that empties the slot, so
     /// `verify_bir_own` sees the linear value spent, not left (`OwnRule.LinearAtExit`).
     shell_ends: Vec<(blood.LocalId, blood.cfg.Point)> = []
+    /// Where a slot-consumed, linear-containing, non-`linear` enum `PatternRoot` ends on a
+    /// `Switch`-narrowed arm with every linear or storage-owning leaf cleared and no preceding same-block
+    /// redefinition. Scheduled as `DropKind.Value` so `plan_drops_at` empties the slot (even when
+    /// `owns_buf` is true) before any call widens `verify_bir_own`.
+    priv narrowed_enum_ends: Vec<(blood.LocalId, blood.cfg.Point)> = []
     /// Whole enums dropped where their variant is not known: the enum's own drop glue reads the
     /// tag, where a payload drop would project a variant unchecked.
     whole_drops: Vec<(OwnPathId, blood.cfg.Point)> = []
+    /// First still-initialized (full or maybe-full) linear leaf under each emitted `whole_drops`
+    /// entry, omitting linear leaves cleared by `Switch`-edge narrowing.
+    priv whole_drop_linear: Vec<(LeafId, blood.cfg.Point)> = []
     /// An enum whose variant is not known would drop while one of its payloads may already be
     /// moved out (or it has no place to name): neither a payload drop nor its drop glue is right.
     /// The first point where one would.
@@ -374,44 +382,62 @@ priv fn live_active_base_w1(cur: StateCursor, holders: Vec<u64>, ho: u64, pendin
     }
     acc
 }
+/// The words of one stored origin row that hold any loan: `lo..hi`.
+@derive(Copy)
+priv struct RowSpan { priv lo: u32, priv hi: u32 }
+/// Each shared row's `RowSpan`, in pool order. A row spans every loan of the body and holds a few.
+priv fn live_row_spans(sc: OriginScratch) -> Vec<RowSpan> {
+    let w = sc.word_stride.to_u64()
+    if w <= 1 { return [] }
+    let out: Vec<RowSpan> = Vec.with_capacity(sc.shared.to_u64() / w)
+    for r in 0..sc.shared.to_u64() / w {
+        let (lo, hi) = (w, 0u64)
+        for k in 0..w {
+            if sc.words[r * w + k] == 0 { continue }
+            if lo == w { lo = k }
+            hi = k + 1
+        }
+        out.push(RowSpan { lo: lo.to_u32(), hi: hi.to_u32() })
+    }
+    out
+}
 @inline
-priv fn live_active_base_wn(cur: StateCursor, holders: Vec<u64>, ho: u64, pending: Vec<u64>, po: u64, w: u64, mut out: Vec<u64>) {
+priv fn live_or_row(sc: OriginScratch, spans: [RowSpan], off: u32, w: u64, mut out: Vec<u64>) {
+    let base = off.to_u64()
+    let (lo, hi) = (0u64, w)
+    if off < sc.shared {
+        let span = spans[base / w]
+        lo = span.lo.to_u64()
+        hi = span.hi.to_u64()
+    }
+    for k in lo..hi { out[k] = out[k] | sc.words[base + k] }
+}
+/// The loans pending, vacated or held by a live holder slot, for `w > 1`. Visits the touched slots
+/// or the live ones, whichever are fewer to look through.
+priv fn live_held_into(cur: StateCursor, spans: [RowSpan], holders: Vec<u64>, ho: u64, pending: Vec<u64>, po: u64, w: u64, mut out: Vec<u64>) {
     for k in 0..w { out[k] = pending[po + k] }
-    for ti in 0..cur.origins.touched.len() {
-        let si = blood.Ordinal.index(cur.origins.touched[ti])
-        if (holders[ho + (si >> 6)] & (1u64 << (si & 63))) != 0 {
-            let off = cur.origins.slot_off[si]
-            if off != std.u32.MAX {
-                let base = off.to_u64()
-                for k in 0..w { out[k] = out[k] | cur.origins.words[base + k] }
+    let sc = cur.origins
+    let hw = (sc.slot_off.len() + 63) / 64
+    if sc.touched.len() <= hw {
+        for slot in sc.touched {
+            let si = blood.Ordinal.index(slot)
+            if own_bit(holders, ho, si) { live_or_row(sc, spans, sc.slot_off[si], w, mut out) }
+        }
+    } else {
+        for wi in 0..hw {
+            let word = holders[ho + wi]
+            while word != 0 {
+                let off = sc.slot_off[(wi << 6) + word.trailing_zeros()]
+                word = word & (word - 1)
+                if off != std.u32.MAX { live_or_row(sc, spans, off, w, mut out) }
             }
         }
     }
-    for vi in 0..cur.vacancies.len() {
-        let b = blood.Ordinal.index(cur.vacancies[vi].guard_loan)
-        out[b >> 6] = out[b >> 6] | (1u64 << (b & 63))
-    }
+    for v in cur.vacancies { own_set(mut out, 0, blood.Ordinal.index(v.guard_loan)) }
 }
-priv fn live_active_into(flow: FlowResult, read_loans: Vec<(u64, u64)>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
-    let w = out.len()
-    if w == 1 {
-        let acc = live_active_base_w1(cur, holders, ho, pending, po)
-        for ri in 0..read_loans.len() {
-            let (vbit, lbit) = read_loans[ri]
-            if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0 { acc = acc | (1u64 << (lbit & 63)) }
-        }
-        out[0] = live_expand_w1(flow.loans, acc)
-        return
-    }
-    live_active_base_wn(cur, holders, ho, pending, po, w, mut out)
-    for ri in 0..read_loans.len() {
-        let (vbit, lbit) = read_loans[ri]
-        if (values[vo + (vbit >> 6)] & (1u64 << (vbit & 63))) != 0 { out[lbit >> 6] = out[lbit >> 6] | (1u64 << (lbit & 63)) }
-    }
-    live_expand(flow.loans, mut out)
-}
-/// `live_active_into` with `read_loan` temps grouped by value-liveness word.
-priv fn live_active_bucketed_into(flow: FlowResult, read_words: Vec<LiveReadWord>, cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
+/// The loans active at a point: what `live_held_into` finds, the loans of live read temps (grouped by
+/// value-liveness word), and every parent of either.
+priv fn live_active_bucketed_into(flow: FlowResult, read_words: Vec<LiveReadWord>, spans: [RowSpan], cur: StateCursor, holders: Vec<u64>, ho: u64, values: Vec<u64>, vo: u64, pending: Vec<u64>, po: u64, mut out: Vec<u64>) {
     let w = out.len()
     let nloc = flow.slabs.num_locals.to_u64()
     if w == 1 {
@@ -429,7 +455,7 @@ priv fn live_active_bucketed_into(flow: FlowResult, read_words: Vec<LiveReadWord
         out[0] = live_expand_w1(flow.loans, acc)
         return
     }
-    live_active_base_wn(cur, holders, ho, pending, po, w, mut out)
+    live_held_into(cur, spans, holders, ho, pending, po, w, mut out)
     for wi in 0..read_words.len() {
         let rw = read_words[wi]
         let rem = values[vo + rw.vword.to_u64()] & rw.mask
@@ -568,17 +594,6 @@ priv fn live_enum_group(d: BodyDomains, path: OwnPathId) -> Option<OwnPathId> {
         if d.tree.paths[ix].steps[k] is blood.PathStep.VariantField { return .Some(live_prefix(d, path, k)) }
     }
     Option.None
-}
-priv fn live_owner_active(masks: Vec<u64>, count: u64, lw: u64, active: Vec<u64>, off: u64, mut dst: Vec<u64>, doff: u64, stride: u64) {
-    for wi in 0..lw {
-        let word = active[off + wi]
-        while word != 0 {
-            let li = wi * 64 + word.trailing_zeros()
-            word = word & (word - 1)
-            if li >= count { break }
-            live_or(mut dst, doff, masks, li * stride, stride)
-        }
-    }
 }
 priv fn live_owner_reverse<S: LiveSink>(g: blood.cfg.Cfg, d: BodyDomains, groups: Vec<Option<OwnPathId>>, apart: Vec<bool>, flow: FlowResult, id: blood.cfg.OpId, mut sink: S) {
     let oi = blood.Ordinal.index(id)

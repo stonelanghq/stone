@@ -2121,3 +2121,98 @@ test "is_power_of_two and trailing_zeros cover zero, signs, and multi-limb bound
         assert inspect_pow2_tz_zero_alloc(cases[i].0.neg()) == (false, .Some(cases[i].1))
     }
 }
+
+test "BigInt.div is exact on both sides of a quotient, where the top limbs alone can't tell" {
+    // From 16 limbs on, the top limbs are asked first.
+    for limbs in [2u64, 3, 4, 5, 6, 15, 16, 17] {
+        // The divisor's top limb with 1, 32 and 64 bits, and the limbs below it all zeros, all ones or uneven.
+        for top in [1u64, 0x8000_0001, std.u64.MAX] {
+            let ones = std.bigint.BigInt.sub(std.bigint.BigInt.shl(std.bigint.BigInt.one(), 64 * (limbs - 1)), std.bigint.BigInt.one())
+            let uneven = std.bigint.BigInt.sub(ones, std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(0x1234_5678_9abc_def0), 64 * (limbs - 2)))
+            for below in [std.bigint.BigInt.zero(), ones, uneven] {
+                let b = std.bigint.BigInt.add(std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(top), 64 * (limbs - 1)), below)
+                for q in [2u64, 0xffff_ffff, 0x8000_0000_0000_0000, std.u64.MAX] {
+                    let exact = std.bigint.BigInt.mul(b, std.bigint.BigInt.from_u64(q))
+                    assert std.bigint.BigInt.div(exact, b)? == std.bigint.BigInt.from_u64(q)
+                    assert std.bigint.BigInt.div(std.bigint.BigInt.sub(exact, std.bigint.BigInt.one()), b)? == std.bigint.BigInt.from_u64(q - 1)
+                    assert std.bigint.BigInt.div(std.bigint.BigInt.add(exact, std.bigint.BigInt.sub(b, std.bigint.BigInt.one())), b)? == std.bigint.BigInt.from_u64(q)
+                }
+            }
+        }
+    }
+}
+
+test "BigInt.div corrects a first guess that's one too high, where the rest then doesn't fit a limb" {
+    for limbs in [2u64, 3, 15, 16, 17, 33] {
+        // All ones, so the guess from the top limb is too high, and taking it back adds almost 2^64 to the rest.
+        let b = std.bigint.BigInt.sub(std.bigint.BigInt.shl(std.bigint.BigInt.one(), 64 * limbs), std.bigint.BigInt.one())
+        for q in [2u64, 3, 4, 0xffff_ffff, 0x8000_0000_0000_0000, std.u64.MAX] {
+            let top = std.bigint.BigInt.sub(std.bigint.BigInt.shl(std.bigint.BigInt.from_u64(q), 64), std.bigint.BigInt.from_u64(q - 1))
+            let a = std.bigint.BigInt.shl(top, 64 * (limbs - 1))
+            assert std.bigint.BigInt.div(a, b)? == std.bigint.BigInt.from_u64(q - 1)
+            let (quotient, rest) = std.bigint.BigInt.div_rem(a, b)?
+            assert quotient == std.bigint.BigInt.from_u64(q - 1) && std.bigint.BigInt.add(std.bigint.BigInt.mul(quotient, b), rest) == a
+        }
+    }
+}
+
+test "BigInt.add and sub carry through every limb of 1 to 26" {
+    for limbs in 1..27u64 {
+        let next = std.bigint.BigInt.shl(std.bigint.BigInt.one(), 64 * limbs)
+        let ones = std.bigint.BigInt.sub(next, std.bigint.BigInt.one())
+        assert std.bigint.BigInt.bit_len(ones) == 64 * limbs
+        assert std.bigint.BigInt.add(ones, std.bigint.BigInt.one()) == next && std.bigint.BigInt.add(std.bigint.BigInt.one(), ones) == next
+        // Every limb makes a carry and takes one in.
+        let twice = std.bigint.BigInt.shl(ones, 1)
+        assert std.bigint.BigInt.add(ones, ones) == twice && std.bigint.BigInt.sub(twice, ones) == ones
+        // Limbs 1, 3, 5 and so on: some carry and some don't.
+        let mixed = std.bigint.BigInt.div(ones, std.bigint.BigInt.sub(std.bigint.BigInt.shl(std.bigint.BigInt.one(), 65), std.bigint.BigInt.from_u64(3)))?
+        assert std.bigint.BigInt.sub(std.bigint.BigInt.add(ones, mixed), mixed) == ones && std.bigint.BigInt.sub(std.bigint.BigInt.add(ones, mixed), ones) == mixed
+    }
+}
+
+/// A number of up to `limbs` limbs, zero now and then, of either sign.
+priv fn any_number(mut rng: std.rand.Rng, limbs: u64) -> std.bigint.BigInt {
+    let x = std.bigint.BigInt.zero()
+    for _ in 0..rng.below(limbs + 1) {
+        // Limbs of all ones and all zeros are where carries and borrows run on.
+        let limb = match rng.below(4) { 0 => 0u64, 1 => std.u64.MAX, _ => rng.next() }
+        x = std.bigint.BigInt.add(std.bigint.BigInt.shl(x, 64), std.bigint.BigInt.from_u64(limb))
+    }
+    if rng.below(2) == 0 { std.bigint.BigInt.neg(x) } else { x }
+}
+
+test "BigInt quotient times divisor plus remainder is the dividend, for any sizes and signs" {
+    let rng: std.rand.Rng = std.rand.seeded(0x9e37_79b9)
+    let zeros: u64 = 0
+    for round in 0..600u64 {
+        // Up to 40 limbs in half of the rounds: more than 23 are added and subtracted eight at a time.
+        let limbs: u64 = if round % 2 == 0 { 12 } else { 40 }
+        let b = any_number(mut rng, limbs)
+        if b == std.bigint.BigInt.zero() { zeros += 1; continue }
+        // Every third dividend is a multiple of the divisor, or next to one, where an estimate can be one off.
+        let a = if round % 3 == 0 {
+            std.bigint.BigInt.add(std.bigint.BigInt.mul(b, any_number(mut rng, 2)), std.bigint.BigInt.from_i64(rng.below(3).to_i64() - 1))
+        } else { any_number(mut rng, limbs + 1) }
+        let (q, r) = std.bigint.BigInt.div_rem(a, b)?
+        assert std.bigint.BigInt.add(std.bigint.BigInt.mul(q, b), r) == a
+        assert std.Ord.cmp(std.bigint.BigInt.abs(r), std.bigint.BigInt.abs(b)) is .Less
+        assert std.bigint.BigInt.div(a, b)? == q && std.bigint.BigInt.rem(a, b)? == r
+        assert std.bigint.BigInt.sub(std.bigint.BigInt.add(a, b), b) == a
+        assert std.bigint.BigInt.add(std.bigint.BigInt.sub(a, b), b) == a
+        assert std.bigint.BigInt.add(a, b) == std.bigint.BigInt.add(b, a)
+    }
+    assert zeros > 0
+}
+
+test "BigInt.add allocates once, also when the sum gets a limb longer" {
+    for limbs in [1u64, 2, 8, 16, 33] {
+        let ones = std.bigint.BigInt.sub(std.bigint.BigInt.shl(std.bigint.BigInt.one(), 64 * limbs), std.bigint.BigInt.one())
+        for b in [std.bigint.BigInt.one(), ones.clone()] {
+            let before = std.perf.heap_allocs()
+            let sum = std.bigint.BigInt.add(ones, b)
+            assert std.perf.heap_allocs() - before == 1
+            assert std.bigint.BigInt.sub(sum, b) == ones
+        }
+    }
+}

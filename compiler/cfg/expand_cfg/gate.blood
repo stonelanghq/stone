@@ -164,14 +164,33 @@ priv fn x_ev_is_trait_bound(kind: blood.DefKind, param: u32, bound: u32) -> bool
 /// Whether `id` reaches an ambient `needs` service bound (or an out-of-range, malformed, or
 /// over-depth `Evidence.Bound`). Returns `false` when every reachable `Evidence.Bound` is a
 /// declared trait bound on the enclosing definition's own generic parameter.
-priv fn x_ev_reaches_ambient_bound(kind: blood.DefKind, evs: Vec<blood.Evidence>, id: blood.EvidenceId) -> bool {
-    let found = false
-    try {
-        blood.own.each_evidence_row(evs, 0, id) { i =>
-            if evs[i] is .Bound { param, bound } { found = found || !x_ev_is_trait_bound(kind, param, bound) }
-        }?
-        found
-    } catch { blood.Unsupported { .. } => true }
+priv fn x_ev_reaches_ambient_bound(kind: blood.DefKind, evs: Vec<blood.Evidence>, id: blood.EvidenceId, depth: u64) -> bool {
+    if depth >= 32 { return true }
+    let memo = blood.EvidenceMemo.new<u8>()
+    x_ev_reaches_ambient_bound_in(kind, evs, id, depth.to_u32(), mut memo) is .None
+}
+
+priv fn x_ev_reaches_ambient_bound_in(kind: blood.DefKind, evs: Vec<blood.Evidence>, id: blood.EvidenceId, depth: u32, mut memo: blood.EvidenceMemo<u8>) -> Option<u32> {
+    if depth >= 32u32 { return .None }
+    let idx = blood.Ordinal.index(id)
+    if idx >= evs.len() { return .None }
+    match evs[idx] {
+        .Bound { param, bound } => if x_ev_is_trait_bound(kind, param, bound) { .Some(0u32) } else { .None }
+        .Impl { inner, .. } => {
+            match memo.enter(idx, depth, 31u32) {
+                .Hit { height, .. } => return .Some(height)
+                .OverDepth => return .None
+                .Miss => ()
+            }
+            let height = 0u32
+            for c in inner {
+                let ch = x_ev_reaches_ambient_bound_in(kind, evs, c, depth + 1u32, mut memo) ?? return .None
+                if ch + 1u32 > height { height = ch + 1u32 }
+            }
+            memo.finish(idx, 0u8, height)
+            .Some(height)
+        }
+    }
 }
 
 priv fn x_temp_read_place(body: Cfg, temp: TempId) -> Option<PlaceId> {
@@ -386,7 +405,7 @@ priv fn x_op_needs_arena_in(x: XOut, body: Cfg, op: Op) -> bool {
     // has no `needs` slot and no open block, so the call would find no arena in its frame.
     if callee is blood.Callee.Op { slot, op: which } {
         if x_op_needs_arena(x, slot) { return true }
-        for ev in evidence { if x_ev_op_needs_arena(x, ev, which) { return true } }
+        for ev in evidence { if x_ev_op_needs_arena(x, ev, which, 0) { return true } }
     }
     false
 }
@@ -412,7 +431,7 @@ priv fn x_closure_liftable(x: XOut, cl: CfgClosure, depth: u64) -> bool {
             Op.Call { callee, evidence, .. } => {
                 if callee is blood.Callee.Local { local } && cl.captures.contains(blood.Ordinal.of(local.to_u64())) { return false }
                 if callee is blood.Callee.SelfRef || callee is blood.Callee.Member { return false }
-                for ev in evidence { if x_ev_reaches_ambient_bound(x.kind, x.evidence, ev) { return false } }
+                for ev in evidence { if x_ev_reaches_ambient_bound(x.kind, x.evidence, ev, 0) { return false } }
             }
             Op.Pure { scalar: Scalar.Const { target }, .. } => {
                 if target is blood.Callee.SelfRef || target is blood.Callee.Member { return false }
@@ -597,45 +616,60 @@ priv fn x_op_needs_arena(x: XOut, at: u16) -> bool {
 
 /// Whether evidence row `id` (or any nested `inner` row) meets its bound with a layer whose node
 /// takes the arena (`SigNode.Layer.needs`) or an impl whose method does (`SigNode.Impl.op_needs`).
-/// A direct trait-op call names its one method, `op`; a bound-chosen impl holds the union of its
-/// methods' needs, so a nested row is judged by that union. Nested rows count because of
-/// `Wrap.wrap(Box<M> { inner: M {} })`, where the arena need sits one evidence level down.
-priv fn x_ev_needs_arena(x: XOut, id: blood.EvidenceId, op: Option<u32>) -> bool {
-    let root = blood.Ordinal.index(id)
-    let found = false
-    try {
-        blood.own.each_evidence_row(x.evidence, 0, id) { i =>
-            found = found || x_row_needs_arena(x, x.evidence[i], if i == root { op } else { .None })
-        }?
-        found
-    } catch { blood.Unsupported { .. } => true }
+/// A direct trait-op call names its one method (`any_op` false); a bound-chosen impl holds the
+/// union of its methods' needs, so a nested row is judged by that union. The recursion closes the
+/// nested `Wrap.wrap(Box<M> { inner: M {} })` shape, where the arena need sits one evidence level down.
+priv fn x_ev_needs_arena(x: XOut, id: blood.EvidenceId, op: u32, any_op: bool, depth: u64) -> bool {
+    if depth >= 32 { return true }
+    let memo = blood.EvidenceMemo.new<u8>()
+    x_ev_needs_arena_in(x, id, op, any_op, depth.to_u32(), mut memo) is .None
 }
 
-/// [[x_ev_needs_arena]] for one row, without what's nested in it.
-priv fn x_row_needs_arena(x: XOut, ev: blood.Evidence, op: Option<u32>) -> bool {
-    let blood.Evidence.Impl { slot, .. } = ev else { return false }
-    let .Some(row) = blood.row_at(x.env, slot) else { return false }
-    if row.to_u64() >= x.env.sig_count() { return false }
-    match x.env.sig_view(row.to_u64()).node {
-        blood.SigNode.Layer { needs, .. } => x_needs_arena(x, row, needs)
-        blood.SigNode.Impl { op_needs, .. } =>
-            x_needs_arena(x, row, if op is .Some(which) { blood.impl_op_needs(op_needs, which) } else { blood.impl_needs_union(op_needs) })
-        blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const
-        | blood.SigNode.Test | blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Refined | blood.SigNode.Bundle => false
+priv fn x_ev_needs_arena_in(x: XOut, id: blood.EvidenceId, op: u32, any_op: bool, depth: u32, mut memo: blood.EvidenceMemo<u8>) -> Option<u32> {
+    if depth >= 32u32 { return .None }
+    let idx = blood.Ordinal.index(id)
+    if idx >= x.evidence.len() { return .None }
+    if !(x.evidence[idx] is blood.Evidence.Impl) { return .Some(0u32) }
+    if any_op {
+        match memo.enter(idx, depth, 31u32) {
+            .Hit { height, .. } => return .Some(height)
+            .OverDepth => return .None
+            .Miss => ()
+        }
     }
+    let blood.Evidence.Impl { slot, inner, .. } = x.evidence[idx].clone() else { return .Some(0u32) }
+    if blood.row_at(x.env, slot) is Option.Some { value: row } && row.to_u64() < x.env.sig_count() {
+        let sig = x.env.sig_view(row.to_u64())
+        match sig.node {
+            blood.SigNode.Layer { needs, .. } => if x_needs_arena(x, row, needs) { return .None }
+            blood.SigNode.Impl { op_needs, .. } => {
+                let needs = if any_op { blood.impl_needs_union(op_needs) } else { blood.impl_op_needs(op_needs, op) }
+                if x_needs_arena(x, row, needs) { return .None }
+            }
+            blood.SigNode.Fn | blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Const
+            | blood.SigNode.Test | blood.SigNode.Service | blood.SigNode.Trait | blood.SigNode.Refined | blood.SigNode.Bundle => ()
+        }
+    }
+    let height = 0u32
+    for child in inner {
+        let ch = x_ev_needs_arena_in(x, child, op, true, depth + 1u32, mut memo) ?? return .None
+        if ch + 1u32 > height { height = ch + 1u32 }
+    }
+    if any_op { memo.finish(idx, 0u8, height) }
+    .Some(height)
 }
 
 /// Whether evidence row `id` meets its bound with a layer or impl whose method `op` takes the
 /// arena: the one place a bound's method states a service the trait op cannot, and so the one way
 /// a lifted closure's call could still need an arena it does not hold.
-priv fn x_ev_op_needs_arena(x: XOut, id: blood.EvidenceId, op: u32) -> bool {
-    x_ev_needs_arena(x, id, .Some(op))
+priv fn x_ev_op_needs_arena(x: XOut, id: blood.EvidenceId, op: u32, depth: u64) -> bool {
+    x_ev_needs_arena(x, id, op, false, depth)
 }
 
 /// Whether any evidence row a slot- or self-named generic is met with takes the arena: the callee
 /// states none of its own, and a bound holds the union of its impl's methods' needs.
 priv fn x_evidence_needs_arena(x: XOut, evs: Vec<blood.EvidenceId>) -> bool {
-    for ev in evs { if x_ev_needs_arena(x, ev, .None) { return true } }
+    for ev in evs { if x_ev_needs_arena(x, ev, 0, true, 0) { return true } }
     false
 }
 

@@ -13,9 +13,8 @@ priv fn mutation_event(cat: Catalog, m: Mutation, move change: RowChange) -> Eve
 /// exact, so clearing it at the page level preserves `remove_certified` checks
 /// on uncertified secondary entries.
 priv fn mu_secondaries_certified(cat: Catalog, p: Pager, facts: Evidence, table: TableId) -> bool {
-    if facts.trusted { return true }
     for tree in cat.tables[table.raw].secondaries {
-        if !mu_coverage_exact(cat, p, facts, cat.trees[tree.raw]) { return false }
+        if !secondary_coverage_usable(cat, p, facts, cat.trees[tree.raw]) { return false }
     }
     true
 }
@@ -141,7 +140,51 @@ priv fn mu_next_id(mut p: Pager, primary: TreeSpec, name: str, mut d: Decode) ->
     fail Error.ResourceLimit
 }
 
-priv fn mu_source(mut p: Pager, cat: Catalog, query: Query, arity: u64, input: DmlInput, mut e: ExecScratch, mut rows: Spool) needs { std.sys.Fs } fails { Error } {
+/// An UPDATE or DELETE whose subqueries read a statement CTE, when the
+/// statement fires a trigger on the target or a foreign key action from it:
+/// those write other tables mid-statement, which a CTE body may read (see
+/// statement_cte_risky). An `UPDATE OF` trigger fires only for its columns;
+/// an UPDATE OR REPLACE also deletes, which fires DELETE triggers only under
+/// recursive_triggers; foreign key actions run only under foreign_keys.
+priv fn statement_ctes_settled(cat: Catalog, prog: Program, state: RuleState) fails { Error } {
+    let update: bool = prog.body is .Update
+    let m: Mutation = match prog.body { .Update(m) | .Delete(m) => m, _ => return }
+    let reads: bool = for sub in m.query.subqueries {
+        let hit: bool = for c in sub.with { if sql_has_name(sub.sql, c.name) { break true } } else { false }
+        if hit { break true }
+    } else { false }
+    if !reads { return }
+    let .Some(objects) = cat.objects else { return }
+    let deletes: bool = !update || (m.policy == .Some(.Replace) && state.recursive)
+    let target: ObjectRef = match m.target {
+        .Table(id) => table_object(cat, id)?,
+        .View(o) | .Virtual(o) => o,
+    }
+    for rule in objects.triggers {
+        if rule.target != target { continue }
+        if deletes && rule.verb is .Delete { fail Error.Unsupported }
+        if update && rule.verb is .Update {
+            let fires: bool = rule.update_of.len() == 0 || for col in rule.update_of {
+                let set: bool = for name in m.mentioned { if name_eq(name, col) { break true } } else { false }
+                if set { break true }
+            } else { false }
+            if fires { fail Error.Unsupported }
+        }
+    }
+    if !state.foreign_keys { return }
+    if m.target is .Table(id) {
+        let name: str = cat.schema.tables[id.raw].name
+        let fk_deletes: bool = !update || m.policy == .Some(.Replace)
+        for r in objects.references {
+            if !name_eq(r.parent_name, name) { continue }
+            if (update && !(r.update is .NoAction | .Restrict)) || (fk_deletes && !(r.remove is .NoAction | .Restrict)) {
+                fail Error.Unsupported
+            }
+        }
+    }
+}
+
+priv fn mu_source(mut p: Pager, cat: Catalog, query: Query, with: [CommonTable], arity: u64, input: DmlInput, mut e: ExecScratch, mut rows: Spool) needs { std.sys.Fs } fails { Error } {
     // Freeze the input before editing, including a self-insert. Physical
     // scans feed the spool one row at a time instead of building a RowSet.
     let source = relation()
@@ -155,6 +198,7 @@ priv fn mu_source(mut p: Pager, cat: Catalog, query: Query, arity: u64, input: D
         env.params = values
         env.pass = .Execute(fragments)
     }
+    declare_statement_ctes(with, mut env)?
     let mode = Run { destination: .Typed, pull: true }
     let _ = run_query(mut p, mut q, cat.schema, mut env, mode, mut source, mut sink)?
     if source.cols.len() != arity { fail Error.Usage }
@@ -303,7 +347,7 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         input = b[0..sql.len - plan.suffix_bytes]
         next = lex_at(input, tok_after(ss_source(input)))
     }
-    if plan.input is .Select(q) { mu_source(mut p, cat, q, arity, src, mut e, mut work.targets)? }
+    if plan.input is .Select(q) { mu_source(mut p, cat, q, plan.with.view_of(), arity, src, mut e, mut work.targets)? }
     let primary = cat.trees[rules.primary.raw]
     let autoinc: bool = t.autoincrement is .Some(_)
     let events = statement_policy(plan.policy) || needs_events(cat, state, table)
@@ -1128,6 +1172,8 @@ priv fn execute_dml(mut p: Pager, cat: Catalog, prog: Program, sql: [u8], src: D
     errdefer { p.attempt = make_attempt(p, work) }
     state.callbacks = false
     state.repair = false
+    // Before fts_begin_dml, so a refusal leaves no FTS batch open.
+    statement_ctes_settled(cat, prog, state)?
     if cat.schema.fts.len() != 0 {
         fts_begin_dml(mut p, cat, prog, mut work.fts, mut facts, mut tmp)?
     }

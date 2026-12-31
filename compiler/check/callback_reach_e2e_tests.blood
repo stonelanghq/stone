@@ -1,0 +1,112 @@
+/// Whole programs for `callable_takes_callable` in `compiler/prove/bir/effects.blood`: what a callback
+/// parameter can come to hold, once generics and `needs` are filled in.
+namespace blood.check;
+
+priv const REACH_DEFS: str = """
+namespace app;
+enum Opt<T> { None, Some { value: T } }
+struct Holder { f: fn() -> () }
+service Tick { fn tick() -> u64 }
+layer Three: Tick { fn tick() -> u64 { 3 } }
+fn run(body: () -> ()) { body() }
+fn noop() {}
+fn twice<T>(o: Opt<u64>, x: T, body: T -> ()) -> u64 {
+    let seen: u64 = 0
+    if o is Opt.Some { value: n } { run() { seen += n } }
+    run() { body(x) }
+    run() { run() { body(x) } }
+    seen
+}
+
+"""
+
+priv fn reach_status(src: str) -> str { cci_k2_status("${REACH_DEFS}$src", "app.entry") }
+
+test "a generic callback is judged by the type it's instantiated with" {
+    assert reach_status("""
+    pub fn entry() -> u64 {
+        let sum: u64 = 0
+        let seen = twice<u64>(Opt.Some { value: 40 }, 1, { n => sum += n })
+        seen + sum
+    }
+    """) == "ok:42"
+    // `T` is a callable, or holds one: `body` may have been handed the first block.
+    for (ty, arg) in [("fn() -> ()", "noop"), ("Holder", "Holder { f: noop }")] {
+        let got = reach_status("""
+        pub fn entry() -> u64 { twice<${ty}>(Opt.Some { value: 40 }, ${arg}, { _ => () }) }
+        """)
+        assert "$ty: $got" == "$ty: unsup:ownership@app.twice"
+    }
+    // A closure can't stand for `T` at all.
+    assert reach_status("""
+    fn lend(f: () -> ()) -> u64 { twice<() -> ()>(Opt.None, f, { g => g() }) }
+    pub fn entry() -> u64 { lend() {} }
+    """) == "unsup:closure@app.lend"
+}
+
+test "a callback beside a service call runs in a later block" {
+    assert reach_status("""
+    fn card(o: Opt<u64>, mut sum: u64, body: () -> ()) needs { Tick } {
+        if o is Opt.Some { value: n } { run() { sum += n + Tick.tick() } }
+        run() { body() }
+    }
+    pub fn entry() -> u64 {
+        provide { Three } {
+            let sum: u64 = 0
+            let calls: u64 = 0
+            card(Opt.Some { value: 38 }, mut sum) { calls += 1 }
+            sum + calls
+        }
+    }
+    """) == "ok:42"
+}
+
+test "no global or layer state can hold a block's closure" {
+    let store = "if o is Opt.Some { value: n } { SLOT = Opt.Some { value: { => let _ = n } } }"
+    let global = reach_status("""
+    const SLOT: Opt<fn() -> ()> = Opt.None
+    fn keep(o: Opt<u64>) { ${store} }
+    pub fn entry() -> u64 { keep(Opt.None); 0 }
+    """)
+    assert global == "rej:invalid_place@app.keep"
+    let layer = reach_status("""
+    layer Keep(f: () -> ()): Tick { fn tick() -> u64 { f(); 0 } }
+    fn keep(o: Opt<u64>, body: () -> ()) {
+        if o is Opt.Some { value: n } { provide { Keep({ => let _ = n }) } { body() } }
+        run() { body() }
+    }
+    pub fn entry() -> u64 { keep(Opt.None) {}; 0 }
+    """)
+    assert layer.starts_with("unsup:closure")
+}
+
+/// `box_new` and `Shared.new` as `std` bounds them, over a value they only take.
+priv const REACH_STORES: str = """
+namespace std;
+pub trait Discard {}
+pub trait Storable {}
+pub trait Portable {}
+pub trait Shareable {}
+namespace std.hot;
+pub fn box_new<T: std.Storable>(move value: T) -> u64 { 1 }
+namespace std.sync;
+pub fn share<T: ?std.Discard + std.Portable + std.Shareable>(value: T) -> u64 { 1 }
+"""
+
+priv fn stored_status(call: str) -> str {
+    cci_k2_status_std(false, """
+    ${REACH_DEFS}
+    fn keep(n: u64) -> u64 { ${call} }
+    pub fn entry() -> u64 { keep(1) }
+    """, "app.entry", REACH_STORES)
+}
+
+test "a hot box and a Shared refuse a closure" {
+    for into in ["std.hot.box_new", "std.sync.share"] {
+        // The same call takes a number, so it's the closure that's refused.
+        let number = stored_status("$into(n)")
+        assert "$into: $number" == "$into: ok:1"
+        let closure = stored_status("$into({ => let _ = n })")
+        assert "$into: $closure" == "$into: unsup:closure@app.keep"
+    }
+}
