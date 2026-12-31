@@ -1,0 +1,130 @@
+name: vial-ctgrind
+
+# Constant-time checks of std's crypto and pkg/tls under Valgrind (tools/ctgrind). Every night
+# main's compiler is built from the pinned seed, and all six cpu x lto legs build the driver and
+# the checked programs with it, so the night covers our compiler as well as the code it checks.
+# vial-nightly-alert reports a failed night. Pull requests get one leg, from vial-ci.yml's ctgrind job.
+
+on:
+  schedule:
+    - cron: '41 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vial-ctgrind-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Where curl finds the .curlrc that makes it retry, inside seed.sh too.
+  CURL_HOME: ${{ github.workspace }}/tools/vial/ci
+  # seed.sh would try this repository first, which has no Blood releases, and curl would retry the 404.
+  BLOOD_RELEASE_REPO: anomalyco/blood
+
+jobs:
+  compiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # The history says which commit the compiler's packages are at.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore main's object files
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cache/objs
+          key: vial-objects-${{ hashFiles('.github/release/seed.json') }}-ctgrind-${{ github.sha }}
+          restore-keys: vial-objects-${{ hashFiles('.github/release/seed.json') }}-
+      - name: Build main's compiler from the seed
+        env:
+          BLOOD_CACHE_DIR: ${{ runner.temp }}/cache
+        run: |
+          .github/release/seed.sh linux-x86_64
+          sh tools/stage-bootstrap-ws.sh "$RUNNER_TEMP/bootstrap-ws"
+          cd "$RUNNER_TEMP/bootstrap-ws"
+          SOURCE_DATE_EPOCH=0 "$RUNNER_TEMP/seed/blood" build --db "$RUNNER_TEMP/stage1-db" blood.drive.main -o "$RUNNER_TEMP/blood"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctgrind-blood
+          path: ${{ runner.temp }}/blood
+          if-no-files-found: error
+          retention-days: 1
+
+  ctgrind:
+    name: ctgrind (${{ matrix.cpu }}, lto ${{ matrix.lto }})
+    needs: compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86-64-v3, generic]
+        lto: ['off', thin, full]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      # The same LLVM 23 toolchain as vial-ci.yml's ctgrind job, so night and pull request agree.
+      - uses: ./.github/actions/vial-clang
+        with:
+          packages: 'clang-23 lld-23 libclang-rt-23-dev'
+      # Ubuntu's own llvm package, for llvm-objdump: the cached packages don't include LLVM 23's.
+      - name: Install Valgrind and the disassemblers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends valgrind binutils llvm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ctgrind-blood
+          path: ${{ runner.temp }}/stage1
+      - name: Put main's compiler on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/stage1/blood"
+          echo "$RUNNER_TEMP/stage1" >> "$GITHUB_PATH"
+      - name: Build the ctgrind driver
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/ctgrind-ws"
+          mkdir -p "$work/tools"
+          cp -R std "$work/std"
+          cp -R tools/ctgrind "$work/tools/ctgrind"
+          printf 'Workspace { members: ["std", "tools/ctgrind"] }\n' > "$work/workspace.blood"
+          cd "$work"
+          export BLOOD_STD_STORE=0 BLOOD_LTO=off BLOOD_OBJ_CACHE=0
+          blood load --stage-only --db .db .
+          blood build --db .db ctgrind.main -o "$RUNNER_TEMP/ctgrind"
+      - name: Run ctgrind
+        id: ctgrind
+        run: |
+          "$RUNNER_TEMP/ctgrind" --root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/ctgrind-logs" \
+            --cpu '${{ matrix.cpu }}' --lto '${{ matrix.lto }}' --include-known-leaks --arm64-div
+      - name: Write the job summary
+        if: always()
+        env:
+          RUN_OUTCOME: ${{ steps.ctgrind.outcome }}
+        run: |
+          set -eu
+          summary="$RUNNER_TEMP/ctgrind-logs/summary.md"
+          if [ -s "$summary" ] && [ ! -L "$summary" ]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$RUN_OUTCOME" = "success" ]; then
+            echo "::error::ctgrind succeeded without summary.md"
+            exit 1
+          fi
+      - name: Upload the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ctgrind-logs-${{ matrix.cpu }}-${{ matrix.lto }}
+          path: ${{ runner.temp }}/ctgrind-logs
+          if-no-files-found: ${{ steps.ctgrind.outcome == 'success' && 'error' || 'warn' }}
+          retention-days: 14
