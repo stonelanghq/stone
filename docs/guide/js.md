@@ -27,8 +27,8 @@ an index into it. **Every import that takes or returns a `Value` must go through
 - An argument is the value's index: read `H[i]`. Don't keep the index after the call returns.
 - A result gets an index of its own, passed as one more last argument. Store the result there and
   return nothing. A returned value is lost, and the caller gets `undefined`.
-- An import must not throw. A throw skips every drop on its way out, so the values those functions
-  held are never let go. Catch it in JavaScript.
+- An import must not throw unless its op declares `fails { std.js.Thrown }`. Any other throw skips
+  every drop on its way out, so the values those functions held are never let go. Catch it in JavaScript.
 - Indices 0 to 3 always hold `null`, `undefined`, `true` and `false`. Never write to them.
 - Keep `H` inside the loader's closure. Don't export it or make it global.
 
@@ -52,5 +52,22 @@ export function load(bytes) {
 
 A module that uses `std.js` imports `copy` and `clear` from `stone:js`. Your own ops come from `env`
 under their C names, and need `ffi.symbols` and `wasm: Link { ld_flags: ["--allow-undefined"] }`.
+
+## Exceptions
+
+- An import that may throw says so: `fn component(n: u32) -> u32 fails { std.js.Thrown } = "component"`.
+  Handle it like any error: `App.component(n) catch { std.js.Thrown { .. } => 0 }`, or `?`.
+- `Thrown.value` is whatever the import threw: an error, a promise, even `null`. The instance
+  carries on. Such an import can't declare another error, or take `...` or a record by value.
+- An `@export` that fails with it throws the same object to its caller, after its `defer`s run.
+- `stone:js` then also needs `tag: WebAssembly.JSTag`, `put: (value, to) => { H[to] = value }` and
+  `get: from => H[from]`.
+- It takes LLVM 23 to build, and Node 24.15, Chrome 137, Firefox 131 or Safari 18.4 to run.
+- A trap is never caught. Nor is a stack overflow, in V8 or Safari: catch it in JavaScript and
+  throw a new object that holds it.
+- **Error boundaries:** catch `Thrown` around the subtree, drop what it built, and draw the fallback
+  in the same instance. Don't replay it: JavaScript calls that ran would run again. Touch the page and
+  run effects only once the subtree succeeds. After a trap, start a new instance from the island's
+  props and draw its fallback.
 
 See also: `blood guide ffi`, `blood guide ownership`.
