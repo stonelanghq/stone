@@ -1,0 +1,194 @@
+namespace bsqlite;
+
+priv fn cw_tsv(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let out = Output.memory()
+    defer out.release()
+    let _ = execute_one(mut db.session, sql, false, mut out)?
+    (std.text.from_utf8_slice(out.buf.view_of()) ?? "").clone()
+}
+
+/// t(a, b, g, n, s): 120 rows, n NULL on every fifth, s in Ab/aB/cd.
+/// u(k, v, w): 60 rows, k = 2, 4, .., 120, v NULL on every fourth, w text
+/// that json() rejects. e is empty.
+priv fn cw_fill(mut db: Database) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, g INT, n INT, s TEXT); CREATE TABLE u(k INT, v INT, w TEXT); CREATE TABLE e(k INT); BEGIN;")?
+    let st = db.prepare("INSERT INTO t VALUES (?1, 'b' || (?1 % 13), ?1 % 7, CASE WHEN ?1 % 5 = 0 THEN NULL ELSE ?1 % 9 END, CASE ?1 % 3 WHEN 0 THEN 'Ab' WHEN 1 THEN 'aB' ELSE 'cd' END);")?
+    let filled = try {
+        for i in 1i64..121 {
+            st.reset(mut db)?
+            st.bind(1, .Int(i))?
+            let _ = st.step(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if filled is .Err(e) { fail e }
+    let su = db.prepare("INSERT INTO u VALUES (?1 * 2, CASE WHEN ?1 % 4 = 0 THEN NULL ELSE ?1 % 10 END, CASE ?1 % 3 WHEN 0 THEN 'ab' WHEN 1 THEN 'x' || ?1 ELSE 'AB' END);")?
+    let filled_u = try {
+        for i in 1i64..61 {
+            su.reset(mut db)?
+            su.bind(1, .Int(i))?
+            let _ = su.step(mut db)?
+        }
+    }
+    checked_finish(move su, mut db)?
+    if filled_u is .Err(e) { fail e }
+    let _ = db.exec("COMMIT;")?
+}
+
+test "a correlated subquery in WHERE filters each row as in SQLite" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/corr-where.db", "/")?
+        defer Database.close(move db)
+        cw_fill(mut db)?
+        // sqlite3 3.55.0 on the same rows. None of these is a plain col = col
+        // correlation, so none can be lifted into a join.
+        let qs: [str] = [
+            // A non-equality EXISTS and NOT EXISTS.
+            "SELECT group_concat(d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)",
+            "SELECT count(*) FROM t d WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 10)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k BETWEEN d.a AND d.a + 1 AND u.v > d.g)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM e WHERE e.k < d.a)",
+            // NULL outer values, collation on the correlated comparison, nesting.
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.n * 13)",
+            "SELECT group_concat(d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.w = d.s COLLATE NOCASE AND u.k < d.a / 4)",
+            "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 1 AND EXISTS (SELECT 1 FROM t x WHERE x.a = u.k + d.g))",
+            // IN and NOT IN with NULLs in the set and in the probe, and affinity.
+            "SELECT count(*) FROM t d WHERE d.g IN (SELECT u.v FROM u WHERE u.k < d.a)",
+            "SELECT count(*) FROM t d WHERE d.g NOT IN (SELECT u.v FROM u WHERE u.k < d.a)",
+            "SELECT count(*) FROM t d WHERE d.n NOT IN (SELECT u.v FROM u WHERE u.k > d.a AND u.v IS NOT NULL)",
+            "SELECT count(*) FROM t d WHERE CAST(d.a AS TEXT) IN (SELECT u.k FROM u WHERE u.k < d.a + 5)",
+            // Scalar comparisons, including empty and NULL results.
+            "SELECT count(*) FROM t d WHERE d.g = (SELECT max(u.v) FROM u WHERE u.k < d.a)",
+            "SELECT group_concat(d.a) FROM t d WHERE (SELECT count(*) FROM u WHERE u.k > d.a) = 0",
+            "SELECT count(*) FROM t d WHERE (SELECT max(u.v) FROM u WHERE u.k < d.a) IS NOT d.g",
+            "SELECT count(*) FROM t d WHERE (SELECT avg(u.v) FROM u WHERE u.k < d.a) > 4.5",
+            // NOT, OR, CASE.
+            "SELECT count(*) FROM t d WHERE NOT (SELECT count(*) FROM u WHERE u.k < d.a)",
+            "SELECT group_concat(d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 110) OR d.g = 3",
+            "SELECT count(*) FROM t d WHERE CASE WHEN d.g > 4 THEN EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100) ELSE d.a < 3 END",
+            // Outer aggregates, GROUP BY with HAVING, DISTINCT, ORDER BY with LIMIT and OFFSET.
+            "SELECT d.g, count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 50) GROUP BY d.g HAVING count(*) > 2 ORDER BY 2 DESC, 1",
+            "SELECT DISTINCT d.g FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100) ORDER BY 1",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a) LIMIT 4 OFFSET 3",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 50) ORDER BY d.a DESC LIMIT 3 OFFSET 2",
+            // A projection subquery beside one in the WHERE, a join, and a LEFT JOIN.
+            "SELECT d.a, (SELECT count(*) FROM u WHERE u.k < d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 105)",
+            "SELECT count(*) FROM t d JOIN t x ON x.a = d.a + 1 WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + x.g + 100)",
+            "SELECT count(*) FROM t d LEFT JOIN u ON u.k = d.a WHERE EXISTS (SELECT 1 FROM t y WHERE y.a > d.a + coalesce(u.v, 0) + 110)",
+        ]
+        let want: [str] = [
+            "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19\n",
+            "11\n",
+            "56\n",
+            "0\n",
+            "96\n",
+            "21,22,24,25,27,28,30,31,33,34,36,37,39,40,42,43,45,46,48,49,51,52,54,55,57,58,60,61,63,64,66,67,69,70,72,73,75,76,78,79,81,82,84,85,87,88,90,91,93,94,96,97,99,100,102,103,105,106,108,109,111,112,114,115,117,118,120\n",
+            "114\n",
+            "109\n",
+            "7\n",
+            "14\n",
+            "60\n",
+            "3\n",
+            "120\n",
+            "117\n",
+            "28\n",
+            "2\n",
+            "1,2,3,4,5,6,7,8,9,10,17,24,31,38,45,52,59,66,73,80,87,94,101,108,115\n",
+            "7\n",
+            "1\t10\n2\t10\n3\t10\n4\t10\n5\t10\n6\t10\n0\t9\n",
+            "0\n1\n2\n3\n4\n5\n6\n",
+            "4\n5\n6\n7\n",
+            "67\n66\n65\n",
+            "1\t0\n2\t0\n3\t1\n4\t1\n5\t2\n6\t2\n7\t3\n8\t3\n9\t4\n10\t4\n11\t5\n12\t5\n13\t6\n14\t6\n",
+            "16\n",
+            "9\n",
+        ]
+        for i in 0..qs.len {
+            assert cw_tsv(mut db, qs[i])? == want[i]
+        }
+    }
+}
+
+test "a correlated subquery in WHERE runs only when the row needs it" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/corr-where-lazy.db", "/")?
+        defer Database.close(move db)
+        cw_fill(mut db)?
+        // json() fails on every u.w, so each of these returns rows only if the
+        // subquery never runs; sqlite3 3.55.0 returns the same.
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE d.a < 1000 OR (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL")? == "120\n"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE CASE WHEN d.a > 1000 THEN (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL ELSE 1 END")? == "120\n"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE d.g = 99 AND EXISTS (SELECT json(u.w) FROM u WHERE u.k < d.a)")? == "0\n"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL AND d.a > 1000")? == "0\n"
+        assert (try cw_tsv(mut db, "SELECT count(*) FROM t d WHERE d.a > 100 AND (SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1) IS NOT NULL")) is .Err(_)
+        // Below the top level, a NULL arm gates the subquery as FALSE does:
+        // d.n is NULL on every fifth row, and sqlite3 returns 0 for each.
+        let s_bad: str = "(SELECT json(u.w) FROM u WHERE u.k < d.a LIMIT 1)"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE (d.n > 100 AND ${s_bad} IS NOT NULL) OR d.a < 0")? == "0\n"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE NOT (d.n < 100 OR ${s_bad} IS NOT NULL)")? == "0\n"
+        assert cw_tsv(mut db, "SELECT count(*) FROM t d WHERE d.a BETWEEN 1000 AND ${s_bad}")? == "0\n"
+        // A plain conjunct still filters the scan first, and an OR's first
+        // true arm skips the rest: no runs of a 216,000-row cross join.
+        let (r_or, e_or, _) = run_corr_query(mut db, "SELECT count(*) FROM t d WHERE d.a < 1000 OR (SELECT count(*) FROM u x, u y, u z WHERE x.k < d.a) > 0", 0)?
+        assert e_or == 0
+        assert r_or.rows[0].vals[0] is .Int(120)
+        let (_, e_and, _) = run_corr_query(mut db, "SELECT count(*) FROM t d WHERE d.a > 100 AND EXISTS (SELECT 1 FROM u WHERE u.k > d.a)", 0)?
+        assert e_and == 20
+        // A projection subquery runs only for the 14 rows the WHERE keeps.
+        let (r_pj, e_pj, _) = run_corr_query(mut db, "SELECT d.a, (SELECT count(*) FROM u WHERE u.k < d.a) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 105)", 0)?
+        assert r_pj.rows.len() == 14
+        assert e_pj == 134
+        // Past MAX_CORRELATED_EXECS the query fails; it never returns part of
+        // an answer.
+        assert (try run_corr_query(mut db, "SELECT count(*) FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)", MAX_CORRELATED_EXECS - 5)) is .Err(.ResourceLimit)
+    }
+}
+
+test "correlated WHERE shapes per-row execution can't run yet fail cleanly, and writes match SQLite" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/corr-where-refused.db", "/")?
+        defer Database.close(move db)
+        cw_fill(mut db)?
+        // sqlite3 3.55.0 answers all of these; bsqlite refuses them rather
+        // than guess.
+        for sql in [
+            "SELECT d.a FROM t d ORDER BY (SELECT count(*) FROM u WHERE u.k < d.a), d.a LIMIT 3",
+            "SELECT d.g FROM t d GROUP BY d.g HAVING EXISTS (SELECT 1 FROM u WHERE u.k > d.g * 20)",
+            "SELECT d.a FROM t d JOIN t x ON x.a = d.a AND EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 100)",
+            "SELECT d.a, row_number() OVER () FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 110)",
+            "SELECT d.a FROM t d WHERE EXISTS (SELECT 1 FROM u WHERE u.k > d.a + 1 LIMIT 0)",
+            "SELECT d.a FROM t d WHERE (d.g, d.n) IN (SELECT u.v, u.v FROM u WHERE u.k < d.a)",
+        ] {
+            assert (try cw_tsv(mut db, sql)) is .Err(.Unsupported)
+        }
+        // An alias the subquery's own table lacks resolves to the outer one.
+        assert cw_tsv(mut db, "SELECT count(*) FROM t m WHERE EXISTS (SELECT 1 FROM u m WHERE m.k > m.a + 100)")? == "19\n"
+        // UPDATE and DELETE take their own path and already match sqlite3.
+        let _ = db.exec("UPDATE t SET g = 0 WHERE EXISTS (SELECT 1 FROM u WHERE u.k > t.a + 100);")?
+        assert cw_tsv(mut db, "SELECT count(*), sum(g) FROM t")? == "120\t301\n"
+        let _ = db.exec("DELETE FROM t WHERE (SELECT count(*) FROM u WHERE u.k < t.a) > 50;")?
+        assert cw_tsv(mut db, "SELECT count(*), sum(g) FROM t")? == "102\t247\n"
+    }
+}
+
+test "a correlated write's WHERE sees the table before the statement and its SET sees earlier updates, as in SQLite" {
+    provide { std.sys.MemFs } {
+        // sqlite3 3.55.0 on the same rows: rows changed, then count and sum(g).
+        // The first WHERE never sees the 100s it writes; the second SET reads
+        // rows it already updated, so g runs 1, 2, 3, ...
+        let cases: [(str, str, str)] = [
+            ("UPDATE t SET g = 100 WHERE (SELECT max(x.g) FROM t x WHERE x.a < t.a) < 50", "119", "120\t11901\n"),
+            ("UPDATE t SET g = (SELECT max(x.g) FROM t x WHERE x.a < t.a) + 1 WHERE a > 1", "119", "120\t7260\n"),
+            ("DELETE FROM t WHERE (SELECT count(*) FROM t x WHERE x.a < t.a) % 2 = 0", "60", "60\t181\n"),
+        ]
+        for i in 0..cases.len {
+            let (sql, changed, after) = cases[i]
+            let db = Database.open_writer("/corr-write-$i.db", "/")?
+            defer Database.close(move db)
+            cw_fill(mut db)?
+            let _ = db.exec("$sql;")?
+            assert cw_tsv(mut db, "SELECT changes()")? == "$changed\n"
+            assert cw_tsv(mut db, "SELECT count(*), sum(g) FROM t")? == after
+        }
+    }
+}

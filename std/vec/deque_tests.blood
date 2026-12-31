@@ -753,3 +753,130 @@ test "cloned heap str deque isolates COW in-place reverse, odd/even split, and w
         assert cloned.is_empty()
     }
 }
+
+/// `0..front + back` in order, its first `front` items on the front stack and the rest on the back one.
+priv fn split_deque<T>(front: u64, back: u64, item: |u64| -> T) -> std.VecDeque<T> {
+    let d: std.VecDeque<T> = std.VecDeque.new()
+    for i in front..front + back { d.push_back(item(i)) }
+    for i in 0..front { d.push_front(item(front - 1 - i)) }
+    d
+}
+
+/// Every way of reading a whole deque agrees with the list it was built from, wherever its items are.
+priv fn check_whole_deque<T: std.Clone + std.Eq + std.Show + std.Storable>(item: |u64| -> T) needs { std.r#test.Asserts } {
+    for front in [0u64, 1, 2, 3, 8, 9, 17] {
+        for back in [0u64, 1, 2, 3, 8, 9, 17] {
+            let n = front + back
+            let want: Vec<T> = [item(i) for i in 0..n]
+            let d = split_deque<T>(front, back, item)
+            let seen: u64 = 0
+            let wrong: u64 = 0
+            d.for_each { x => {
+                if seen >= n || x != want[seen] { wrong += 1 }
+                seen += 1
+            } }
+            assert seen == n && wrong == 0
+            assert d.to_vec_cloned() == want
+            for x in want { assert d.contains(x) }
+            assert !d.contains(item(n))
+
+            let whole = d.clone()
+            assert whole.view_of_mut() == want[0..n]
+            assert whole.len() == n && whole.capacity() == d.capacity()
+            assert d.to_vec_cloned() == want
+            whole.push_front(item(n + 1))
+            whole.push_back(item(n + 2))
+            assert whole.pop_front() == Option.Some(item(n + 1))
+            for x in want { assert whole.pop_front() == Option.Some(x.clone()) }
+            assert whole.pop_back() == Option.Some(item(n + 2)) && whole.is_empty()
+
+            assert d.into_vec() == want
+        }
+    }
+}
+
+test "reading a whole deque keeps its order wherever the items are" {
+    check_whole_deque<u64>({ i => i })
+    check_whole_deque<str>({ i => make_label(i) })
+    check_whole_deque<(u8, u64)>({ i => (i.to_u8(), i) })
+}
+
+test "a deque made from a list takes over its storage" {
+    for n in [0u64, 1, 8, 9, 100] {
+        let xs: Vec<str> = [make_label(i) for i in 0..n]
+        let want = xs.clone()
+        let before: u64 = std.perf.heap_allocs()
+        let d = std.VecDeque.from_vec(move xs)
+        let len = d.len()
+        let cap = d.capacity()
+        let back = d.into_vec()
+        assert std.perf.heap_allocs() == before
+        assert len == n && back == want
+        assert cap == (if n == 0 { 0 } else { std.VecDeque.with_capacity<str>(n).capacity() })
+    }
+    let d = std.VecDeque.from_vec<u64>([2, 3])
+    d.push_front(1)
+    d.push_back(4)
+    assert d.into_vec() == [1u64, 2, 3, 4]
+}
+
+test "a deque with one stack in use becomes a slice without allocating" {
+    for (front, back) in [(0u64, 0u64), (0, 40), (40, 0)] {
+        let d = split_deque<str>(front, back, { i => make_label(i) })
+        let before: u64 = std.perf.heap_allocs()
+        let n = d.view_of_mut().len
+        assert std.perf.heap_allocs() == before && n == front + back
+    }
+}
+
+test "a deque that keeps becoming a slice reuses its storage" {
+    let d = split_deque<str>(20, 20, { i => make_label(i) })
+    let before: u64 = 0
+    // The two stacks trade places each time, so both have grown after two rounds.
+    for round in 0..5u64 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        for _ in 0..20u64 { if d.pop_back() is .Some(x) { d.push_front(move x) } }
+        assert d.view_of_mut().len == 40
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "a deque's slice sorts and changes the items in place" {
+    let d = std.VecDeque.from_vec<u64>([5, 1, 4])
+    d.push_front(3)
+    d.push_front(2)
+    let items = d.view_of_mut()
+    items.sort()
+    assert d.to_vec_cloned() == [1u64, 2, 3, 4, 5]
+    let s = d.view_of_mut()
+    s[0] = 9
+    assert d.pop_front() == Option.Some(9u64) && d.pop_back() == Option.Some(5u64)
+}
+
+@derive(Copy)
+priv struct StopHere {}
+
+priv fn read_until(d: std.VecDeque<u64>, stop: u64, mut seen: Vec<u64>) fails { StopHere } {
+    d.for_each { x => {
+        if x == stop { fail StopHere {} }
+        seen.push(x)
+    } }?
+}
+
+test "for_each stops at the first failure on either stack" {
+    let d = split_deque<u64>(3, 3, { i => i })
+    for stop in 0..6u64 {
+        let seen: Vec<u64> = []
+        assert (try read_until(d, stop, mut seen)) is Result.Err
+        assert seen == [i for i in 0..stop]
+    }
+    let seen: Vec<u64> = []
+    assert (try read_until(d, 6, mut seen)) is Result.Ok && seen.len() == 6
+}
+
+test "reading a whole deque of empty items counts them" {
+    let d = split_deque<()>(3, 4, { _ => () })
+    let n: u64 = 0
+    d.for_each { _ => n += 1 }
+    assert n == 7 && d.view_of_mut().len == 7 && d.to_vec_cloned().len() == 7 && d.into_vec().len() == 7
+}

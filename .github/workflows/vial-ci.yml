@@ -220,7 +220,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/vial-ci"
           # A project outside this checkout has no std/ of its own, so it takes the one beside the compiler.
           "$RUNNER_TEMP/stage1/blood" build --std-store "$RUNNER_TEMP/stage1/std-store"
-          "$RUNNER_TEMP/bin/vial-ci" packages --blood "$RUNNER_TEMP/stage1/blood" --dir "$RUNNER_TEMP/packages"
+          # Without BLOOD_VERIFY, LLVM compiles what it's given unchecked and can crash on it instead of saying what's wrong.
+          BLOOD_VERIFY=1 "$RUNNER_TEMP/bin/vial-ci" packages --blood "$RUNNER_TEMP/stage1/blood" --dir "$RUNNER_TEMP/packages"
 
   tests:
     name: tests (${{ matrix.name }} ${{ matrix.index }}/${{ matrix.total }})
@@ -283,8 +284,8 @@ jobs:
         run: vial-ci verdict tools/vial/ci/known-gaps.tsv "$RUNNER_TEMP"/reports/*.json | tee -a "$GITHUB_STEP_SUMMARY"
 
   lint:
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    needs: tool
+    if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !failure() && !cancelled() }}
+    needs: [tool, compiler]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -295,6 +296,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vial-ci
+          path: ${{ runner.temp }}/bin
+      # Std may use what only this checkout's compiler knows, so that one does the linting. A change to nothing but
+      # tools builds no compiler, and the seed does then.
+      - if: needs.compiler.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blood
           path: ${{ runner.temp }}/bin
       - name: Build blood-dev from this checkout
         id: blood-dev
@@ -308,13 +316,27 @@ jobs:
           BLOOD_DEV: ${{ steps.blood-dev.outputs.binary }}
           SEED: ${{ steps.blood-dev.outputs.seed-blood }}
         run: |
-          chmod +x "$RUNNER_TEMP/bin/vial-ci"
+          chmod +x "$RUNNER_TEMP"/bin/*
+          blood="$RUNNER_TEMP/bin/blood"
+          [ -f "$blood" ] || blood=$SEED
           git fetch --quiet --no-tags origin refs/mirror/dev:refs/mirror/dev
           range=$("$RUNNER_TEMP/bin/vial-ci" lint-range refs/mirror/dev --live https://github.com/anomalyco/blood.git --blood "$SEED")
           read -r base head <<< "$range"
           tail -n +2 <<< "$range" >> "$GITHUB_STEP_SUMMARY"
           "$BLOOD_DEV" ci ratchet-diff --base "$base" --head "$head" --ratchet std-silent-clone
-          "$BLOOD_DEV" ci ratchet-diff --base "$base" --head "$head" --ratchet lint --blood "$SEED" --scope std --scope compiler --scope pkg/core --include-advice
+          lint() { "$BLOOD_DEV" ci ratchet-diff --base "$base" --head "$head" --ratchet lint --blood "$blood" --scope std --scope compiler --scope pkg/core --include-advice "$@"; }
+          if git cat-file -e "$base:tools/vial" 2> /dev/null; then
+            lint
+          else
+            # A sync is compared with Anomaly's commit. Our compiler can't read that when it needs a part of std that only
+            # we have, and the seed can't when theirs has moved on, so their own compiler does.
+            git worktree add --quiet --detach "$RUNNER_TEMP/theirs" "$base"
+            sh "$RUNNER_TEMP/theirs/tools/stage-bootstrap-ws.sh" "$RUNNER_TEMP/theirs-ws" "$RUNNER_TEMP/theirs"
+            theirs="$RUNNER_TEMP/theirs-blood"
+            (cd "$RUNNER_TEMP/theirs-ws" && BLOOD_STD_STORE=0 "$SEED" build --db "$RUNNER_TEMP/theirs-db" blood.drive.main -o "$theirs")
+            lint --base-blood "$theirs" --json > "$RUNNER_TEMP/new-findings.json" || [ $? = 1 ]
+            "$RUNNER_TEMP/bin/vial-ci" lint-new "$RUNNER_TEMP/new-findings.json"
+          fi
 
   commits:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
