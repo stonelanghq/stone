@@ -148,6 +148,7 @@ struct UiGpu {
     bool                headless;
     bool                theme_light;
     uint32_t            width_pt, height_pt;
+    uint32_t            target_px_w, target_px_h; // 0 = derive roundf(pt * scale)
     uint32_t            px_w, px_h;
     float               scale;
     uint32_t            frame_ix;
@@ -443,12 +444,24 @@ static bool probe_device_lost(UiGpu *g) {
     return is_device_lost(g);
 }
 
+static uint32_t resolve_target_px(uint32_t pt, float scale, uint32_t explicit_px, uint32_t max_dim) {
+    if (explicit_px > 0u) return explicit_px > max_dim ? max_dim : explicit_px;
+    float f = roundf((float)pt * scale);
+    return !(f >= 1.0f) ? 1u : (f > (float)max_dim ? max_dim : (uint32_t)f);
+}
+
+static float resolve_viewport_pt(uint32_t pt, float scale, uint32_t explicit_px, float actual_px) {
+    if (explicit_px > 0u && isfinite(scale) && scale > 0.0f && actual_px > 0.0f) {
+        return actual_px / scale;
+    }
+    return (float)pt;
+}
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     if (is_device_lost(g)) return false;
-    float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
-    uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
-    uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
+    uint32_t pw = resolve_target_px(g->width_pt, g->scale, g->target_px_w, g->max_dim);
+    uint32_t ph = resolve_target_px(g->height_pt, g->scale, g->target_px_h, g->max_dim);
     if (g->headless) {
         if (g->target_tex && g->px_w == pw && g->px_h == ph) return true;
         if (g->target_view) wgpuTextureViewRelease(g->target_view);
@@ -912,15 +925,23 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
     return g ? g->max_dim : UI_MAX_IMAGE_DIM;
 }
 
-void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+void ui_gpu_resize_px(
+    UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale
+) {
     if (!g) return;
     uint32_t next_w = width_pt > 0 ? width_pt : g->width_pt;
     uint32_t next_h = height_pt > 0 ? height_pt : g->height_pt;
+    uint32_t next_pw = px_w > g->max_dim ? g->max_dim : px_w;
+    uint32_t next_ph = px_h > g->max_dim ? g->max_dim : px_h;
     float next_sc = (isfinite(scale) && scale >= 0.25f) ? scale : g->scale;
     bool target_ready = g->headless ? (g->target_view != NULL) : g->surface_ok;
-    if (next_w == g->width_pt && next_h == g->height_pt && next_sc == g->scale && target_ready) return;
+    if (next_w == g->width_pt && next_h == g->height_pt
+        && next_pw == g->target_px_w && next_ph == g->target_px_h
+        && next_sc == g->scale && target_ready) return;
     g->width_pt = next_w;
     g->height_pt = next_h;
+    g->target_px_w = next_pw;
+    g->target_px_h = next_ph;
     if (next_sc != g->scale) {
         g->scale = next_sc;
         ui_text_set_scale(g->text, next_sc);
@@ -929,6 +950,10 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
     // Windowed surfaces reconfigure once in ui_gpu_render_scene so bursts of resize events
     // coalesce instead of recreating the swapchain on every configure.
     if (g->headless) configure_targets(g);
+}
+
+void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+    ui_gpu_resize_px(g, width_pt, height_pt, 0u, 0u, scale);
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) {
@@ -1369,7 +1394,8 @@ uint64_t ui_gpu_render_scene(
     if (sidebar) {
         QuadInst bg;
         memset(&bg, 0, sizeof(bg));
-        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, (float)g->height_pt };
+        float side_h = resolve_viewport_pt(g->height_pt, g->scale, g->target_px_h, (float)g->px_h);
+        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, side_h };
         bg.fill = (blood_f16x4){ (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(26), (_Float16)1.0f };
         g->quads[qn++] = bg;
         ui_band_mask_set(base_mask, 0u);
@@ -1558,7 +1584,14 @@ uint64_t ui_gpu_render_scene(
         wgpuQueueWriteTexture(g->queue, &dst, color_px + (size_t)cy0 * row_bytes,
                               (size_t)(cy1 - cy0) * row_bytes, &lay, &ext);
     }
-    FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
+    FrameUniforms u = {
+        .viewport_pt = {
+            resolve_viewport_pt(g->width_pt, g->scale, g->target_px_w, target_px[0]),
+            resolve_viewport_pt(g->height_pt, g->scale, g->target_px_h, target_px[1]),
+        },
+        .scale = g->scale,
+        .frame_ix = g->frame_ix++,
+    };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
@@ -2129,6 +2162,12 @@ void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
 void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
 
+void ui_gpu_resize_px(
+    UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale
+) {
+    (void)g; (void)width_pt; (void)height_pt; (void)px_w; (void)px_h; (void)scale;
+}
+
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;
 }
@@ -2667,6 +2706,8 @@ float ui_text_measure(
     MeasureSizedFont *ef = NULL;
     bool ef_tried = false;
     bool has_emoji = g_measure.emoji.set && g_measure.emoji_buf != NULL;
+    uint32_t failed_emoji_start = 0u;
+    uint32_t failed_emoji_end = 0u;
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; ) {
         uint32_t cl = info[i].cluster;
@@ -2686,7 +2727,7 @@ float ui_text_measure(
             i++;
             continue;
         }
-        if (has_emoji) {
+        if (has_emoji && !(cl >= failed_emoji_start && cl < failed_emoji_end)) {
             uint32_t b1 = ui_emoji_span_end(text, tlen, cl, info[i].codepoint == 0u);
             uint32_t next_off = ui_utf8_next_off(text, tlen, cl);
             bool ltr_ok = i == 0u || info[i - 1u].cluster <= cl;
@@ -2703,7 +2744,8 @@ float ui_text_measure(
                     unsigned int en = 0;
                     const hb_glyph_info_t *ei = hb_buffer_get_glyph_infos(g_measure.emoji_buf, &en);
                     const hb_glyph_position_t *ep = hb_buffer_get_glyph_positions(g_measure.emoji_buf, &en);
-                    if (ui_emoji_shaped_ok(ei, en, text + cl, b1 - cl)) {
+                    uint32_t fail_end = ui_emoji_shape_fail_end(ei, en, text + cl, b1 - cl);
+                    if (fail_end == 0u) {
                         for (unsigned int k = 0; k < en; k++) {
                             if (ei[k].codepoint != 0u) {
                                 w_px += ((double)ep[k].x_advance / 64.0) * (double)ef->bitmap_scale;
@@ -2713,6 +2755,8 @@ float ui_text_measure(
                         while (i < count && info[i].cluster >= cl && info[i].cluster < b1) i++;
                         continue;
                     }
+                    failed_emoji_start = cl;
+                    failed_emoji_end = cl + fail_end;
                 }
             }
         }

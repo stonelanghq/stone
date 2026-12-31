@@ -253,7 +253,7 @@ priv fn splice_group_departures(
             let wake_res = try {
                 for task in wake_tasks { wake_ring(mut cache, mut wave, task, .ObserveBatch)? }
             }
-            if wave.selection { wave.woken_rings.clear() }
+            if wave.selection { wave.rings.woken.clear() }
             if wake_res is .Err(fault) { fail fault }
         }
     }
@@ -262,7 +262,7 @@ priv fn splice_group_departures(
     let res = try splice_links(mut cache, departing.view_of())
     cache.read_only = was_ro
     match res {
-        .Ok(hops) => wave.ring_splice_hops += hops
+        .Ok(hops) => wave.rings.splice_hops += hops
         .Err(fault) => fail fault
     }
 }
@@ -463,8 +463,8 @@ priv fn pop_split_marks(
 ) needs { std.sys.Fs } fails { QueryFault } {
     while marks.len() != 0 && marks[marks.len() - 1] >= min_len {
         let _ = marks.pop() ?? break
-        if wave.ring_splice_defer != 0 { wave.ring_splice_defer -= 1 }
-        if wave.ring_splice_defer == 0 && wave.deferred_splices.len() != 0 {
+        if wave.rings.splice_defer != 0 { wave.rings.splice_defer -= 1 }
+        if wave.rings.splice_defer == 0 && wave.rings.deferred.len() != 0 {
             try { flush_deferred_splices(mut cache, mut wave)? }
                 catch { fault => fail QueryFault.Cache(fault) }
         }
@@ -477,7 +477,7 @@ priv fn settle<S: blood_core.Stage<WaveRecorder>>(
     mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave,
     stage: S, move members: Vec<blood_core.Product>, width: u64,
 ) needs { std.sys.Fs } fails { QueryFault, RingDemand } {
-    let base_defer = wave.ring_splice_defer
+    let base_defer = wave.rings.splice_defer
     let outcome = try {
         settle_inner(mut cache, mut owner, mut wave, stage, move members, width)?
         SettleOutcome.Done
@@ -485,8 +485,8 @@ priv fn settle<S: blood_core.Stage<WaveRecorder>>(
         RingDemand { head, members: more } => .Ring(RingDemand { head, members: more })
         fault => .Fault(fault)
     }
-    wave.ring_splice_defer = base_defer
-    let flushed: Option<CacheFault> = if base_defer == 0 && wave.deferred_splices.len() != 0 {
+    wave.rings.splice_defer = base_defer
+    let flushed: Option<CacheFault> = if base_defer == 0 && wave.rings.deferred.len() != 0 {
         match try flush_deferred_splices(mut cache, mut wave) {
             .Ok(()) => .None
             .Err(fault) => .Some(fault)
@@ -542,7 +542,7 @@ priv fn settle_inner<S: blood_core.Stage<WaveRecorder>>(
                 if parts.len() == 0 { fail QueryFault.Invalid }
                 if parts.len() > 1 {
                     split_marks.push(parents.len())
-                    wave.ring_splice_defer += 1
+                    wave.rings.splice_defer += 1
                 }
                 while parts.len() > 1 {
                     let tail = parts.pop() ?? fail QueryFault.Invalid
@@ -1131,11 +1131,12 @@ fn nominal_ring(
     let grouped = dr_synth_group_defs(items, defs, order)
     let signed = try blood.check.sig_of_group_at(grouped, arena.env)
     let answers: Vec<blood_core.Proposal> = []
-    recorders.reverse()
-    for i in 0..members.len() {
+    if recorders.len() < members.len() { fail QueryFault.Invalid }
+    let i: u64 = 0
+    for recorder in move recorders {
+        if i >= members.len() { break }
         let product = members[i]
         let probe = blood_core.Probe { domain: wave.domains.contract, product }
-        let recorder = recorders.pop() ?? fail QueryFault.Invalid
         // `sig_outputs` publishes `.Fields` only for `.Struct | .Enum`; `.Refined` keeps its
         // full row in `.Signature`, and an absent peer facet blocks `converged_ring` replay.
         let peer_count = recorder.peers.len()
@@ -1171,6 +1172,7 @@ fn nominal_ring(
             }
         }
         answers.push(WaveRecorder.finish(move recorder, fence, probe, move rows) ?? fail QueryFault.Invalid)
+        i += 1
     }
     cache.stats.producers += members.len()
     try { prepare_group_ranks(mut cache, mut wave, members, answers.view_of())? } catch { fault => fail QueryFault.Cache(fault) }
@@ -1244,13 +1246,11 @@ priv fn group_loans(
         }
         open_facet(mut cache, mut wave, output_key(check, .TypedCore))?
         let .Some(rows) = wave.computed.get_view(check) else { return false }
-        let ready = false
-        let has_refusal = false
-        for row in rows.view_of() {
-            if row.answer is .Rejected | .Blocked | .Failed { has_refusal = true; break }
-            if row.facet is .TypedCore && row.answer is .Ready { ready = true }
-        }
-        if !ready && !has_refusal { return false }
+        let settled = for row in rows.view_of() {
+            if row.answer is .Rejected | .Blocked | .Failed { break true }
+            if row.facet is .TypedCore && row.answer is .Ready { break true }
+        } else { false }
+        if !settled { return false }
     }
     true
 }
@@ -1510,20 +1510,24 @@ priv fn finish_blocked_access_ring(mut cache: Cache, mut owner: blood.store_v2.S
             add_peer_rev(pos, caller, recorders[rk].peers.view_of(), mut rev)
         }
         propagate_peer_blocks(n, rev.view_of(), causes.view_of(), mut seeds, mut cause_of)
-        // Reverse before popping so surviving members keep ascending `members` order
-        // while blocked recorders and CFGs drop before `solve_access_outcome` runs.
-        recorders.reverse()
-        work.reverse()
-        for rk in 0..ready_count {
-            let r = recorders.pop() ?? return .Fallback
-            let w = work.pop() ?? return .Fallback
-            let idx = ready_member[rk]
+        // Drain in place so surviving members keep ascending `members` order while
+        // blocked recorders and CFGs drop before `solve_access_outcome` runs.
+        let wk: u64 = 0
+        for w in move work {
+            let idx = ready_member[wk]
+            wk += 1
             if cause_of[idx] is .Some(_) { continue }
             if w.check.cfg.header.group is .Some(_) { return .Fallback }
             surv_members.push(members[idx])
             surv_to_all.push(idx)
-            surv_recorders.push(move r)
             surv_work.push(move w)
+        }
+        let rk: u64 = 0
+        for r in move recorders {
+            let idx = ready_member[rk]
+            rk += 1
+            if cause_of[idx] is .Some(_) { continue }
+            surv_recorders.push(move r)
         }
     }
     let fence = owner.view().fence()
