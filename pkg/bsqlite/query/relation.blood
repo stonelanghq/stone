@@ -276,6 +276,18 @@ priv fn save_nested_scope(env: Scope) -> NestedScopeSnap {
     }
 }
 
+/// True when every FROM source of `child` names a table, view, CTE, derived
+/// table or TVF that exists.
+priv fn child_sources_known(child: Query, s: Schema, env: Scope) -> bool {
+    for src in child.sources {
+        if !(src.tvf_kind is .None) || src.sql.len > 0 { continue }
+        if is_child_cte([], child.ctes.view_of(), src) || lookup_cte(env, src.name) is .Some { continue }
+        if s.table_index(src.name) is .Some || s.view_index(src.name) is .Some || s.fts_index(src.name) is .Some { continue }
+        return false
+    }
+    true
+}
+
 priv fn defer_nested_sub(mut env: Scope, mut q: Query, i: u64, target: ExprId, snap: NestedScopeSnap, empty_in: bool) fails { Error } {
     let used_stmts: u64 = if env.statements > snap.statements { env.statements - snap.statements } else { 0 }
     let was_exhausted: bool = used_stmts > 0 && spec_work_exhausted(env)
@@ -768,9 +780,17 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         }
         // Compute before decorrelate because decorrelate clears child.bad_limit on ScalarValue/Exists.
         // Single-row subqueries (ScalarValue/Exists) clamp non-zero bad_limit via clamp_single_row.
+        // Deferring a WHERE subquery that names a missing table or column
+        // would only turn its NotFound into a later refusal (and spend
+        // speculative work on each one first).
+        // A subquery in a TVF argument binds against FROM sources that
+        // per-row execution doesn't set up yet: keep those on the old path.
+        let where_ok: bool = child_sources_known(child, s, env) && !child_has_bad_ref(q, child, s, env) &&
+            !(for cs in child.subqueries { if sub_tvf_arg_source(child, cs.target) is .Some { break true } } else { false })
         let can_per_row_base: bool = !in_empty_in && is_plain_sub &&
             q.arms.len() == 0 && q.sources.len() >= 1 && !q.subqueries[i].per_row &&
-            q.group_by.len() == 0 && q.having is .None && q.agg_args.len() == 0 && !has_win_syntax(q) &&
+            !has_win_syntax(q) &&
+            ((q.group_by.len() == 0 && q.having is .None && q.agg_args.len() == 0) || (where_ok && sub_only_in_where(q, target))) &&
             !q.defer_key_err &&
             !(kind is .Membership && child.distinct) &&
             !(child.limit == .Some(0) || child.bad_limit_zero || (kind is .Membership && child.bad_limit is .Some))
@@ -789,7 +809,7 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
         let extra_outer: bool = !defer_proj && lifted is .Some &&
             has_unqualified_outer_ref_mode(mut p, q, probe, mut child, s, mut env, depth, .None, true)?
         if defer_proj || extra_outer {
-            if defer_proj || (can_per_row_base && !checked_proj && sub_only_in_projection(mut p, q, target, false, s, mut env, depth)) {
+            if defer_proj || (can_per_row_base && !checked_proj && sub_only_in_proj_or_where(mut p, q, target, where_ok, s, mut env, depth)) {
                 if saved_child_d is .Some(orig_child) {
                     q.lits.truncate(saved_lits_d)
                     q.sites.truncate(saved_sites_d)
@@ -800,9 +820,13 @@ priv fn prepare_nested_mode(mut p: Pager, mut q: Query, s: Schema, mut env: Scop
                 } else { fail Error.Unsupported }
             } else { fail Error.Unsupported }
         }
-        if lifted is .Some && env.outer is .Some { fail Error.Unsupported }
+        if lifted is .Some && env.outer is .Some {
+            // A name nothing resolves is an error in SQLite whatever the shape.
+            if child_has_bad_ref(q, child, s, env) { fail Error.NotFound }
+            fail Error.Unsupported
+        }
         let can_per_row_shape: bool = lifted is .None && can_per_row_base &&
-            (per_row_proj_ok || sub_only_in_projection(mut p, q, target, false, s, mut env, depth))
+            (per_row_proj_ok || sub_only_in_proj_or_where(mut p, q, target, where_ok, s, mut env, depth))
         let child_has_tvf: bool = for cs in child.sources { if !(cs.tvf_kind is .None) { break true } } else { false }
         let skip_tvf_lift: bool = can_per_row_shape && child.sources.len() == 1 && !(child.sources[0].tvf_kind is .None)
         let route_truth_per_row: bool = can_per_row_shape && (skip_tvf_lift || child_has_tvf)
