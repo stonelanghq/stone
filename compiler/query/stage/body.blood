@@ -906,6 +906,11 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     }
     let is_template = body_is_template(env.sig_view(own_ix), cfg, env, self_row)
     let shape = BodyShape { is_template, has_closures: body_has_closures(cfg, ops), has_contract_bounds }
+    // Row hoisting copies a counted loop behind a guard (`blood.cfg.hoist_loop_rows`). It is kept
+    // only when the copy solves with the same facts as the original body; otherwise, and when
+    // planning the copy fails, the original body goes on as if the pass never ran.
+    let hoisted: Option<blood.cfg.Cfg> = if is_template || grouped { .None } else { blood.cfg.hoist_loop_rows(cfg) }
+    let hoist_callees: Vec<Option<blood.FactsSig>> = if hoisted is .Some { callees.clone() } else { [] }
     let check = blood.own.SccMemberInput { cfg, env, base_callees: callees, slot_to_member: [], self_row, target_os_mask }
     let ap = blood.drive_core.AccessPhaseStats {}
     if timed { ap.sigs_splice_ns = blood.drive_core.profile_since_ns(t_start, std.rt.monotonic_ns()) }
@@ -924,9 +929,20 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
     let one: Vec<blood.own.SccMemberInput> = [move check]
     let t_solve = if timed { std.rt.monotonic_ns() } else { 0 }
     let judged = body_solve_one(one)
-    if timed { ap.own_solve_ns = blood.drive_core.profile_since_ns(t_solve, std.rt.monotonic_ns()) }
     let row = one.pop() ?? fail blood_core.ReadFault.Inconsistent
     let cfg = move row.cfg
+    let original: Option<(blood.cfg.Cfg, blood.own.CheckedBody)> = .None
+    if hoisted is .Some(h) && judged is .Ok(base) {
+        let alt: Vec<blood.own.SccMemberInput> = [blood.own.SccMemberInput { cfg: h, env: row.env.clone(), base_callees: hoist_callees, slot_to_member: [], self_row, target_os_mask }]
+        let alt_judged = body_solve_one(alt)
+        if alt_judged is .Ok(ac) && blood_core.packed(ac.facts.sig) == blood_core.packed(base.facts.sig) {
+            let .Some(alt_row) = alt.try_pop() else { fail blood_core.ReadFault.Inconsistent }
+            original = .Some((cfg.clone(), base.clone()))
+            cfg = move alt_row.cfg
+            judged = alt_judged
+        }
+    }
+    if timed { ap.own_solve_ns = blood.drive_core.profile_since_ns(t_solve, std.rt.monotonic_ns()) }
     match move judged {
         .Ok(checked) => {
             body_mask_host_reach(mut ctx, id, mut checked.facts.sig)?
@@ -935,10 +951,20 @@ priv fn body_attempt_mode<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
                 body_publish_summary(BodyFactsSig { sig: Option.Some { value: checked.facts.sig } })
             } else {
                 let pt = blood.link.PlanUnitTiming {}
+                let keep_lineages = if original is .Some { slot_lineages.clone() } else { [] }
+                let keep_hashes = if original is .Some { slot_hashes.clone() } else { [] }
                 let fin = body_finish(
                     id, def_hash, move cfg, move slot_lineages, move slot_hashes,
                     move spliced_ids, shape, move checked, row.env, timed, mut pt,
                 )
+                if fin is .Err && original is .Some {
+                    let .Some((cfg0, checked0)) = move original else { fail blood_core.ReadFault.Inconsistent }
+                    body_mask_host_reach(mut ctx, id, mut checked0.facts.sig)?
+                    fin = body_finish(
+                        id, def_hash, move cfg0, move keep_lineages, move keep_hashes,
+                        shape, move checked0, row.env, timed, mut pt,
+                    )
+                }
                 if timed {
                     body_fold_plan_timing(mut ap, pt)
                     FrontReads.note_access(mut ctx, ap, pt.bir_verify_ns)
