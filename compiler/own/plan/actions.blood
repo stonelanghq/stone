@@ -269,50 +269,34 @@ priv fn plan_op_named_slots(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, oi: u64, 
     }
 }
 
-/// Per slot below `ns`, the ops naming it (`plan_op_names_slot`) as `(block << 32) | position`
-/// keys, ascending: built once per body the first time a drop asks, so finding the first one
-/// after a drop is a binary search, not a walk of the rest of the block.
+/// Per block, the ops naming each slot (`plan_op_names_slot`) as `(slot << 32) | position` keys,
+/// ascending: a block's list is built the first time a drop in it asks, so finding the first op
+/// after a drop that names its slot is a binary search, and a drop in a short block reads only
+/// that block's ops.
 priv struct PlanSlotNamers {
-    priv built: bool = false
-    priv off: Vec<u32> = []
-    priv keys: Vec<u64> = []
+    priv keys: Vec<Vec<u64>> = []
+    priv built: Vec<bool> = []
+    /// Ops read building the lists: each op at most once per body.
+    priv scanned: u64 = 0
 }
 
-priv fn plan_slot_namers_ensure(mut nm: PlanSlotNamers, g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ns: u64) {
-    if nm.built { return }
-    nm.built = true
-    let counts: Vec<u32> = Vec.filled(ns, 0u32)
-    let pairs: Vec<(u32, u64)> = []
+priv fn plan_slot_namers_block(mut nm: PlanSlotNamers, g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, bi: u64) {
+    if nm.built.len() == 0 {
+        nm.built = Vec.filled(g.blocks.rows.len(), false)
+        for _ in 0..g.blocks.rows.len() { nm.keys.push([]) }
+    }
+    if nm.built[bi] { return }
+    nm.built[bi] = true
+    let keys: Vec<u64> = []
     let named: Vec<u64> = []
-    for bi in 0..g.blocks.rows.len() {
-        for k in 0..g.blocks.rows[bi].ops.len() {
-            named.clear()
-            plan_op_named_slots(g, env, blood.Ordinal.index(g.blocks.rows[bi].ops[k]), mut named)
-            for s in named {
-                if s < ns {
-                    counts[s] += 1u32
-                    pairs.push((s.to_u32(), (bi << 32) | k))
-                }
-            }
-        }
+    for k in 0..g.blocks.rows[bi].ops.len() {
+        named.clear()
+        plan_op_named_slots(g, env, blood.Ordinal.index(g.blocks.rows[bi].ops[k]), mut named)
+        nm.scanned += 1u64
+        for s in named { if s <= 0xFFFF_FFFFu64 { keys.push((s << 32) | k) } }
     }
-    let off: Vec<u32> = Vec.with_capacity(ns + 1u64)
-    let sum = 0u32
-    for s in 0..ns {
-        off.push(sum)
-        let c = counts[s]
-        counts[s] = sum
-        sum += c
-    }
-    off.push(sum)
-    let keys: Vec<u64> = Vec.filled(pairs.len(), 0u64)
-    for (s, key) in pairs {
-        let si = s.to_u64()
-        keys[counts[si].to_u64()] = key
-        counts[si] += 1u32
-    }
-    nm.off = move off
-    nm.keys = move keys
+    keys.sort()
+    nm.keys[bi] = move keys
 }
 
 /// Whether a store later in the drop's block overwrites the dropped place with nothing naming
@@ -328,18 +312,18 @@ priv fn plan_store_overwrites(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, ix: Pla
         blood.cfg.Point.AfterOp { op } => if blood.Ordinal.index(op) < ix.op_block.len() && ix.op_block[blood.Ordinal.index(op)] is .Some(value) { (value, ix.op_pos[blood.Ordinal.index(op)] + 1) } else { return false }
         blood.cfg.Point.BeforeTerm => return false
     }
-    if bi >= g.blocks.rows.len() { return false }
-    plan_slot_namers_ensure(mut nm, g, env, env.header.slots.len())
-    if slot + 1u64 >= nm.off.len() { return false }
-    let want = (bi << 32) | from
-    let lo = nm.off[slot].to_u64()
-    let hi = nm.off[slot + 1u64].to_u64()
+    if bi >= g.blocks.rows.len() || slot > 0xFFFF_FFFFu64 { return false }
+    plan_slot_namers_block(mut nm, g, env, bi)
+    let keys = nm.keys[bi]
+    let want = (slot << 32) | from
+    let lo: u64 = 0
+    let hi = keys.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        if nm.keys[mid] < want { lo = mid + 1u64 } else { hi = mid }
+        if keys[mid] < want { lo = mid + 1u64 } else { hi = mid }
     }
-    if lo >= nm.off[slot + 1u64].to_u64() || (nm.keys[lo] >> 32) != bi { return false }
-    let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[nm.keys[lo] & 0xFFFF_FFFFu64])
+    if lo >= keys.len() || (keys[lo] >> 32) != slot { return false }
+    let oi = blood.Ordinal.index(g.blocks.rows[bi].ops[keys[lo] & 0xFFFF_FFFFu64])
     match g.ops.rows[oi] {
         blood.cfg.Op.Fill { dst, .. } => {
             if plan_place_slot(g, env, dst) is .Some(value) && value == slot {
