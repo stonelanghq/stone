@@ -11,6 +11,9 @@ name: vial-ci
 #   commits      each commit's packages and tools, and the compiler it leaves, type-check alone
 #   speed        in the merge queue, refuses Anomaly's commits without a level benchmark (docs/vial/sync.md)
 #   apt-cache    keeps the LLVM packages the other jobs restore
+#   ctgrind      std.crypto and pkg/tls under Valgrind, built by this change's compiler, when the change
+#                touches a path in .github/vial-crypto-paths
+#   wycheproof   the pinned Wycheproof vectors, the same way and on the same paths
 #   vial-ci ok   fails unless every other job passed; the only check branch protection requires
 #
 # Pull requests build the compiler with object files that main saved. That's safe there and nowhere else:
@@ -76,6 +79,7 @@ jobs:
       compiler-key: ${{ steps.key.outputs.key }}
       scope: ${{ steps.scope.outputs.scope }}
       tests: ${{ steps.scope.outputs.tests }}
+      crypto: ${{ steps.crypto.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -126,6 +130,36 @@ jobs:
           if [ -n "$IS_SYNC" ]; then tests='[]'; fi
           echo "$tests" | jq -r '"\(length) test jobs: " + (map("\(.folders) \(.index)/\(.total)") | join(", "))'
           printf 'scope=%s\ntests=%s\n' "$scope" "$tests" >> "$GITHUB_OUTPUT"
+      # A pull request or the merge queue runs the crypto jobs when the change touches a listed path; a
+      # nightly or manual run always does, and a push to main never does, since the queue just did.
+      - name: Decide whether the crypto checks run
+        id: crypto
+        run: |
+          run=false
+          case "$GITHUB_EVENT_NAME" in
+            schedule|workflow_dispatch) run=true ;;
+            pull_request|merge_group)
+              if [ ! -s .github/vial-crypto-paths ]; then
+                echo "::error::.github/vial-crypto-paths is missing or empty"
+                exit 1
+              fi
+              mapfile -t globs < <(grep -Ev '^[[:space:]]*(#|$)' .github/vial-crypto-paths)
+              # The same call as changed_paths in tools/vial/ci/src/scope.blood: no renames, so a file
+              # moved out of a listed folder still counts, NUL-separated, so no name is quoted, and the
+              # three-dot range, so files only main changed don't. Into a file, so a failing git fails
+              # the step.
+              git diff --name-only -z --no-renames --end-of-options "$FROM...$TO" > "$RUNNER_TEMP/changed"
+              while IFS= read -r -d '' file; do
+                for glob in "${globs[@]}"; do
+                  # Inside [[ ]], * matches / too, so dir/** covers everything under dir.
+                  # shellcheck disable=SC2053
+                  if [[ "$file" == $glob ]]; then run=true; break 2; fi
+                done
+              done < "$RUNNER_TEMP/changed"
+              ;;
+          esac
+          echo "crypto checks: $run"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - name: Name the compiler build by its sources
         id: key
         run: |
@@ -421,11 +455,119 @@ jobs:
           path: ~/.cache/blood-apt
           key: blood-apt-llvm23-ubuntu2404-v2
 
+  # std.crypto and pkg/tls under Valgrind with their secrets marked, built by this change's own compiler,
+  # so code that calls an intrinsic the seed doesn't know is checked too. One leg here; vial-ctgrind.yml
+  # runs all six every night.
+  ctgrind:
+    needs: [tool, compiler]
+    if: ${{ !failure() && !cancelled() && needs.tool.outputs.crypto == 'true' && needs.compiler.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blood
+          path: ${{ runner.temp }}/bin
+      - name: Put blood on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/blood"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/vial-clang
+        with:
+          packages: 'clang-23 lld-23 libclang-rt-23-dev'
+      # Ubuntu's own llvm package, for llvm-objdump: the cached packages don't include LLVM 23's.
+      - name: Install Valgrind and the disassemblers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends valgrind binutils llvm
+      - name: Build the ctgrind driver
+        env:
+          BLOOD_STD_STORE: '0'
+          BLOOD_LTO: 'off'
+          BLOOD_OBJ_CACHE: '0'
+        run: |
+          WORK="$RUNNER_TEMP/ctgrind-ws"
+          mkdir -p "$WORK/tools"
+          cp -R std "$WORK/std"
+          cp -R tools/ctgrind "$WORK/tools/ctgrind"
+          printf 'Workspace { members: ["std", "tools/ctgrind"] }\n' > "$WORK/workspace.blood"
+          cd "$WORK"
+          blood load --stage-only --db .db .
+          blood build --db .db ctgrind.main -o "$RUNNER_TEMP/ctgrind"
+      - name: Run ctgrind
+        env:
+          BLOOD_CPU: x86-64-v3
+          BLOOD_LTO: thin
+        run: '"$RUNNER_TEMP/ctgrind" --root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/ctgrind-logs" --cpu x86-64-v3 --lto thin --include-known-leaks --arm64-div'
+      - name: Write the summary
+        if: ${{ !cancelled() }}
+        run: |
+          summary="$RUNNER_TEMP/ctgrind-logs/summary.md"
+          if [ -s "$summary" ] && [ ! -L "$summary" ]; then cat "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: ctgrind-logs
+          path: ${{ runner.temp }}/ctgrind-logs
+          retention-days: 14
+
+  # The pinned C2SP Wycheproof vectors against std.crypto and pkg/tls, built by this change's compiler.
+  wycheproof:
+    needs: [tool, compiler]
+    if: ${{ !failure() && !cancelled() && needs.tool.outputs.crypto == 'true' && needs.compiler.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: blood
+          path: ${{ runner.temp }}/bin
+      - name: Put blood on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/blood"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/vial-clang
+        with:
+          packages: 'clang-23 lld-23 libclang-rt-23-dev'
+      - name: Check out the pinned C2SP/wycheproof vectors
+        run: |
+          rev=$(sed -n 's/^pub const WYCHEPROOF_REV: str = "\([0-9a-f]\{40\}\)"$/\1/p' tools/wycheproof/src/manifest.blood)
+          if [ -z "$rev" ]; then echo "::error::no WYCHEPROOF_REV in tools/wycheproof/src/manifest.blood"; exit 1; fi
+          git init -q "$RUNNER_TEMP/vectors"
+          git -C "$RUNNER_TEMP/vectors" remote add origin https://github.com/C2SP/wycheproof.git
+          git -C "$RUNNER_TEMP/vectors" fetch --depth 1 --no-tags origin "$rev"
+          git -C "$RUNNER_TEMP/vectors" checkout -q --detach "$rev"
+      - name: Check, lint, test, build and run the suites
+        env:
+          BLOOD_STD_STORE: '0'
+          BLOOD_OBJ_CACHE: '0'
+        run: |
+          WORK="$RUNNER_TEMP/wycheproof-ws"
+          mkdir -p "$WORK/pkg" "$WORK/tools"
+          cp -R std "$WORK/std"
+          cp -R pkg/verify "$WORK/pkg/verify"
+          cp -R pkg/tls "$WORK/pkg/tls"
+          cp -R tools/wycheproof "$WORK/tools/wycheproof"
+          printf 'Workspace { members: ["std", "pkg/verify", "pkg/tls", "tools/wycheproof"] }\n' > "$WORK/workspace.blood"
+          cd "$WORK"
+          blood load --stage-only --db .db .
+          blood check --db .db --all-errors tools/wycheproof/
+          blood lint --db .db tools/wycheproof/
+          BLOOD_RT_SCRUB=1 blood test --db .db tools/wycheproof/
+          blood build --db .db wycheproof.main -o wycheproof
+          ./wycheproof --vectors-dir "$RUNNER_TEMP/vectors/testvectors_v1" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # A skipped job counts as passed for branch protection, so this one always runs, and looks for itself.
   ok:
     name: vial-ci ok
     if: always()
-    needs: [tool, compiler, self-build, tests, lint, commits, speed, apt-cache]
+    needs: [tool, compiler, self-build, tests, lint, commits, speed, apt-cache, ctgrind, wycheproof]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -448,6 +590,7 @@ jobs:
             ${{ github.event_name == 'workflow_dispatch' && 'lint commits speed apt-cache' || '' }}
             ${{ needs.tool.outputs.tests == '[]' && 'tests' || '' }}
             ${{ contains(fromJSON('["docs", "tools"]'), needs.tool.outputs.scope) && 'compiler self-build tests commits' || '' }}
+            ${{ (needs.tool.outputs.crypto != 'true' || needs.compiler.result != 'success') && 'ctgrind wycheproof' || '' }}
         run: |
           chmod +x "$RUNNER_TEMP/bin/vial-ci"
           read -ra may_skip <<< "$MAY_SKIP"
