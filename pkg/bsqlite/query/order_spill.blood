@@ -1,0 +1,268 @@
+namespace bsqlite
+
+/// Unbounded ORDER BY rows held in memory past this many bytes are sorted and
+/// written to the statement's spill file as one run, the way SQLite's sorter
+/// moves runs to a temp file, so memory stays bounded while the query finishes.
+priv const ORDER_SPILL_AT: u64 = 64 << 20
+/// The least a run holds, so every run leaves the spool's 64 KiB memory buffer
+/// for the file.
+priv const ORDER_SPILL_MIN: u64 = 1 << 20
+/// At this many runs of one level they are merged into one run a level up, so
+/// each row is rewritten once per level (log32 of the run count) and the final
+/// merge reads at most 32 runs per level.
+priv const ORDER_SPILL_FANIN: u64 = 32
+
+/// Sorted runs of ORDER BY result rows, each in its own spool. `on` only for a
+/// top-level query whose rows are rendered (typed results stay in memory);
+/// `dir` is where a reader may open its unlinked sort spool.
+priv struct OrderSpill { priv runs: Vec<Spool> = [], priv levels: Vec<u32> = [], priv floor: u64 = 0, priv on: bool = false, priv off: bool = false, priv dir: str = "" }
+
+/// The directory beside a database file, where a reader sorts through an unlinked spool.
+priv fn reader_sort_dir(path: str) -> str {
+    let dir = std.path.parent(path) ?? "."
+    if dir.len() == 0 { "." } else { dir }
+}
+
+/// SQLite's sorter spills once it holds the page cache's worth of rows, so an
+/// explicit `PRAGMA cache_size` lowers the spill point here too (1 MiB at
+/// least). Without one it stays at ORDER_SPILL_AT.
+priv fn order_spill_at(p: Pager) -> u64 {
+    let .Some(n) = p.cache_size else { return ORDER_SPILL_AT }
+    if n == std.i64.MIN { return ORDER_SPILL_AT }
+    let bytes: u64 = if n >= 0 { n.to_u64().saturating_mul(p.pool.geometry.size) } else { (0 - n).to_u64().saturating_mul(1024) }
+    std.num.min(std.num.max(bytes, ORDER_SPILL_MIN), ORDER_SPILL_AT)
+}
+
+/// Whether the rows collected so far should go to a run: an ORDER BY with no
+/// LIMIT and no DISTINCT.
+priv fn order_spill_due(q: Query, r: Results, at: u64) -> bool {
+    r.retained >= at && q.order.len() > 0 && r.cap == 0 && !q.distinct && !q.defer_key_err
+}
+
+/// Sort the collected rows and move them to a new run. Without a scratch file
+/// (an in-memory database, or a reader that can't create one beside its
+/// database) the spill turns itself off and the rows stay in memory under the
+/// usual limit, together with any runs already written.
+priv fn order_spill_run(mut w: Workspace, q: Query, mut r: Results, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
+    if s.off || !s.on { return }
+    // A memory workspace keeps "spilled" bytes in RAM, which would only hide them from the limit.
+    if w.policy is .Memory { s.off = true; return }
+    // A reader writes no pages, but like SQLite's readers it may sort through an
+    // unlinked temp file, here beside its database.
+    if w.policy is .ReadOnly && ws_slot(w, .Spool) is .None {
+        if s.dir.len() == 0 { s.off = true; return }
+        match try { ws_unlinked(s.dir, ws_leaf(.Spool))? } {
+            .Ok(f) => w.spool_file = .Some(f),
+            .Err(_) => { s.off = true; return },
+        }
+    }
+    if s.runs.len() == 0 { s.floor = w.spool_top }
+    let top = w.spool_top
+    sort_results(q, mut r.rows)?
+    let run = spool_new()
+    let buf = std.bytes.Bytes.new()
+    let wrote = try {
+        for row in r.rows {
+            encode_out_row(row, mut buf)
+            spool_row(mut w, mut run, buf.view_of())?
+        }
+        bk_spool_flush(mut w, mut run)?
+    }
+    if wrote is .Err(e) {
+        rewind_spool(mut w, top)
+        if !(e is .Unsupported | .Io | .Full) { fail e }
+        s.off = true
+        return
+    }
+    r.rows.clear()
+    r.retained = 0
+    s.runs.push(move run)
+    s.levels.push(0)
+    let compacted = try { order_spill_compact(mut w, q, mut s)? }
+    if compacted is .Err(e) { rewind_spool(mut w, s.floor); s.runs.clear(); s.levels.clear(); fail e }
+}
+
+/// While the last ORDER_SPILL_FANIN runs share a level, merge them into one run
+/// a level up, past them in the spill file. Their space comes back only when
+/// the statement's spill watermark moves back after delivery.
+priv fn order_spill_compact(mut w: Workspace, q: Query, mut s: OrderSpill) needs { std.sys.Fs } fails { Error } {
+    loop {
+        let n = s.runs.len()
+        if n < ORDER_SPILL_FANIN { return }
+        let level = s.levels[n - 1]
+        for i in (n - ORDER_SPILL_FANIN)..n { if s.levels[i] != level { return } }
+        let group: Vec<Spool> = []
+        for _ in 0..ORDER_SPILL_FANIN {
+            let .Some(r) = (try s.runs.pop()).ok() else { fail Error.Corrupt }
+            group.push(move r)
+            s.levels.truncate(s.levels.len() - 1)
+        }
+        let merged = spool_new()
+        let none: Vec<OutRow> = []
+        let m = merge_new(mut w, q, mut group, mut none)?
+        let buf = std.bytes.Bytes.new()
+        while merge_pop(mut w, q, mut m, mut group, mut none)? is .Some(row) {
+            encode_out_row(row, mut buf)
+            spool_row(mut w, mut merged, buf.view_of())?
+        }
+        bk_spool_flush(mut w, mut merged)?
+        s.runs.push(move merged)
+        s.levels.push(level + 1)
+    }
+}
+
+/// A k-way merge over the runs and the sorted in-memory rows (source `runs.len()`),
+/// as a binary min-heap of source heads ordered by the in-memory comparator.
+priv struct Merge { priv heads: Vec<Option<OutRow>>, priv heap: Vec<u64>, priv mem: u64 = 0, priv buf: std.bytes.Bytes }
+
+priv fn merge_less(q: Query, m: Merge, a: u64, b: u64) -> bool fails { Error } {
+    let .Some(x) = m.heads[a] else { fail Error.Corrupt }
+    let .Some(y) = m.heads[b] else { fail Error.Corrupt }
+    order_cmp(q, x, y) is .Less
+}
+
+priv fn merge_sift_down(q: Query, mut m: Merge) fails { Error } {
+    let at: u64 = 0
+    let n = m.heap.len()
+    loop {
+        let l = at * 2 + 1
+        if l >= n { break }
+        let c = if l + 1 < n && merge_less(q, m, m.heap[l + 1], m.heap[l])? { l + 1 } else { l }
+        if !merge_less(q, m, m.heap[c], m.heap[at])? { break }
+        m.heap.swap(at, c)
+        at = c
+    }
+}
+
+priv fn merge_sift_up(q: Query, mut m: Merge) fails { Error } {
+    let at: u64 = m.heap.len() - 1
+    while at > 0 {
+        let parent = (at - 1) / 2
+        if !merge_less(q, m, m.heap[at], m.heap[parent])? { break }
+        m.heap.swap(at, parent)
+        at = parent
+    }
+}
+
+/// Load the next row of `src` into its head slot; false at its end.
+priv fn merge_fill(mut w: Workspace, mut m: Merge, mut runs: Vec<Spool>, mut rows: Vec<OutRow>, src: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if src == runs.len() {
+        if m.mem >= rows.len() { m.heads[src] = .None; return false }
+        m.mem += 1
+        m.heads[src] = .Some(std.mem.replace(mut rows[m.mem - 1], OutRow { vals: [], keys: [], ord: 0, bytes: 0 }))
+        return true
+    }
+    if !spool_next(mut w, mut runs[src], mut m.buf)? { m.heads[src] = .None; return false }
+    m.heads[src] = .Some(decode_out_row(m.buf.view_of())?)
+    true
+}
+
+priv fn merge_new(mut w: Workspace, q: Query, mut runs: Vec<Spool>, mut rows: Vec<OutRow>) -> Merge needs { std.sys.Fs } fails { Error } {
+    let m = Merge { heads: [], heap: [], buf: std.bytes.Bytes.new() }
+    for _ in 0..runs.len() + 1 { m.heads.push(.None) }
+    for src in 0..runs.len() + 1 {
+        if merge_fill(mut w, mut m, mut runs, mut rows, src)? {
+            m.heap.push(src)
+            merge_sift_up(q, mut m)?
+        }
+    }
+    m
+}
+
+/// The next row in order, or `.None` once every source is exhausted.
+priv fn merge_pop(mut w: Workspace, q: Query, mut m: Merge, mut runs: Vec<Spool>, mut rows: Vec<OutRow>) -> Option<OutRow> needs { std.sys.Fs } fails { Error } {
+    if m.heap.len() == 0 { return .None }
+    let src = m.heap[0]
+    let .Some(row) = std.mem.replace(mut m.heads[src], .None) else { fail Error.Corrupt }
+    if !merge_fill(mut w, mut m, mut runs, mut rows, src)? {
+        let last = m.heap.len() - 1
+        m.heap.swap(0, last)
+        m.heap.truncate(last)
+    }
+    if m.heap.len() > 0 { merge_sift_down(q, mut m)? }
+    .Some(row)
+}
+
+/// Merge every run with the rows still in memory and render them in order,
+/// skipping OFFSET rows (spilling only happens without a LIMIT). The spill
+/// file space goes back whether or not delivery finishes.
+priv fn order_spill_deliver(mut w: Workspace, q: Query, mode: Run, mut r: Results, mut s: OrderSpill, mut out: Output) -> u64 needs { std.sys.Fs } fails { Error } {
+    let delivered = try {
+        sort_results(q, mut r.rows)?
+        let m = merge_new(mut w, q, mut s.runs, mut r.rows)?
+        let skip: u64 = q.offset
+        let shown: u64 = 0
+        while merge_pop(mut w, q, mut m, mut s.runs, mut r.rows)? is .Some(row) {
+            if skip > 0 { skip -= 1; continue }
+            if shown == 0 && mode.header { put_header(q, mut out)? }
+            render_row_vals(row, mut out)?
+            shown += 1
+        }
+        shown
+    }
+    r.rows.clear()
+    r.retained = 0
+    s.runs.clear()
+    s.levels.clear()
+    rewind_spool(mut w, s.floor)
+    match delivered {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn encode_out_val(v: OwnedVal, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0),
+        .Int(i) => { out.push_byte(1); out.push_u64_le(i.to_u64()) }
+        .Real(f) => { out.push_byte(2); out.push_u64_le(f.to_bits()) }
+        .Text(b) => { out.push_byte(3); out.push_u64_le(b.len()); out.push_bytes(b.view_of()) }
+        .Blob(b) => { out.push_byte(4); out.push_u64_le(b.len()); out.push_bytes(b.view_of()) }
+    }
+}
+
+/// ord, bytes, value and key counts, the JSON flag, then each value as a tag
+/// byte and its payload.
+priv fn encode_out_row(row: OutRow, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u64_le(row.ord)
+    out.push_u64_le(row.bytes)
+    out.push_u64_le(row.vals.len())
+    out.push_u64_le(row.keys.len())
+    out.push_byte(if row.col0_json { 1 } else { 0 })
+    for v in row.vals { encode_out_val(v, mut out) }
+    for v in row.keys { encode_out_val(v, mut out) }
+}
+
+priv fn decode_out_val(b: [u8], mut at: u64) -> OwnedVal fails { Error } {
+    if at >= b.len() { fail Error.Corrupt }
+    let tag = b[at]
+    at += 1
+    if tag == 0 { return .Null }
+    if b.len() - at < 8 { fail Error.Corrupt }
+    let word = std.bytes.load_u64_le(b, at)
+    at += 8
+    if tag == 1 { return .Int(word.to_i64()) }
+    if tag == 2 { return .Real(std.f64.from_bits(word)) }
+    if tag > 4 || word > b.len() - at { fail Error.Corrupt }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b[at..at + word])
+    at += word
+    if tag == 3 { .Text(bytes) } else { .Blob(bytes) }
+}
+
+priv fn decode_out_row(b: [u8]) -> OutRow fails { Error } {
+    if b.len() < 33 { fail Error.Corrupt }
+    let ord = std.bytes.load_u64_le(b, 0)
+    let bytes = std.bytes.load_u64_le(b, 8)
+    let nv = std.bytes.load_u64_le(b, 16)
+    let nk = std.bytes.load_u64_le(b, 24)
+    if nv > b.len() || nk > b.len() { fail Error.Corrupt }
+    let at: u64 = 33
+    let vals: Vec<OwnedVal> = Vec.with_capacity(nv)
+    for _ in 0..nv { vals.push(decode_out_val(b, mut at)?) }
+    let keys: Vec<OwnedVal> = Vec.with_capacity(nk)
+    for _ in 0..nk { keys.push(decode_out_val(b, mut at)?) }
+    if at != b.len() { fail Error.Corrupt }
+    OutRow { vals, keys, ord, bytes, col0_json: b[32] != 0 }
+}

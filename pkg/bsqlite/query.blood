@@ -166,6 +166,8 @@ priv fn describe_values(q: Query, merge_runs: bool, mut rel: Relation) -> u64 {
 }
 
 priv fn finish(q: Query, t: TableRef, plan: Plan, mode: Run, move acc: Acc, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    // Spilled ORDER BY runs are merged by order_spill_deliver, never here.
+    if acc.spill.runs.len() > 0 { fail Error.Corrupt }
     if q.stream { return Outcome { plan, rows: acc.visible, peak_rows: 0 } }
     if q.has_agg { finish_groups(q, t, mut acc.buckets, mut acc.results)? }
     if has_win(q) { finish_windows(q, t, mut acc.tmp, mut acc.results)? }
@@ -536,6 +538,9 @@ priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: s
 }
 
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    // ORDER BY runs spilled before a failure give their file space back.
+    let spill_floor = p.work.spool_top
+    errdefer rewind_spool(mut p.work, spill_floor)
     // Seek the rightmost rowid directly for an unfiltered, ungrouped `max(rowid)`
     // (or rowid alias). Ungated on `p.fast_paths` and ahead of `try_fast_agg` so
     // both modes share one plan without scanning the table.
@@ -576,6 +581,10 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
+    if !(mode.destination is .Typed) && q.order.len() > 0 && q.limit is .None {
+        acc.spill.on = true
+        if p.files.main is .Some { acc.spill.dir = reader_sort_dir(p.files.path) }
+    }
     let wr_disj: Option<DisjunctiveIndex> = if t.without_rowid && q.filter is .Some(fe) &&
         has_disjunctive_conjunct(q, fe, 0) {
         let forced = q.sources.len() > 0 && q.sources[0].hint is .Force
@@ -669,6 +678,10 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
             emit(mut p, q, row, no_tail(), mut acc, mut out)?
         }
         Plan.NoTable
+    }
+    if acc.spill.runs.len() > 0 {
+        let shown = order_spill_deliver(mut p.work, q, mode, mut acc.results, mut acc.spill, mut out)?
+        return Outcome { plan, rows: shown, peak_rows: acc.results.peak }
     }
     finish(q, t, plan, mode, move acc, mut rel, mut out)?
 }

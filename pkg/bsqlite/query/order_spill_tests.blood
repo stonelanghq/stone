@@ -1,0 +1,155 @@
+namespace bsqlite
+
+priv fn os_tsv(mut db: Database, sql: str) -> (str, Outcome) needs { std.sys.Fs } fails { Error } {
+    let out = Output.memory()
+    defer out.release()
+    let o = execute_one(mut db.session, sql, false, mut out)?
+    ((std.text.from_utf8_slice(out.buf.view_of()) ?? "").clone(), o)
+}
+
+/// `n` rows whose ORDER BY key mixes NULLs, NOCASE text with case-only ties and duplicates.
+priv fn os_fill(mut db: Database, n: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, g INT, name TEXT COLLATE NOCASE, pad TEXT);")?
+    let _ = db.exec("BEGIN;")?
+    let st = db.prepare("INSERT INTO t VALUES (?1, ?2, ?3, printf('%.*c', 200, 'p'));")?
+    let filled = try {
+        for i in 0i64..n {
+            st.reset(mut db)?
+            st.bind(1, .Int(i))?
+            st.bind(2, if i % 11 == 0 { OwnedVal.Null } else { OwnedVal.Int((i * 7919) % 13) })?
+            st.bind(3, OwnedVal.text(if i % 2 == 0 { "k${i % 97}" } else { "K${i % 97}" }))?
+            let _ = st.step(mut db)?
+        }
+    }
+    checked_finish(move st, mut db)?
+    if filled is .Err(e) { fail e }
+    let _ = db.exec("COMMIT;")?
+}
+
+/// Runs `sql` once in memory and once with a 1 MiB spill point; both outputs must match
+/// and the second must have spilled. Returns the output.
+priv fn os_same(mut db: Database, sql: str, rows: u64) -> str needs { std.sys.Fs } fails { Error } {
+    let _ = db.exec("PRAGMA cache_size = -2000000;")?
+    let (whole, o1) = os_tsv(mut db, sql)?
+    assert o1.peak_rows == rows
+    let _ = db.exec("PRAGMA cache_size = -1024;")?
+    let (merged, o2) = os_tsv(mut db, sql)?
+    assert o2.peak_rows < rows
+    assert merged == whole
+    whole
+}
+
+test "ORDER BY without a LIMIT spills sorted runs to a real file on writers and readers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-order-spill")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/spill.db"
+        let q = "SELECT g, name, id, pad FROM t ORDER BY g DESC NULLS LAST, name, id % 3, id"
+        {
+            let db = Database.open_writer(path, "")?
+            defer Database.close(move db)
+            // 7,000 rows of about 210 bytes: about 1.4 MiB, so at least two runs.
+            os_fill(mut db, 7000)?
+            let whole = os_same(mut db, q, 7000)?
+            assert whole.len() > 1_400_000
+            // Typed results never spill: every row comes back, in order.
+            let typed = db.query("SELECT id FROM t ORDER BY name || '', id")?
+            assert typed.rows.len() == 7000
+            for off in [1u64, 4096, 4097, 6999] {
+                let _ = os_same(mut db, "SELECT id FROM t ORDER BY name, g, id LIMIT -1 OFFSET $off", 7000)?
+            }
+        }
+        // A reader opens only an unlinked sort spool beside the database.
+        let ro = Database.open(path)?
+        defer Database.close(move ro)
+        let _ = os_same(mut ro, q, 7000)?
+    }
+}
+
+test "ORDER BY spills merge past the run fan-in" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bsqlite-order-fanin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = Database.open_writer("${std.r#test.TempDir.path(tmp)}/fanin.db", "")?
+        defer Database.close(move db)
+        // About 100,000 rows against a 1 MiB spill point: about 40 runs, past the 32-run fan-in,
+        // while the in-memory baseline stays under 64 MiB.
+        os_fill(mut db, 100_000)?
+        // An expression key keeps the general executor (plain columns take the fast top-k scan).
+        let _ = os_same(mut db, "SELECT name, g, id, pad FROM t ORDER BY name || '' DESC, g, id", 100_000)?
+    }
+}
+
+test "an in-memory database sorts ORDER BY in memory instead of spilling" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer(":memory:", "")?
+        defer Database.close(move db)
+        os_fill(mut db, 7000)?
+        let _ = db.exec("PRAGMA cache_size = -1024;")?
+        let (_, o) = os_tsv(mut db, "SELECT g, name, id, pad FROM t ORDER BY g, name, id")?
+        assert o.peak_rows == 7000
+    }
+}
+
+test "ORDER BY spill compaction merges by level and keeps order across two levels" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/compact.db", "/")?
+        defer Database.close(move db)
+        let q = b7_order_query(false, .Native, .Binary, 1)
+        let s = OrderSpill { on: true }
+        s.floor = db.session.pager.work.spool_top
+        // 1,100 one-row runs with falling keys, so every merge reorders.
+        for i in 0u64..1100 {
+            let run = spool_new()
+            let buf = std.bytes.Bytes.new()
+            encode_out_row(b7_row(i.to_i64(), OwnedVal.Int(5000 - i.to_i64()), i), mut buf)
+            spool_row(mut db.session.pager.work, mut run, buf.view_of())?
+            bk_spool_flush(mut db.session.pager.work, mut run)?
+            s.runs.push(move run)
+            s.levels.push(0)
+            order_spill_compact(mut db.session.pager.work, q, mut s)?
+        }
+        // 1,100 = 1,024 (one level-2 run) + 2 x 32 (level 1) + 12 (level 0).
+        assert s.levels.len() == 15 && s.levels[0] == 2 && s.levels[1] == 1 && s.levels[2] == 1 && s.levels[3] == 0 && s.levels[14] == 0
+        let none: Vec<OutRow> = []
+        let m = merge_new(mut db.session.pager.work, q, mut s.runs, mut none)?
+        let count: i64 = 0
+        while merge_pop(mut db.session.pager.work, q, mut m, mut s.runs, mut none)? is .Some(row) {
+            assert row.keys[0] is .Int(k) && k == 5000 - 1099 + count
+            count += 1
+        }
+        assert count == 1100
+        rewind_spool(mut db.session.pager.work, s.floor)
+    }
+}
+
+test "an unbounded ORDER BY past 128 MiB on the fast top-k scan falls back to spilling" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/topk-fallback.db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 65536; CREATE TABLE big(id INTEGER PRIMARY KEY, x BLOB); BEGIN;")?
+        let st = db.prepare("INSERT INTO big VALUES (?1, ?2)")?
+        let filled = try {
+            // 1,700 rows x 40 KiB: past MAX_RETAINED once the scan holds key and value.
+            for i in 0..1700u64 {
+                let b: Vec<u8> = Vec.filled(40_960, 0x41u8)
+                let v: u64 = 1700 - i
+                b[0] = (v >> 8).to_u8()
+                b[1] = (v & 0xff).to_u8()
+                st.reset(mut db)?
+                st.bind(1, .Int(i.to_i64() + 1))?
+                st.bind(2, .Blob(move b))?
+                let _ = st.step(mut db)?
+            }
+        }
+        checked_finish(move st, mut db)?
+        if filled is .Err(e) { fail e }
+        let _ = db.exec("COMMIT;")?
+        // Typed results still stop at the limit; rendered ones finish.
+        assert (try db.query("SELECT x FROM big ORDER BY x")) is .Err(.ResourceLimit)
+        let out = Output.memory()
+        defer out.release()
+        let o = execute_one(mut db.session, "SELECT x FROM big ORDER BY x", false, mut out)?
+        assert o.rows == 1700 && out.buf.len() == 1700 * 40_961
+    }
+}
