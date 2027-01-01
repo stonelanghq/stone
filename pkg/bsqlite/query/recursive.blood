@@ -205,6 +205,48 @@ priv fn rec_outer(mut q: Query, env: Scope) {
     }
 }
 
+/// A batch arm bound once, run after its first generation without a query
+/// run: its WHERE and columns evaluated on each queued row.
+priv struct FastArm { priv q: Query, priv cols: Vec<ColSpec> }
+
+/// A batch arm (one source, no grouping, DISTINCT, window, ORDER BY or
+/// LIMIT) that fast_arm_rows can run: plain columns, no subquery, IN-set,
+/// HAVING, OFFSET or computed LIMIT.
+priv fn fast_arm_ok(q: Query) -> bool {
+    if q.subqueries.len() > 0 || q.sets.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0 ||
+        q.value_rows.len() > 0 || q.having is .Some || q.offset != 0 || q.bounds.len() > 0 { return false }
+    for c in q.cols { if c.is_star { return false } }
+    true
+}
+
+/// The arm's rows for `rows`, in order: what one run of it over them gives.
+priv fn fast_arm_rows(fa: FastArm, rows: [OutRow], sql: SqlState, mut got: Vec<OutRow>) fails { Error } {
+    let t = TableRef { cols: fa.cols.view_of(), rowid_alias: .None, root: 0 }
+    let width: u64 = fa.cols.len()
+    let data = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.new()
+    let vals: Vec<Val> = Vec.filled(width, Val.Null)
+    for row in rows {
+        data.clear()
+        for j in 0..width { vals[j] = lend_join_val(row.vals[j], mut data)? }
+        let rv = RowView { table: t, payload: data.view_of(), types: [], offsets: [], values: vals.view_of(), aggs: [], rowid: 0, sql }
+        if fa.q.filter is .Some(f) {
+            tmp.clear()
+            let v: Val = eval_expr(fa.q, rv, f, mut tmp)?
+            if !(truth(v, rv.buf(fa.q, tmp)) is .True) { continue }
+        }
+        let o = OutRow { vals: Vec.with_capacity(fa.q.cols.len()), keys: [], ord: 0, bytes: 0 }
+        for c in fa.q.cols {
+            tmp.clear()
+            let v: Val = eval_expr(fa.q, rv, c.expr, mut tmp)?
+            let ov: OwnedVal = owned_of(v, rv.buf(fa.q, tmp))
+            o.bytes += 16 + match ov { .Text(b) => b.len(), .Blob(b) => b.len(), _ => 0 }
+            o.vals.push(move ov)
+        }
+        got.push(move o)
+    }
+}
+
 /// Bytes a queued or returned row is charged: what a relation row is.
 priv fn rec_row_bytes(row: OutRow) -> u64 { row.bytes }
 
@@ -269,6 +311,8 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
     let lim: Option<u64> = body.limit
     let emitted: u64 = 0
     defer { env.tables[table] = relation() }
+    let fast: Option<FastArm> = .None
+    let fast_tried: bool = !plan.batch || env.no_fast_arm || !fast_arm_ok(plan.arms[0])
     while rq_len(queue) > 0 {
         if lim is .Some(l) && emitted >= l { break }
         if cap is .Some(c) && emitted >= c {
@@ -321,6 +365,29 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
             env.retained -= cur_bytes
             break
         }
+        if fast is .Some(fa) {
+            let got: Vec<OutRow> = []
+            fast_arm_rows(fa, cur.rows.view_of(), live_sql(p), mut got)?
+            env.fast_arm_runs += 1
+            for row in move got {
+                if plan.dedup {
+                    rec_row_key(row, out.cols.view_of(), mut key)
+                    if (try seen.index_of_slice(key.view_of())).ok() is .Some { continue }
+                    charge(mut env.retained, key.len() + 64)?
+                    charged += key.len() + 64
+                    seen.insert(own_bytes(key.view_of()), 1)
+                }
+                let b: u64 = rec_row_bytes(row)
+                charge(mut env.retained, b)?
+                charged += b
+                rq_push(mut queue, move row)
+            }
+            charged -= cur_bytes
+            env.retained -= cur_bytes
+            continue
+        }
+        let capture: bool = !fast_tried
+        fast_tried = true
         env.tables[table] = move cur
         env.bindings[id.raw].state = .Ready
         for arm in plan.arms {
@@ -330,7 +397,15 @@ priv fn eval_recursive(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body:
             let asink = Output.memory()
             // Each run is a step of this CTE, not another statement.
             env.statements = saved_statements
+            env.capture_bound = capture
             let r = try { run_query(mut p, mut aq, s, mut env, Run { destination: .Typed, depth }, mut got, mut asink)? }
+            env.capture_bound = false
+            if capture && r is .Ok {
+                if std.mem.replace(mut env.captured, .None) is .Some(bq) {
+                    let cols: Vec<ColSpec> = std.mem.replace(mut env.captured_cols, [])
+                    if bq.cols.len() == width && cols.len() == width { fast = .Some(FastArm { q: move bq, cols: move cols }) }
+                }
+            }
             if r is .Err(e) {
                 env.bindings[id.raw].state = .Resolving
                 fail e
