@@ -23,14 +23,18 @@
 ///   `CryptoSha256Blocks`). When `h.len == 272`, `h` carries a precomputed table laid out as
 ///   raw SP 800-38D big-endian `H` in `h[0..16]` followed by the 16 Gueron-Kounavis reflected
 ///   powers `H^1..H^16` (`mulX_GHASH(bswap16(H^k))` as little-endian `<2 x i64>` lanes) in
-///   `h[16..272]`, and lowering dispatches to `@__blood_ghash_pows_{arm,x86}` to load powers
-///   directly instead of recomputing them. Any other `h.len >= 16` reads only raw `h[0..16]`.
+///   `h[16..272]`, and lowering dispatches to `@__blood_ghash_pows_arm` or, on x86-64,
+///   `@__blood_ghash_pows_x86` (through `@__blood_ghash_pows_x86_wide` where the 512-bit path is
+///   emitted) to load powers directly instead of recomputing them. Any other `h.len >= 16`
+///   reads only raw `h[0..16]`.
 ///
 /// Attribute groups and deduplication:
 /// - x86-64 AES-NI appends `+aes` to inherited `TargetCpuAttrs` in `attributes #4` (via `target_feature_attr_row`)
 ///   and a cached `@__blood_has_aesni` probe (CPUID leaf 1 ECX bit 25).
 /// - x86-64 GHASH reuses `attributes #3` with `+pclmul` appended to inherited `TargetCpuAttrs`
-///   and `@__blood_has_pclmul` from `probes.blood` / `crc32.blood`.
+///   and `@__blood_has_pclmul` from `probes.blood` / `crc32.blood`. Where the target attributes
+///   allow AVX-512 and `VPCLMULQDQ`, precomputed-table GHASH of 16+ blocks runs 512-bit
+///   `vpclmulqdq` in [[GHASH_WIDE_ATTR_GROUP]] behind the cached `@__blood_has_vpclmul512` probe.
 /// - AArch64 AES-CTR and GHASH both reuse `attributes #3` with `+aes` appended to inherited `TargetCpuAttrs`
 ///   (direct on `SimdIsa.NeonCrypto`; cached `getauxval(16)` `HWCAP_AES=8` /
 ///   `HWCAP_PMULL=16` on Linux; `IsProcessorFeaturePresent(30)` on Windows).
@@ -443,6 +447,99 @@ priv fn ghash_blocks_ir(fn_sym: str, pm_sym: str, use_w16_school: bool, mode: Gh
     out
 }
 
+/// Bytes of the reversal that swaps each 16-byte lane of a 64-byte vector end for end
+/// (`__blood_ghash_bswap16` four lanes at a time).
+priv fn ghash_bswap64_mask() -> str {
+    let parts: Vec<str> = []
+    for lane in 0u64..4 {
+        for b in 0u64..16 {
+            let at = lane * 16 + 15 - b
+            parts.push("i32 $at")
+        }
+    }
+    "<64 x i32> <${std.text.join(parts, ", ")}>"
+}
+
+/// XORs the four 128-bit lanes of `<8 x i64> v` into `<2 x i64> dst`.
+priv fn push_ghash_fold4(mut out: str, dst: str, v: str) {
+    out.push("  ${dst}_a = shufflevector <8 x i64> $v, <8 x i64> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>\n")
+    out.push("  ${dst}_b = shufflevector <8 x i64> $v, <8 x i64> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>\n")
+    out.push("  ${dst}_c = xor <4 x i64> ${dst}_a, ${dst}_b\n")
+    out.push("  ${dst}_d = shufflevector <4 x i64> ${dst}_c, <4 x i64> poison, <2 x i32> <i32 0, i32 1>\n")
+    out.push("  ${dst}_e = shufflevector <4 x i64> ${dst}_c, <4 x i64> poison, <2 x i32> <i32 2, i32 3>\n")
+    out.push("  $dst = xor <2 x i64> ${dst}_d, ${dst}_e\n")
+}
+
+/// 512-bit GHASH over the precomputed 272-byte table: four `vpclmulqdq` lanes multiply 16 blocks
+/// by `H^16..H^1` (slot `k` of `%h_ptr` holds `H^k`) and one Gueron-Kounavis reduction folds them,
+/// against 8 blocks per reduction in 128-bit registers. Karatsuba as in [[push_ghash_loop]]. Takes
+/// `%nblocks >= 16`, hashes the first `%nblocks & -16` blocks into `%tag`, and returns that count;
+/// the caller hashes the rest. Branches only on the public block count.
+priv fn ghash_pows_x86z_ir() -> str {
+    let out: str = ""
+    out.push("define internal fastcc i64 @__blood_ghash_pows_x86z(ptr noalias %tag, ptr readonly %h_ptr, ptr readonly %blocks, i64 %nblocks) noinline nofree nosync #${GHASH_WIDE_ATTR_GROUP} {\n")
+    out.push("entry:\n  %n16 = and i64 %nblocks, -16\n  %y_raw = load <2 x i64>, ptr %tag, align 1\n  %y0 = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %y_raw)\n")
+    // Lane `l` of power vector `j` multiplies block `4j + l`, so it holds `H^(16 - 4j - l)`:
+    // slots `13 - 4j ..= 16 - 4j` loaded in ascending order, then reversed lane for lane.
+    for j in 0u64..4 {
+        let slot = 13 - 4 * j
+        out.push("  %hp_p$j = getelementptr inbounds <2 x i64>, ptr %h_ptr, i64 $slot\n  %hp_a$j = load <8 x i64>, ptr %hp_p$j, align 1\n")
+        out.push("  %hp$j = shufflevector <8 x i64> %hp_a$j, <8 x i64> poison, <8 x i32> <i32 6, i32 7, i32 4, i32 5, i32 2, i32 3, i32 0, i32 1>\n")
+        out.push("  %hs$j = shufflevector <8 x i64> %hp$j, <8 x i64> poison, <8 x i32> <i32 1, i32 0, i32 3, i32 2, i32 5, i32 4, i32 7, i32 6>\n  %hx$j = xor <8 x i64> %hp$j, %hs$j\n")
+    }
+    out.push("  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %in, %loop ]\n  %y = phi <2 x i64> [ %y0, %entry ], [ %yn, %loop ]\n")
+    out.push("  %yz = shufflevector <2 x i64> %y, <2 x i64> zeroinitializer, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 2, i32 3, i32 2, i32 3>\n")
+    out.push("  %bp = getelementptr inbounds <2 x i64>, ptr %blocks, i64 %i\n")
+    let rev = ghash_bswap64_mask()
+    for j in 0u64..4 {
+        out.push("  %r_p$j = getelementptr inbounds <8 x i64>, ptr %bp, i64 $j\n  %r$j = load <64 x i8>, ptr %r_p$j, align 1\n")
+        out.push("  %s$j = shufflevector <64 x i8> %r$j, <64 x i8> poison, $rev\n")
+        let d = if j == 0 { "%dy0" } else { "%d$j" }
+        out.push("  $d = bitcast <64 x i8> %s$j to <8 x i64>\n")
+        if j == 0 { out.push("  %d0 = xor <8 x i64> %dy0, %yz\n") }
+        out.push("  %l$j = call <8 x i64> @llvm.x86.pclmulqdq.512(<8 x i64> %d$j, <8 x i64> %hp$j, i8 0)\n")
+        out.push("  %h$j = call <8 x i64> @llvm.x86.pclmulqdq.512(<8 x i64> %d$j, <8 x i64> %hp$j, i8 17)\n")
+        out.push("  %ds$j = shufflevector <8 x i64> %d$j, <8 x i64> poison, <8 x i32> <i32 1, i32 0, i32 3, i32 2, i32 5, i32 4, i32 7, i32 6>\n")
+        out.push("  %dx$j = xor <8 x i64> %d$j, %ds$j\n  %m$j = call <8 x i64> @llvm.x86.pclmulqdq.512(<8 x i64> %dx$j, <8 x i64> %hx$j, i8 0)\n")
+    }
+    for v in ["l", "h", "m"] {
+        out.push("  %${v}01 = xor <8 x i64> %${v}0, %${v}1\n  %${v}23 = xor <8 x i64> %${v}2, %${v}3\n  %${v}s = xor <8 x i64> %${v}01, %${v}23\n")
+    }
+    out.push("  %mlo = xor <8 x i64> %ms, %ls\n  %mid = xor <8 x i64> %mlo, %hs\n")
+    push_ghash_fold4(mut out, "%flo", "%ls")
+    push_ghash_fold4(mut out, "%fmid", "%mid")
+    push_ghash_fold4(mut out, "%fhi", "%hs")
+    out.push("  %yn = call fastcc <2 x i64> @__blood_ghash_gred(<2 x i64> %flo, <2 x i64> %fmid, <2 x i64> %fhi)\n")
+    out.push("  %in = add i64 %i, 16\n  %more = icmp ult i64 %in, %n16\n  br i1 %more, label %loop, label %done\n")
+    out.push("done:\n  %yo = call fastcc <2 x i64> @__blood_ghash_bswap16(<2 x i64> %yn)\n  store <2 x i64> %yo, ptr %tag, align 1\n  ret i64 %n16\n}\n")
+    out
+}
+
+/// Routes precomputed-table GHASH of 16 or more blocks through [[ghash_pows_x86z_ir]] when the CPU
+/// and OS support 512-bit `vpclmulqdq`, then hashes the remaining `< 16` blocks (or all of them
+/// otherwise) with `@__blood_ghash_pows_x86`.
+priv fn ghash_pows_x86_wide_ir() -> str {
+    let out = "define internal fastcc void @__blood_ghash_pows_x86_wide(ptr noalias %tag, ptr readonly %h_ptr, ptr readonly %blocks, i64 %nblocks) nofree nosync #0 {\nentry:\n"
+    out.push("  %big = icmp uge i64 %nblocks, 16\n  br i1 %big, label %probe, label %narrow\n")
+    out.push("probe:\n  %has_wide = call fastcc i1 @__blood_has_vpclmul512()\n  br i1 %has_wide, label %wide, label %narrow\n")
+    out.push("wide:\n  %done = call fastcc i64 @__blood_ghash_pows_x86z(ptr %tag, ptr %h_ptr, ptr %blocks, i64 %nblocks)\n  %rest = sub i64 %nblocks, %done\n")
+    out.push("  %off = shl i64 %done, 4\n  %bp = getelementptr inbounds i8, ptr %blocks, i64 %off\n")
+    out.push("  tail call fastcc void @__blood_ghash_pows_x86(ptr %tag, ptr %h_ptr, ptr %bp, i64 %rest)\n  ret void\n")
+    out.push("narrow:\n  tail call fastcc void @__blood_ghash_pows_x86(ptr %tag, ptr %h_ptr, ptr %blocks, i64 %nblocks)\n  ret void\n}\n")
+    out
+}
+
+/// Registers the 512-bit GHASH path: its `llvm.x86.pclmulqdq.512` decl, attribute group
+/// [[GHASH_WIDE_ATTR_GROUP]] (inherited `TargetCpuAttrs` plus
+/// `+pclmul,+avx512f,+avx512bw,+evex512,+vpclmulqdq`), its cached CPUID probe, and both helpers.
+priv fn push_ghash_x86_wide(attrs: TargetCpuAttrs, mut traps: TrapSiteTable) {
+    traps.sites.push(c_decl("llvm.x86.pclmulqdq.512", "declare <8 x i64> @llvm.x86.pclmulqdq.512(<8 x i64>, <8 x i64>, i8 immarg) nounwind readnone"))
+    traps.sites.push(target_feature_attr_row("#${GHASH_WIDE_ATTR_GROUP}", "+pclmul,+avx512f,+avx512bw,+evex512,+vpclmulqdq", attrs))
+    push_x86_has_vpclmul512(mut traps)
+    traps.allocs.push(text_def_row("@__blood_ghash_pows_x86z", ghash_pows_x86z_ir(), true))
+    traps.allocs.push(text_def_row("@__blood_ghash_pows_x86_wide", ghash_pows_x86_wide_ir(), true))
+}
+
 priv fn aes_ctr_dispatch_ir(probe_sym: str, hw_sym: str) -> str {
     let entry_br = "  %hw = call fastcc i1 ${probe_sym}()\n  br i1 %hw, label %run, label %no\n"
     crypto_dispatch_ir(CryptoDispatch { fn_sym: "@__blood_try_aes_ctr", params: "ptr %dst, ptr %rk, i64 %rounds, ptr %iv, ptr %src, i64 %len", entry_br, count_var: "%len", hw_sym })
@@ -587,7 +684,12 @@ pub fn emit_crypto_ghash_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
         push_x86_has_pclmul(mut fe.traps)
         fe.traps.allocs.push(text_def_row("@__blood_crc32_x86_clmul", crc32_x86_clmul_ir(), true))
         push_ghash_common_helpers("@__blood_ghash_x86", "@__blood_ghash_pows_x86", "@__blood_crc32_x86_clmul", false, mut fe.traps)
-        push_ghash_dispatch_pair("@__blood_has_pclmul", "@__blood_ghash_x86", "@__blood_ghash_pows_x86", mut fe.traps)
+        // The 512-bit path is emitted only where the target attributes leave AVX-512 to the probe.
+        let wide = x86_target_feature_effective(c.target, c.target_attrs, c.simd_isa, TARGET_FEATURE_AVX512_V4) != 0u16
+            && !vpclmul_hw_disabled(c.target, c.target_attrs)
+        if wide { push_ghash_x86_wide(c.target_attrs, mut fe.traps) }
+        let pows_hw = if wide { "@__blood_ghash_pows_x86_wide" } else { "@__blood_ghash_pows_x86" }
+        push_ghash_dispatch_pair("@__blood_has_pclmul", "@__blood_ghash_x86", pows_hw, mut fe.traps)
         ("@__blood_try_ghash", "@__blood_try_ghash_pows", false)
     } else if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
         push_ghash_arm_helpers(c.target_attrs, mut fe.traps)
