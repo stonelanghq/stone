@@ -466,9 +466,9 @@ priv fn parse_f64_trunc(bytes: [u8], from: u64, w0: u64, exp0: i64, dot0: bool) 
 
 /// Continues scanning a long literal whose prefix didn't take the 1..3-int dot fast path
 /// (4+ leading integer digits or a dot after 8+ digits). `len >= 8`; when `at_dot` is true,
-/// `from` points to `.`.
+/// `from` points to `.`. With `f32`, gives what [[parse_float]] does.
 @cold @overflow(wrap)
-priv fn parse_f64_long_int(bytes: [u8], from: u64, w0: u64, at_dot: bool) -> f64 fails { std.Malformed } {
+priv fn parse_f64_long_int(bytes: [u8], from: u64, w0: u64, at_dot: bool, f32: bool) -> f64 fails { std.Malformed } {
     let len: u64 = bytes.len
     let sb: u64 = (if len > 0u64 && bytes[0u64] == '-' { 1u64 } else { 0u64 }) << 63u64
     let w: u64 = w0
@@ -476,17 +476,24 @@ priv fn parse_f64_long_int(bytes: [u8], from: u64, w0: u64, at_dot: bool) -> f64
     let dot: bool = at_dot
     if !dot {
         let (done, wi, ii, di): (bool, u64, u64, bool) = f64_scan_digits(bytes, i, len, w)
-        if done { return parse_f64_trunc(bytes, ii, wi, 0i64, false)? }
+        if done {
+            if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_trunc(bytes, ii, wi, 0i64, false)?.to_bits())?) }
+            return parse_f64_trunc(bytes, ii, wi, 0i64, false)?
+        }
         w = wi; i = ii; dot = di
     }
     let exp: i64 = 0i64
     if dot {
         let frac_start: u64 = i + 1u64
         let (fdone, wf, fi, _): (bool, u64, u64, bool) = f64_scan_digits(bytes, frac_start, len, w)
-        if fdone { return parse_f64_trunc(bytes, fi, wf, 0i64 - (fi - frac_start).to_i64(), true)? }
+        if fdone {
+            if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_trunc(bytes, fi, wf, 0i64 - (fi - frac_start).to_i64(), true)?.to_bits())?) }
+            return parse_f64_trunc(bytes, fi, wf, 0i64 - (fi - frac_start).to_i64(), true)?
+        }
         w = wf; i = fi; exp = 0i64 - (fi - frac_start).to_i64()
     }
     if i < len { exp = f64_scan_exp(bytes, i, exp)? }
+    if f32 { return std.f64.from_bits(f32_from_parts(bytes, w, exp, sb)?) }
     f64_from_parts(bytes, w, exp, sb)?
 }
 
@@ -531,6 +538,70 @@ priv fn parse_f64_tiny(bytes: [u8], start: u64, sb: u64) -> f64 fails { std.Malf
     std.f64.from_bits(w.to_i64().to_f64().to_bits() | sb)
 }
 
+/// The `f32` parse's result for `bits`, the correctly rounded `f64` of the literal: that `f64`
+/// rounded to `f32`, except when it lands on an exact `f32` midpoint (or in the `f32` subnormal
+/// range, or is not finite), where [[parse_f32_slow]] lets the literal decide. Every binary32
+/// midpoint is exact in `f64`, so that is the only place rounding twice could differ.
+@inline(always) @overflow(wrap)
+priv fn f32_done(bytes: [u8], bits: u64) -> u64 fails { std.Malformed } {
+    let fe: u64 = (bits >> 52u64) & 0x7ffu64
+    if (bits & 0x1fff_ffffu64) != 0x1000_0000u64 && fe < 0x7ffu64 && (fe - 873u64) >= 24u64 {
+        return std.f64.from_bits(bits).to_f32().to_bits().to_u64()
+    }
+    parse_f32_slow(bytes, bits)?.to_bits().to_u64()
+}
+
+/// The bits of the `f32` nearest `w * 10^exp` (ties to even), where `w` holds every digit of the
+/// literal, with sign `sign_bit` (bit 63), rounded once from the 128-bit Eisel-Lemire product.
+/// Subnormal and overflowing results, and products the rounding can't be read from, go through
+/// [[f64_from_parts]] and [[f32_done]].
+///
+/// The product `upper:lower` of `w`'s normalized form and `POW5_HI` falls short of the true one by
+/// less than one unit of `upper`, so `upper` may be one too small; exactly so for `exp` in
+/// `0..=27`, where `5^exp` is exact in 64 bits. A 25-bit mantissa `m` (24 bits and the rounding
+/// bit) with all ones below it is the only case where that changes the result: when `m` is odd,
+/// it and `m + 1` round the same way. When `m` is even, `m + 1` is a midpoint, and the literal is
+/// that midpoint exactly when `w == (m + 1) * 5^n * 2^(K + n)` for `exp = -n`, with `K` the
+/// exponent of `m`'s last bit; then it rounds to even. A product that is a midpoint itself is one
+/// when exact and lies above it otherwise.
+@inline(always) @overflow(wrap)
+priv fn f32_from_parts(bytes: [u8], w: u64, exp: i64, sign_bit: u64) -> u64 fails { std.Malformed } {
+    let sign: u64 = sign_bit >> 32u64
+    if w == 0u64 { return sign }
+    // w < 2^64 < 10^20: below 10^-46 rounds to zero, from 10^39 up to infinity.
+    if exp < -65i64 { return sign }
+    if exp > 38i64 { return sign | 0x7f80_0000u64 }
+    let idx: u64 = (exp + 342i64).to_u64()
+    let lz: u64 = w.leading_zeros()
+    let wn: u64 = w << (lz & 63u64)
+    let upper: u64 = wn.mul_hi(POW5_HI[idx])
+    let ub: u64 = upper >> 63u64
+    let sh: u64 = 38u64 + ub
+    let m: u64 = upper >> sh
+    let below: u64 = upper & ((1u64 << sh) - 1u64)
+    // floor(exp * log2(10)) + 189 + ub - lz: the biased exponent minus one (189 = 127 + 62).
+    let be_m1: u64 = ((217706i64 * exp + 12386304i64) >> 16i64).to_u64() + ub - lz
+    if be_m1 > 253u64 { return f32_done(bytes, f64_from_parts(bytes, w, exp, sign_bit)?.to_bits())? }
+    let exact: bool = exp >= 0i64 && exp <= 27i64
+    if below == (1u64 << sh) - 1u64 && (m & 1u64) == 0u64 && !exact {
+        if exp >= 0i64 || exp < -27i64 { return f32_done(bytes, f64_from_parts(bytes, w, exp, sign_bit)?.to_bits())? }
+        let n: u64 = (0i64 - exp).to_u64()
+        let t: u64 = m + 1u64
+        let p: u64 = POW5_U64[n]
+        let c: u64 = t * p
+        let s: i64 = be_m1.to_i64() - 150i64 + n.to_i64()
+        let tie: bool = t.mul_hi(p) == 0u64 && s >= 0i64 && s < 64i64 && ((c << s.to_u64()) >> s.to_u64()) == c && (c << s.to_u64()) == w
+        if !tie { return f32_done(bytes, f64_from_parts(bytes, w, exp, sign_bit)?.to_bits())? }
+        let half: u64 = t >> 1u64
+        return sign | ((be_m1 << 23u64) + half + (half & 1u64))
+    }
+    if exact && below == 0u64 && (m & 1u64) == 1u64 && wn * POW5_HI[idx] == 0u64 {
+        let half: u64 = m >> 1u64
+        return sign | ((be_m1 << 23u64) + half + (half & 1u64))
+    }
+    sign | ((be_m1 << 23u64) + ((m + 1u64) >> 1u64))
+}
+
 /// A decimal number: an optional sign, digits with an optional `.` (at least one digit on some
 /// side), then an optional exponent (`e` or `E`, an optional sign, digits); or `inf`, `infinity`
 /// or `nan` in any case. Gives the nearest `f64` (ties to even), an infinity or zero out of
@@ -539,6 +610,16 @@ priv fn parse_f64_tiny(bytes: [u8], start: u64, sb: u64) -> f64 fails { std.Malf
 /// significant digits before falling back to `parse_f64_general`.
 @inline @overflow(wrap)
 pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
+    parse_float(bytes, false)?
+}
+
+/// The scanner behind `std.num.parse_f64_bytes` and `std.num.parse_f32_bytes`. Every caller
+/// passes a constant `f32`, so each entry compiles to its own copy, and the `f64` one is the
+/// plain scanner. With `f32` it gives the `f32` result's bits as an `f64`'s bit pattern: literals
+/// that reach Eisel-Lemire round once from its product in [[f32_from_parts]], and the others round
+/// from the correctly rounded `f64` through [[f32_done]].
+@inline(always) @overflow(wrap)
+priv fn parse_float(bytes: [u8], f32: bool) -> f64 fails { std.Malformed } {
     let len: u64 = bytes.len
     if len == 0u64 { fail std.Malformed { at: 0u64 } }
     let b0: u8 = bytes[0u64]
@@ -557,10 +638,12 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
                 let d16: simd<u8, 16> = std.simd.u8x16.load(bytes, start) ^ std.simd.u8x16.splat(48u8)
                 if !(d16 > 9u8).any() {
                     // 16 digits (`< 10^16 < 2^63`): signed `i64 -> f64` rounds once to nearest-even.
-                    return std.f64.from_bits(simd16_dec(d16).to_i64().to_f64().to_bits() | sb)
+                    let out_bits: u64 = simd16_dec(d16).to_i64().to_f64().to_bits() | sb
+                    if f32 { return std.f64.from_bits(f32_done(bytes, out_bits)?) }
+                    return std.f64.from_bits(out_bits)
                 }
             }
-            return parse_f64_long_int(bytes, start, 0u64, false)?
+            return parse_f64_long_int(bytes, start, 0u64, false, f32)?
         }
         let tz4: u32 = bad4.trailing_zeros() & 24u32
         if tz4 != 0u32 && ((d4 >> tz4) & 255u32) == 0x1eu32 {
@@ -572,9 +655,10 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
                 let raw16: simd<u8, 16> = std.simd.u8x16.load(bytes, len - 16u64) ^ std.simd.u8x16.splat(48u8)
                 let d16: simd<u8, 16> = raw16 & std.simd.u8x16.load(SIMD_DEC_MASK[0..32], rem_f)
                 if (d16 > 9u8).any() {
-                    return parse_f64_long_int(bytes, frac_start - 1u64, w, true)?
+                    return parse_f64_long_int(bytes, frac_start - 1u64, w, true, f32)?
                 }
                 w = w * POW10_16[rem_f & 15u64] + simd16_dec(d16)
+                if f32 { return std.f64.from_bits(f32_from_parts(bytes, w, 0i64 - rem_f.to_i64(), sb)?) }
                 return f64_from_parts(bytes, w, 0i64 - rem_f.to_i64(), sb)?
             }
             let d16: simd<u8, 16> = std.simd.u8x16.load(bytes, frac_start) ^ std.simd.u8x16.splat(48u8)
@@ -584,6 +668,7 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
                 i = frac_start + 16u64
                 if i < len {
                     if w == 0u64 {
+                        if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_trunc(bytes, i, 0u64, -16i64, true)?.to_bits())?) }
                         return parse_f64_trunc(bytes, i, 0u64, -16i64, true)?
                     }
                     if w < 1000000000000000000u64 {
@@ -601,6 +686,7 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
                         }
                     }
                     if i < len && (bytes[i] - 48u8) <= 9u8 {
+                        if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_trunc(bytes, i, w, 0i64 - (i - frac_start).to_i64(), true)?.to_bits())?) }
                         return parse_f64_trunc(bytes, i, w, 0i64 - (i - frac_start).to_i64(), true)?
                     }
                 }
@@ -616,6 +702,7 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
             w = swar4_dec(d4 << ((32u32 - tz4) & 31u32))
             i = start + (tz4 >> 3u32).to_u64()
         } else {
+            if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_fallback(bytes)?.to_bits())?) }
             return parse_f64_fallback(bytes)?
         }
     } else if rem >= 8u64 {
@@ -635,37 +722,51 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
                     w = swar8_dec(packed0)
                     if rem == 8u64 {
                         let mag: f64 = w.to_i64().to_f64() / POW10_F64[(7u64 - dot_lane) & 7u64]
-                        return std.f64.from_bits(mag.to_bits() | sb)
+                        let out_bits: u64 = mag.to_bits() | sb
+                        if f32 { return std.f64.from_bits(f32_done(bytes, out_bits)?) }
+                        return std.f64.from_bits(out_bits)
                     }
                     let (wt, it, _): (u64, u64, bool) = f64_tail_digits(bytes, start + 8u64, len, w)
                     w = wt; i = it
                     if i == len {
                         // `rem in 9..=15` with `.` => at most 14 digits (`< 2^53`) and `<= 14` frac digits.
                         let mag: f64 = w.to_i64().to_f64() / POW10_F64[(len - frac_start) & 15u64]
-                        return std.f64.from_bits(mag.to_bits() | sb)
+                        let out_bits: u64 = mag.to_bits() | sb
+                        if f32 { return std.f64.from_bits(f32_done(bytes, out_bits)?) }
+                        return std.f64.from_bits(out_bits)
                     }
                     exp = 0i64 - (i - frac_start).to_i64()
                 } else {
                     let elane: u64 = (bad0b.trailing_zeros() >> 3u64) & 7u64
-                    if elane <= dot_lane + 1u64 && dot_lane == 0u64 { return parse_f64_fallback(bytes)? }
+                    if elane <= dot_lane + 1u64 && dot_lane == 0u64 {
+                        if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_fallback(bytes)?.to_bits())?) }
+                        return parse_f64_fallback(bytes)?
+                    }
                     w = swar8_dec(packed0 << (((8u64 - elane) << 3u64) & 63u64))
                     i = start + elane
                     exp = 0i64 - (elane - dot_lane - 1u64).to_i64()
                 }
             } else {
-                if dot_lane == 0u64 { return parse_f64_fallback(bytes)? }
+                if dot_lane == 0u64 {
+                    if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_fallback(bytes)?.to_bits())?) }
+                    return parse_f64_fallback(bytes)?
+                }
                 w = swar8_dec(d0 << (((8u64 - dot_lane) << 3u64) & 63u64))
                 i = start + dot_lane
             }
         } else {
             let w0: u64 = swar8_dec(d0)
             if rem == 8u64 {
-                return std.f64.from_bits(w0.to_i64().to_f64().to_bits() | sb)
+                let out_bits: u64 = w0.to_i64().to_f64().to_bits() | sb
+                if f32 { return std.f64.from_bits(f32_done(bytes, out_bits)?) }
+                return std.f64.from_bits(out_bits)
             }
             let (wt, it, dot): (u64, u64, bool) = f64_tail_digits(bytes, start + 8u64, len, w0)
-            if dot { return parse_f64_long_int(bytes, it, wt, true)? }
+            if dot { return parse_f64_long_int(bytes, it, wt, true, f32)? }
             if it == len {
-                return std.f64.from_bits(wt.to_i64().to_f64().to_bits() | sb)
+                let out_bits: u64 = wt.to_i64().to_f64().to_bits() | sb
+                if f32 { return std.f64.from_bits(f32_done(bytes, out_bits)?) }
+                return std.f64.from_bits(out_bits)
             }
             w = wt; i = it
         }
@@ -676,7 +777,9 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
         let d8: u64 = (dlo & 0x0000_0000_FFFF_FFFFu64) | dhi
         let bad: u64 = swar8_non_dec(d8)
         if bad == 0u64 {
-            return std.f64.from_bits(swar8_dec(d8).to_i64().to_f64().to_bits() | sb)
+            let out_bits: u64 = swar8_dec(d8).to_i64().to_f64().to_bits() | sb
+            if f32 { return std.f64.from_bits(f32_done(bytes, out_bits)?) }
+            return std.f64.from_bits(out_bits)
         }
         let tz: u64 = bad.trailing_zeros() & 56u64
         let base: u64 = 8u64 - rem
@@ -687,23 +790,33 @@ pub fn std.num.parse_f64_bytes(bytes: [u8]) -> f64 fails { std.Malformed } {
             let bad2: u64 = bad & hi_mask
             if bad2 == 0u64 {
                 let mag: f64 = swar8_dec(packed).to_i64().to_f64() / POW10_F64[(7u64 - dot_lane) & 7u64]
-                return std.f64.from_bits(mag.to_bits() | sb)
+                let out_bits: u64 = mag.to_bits() | sb
+                if f32 { return std.f64.from_bits(f32_done(bytes, out_bits)?) }
+                return std.f64.from_bits(out_bits)
             }
             let elane: u64 = (bad2.trailing_zeros() >> 3u64) & 7u64
-            if elane <= dot_lane + 1u64 && dot_lane <= base { return parse_f64_fallback(bytes)? }
+            if elane <= dot_lane + 1u64 && dot_lane <= base {
+                if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_fallback(bytes)?.to_bits())?) }
+                return parse_f64_fallback(bytes)?
+            }
             w = swar8_dec(packed << (((8u64 - elane) << 3u64) & 63u64))
             i = start + elane - base
             exp = 0i64 - (elane - dot_lane - 1u64).to_i64()
         } else {
             let lane: u64 = tz >> 3u64
-            if lane <= base { return parse_f64_fallback(bytes)? }
+            if lane <= base {
+                if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_fallback(bytes)?.to_bits())?) }
+                return parse_f64_fallback(bytes)?
+            }
             w = swar8_dec(d8 << (((8u64 - lane) << 3u64) & 63u64))
             i = start + lane - base
         }
     } else {
+        if f32 { return std.f64.from_bits(f32_done(bytes, parse_f64_tiny(bytes, start, sb)?.to_bits())?) }
         return parse_f64_tiny(bytes, start, sb)?
     }
     if i < len { exp = f64_scan_exp(bytes, i, exp)? }
+    if f32 { return std.f64.from_bits(f32_from_parts(bytes, w, exp, sb)?) }
     f64_from_parts(bytes, w, exp, sb)?
 }
 
@@ -718,6 +831,82 @@ pub fn std.num.parse_f64(s: str) -> f64 fails { std.Malformed } {
 priv const F32_MIN_MID_F64: u64 = 0x3690_0000_0000_0000u64;
 priv const F32_MAX_MID_F64: u64 = 0x47ef_ffff_f000_0000u64;
 
+/// Bit length of the 128-bit `hi:lo`.
+@inline(always)
+priv fn u128_bits(hi: u64, lo: u64) -> u64 {
+    if hi != 0u64 { 128u64 - hi.leading_zeros() } else { 64u64 - lo.leading_zeros() }
+}
+
+/// `hi:lo << s` for `s` in `0..=127`, dropping bits past 128.
+@inline(always) @overflow(wrap)
+priv fn u128_shl(hi: u64, lo: u64, s: u64) -> (u64, u64) {
+    if s == 0u64 {
+        (hi, lo)
+    } else if s >= 64u64 {
+        (lo << (s - 64u64), 0u64)
+    } else {
+        ((hi << s) | (lo >> (64u64 - s)), lo << s)
+    }
+}
+
+/// [[f32_midpoint_cmp]] without big naturals for the usual case: at most 19 significant digits
+/// and a decimal exponent in `-27..=27`, so `w * 10^q` and `m * 2^k` (`m < 2^25`) compare as
+/// `X * 2^x` against `Y * 2^y` with `X` and `Y` below `2^128`: `w * 5^q` against `m`, or `w`
+/// against `m * 5^-q`. Returns the sign, or `2` when the literal is outside that case. The
+/// mantissa is `bytes[start..end]` (past the sign), and an exponent, if any, starts at `end`.
+@overflow(wrap)
+priv fn f32_midpoint_cmp_short(bytes: [u8], start: u64, end: u64, m: u64, k: i64) -> i8 fails { std.Malformed } {
+    let w: u64 = 0u64
+    let nd: u64 = 0u64
+    let q: i64 = 0i64
+    let seen_point: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        let d: u8 = b - 48u8
+        if d <= 9u8 {
+            if w != 0u64 || d != 0u8 {
+                if nd == 19u64 { return 2i8 }
+                w = w * 10u64 + d.to_u64()
+                nd = nd + 1u64
+            }
+            if seen_point { q = q - 1i64 }
+            i = i + 1u64
+        } else if b == '.' && !seen_point {
+            seen_point = true
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if i < bytes.len { q = f64_scan_exp(bytes, i, q)? }
+    if w == 0u64 { return -1i8 }
+    if q > 27i64 || q < -27i64 { return 2i8 }
+    let xh: u64 = 0u64
+    let xl: u64 = w
+    let yh: u64 = 0u64
+    let yl: u64 = m
+    if q >= 0i64 {
+        let p: u64 = POW5_U64[q.to_u64()]
+        xh = w.mul_hi(p)
+        xl = w * p
+    } else {
+        let p: u64 = POW5_U64[(0i64 - q).to_u64()]
+        yh = m.mul_hi(p)
+        yl = m * p
+    }
+    let bx: u64 = u128_bits(xh, xl)
+    let by: u64 = u128_bits(yh, yl)
+    let tx: i64 = bx.to_i64() + q
+    let ty: i64 = by.to_i64() + k
+    if tx != ty { return if tx < ty { -1i8 } else { 1i8 } }
+    let (ah, al): (u64, u64) = u128_shl(xh, xl, 128u64 - bx)
+    let (bh, bl): (u64, u64) = u128_shl(yh, yl, 128u64 - by)
+    if ah != bh { return if ah < bh { -1i8 } else { 1i8 } }
+    if al != bl { return if al < bl { -1i8 } else { 1i8 } }
+    0i8
+}
+
 /// Compares the positive decimal magnitude of `bytes` (already validated by `parse_f64_bytes` to
 /// be a finite literal near a binary32 midpoint) against the exact midpoint `m * 2^k`, returning
 /// `-1`, `0`, or `1`. Runs only when the correctly rounded `f64` lands on an exact `f32` midpoint.
@@ -726,7 +915,15 @@ priv fn f32_midpoint_cmp(bytes: [u8], m: u64, k: i64) -> i8 fails { std.Malforme
     let len: u64 = bytes.len
     let start: u64 = if bytes[0u64] == '-' || bytes[0u64] == '+' { 1u64 } else { 0u64 }
     let end: u64 = loop (i: u64 = start) {
+        if len - i >= 16u64 {
+            let hit: u32 = ((std.simd.u8x16.load(bytes, i) | std.simd.u8x16.splat(32u8)) == 'e').bitmask()
+            if hit != 0u32 { break i + hit.trailing_zeros().to_u64() } else { continue(i + 16u64) }
+        }
         if i == len || (bytes[i] | 32u8) == 'e' { break i } else { continue(i + 1u64) }
+    }
+    if end - start <= 20u64 {
+        let short: i8 = f32_midpoint_cmp_short(bytes, start, end, m, k)?
+        if short != 2i8 { return short }
     }
     let ep: i64 = if end < len { f64_scan_exp(bytes, end, 0i64)? } else { 0i64 }
     let d: [u64; 44] = [0u64; 44]
@@ -779,19 +976,12 @@ priv fn parse_f32_slow(bytes: [u8], vb: u64) -> f32 fails { std.Malformed } {
 }
 
 /// A decimal number with the same syntax and `Malformed { at }` offsets as `parse_f64_bytes`,
-/// rounded once directly to the nearest `f32` (ties to even), yielding signed infinity or zero out
-/// of range and signed quiet `NaN` for `nan`. Every binary32 midpoint is exact in `f64`, so double
-/// rounding can occur only when the correctly rounded `f64` equals an exact `f32` midpoint; only
-/// that case compares the original decimal against the midpoint via `f32_midpoint_cmp`.
+/// rounded once to the nearest `f32` (ties to even), yielding signed infinity or zero out of range
+/// and signed quiet `NaN` for `nan`. Literals that reach Eisel-Lemire round once from its product
+/// in [[f32_from_parts]]; the others round from the correctly rounded `f64` through [[f32_done]].
 @inline @overflow(wrap)
 pub fn std.num.parse_f32_bytes(bytes: [u8]) -> f32 fails { std.Malformed } {
-    let v: f64 = std.num.parse_f64_bytes(bytes)?
-    let vb: u64 = v.to_bits()
-    let fe: u64 = (vb >> 52u64) & 0x7ffu64
-    if (vb & 0x1fff_ffffu64) != 0x1000_0000u64 && fe < 0x7ffu64 && (fe - 873u64) >= 24u64 {
-        return v.to_f32()
-    }
-    parse_f32_slow(bytes, vb)?
+    std.f32.from_bits(parse_float(bytes, true)?.to_bits().to_u32())
 }
 
 /// Parses an `f32` from `s`, delegating zero-copy to `std.num.parse_f32_bytes`.
