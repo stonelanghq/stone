@@ -1599,3 +1599,144 @@ test "scoped BranchGreen ancestor reuses root-subset on edits and declines delet
         assert open_ancestor_cache(mut probe4, o4.owner(), q3, seal2, .AddedRoots) is .None
     }
 }
+
+test "a different BranchGreen question over an unchanged image reseals without staging pack bytes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            std.sys.Fs.make_dir_all("/cache/sel")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let src = "fn leaf(x: u64) -> u64 { x + 1 }\nfn a(x: u64) -> u64 { leaf(x) }\nfn b(x: u64) -> u64 { leaf(x) + 2 }"
+            let ws = real_check(src, cutoff_request())?
+            defer ws.close()
+            assert ws.is_clean()
+            let a_id = find_def_id(mut ws, "a", 16)?
+            let b_id = find_def_id(mut ws, "b", 16)?
+            let a_acc = member_product(a_id, .Access)
+            let b_acc = member_product(b_id, .Access)
+
+            let q_ab = cutoff_request()
+            q_ab.cache_dir = "/cache/sel"
+            q_ab.scope = .Roots([a_acc, b_acc])
+            let q_b = QueryRequest { scope: .Roots([b_acc]), ..q_ab.clone() }
+
+            let r_ab = QuerySession.check(real_owner(src)?, q_ab.clone())?
+            defer r_ab.close()
+            assert r_ab.is_clean()
+            let seal_ab = read_seal("/cache/sel")?
+            assert seal_ab.coverage == seal_coverage(q_ab)
+
+            // A different question whose roots all replay from the image writes only the seal.
+            let r_b = QuerySession.check(real_owner(src)?, q_b.clone())?
+            defer r_b.close()
+            assert r_b.is_clean()
+            assert r_b.result.stats.producers == 0 && r_b.result.stats.rebuilds == 0
+            assert r_b.result.stats.work.staged_segment_bytes == 0u64
+            assert r_b.result.stats.work.staged_ordinal_bytes == 0u64
+            assert r_b.result.stats.work.staged_folds == 0u64 && r_b.result.stats.work.staged_rebases == 0u64
+            let seal_b = read_seal("/cache/sel")?
+            assert seal_b.coverage == seal_coverage(q_b) && seal_b.image == seal_ab.image
+            assert seal_b.pin == seal_ab.pin && seal_b.facts == seal_ab.facts && seal_b.mixed
+
+            // The resealed seal proves only its own roots, and replays like a cold run.
+            assert reusable(seal_b, r_b.result.evaluated, q_b)
+            assert !reusable(seal_b, r_b.result.evaluated, q_ab)
+            let exact = Wave { domains: q_ab.domains, parameters: Map.new() }
+            populate_exact_roots(r_b.reader.cache, q_ab.clone(), true, [a_acc, b_acc], mut exact)
+            assert exact.exact_roots.is_empty()
+            std.sys.Fs.make_dir_all("/cache/cold-b")?
+            let cold_b = QuerySession.inspect(real_owner(src)?, QueryRequest { mode: .Cold, cache_dir: "/cache/cold-b", ..q_b.clone() })?
+            defer cold_b.close()
+            assert r_b.replay_evidence()?.0 == cold_b.replay_evidence()?.0
+
+            // The same question again is an exact seal hit; the first question reseals back.
+            let r_b2 = QuerySession.check(real_owner(src)?, q_b.clone())?
+            defer r_b2.close()
+            assert r_b2.is_clean() && r_b2.result.stats.seal_hit && r_b2.result.stats.producers == 0
+            let r_ab2 = QuerySession.check(real_owner(src)?, q_ab.clone())?
+            defer r_ab2.close()
+            assert r_ab2.is_clean() && r_ab2.result.stats.producers == 0 && r_ab2.result.stats.rebuilds == 0
+            assert r_ab2.result.stats.work.staged_segment_bytes == 0u64
+            let seal_ab2 = read_seal("/cache/sel")?
+            assert seal_ab2.coverage == seal_coverage(q_ab) && seal_ab2.image == seal_ab.image
+
+            // A real edit to `b` after the reseals recomputes it and seals the new pin.
+            let src2 = "fn leaf(x: u64) -> u64 { x + 1 }\nfn a(x: u64) -> u64 { leaf(x) }\nfn b(x: u64) -> u64 { leaf(x) + 3 }"
+            let r_edit = QuerySession.check(real_owner(src2)?, q_b.clone())?
+            defer r_edit.close()
+            assert r_edit.is_clean()
+            assert r_edit.reader.wave.produced.contains(b_acc)
+            let seal_edit = read_seal("/cache/sel")?
+            assert seal_edit.coverage == seal_coverage(q_b) && seal_edit.pin != seal_ab.pin
+
+            // A broken edit is still reported, and leaves the last seal in place.
+            let src_bad = "fn leaf(x: u64) -> u64 { x + 1 }\nfn a(x: u64) -> u64 { leaf(x) }\nfn b(x: u64) -> u64 { true }"
+            let r_bad = QuerySession.check(real_owner(src_bad)?, q_b.clone())?
+            defer r_bad.close()
+            assert !r_bad.is_clean()
+            assert read_seal("/cache/sel")? == seal_edit
+        }
+    }
+}
+
+test "a different proof question over a StdPrefix image reseals instead of folding the project tier" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            std.sys.Fs.make_dir_all("/cache/prefix")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 7, "app", mut cuts)?
+            let src = "fn leaf(x: u64) -> u64 { x + 1 }\nfn a(x: u64) -> u64 { leaf(x) }\nfn b(x: u64) -> u64 { leaf(x) + 2 }"
+            let ws = real_check(src, cutoff_request())?
+            defer ws.close()
+            assert ws.is_clean()
+            let a_id = find_def_id(mut ws, "a", 16)?
+            let b_id = find_def_id(mut ws, "b", 16)?
+            let a_acc = member_product(a_id, .Access)
+            let b_acc = member_product(b_id, .Access)
+
+            let q_ab = cutoff_request()
+            q_ab.cache_dir = "/cache/prefix"
+            q_ab.scope = .Roots([a_acc, b_acc])
+            let base = QuerySession.check(real_owner(src)?, q_ab.clone())?
+            defer base.close()
+            assert base.is_clean()
+            let base_seal = read_seal("/cache/prefix")?
+            let tail_cache = open_cache(base_seal.pin, q_ab.clone())?
+            let tail_wave = Wave { domains: base_seal.domains, parameters: Map.new() }
+            engine_install(mut tail_cache, q_ab.clone(), base_seal.pin.fence, mut tail_wave)
+            assert tail_cache.stats.install_fault is .None
+            tail_cache.close()
+            let tail_seal = read_seal("/cache/prefix")?
+            assert tail_seal.image.tail is .Some(_)
+            let std_proof_dir = "/std-prefix-proofs"
+            let prefixed = with_test_std_prefix("/cache/prefix", std_proof_dir, tail_seal)?
+            std.sys.Fs.write_atomic(seal_path("/cache/prefix", .BranchGreen), seal_bytes(prefixed, .BranchGreen, .None).view_of())?
+
+            // The reported shape: a proof-bearing question for a subset of the roots already in
+            // the image. Before, this folded the whole project tier into the other slot.
+            let q_b = QueryRequest {
+                scope: .Roots([b_acc]),
+                proofs: .Some(StdSource { dir: std_proof_dir.clone(), key: blood_core.ContentDigest.zero() }),
+                ..q_ab.clone()
+            }
+            let r_b = QuerySession.check(real_owner(src)?, q_b.clone())?
+            defer r_b.close()
+            assert r_b.is_clean()
+            assert r_b.result.stats.producers == 0 && r_b.result.stats.rebuilds == 0
+            assert r_b.result.stats.work.staged_segment_bytes == 0u64
+            assert r_b.result.stats.work.staged_ordinal_bytes == 0u64
+            assert r_b.result.stats.work.staged_folds == 0u64 && r_b.result.stats.work.staged_rebases == 0u64
+            let seal_b = read_seal("/cache/prefix")?
+            assert seal_b.coverage == seal_coverage(q_b) && seal_b.image == prefixed.image
+            assert seal_b.image.prefix == prefixed.image.prefix && seal_b.mixed
+
+            // The resealed image still verifies and answers the same question as an exact hit.
+            seal_b.verify_packs("/cache/prefix", .Some(std_proof_dir.clone()))?
+            let r_b2 = QuerySession.check(real_owner(src)?, q_b.clone())?
+            defer r_b2.close()
+            assert r_b2.is_clean() && r_b2.result.stats.seal_hit && r_b2.result.stats.producers == 0
+        }
+    }
+}
