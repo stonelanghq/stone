@@ -320,15 +320,10 @@ priv fn mlkem_poly_decompress10(mut r: [i16], a: [u8]) requires r.len == 256 && 
     }
 }
 
-/// SamplePolyCBD_2 of `PRF_2(seed, nonce)` = SHAKE256(seed || nonce, 128) into `r` (FIPS 203
-/// Algorithm 8), coefficients in `[-2, 2]`.
+/// SamplePolyCBD_2 (FIPS 203 Algorithm 8) of the 128 bytes in `buf` into `r`, coefficients in
+/// `[-2, 2]`.
 @overflow(wrap)
-priv fn mlkem_poly_cbd2(mut r: [i16], seed: [u8], nonce: u8) requires r.len == 256 && seed.len == 32 {
-    let input: [u8; 33] = [0u8; 33]
-    for i in 0..32 { input[i] = seed[i] }
-    input[32] = nonce
-    let buf: [u8; 128] = [0u8; 128]
-    shake256_into(input, mut buf)
+priv fn mlkem_poly_cbd2(mut r: [i16], buf: [u8]) requires r.len == 256 && buf.len == 128 {
     for i in 0..32 {
         let t: u32 = std.bytes.load_u32_le(buf, 4 * i)
         let d: u32 = (t & 0x55555555u32) + ((t >> 1) & 0x55555555u32)
@@ -339,12 +334,101 @@ priv fn mlkem_poly_cbd2(mut r: [i16], seed: [u8], nonce: u8) requires r.len == 2
             r[8 * i + j] = a - b
         }
     }
-    std.mem.volatile_zero(mut input)
-    std.mem.volatile_zero(mut buf)
 }
 
-/// SampleNTT(rho || x || y) into `r` (FIPS 203 Algorithm 7). `rho` is public, so rejection
-/// branches only on public bytes.
+/// `PRF_2(seed, nonce + t)` = SHAKE256(seed || nonce + t, 128) for `t = 0..4` into `b0`..`b3`,
+/// four sponges in one pass of [[keccak_f1600_x4]].
+priv fn mlkem_prf_x4(seed: [u8], nonce: u8, mut b0: [u8], mut b1: [u8], mut b2: [u8], mut b3: [u8])
+    requires seed.len == 32 && b0.len == 128 && b1.len == 128 && b2.len == 128 && b3.len == 128 {
+    let in0: [u8; 33] = [0u8; 33]
+    for i in 0..32 { in0[i] = seed[i] }
+    let in1: [u8; 33] = in0
+    let in2: [u8; 33] = in0
+    let in3: [u8; 33] = in0
+    in0[32] = nonce
+    in1[32] = nonce + 1u8
+    in2[32] = nonce + 2u8
+    in3[32] = nonce + 3u8
+    let st: [u64; 100] = [0u64; 100]
+    keccak_x4_absorb_short(mut st, SHAKE256_RATE, SHAKE_DOMAIN, in0, in1, in2, in3)
+    keccak_x4_squeeze_block(mut st, mut b0, mut b1, mut b2, mut b3)
+    std.mem.volatile_zero_slice(mut st)
+    std.mem.volatile_zero(mut in0)
+    std.mem.volatile_zero(mut in1)
+    std.mem.volatile_zero(mut in2)
+    std.mem.volatile_zero(mut in3)
+}
+
+/// Appends the 12-bit values below `q` from one SHAKE128 block to `r[n..256]` (FIPS 203
+/// Algorithm 7 lines 4-15), returning the new count. `block` is public.
+priv fn mlkem_rej_parse(mut r: [i16], n: u64, block: [u8]) -> u64 requires r.len == 256 && block.len == 168 {
+    let pos: u64 = 0
+    let c: u64 = n
+    while pos < 168 && c < 256 {
+        let b0: u32 = block[pos].to_u32()
+        let b1: u32 = block[pos + 1].to_u32()
+        let b2: u32 = block[pos + 2].to_u32()
+        let d1: u32 = (b0 | (b1 << 8)) & 0xfffu32
+        let d2: u32 = (b1 >> 4) | (b2 << 4)
+        if d1 < 3329u32 {
+            r[c] = d1.to_i16()
+            c += 1
+        }
+        if d2 < 3329u32 && c < 256 {
+            r[c] = d2.to_i16()
+            c += 1
+        }
+        pos += 3
+    }
+    c
+}
+
+/// SampleNTT(rho || x || y) (FIPS 203 Algorithm 7) for matrix entries `e..e + 4` of `a`, four
+/// SHAKE128 sponges at once; `xy` holds each entry's two index bytes. `rho` is public, so
+/// rejection branches only on public bytes.
+priv fn mlkem_sample_ntt_x4(mut a: [i16], rho: [u8], e: u64, xy: [u8; 8]) requires a.len == 2304 && rho.len == 32 && e + 4 <= 9 {
+    let in0: [u8; 34] = [0u8; 34]
+    for i in 0..32 { in0[i] = rho[i] }
+    let in1: [u8; 34] = in0
+    let in2: [u8; 34] = in0
+    let in3: [u8; 34] = in0
+    in0[32] = xy[0]; in0[33] = xy[1]
+    in1[32] = xy[2]; in1[33] = xy[3]
+    in2[32] = xy[4]; in2[33] = xy[5]
+    in3[32] = xy[6]; in3[33] = xy[7]
+    let st: [u64; 100] = [0u64; 100]
+    keccak_x4_absorb_short(mut st, SHAKE128_RATE, SHAKE_DOMAIN, in0, in1, in2, in3)
+    let b0: [u8; 168] = [0u8; 168]
+    let b1: [u8; 168] = [0u8; 168]
+    let b2: [u8; 168] = [0u8; 168]
+    let b3: [u8; 168] = [0u8; 168]
+    let o: u64 = 256 * e
+    let n0: u64 = 0
+    let n1: u64 = 0
+    let n2: u64 = 0
+    let n3: u64 = 0
+    while n0 < 256 || n1 < 256 || n2 < 256 || n3 < 256 {
+        keccak_x4_squeeze_block(mut st, mut b0, mut b1, mut b2, mut b3)
+        n0 = mlkem_rej_parse(mut a[o..o + 256], n0, b0)
+        n1 = mlkem_rej_parse(mut a[o + 256..o + 512], n1, b1)
+        n2 = mlkem_rej_parse(mut a[o + 512..o + 768], n2, b2)
+        n3 = mlkem_rej_parse(mut a[o + 768..o + 1024], n3, b3)
+    }
+}
+
+/// Wipes the eight PRF outputs that noise sampling reads.
+priv fn mlkem_wipe_noise(mut n0: [u8; 128], mut n1: [u8; 128], mut n2: [u8; 128], mut n3: [u8; 128], mut n4: [u8; 128], mut n5: [u8; 128], mut n6: [u8; 128], mut n7: [u8; 128]) {
+    std.mem.volatile_zero(mut n0)
+    std.mem.volatile_zero(mut n1)
+    std.mem.volatile_zero(mut n2)
+    std.mem.volatile_zero(mut n3)
+    std.mem.volatile_zero(mut n4)
+    std.mem.volatile_zero(mut n5)
+    std.mem.volatile_zero(mut n6)
+    std.mem.volatile_zero(mut n7)
+}
+
+/// SampleNTT(rho || x || y) into `r` for a single entry.
 priv fn mlkem_poly_sample_ntt(mut r: [i16], rho: [u8], x: u8, y: u8) requires r.len == 256 && rho.len == 32 {
     let xof: Shake128 = Shake128.new()
     xof.update(rho)
@@ -354,39 +438,28 @@ priv fn mlkem_poly_sample_ntt(mut r: [i16], rho: [u8], x: u8, y: u8) requires r.
     let n: u64 = 0
     while n < 256 {
         xof.squeeze(mut block)
-        let pos: u64 = 0
-        while pos < 168 && n < 256 {
-            let b0: u32 = block[pos].to_u32()
-            let b1: u32 = block[pos + 1].to_u32()
-            let b2: u32 = block[pos + 2].to_u32()
-            let d1: u32 = (b0 | (b1 << 8)) & 0xfffu32
-            let d2: u32 = (b1 >> 4) | (b2 << 4)
-            if d1 < 3329u32 {
-                r[n] = d1.to_i16()
-                n += 1
-            }
-            if d2 < 3329u32 && n < 256 {
-                r[n] = d2.to_i16()
-                n += 1
-            }
-            pos += 3
-        }
+        n = mlkem_rej_parse(mut r, n, block)
     }
 }
 
 /// The `k x k` matrix `A_hat` (row-major, `(3i + j) * 256`), or its transpose when `transpose`
-/// is set (FIPS 203 Algorithm 13 lines 3-7, Algorithm 14 lines 4-8).
+/// is set (FIPS 203 Algorithm 13 lines 3-7, Algorithm 14 lines 4-8): entries 0-3 and 4-7 four at
+/// a time, entry 8 alone.
 priv fn mlkem_gen_matrix(mut a: [i16], rho: [u8], transpose: bool) requires a.len == 2304 && rho.len == 32 {
+    // Entry 3i + j is SampleNTT(rho || j || i), or SampleNTT(rho || i || j) transposed.
+    let xy: [u8; 18] = [0u8; 18]
     for i in 0..MLKEM_K {
         for j in 0..MLKEM_K {
-            let o: u64 = (MLKEM_K * i + j) * 256
-            if transpose {
-                mlkem_poly_sample_ntt(mut a[o..o + 256], rho, i.to_u8(), j.to_u8())
-            } else {
-                mlkem_poly_sample_ntt(mut a[o..o + 256], rho, j.to_u8(), i.to_u8())
-            }
+            let e: u64 = MLKEM_K * i + j
+            xy[2 * e] = if transpose { i.to_u8() } else { j.to_u8() }
+            xy[2 * e + 1] = if transpose { j.to_u8() } else { i.to_u8() }
         }
     }
+    let q0: [u8; 8] = [xy[0], xy[1], xy[2], xy[3], xy[4], xy[5], xy[6], xy[7]]
+    let q1: [u8; 8] = [xy[8], xy[9], xy[10], xy[11], xy[12], xy[13], xy[14], xy[15]]
+    mlkem_sample_ntt_x4(mut a, rho, 0, q0)
+    mlkem_sample_ntt_x4(mut a, rho, 4, q1)
+    mlkem_poly_sample_ntt(mut a[2048..2304], rho, xy[16], xy[17])
 }
 
 /// `r = A x` for the `k x k` matrix `a` and the vector `x` (both in the NTT domain).
@@ -424,12 +497,26 @@ priv fn mlkem_pke_encrypt(ek: [u8], m: [u8], coins: [u8], mut ct: [u8])
     let y: [i16; 768] = [0i16; 768]
     let e1: [i16; 768] = [0i16; 768]
     let e2: [i16; 256] = [0i16; 256]
-    for i in 0..MLKEM_K {
-        mlkem_poly_cbd2(mut y[256 * i..256 * i + 256], coins, i.to_u8())
-        mlkem_poly_cbd2(mut e1[256 * i..256 * i + 256], coins, (MLKEM_K + i).to_u8())
-        mlkem_ntt(mut y[256 * i..256 * i + 256])
-    }
-    mlkem_poly_cbd2(mut e2, coins, 6u8)
+    // y, e1 and e2 take PRF nonces 0-2, 3-5 and 6; nonce 7 of the second pass is unused.
+    let n0: [u8; 128] = [0u8; 128]
+    let n1: [u8; 128] = [0u8; 128]
+    let n2: [u8; 128] = [0u8; 128]
+    let n3: [u8; 128] = [0u8; 128]
+    let n4: [u8; 128] = [0u8; 128]
+    let n5: [u8; 128] = [0u8; 128]
+    let n6: [u8; 128] = [0u8; 128]
+    let n7: [u8; 128] = [0u8; 128]
+    mlkem_prf_x4(coins, 0u8, mut n0, mut n1, mut n2, mut n3)
+    mlkem_prf_x4(coins, 4u8, mut n4, mut n5, mut n6, mut n7)
+    mlkem_poly_cbd2(mut y[0..256], n0)
+    mlkem_poly_cbd2(mut y[256..512], n1)
+    mlkem_poly_cbd2(mut y[512..768], n2)
+    mlkem_poly_cbd2(mut e1[0..256], n3)
+    mlkem_poly_cbd2(mut e1[256..512], n4)
+    mlkem_poly_cbd2(mut e1[512..768], n5)
+    mlkem_poly_cbd2(mut e2, n6)
+    for i in 0..MLKEM_K { mlkem_ntt(mut y[256 * i..256 * i + 256]) }
+    mlkem_wipe_noise(mut n0, mut n1, mut n2, mut n3, mut n4, mut n5, mut n6, mut n7)
     let u: [i16; 768] = [0i16; 768]
     mlkem_matrix_mul(mut u, at, y)
     for i in 0..MLKEM_K {
@@ -501,9 +588,25 @@ pub fn mlkem768_keygen_from_seed(d: [u8; 32], z: [u8; 32], mut ek: [u8], mut dk:
     mlkem_gen_matrix(mut a, rho, false)
     let s: [i16; 768] = [0i16; 768]
     let e: [i16; 768] = [0i16; 768]
+    // s and e take PRF nonces 0-2 and 3-5; nonces 6 and 7 of the second pass are unused.
+    let n0: [u8; 128] = [0u8; 128]
+    let n1: [u8; 128] = [0u8; 128]
+    let n2: [u8; 128] = [0u8; 128]
+    let n3: [u8; 128] = [0u8; 128]
+    let n4: [u8; 128] = [0u8; 128]
+    let n5: [u8; 128] = [0u8; 128]
+    let n6: [u8; 128] = [0u8; 128]
+    let n7: [u8; 128] = [0u8; 128]
+    mlkem_prf_x4(sigma, 0u8, mut n0, mut n1, mut n2, mut n3)
+    mlkem_prf_x4(sigma, 4u8, mut n4, mut n5, mut n6, mut n7)
+    mlkem_poly_cbd2(mut s[0..256], n0)
+    mlkem_poly_cbd2(mut s[256..512], n1)
+    mlkem_poly_cbd2(mut s[512..768], n2)
+    mlkem_poly_cbd2(mut e[0..256], n3)
+    mlkem_poly_cbd2(mut e[256..512], n4)
+    mlkem_poly_cbd2(mut e[512..768], n5)
+    mlkem_wipe_noise(mut n0, mut n1, mut n2, mut n3, mut n4, mut n5, mut n6, mut n7)
     for i in 0..MLKEM_K {
-        mlkem_poly_cbd2(mut s[256 * i..256 * i + 256], sigma, i.to_u8())
-        mlkem_poly_cbd2(mut e[256 * i..256 * i + 256], sigma, (MLKEM_K + i).to_u8())
         mlkem_ntt(mut s[256 * i..256 * i + 256])
         mlkem_ntt(mut e[256 * i..256 * i + 256])
     }
