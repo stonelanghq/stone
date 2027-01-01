@@ -17,7 +17,8 @@ pub fn hs_cfg(move name: ServerName, roots: Vec<str>, move alpn: Vec<str>) -> Cl
         } catch { CertRejected { .. } => false }
         hs_anchor_added(added)
     }
-    ClientConfig { server_name: name, roots: store, alpn }
+    // The recorded exchanges were captured with the offer from before X25519MLKEM768.
+    ClientConfig { server_name: name, roots: store, alpn, groups: [Group.X25519, Group.Secp256r1] }
 }
 
 /// An anchor of the test PKI that does not parse is a mistake in the test itself, and stops it.
@@ -146,7 +147,10 @@ test "client handshakes share a large trust store without copying it" {
     // known anchor gives this test the same scale without depending on the host's root bundle.
     let roots: Vec<str> = []
     for _ in 0..111 { roots.push(X509_ROOT_RSA.clone()) }
-    let client = Client.from_config(hs_plain_cfg(roots))
+    // No groups of its own: the default offer is a constant, so a handshake copies none.
+    let cfg = hs_plain_cfg(roots.clone())
+    cfg.groups = []
+    let client = Client.from_config(cfg)
     defer client.close()
     assert client.cfg.roots.strong_count() == 1
     let bytes = std.perf.heap_bytes()
@@ -163,11 +167,14 @@ test "client handshakes share a large trust store without copying it" {
     assert allocated < 4096
     assert allocations <= 16
 
-    // Sharing does not change path validation: the recorded chain still establishes under these roots.
+    // Sharing does not change path validation: the recorded chain still establishes under these
+    // roots, offered the way the recording was made.
+    let recorded = Client.from_config(hs_plain_cfg(roots))
+    defer recorded.close()
     let rx = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
     let server: Vec<u8> = hex(HS_B_SERVER_HANDSHAKE)
-    match hs_drive(client.handshake(hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
+    match hs_drive(recorded.handshake(hex32(HS_B_SEED), hs_now()), server.view_of(), 100000, mut rx, mut tx)? {
         Progress.NeedMore { hs } => { assert hs.abort() == Phase.Connected }
         Progress.Established { session, peer } => {
             assert peer.chain_len == 2
@@ -1677,18 +1684,19 @@ test "P-384 handshake secret keeps all 48 bytes through HKDF" {
 test "wipes out when hs_shared_into rejects a bad key share" {
     let zeros: [u8; 97] = [0; 97]
     for group in GROUPS {
-        let out = Secret48.from_array([0xaa; 48])
+        let out = Secret64.from_array([0xaa; 64])
         let k: [u8; 48] = [0; 48]
         hs_private_into([0x29; 32], group, .Client, mut k)
-        assert !hs_same48(out.bytes, [0; 48])
+        // The hybrid's (EC)DH half is its X25519 public key.
+        let n: u64 = if group == .X25519MLKEM768 { 32 } else { group.client_share_len() }
         let rejected: bool = try {
-            let _ = hs_shared_into(mut k, group, zeros[0..group.share_len()], mut out)?
+            let _ = hs_shared_into(mut k, group, zeros[0..n], mut out)?
             false
         } catch {
             RuleBroken { rule } => rule == Rule.BadKeyShare
         }
         assert rejected
-        assert hs_same48(out.bytes, [0; 48])
+        assert std.crypto.ct_eq(out.bytes, [0u8; 64])
         out.wipe()
     }
 }
@@ -2593,4 +2601,90 @@ test "hs_flight_messages borrows leaf key on coalesced CertificateVerify and pre
 priv fn hs_end_flight(move f: Flight) {
     hs_wipe_flight(mut f)
     hs_disarm_flight(move f)
+}
+
+test "a HelloRetryRequest for a group the first hello already shared is refused" {
+    for asked in [Group.X25519, Group.Secp256r1] {
+        let cfg = hs_plain_cfg([X509_ROOT_ED])
+        cfg.groups = []
+        let plan = HelloPlan { cfg: hs_config(cfg), seed: hex32(HS_D_SEED), now: hs_now() }
+        let st = hello_state(move plan, .X25519MLKEM768)
+        st.second = client_second_share([], .X25519MLKEM768)
+        assert st.second == .Some(Group.X25519)
+        client_hello(mut st, [])
+        // KeyShareHelloRetryRequest names one group (§4.2.8).
+        let msg: [u8; 2] = [0u8, asked.code().to_u8()]
+        let tx = std.bytes.Bytes.new()
+        let outcome: Option<Rule> = try {
+            hs_retry(mut st, .Aes128GcmSha256, .Some(HsReader { at: 0, end: 2 }), .None, msg, false, mut tx)?
+            Option<Rule>.None
+        } catch { RuleBroken { rule } => .Some(rule) }
+        if asked == .X25519 {
+            assert outcome == .Some(Rule.IllegalParameter)
+        } else {
+            // P-256 rode neither share, so the second hello carries it alone.
+            assert outcome is .None && st.group == .Secp256r1 && st.second is .None
+        }
+        let _ = hs_end_sent(move st)
+    }
+}
+
+test "a hybrid hello keeps its one decapsulation key, a hello without the hybrid holds none, and a wipe clears it" {
+    let tx = std.bytes.Bytes.new()
+    provide { Arena } {
+        let seed = hex32(HS_B_SEED)
+        let cfg = hs_config(hs_plain_cfg([]))
+        cfg.groups = [.X25519MLKEM768, .X25519]
+        let sent: HelloSent = hs_start(HelloPlan { cfg, seed, now: hs_now() }, mut tx)?
+        let ek: [u8; 1184] = [0; 1184]
+        let dk: [u8; 2400] = [0; 2400]
+        hs_mlkem_client_keys(seed, mut ek, mut dk)
+        assert std.bytes.eq(sent.mlkem_dk, dk)
+        // A second hello for a group without ML-KEM drops the key with the share.
+        sent.group = .Secp256r1
+        sent.second = .None
+        sent.transcript.clear()
+        client_hello(mut sent, "")
+        assert std.crypto.ct_eq(sent.mlkem_dk, [0u8; 2400])
+        sent.group = .X25519MLKEM768
+        sent.transcript.clear()
+        client_hello(mut sent, "")
+        assert std.bytes.eq(sent.mlkem_dk, dk)
+        hs_wipe_sent(mut sent)
+        assert std.crypto.ct_eq(sent.mlkem_dk, [0u8; 2400])
+        let _ = hs_end_sent(move sent)
+        zeroize_bytes(mut dk)
+    }
+}
+
+test "a decapsulation that fails on the client's own key is internal_error, and a short share is illegal_parameter" {
+    let seed: [u8; 32] = [0x31; 32]
+    let share: [u8; 1216] = [0; 1216]
+    let dk: [u8; 2400] = [0; 2400]
+    assert hs_client_share_into(seed, .X25519MLKEM768, mut share, mut dk) == 1216
+    let reply: [u8; 1120] = [0; 1120]
+    let server_secret = Secret64.from_array([0; 64])
+    let exchanged = try hs_server_exchange([0x32; 32], .X25519MLKEM768, share, mut reply, mut server_secret)
+    // The honest exchange agrees.
+    let good = Secret64.from_array([0; 64])
+    let got_len = try hs_client_shared_into(seed, .X25519MLKEM768, reply, dk, mut good)
+    let agree = exchanged is .Ok((1120, 64)) && got_len is .Ok(64) && std.crypto.ct_eq(good.bytes, server_secret.bytes)
+    good.wipe()
+    server_secret.wipe()
+    assert agree
+    // A changed H(ek) inside dk fails FIPS 203's decapsulation key check: that's ours, not the peer's.
+    dk[2336] = dk[2336] ^ 1u8
+    for (peer_len, want) in [(1120u64, Rule.InternalError), (1119u64, Rule.BadKeyShare)] {
+        let out = Secret64.from_array([0xaa; 64])
+        let got: Option<Rule> = try {
+            let _ = hs_client_shared_into(seed, .X25519MLKEM768, reply[0..peer_len], dk, mut out)?
+            .None
+        } catch {
+            RuleBroken { rule } => .Some(rule)
+        }
+        assert got == .Some(want)
+        assert std.crypto.ct_eq(out.bytes, [0u8; 64])
+        out.wipe()
+    }
+    zeroize_bytes(mut dk)
 }
