@@ -1,6 +1,6 @@
 # Blood for Sublime Text
 
-Syntax highlighting (`source.blood`) for `.blood` files in Sublime Text (and TextMate), generated from [`editors/textmate/blood.tmLanguage.json`](../textmate/blood.tmLanguage.json) as a legacy `.tmLanguage` XML plist with `fileTypes: ["blood"]`.
+Syntax highlighting (`source.blood`) for `.blood` and `.stone` files in Sublime Text (and TextMate), generated from [`editors/textmate/blood.tmLanguage.json`](../textmate/blood.tmLanguage.json) as a legacy `.tmLanguage` XML plist with `fileTypes: ["blood", "stone"]`.
 
 Language server support (`blood lsp`) is planned for a follow-up release; this directory provides syntax highlighting only.
 
@@ -24,7 +24,7 @@ Open any `.blood` file and Sublime Text selects **Blood** automatically.
 
 ## Regenerating
 
-`editors/textmate/blood.tmLanguage.json` is the single authoring copy. Whenever you edit it, regenerate `editors/sublime/blood.tmLanguage` (dropping `$schema` and inserting `fileTypes: ["blood"]` after `scopeName`) and verify with `blood test -k 'editor drift' compiler/syntax/editor_drift_tests.blood` (and `plutil -lint editors/sublime/blood.tmLanguage` on macOS):
+`editors/textmate/blood.tmLanguage.json` is the single authoring copy. Whenever you edit it, regenerate `editors/sublime/blood.tmLanguage` (dropping `$schema` and inserting `fileTypes: ["blood", "stone"]` after `scopeName`) and verify with `blood test -k 'editor drift' compiler/syntax/editor_drift_tests.blood` (and `plutil -lint editors/sublime/blood.tmLanguage` on macOS):
 
 ```sh
 python3 -c '
@@ -34,7 +34,7 @@ out = {}
 for k, v in src.items():
     if k == "$schema": continue
     out[k] = v
-    if k == "scopeName": out["fileTypes"] = ["blood"]
+    if k == "scopeName": out["fileTypes"] = ["blood", "stone"]
 open("editors/sublime/blood.tmLanguage", "wb").write(plistlib.dumps(out, fmt=plistlib.FMT_XML, sort_keys=False))
 '
 ```
