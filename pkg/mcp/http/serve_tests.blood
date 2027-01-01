@@ -1,0 +1,408 @@
+/// Live loopback tests for `mcp.http.run`: SSE frames leave while the handler still works, and a
+/// closed stream cancels its call.
+namespace mcp.http
+
+priv struct LiveProbe {
+    /// Set by the client once it has read the first progress notification.
+    priv saw_progress: std.sync.WaitFlag
+    /// Never set; the handler waits on it to pace its polling.
+    priv never: std.sync.WaitFlag
+    /// 1 when the "stream" handler saw the client's flag before replying, 2 when it gave up.
+    priv streamed: std.sync.Atomic<u64>
+    /// 1 when the "hang" handler saw its call cancelled, 2 when it gave up.
+    priv cancelled: std.sync.Atomic<u64>
+}
+
+priv layer LiveProbeTools(probe: std.sync.Shared<LiveProbe>): Handler {
+    fn quick(event: mcp.Event) -> bool {
+        event is .CallTool { call: mcp.Tool.Call { name: "echo", .. } }
+    }
+
+    fn on_event(call: Call, move event: mcp.Event) {
+        let .CallTool { call: tool } = move event else { return }
+        if tool.name == "echo" {
+            let _ = call.reply_tool(mcp.Tool.Result.text("echoed"))
+        } else if tool.name == "stream" {
+            let _ = call.notify_progress(mcp.Progress { progress: 1.0, total: .Some(2.0) })
+            // A buffered response would hold the progress back until the reply, so the client
+            // would never set the flag and this would give up after 5 s.
+            let seen = std.sync.Shared.with<LiveProbe, bool>(probe) { p => p.saw_progress.wait_timeout(5_000_000_000) }
+            std.sync.Shared.with<LiveProbe, ()>(probe) { p => p.streamed.store(if seen { 1 } else { 2 }, std.sync.Ordering.Release) }
+            let _ = call.reply_tool(mcp.Tool.Result.text("done"))
+        } else if tool.name == "hang" {
+            let waited: u64 = 0
+            while !call.cancelled() && waited < 500 {
+                std.sync.Shared.with<LiveProbe, ()>(probe) { p => let _ = p.never.wait_timeout(10_000_000) }
+                waited += 1
+            }
+            let gone = call.cancelled()
+            std.sync.Shared.with<LiveProbe, ()>(probe) { p => p.cancelled.store(if gone { 1 } else { 2 }, std.sync.Ordering.Release) }
+            let _ = call.reply_tool(mcp.Tool.Result.text("too late"))
+        }
+    }
+}
+
+priv fn live_call_request(port: u16, id: u64, name: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":{},"
+    body.push("\"_meta\":{\"progressToken\":\"p$id\",\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",")
+    body.push("\"io.modelcontextprotocol/clientCapabilities\":{}}}}")
+    let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\n"
+    req.push("Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\n")
+    req.push("Mcp-Method: tools/call\r\nMcp-Name: $name\r\nContent-Length: ${body.len()}\r\n\r\n")
+    req.push(body)
+    req
+}
+
+/// Reads from `cli` until what arrived contains `want` or the peer closes; returns everything read.
+priv fn live_read_until(cli: std.os.Fd, want: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        if (std.bytes.to_str(rx.view_of()) ?? "").contains(want) { break }
+        let n = std.sys.Net.recv_upto(cli, mut rx, 4096)?
+        if n == 0 { break }
+    }
+    std.bytes.to_str(rx.view_of()) ?? ""
+}
+
+/// The client half: a quick call answered as JSON, one streamed call read in order, then one call
+/// abandoned mid-stream.
+priv fn live_client(port: u16, probe: std.sync.Shared<LiveProbe>) -> Result<(), str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let quick = try {
+        let cli = std.sys.Net.connect(addr, .None)?
+        defer { std.sys.Net.close(move cli) ?? () }
+        std.sys.Net.send(cli, std.bytes.of_str(live_call_request(port, 3, "echo")).view_of())?
+        live_read_until(cli, "\"echoed\"")?
+    }
+    let .Ok(echo) = quick else { return .Err("echo call: socket failed") }
+    if !echo.starts_with("HTTP/1.1 200 ") || !echo.contains("application/json") || echo.contains("Connection: close") {
+        return .Err("echo call: not a keep-alive JSON reply")
+    }
+    let first = try {
+        let cli = std.sys.Net.connect(addr, .None)?
+        defer { std.sys.Net.close(move cli) ?? () }
+        std.sys.Net.send(cli, std.bytes.of_str(live_call_request(port, 1, "stream")).view_of())?
+        let head = live_read_until(cli, "notifications/progress")?
+        std.sync.Shared.with<LiveProbe, ()>(probe) { p => p.saw_progress.notify_all() }
+        let all = head.clone()
+        all.push(live_read_until(cli, "\r\n0\r\n\r\n")?)
+        all
+    }
+    let .Ok(text) = first else { return .Err("stream call: socket failed") }
+    if !text.starts_with("HTTP/1.1 200 ") || !text.contains("text/event-stream") {
+        return .Err("stream call: not an SSE response")
+    }
+    let progress_at = std.text.find(text, "notifications/progress") ?? 0
+    let reply_at = std.text.find(text, "\"done\"") ?? 0
+    if progress_at == 0 || reply_at <= progress_at { return .Err("stream call: reply before progress") }
+    let second = try {
+        let cli = std.sys.Net.connect(addr, .None)?
+        // Closing after the head arrives abandons the stream while the handler is still waiting.
+        defer { std.sys.Net.close(move cli) ?? () }
+        std.sys.Net.send(cli, std.bytes.of_str(live_call_request(port, 2, "hang")).view_of())?
+        let _ = live_read_until(cli, "\r\n\r\n")?
+    }
+    if second is .Err(_) { return .Err("hang call: socket failed") }
+    .Ok(())
+}
+
+test "run answers quick calls as JSON, streams progress before the reply, and cancels a closed stream" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new("echo", "Answers at once.", mcp.Schema.empty_object()),
+                mcp.Tool.new("stream", "Progress, then waits for the client to see it.", mcp.Schema.empty_object()),
+                mcp.Tool.new("hang", "Waits for its call to be cancelled.", mcp.Schema.empty_object()),
+            ],
+        })?
+        let srv = Server.new(Server.Config { session: mcp.Session.Config.new("live", "1.0") }, move catalog)?
+        let probe = std.sync.Shared.new<LiveProbe>(LiveProbe {
+            saw_progress: std.sync.WaitFlag.new(),
+            never: std.sync.WaitFlag.new(),
+            streamed: std.sync.Atomic.new<u64>(0),
+            cancelled: std.sync.Atomic.new<u64>(0),
+        })
+        defer std.sync.Shared.release<LiveProbe>(move probe)
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { config: srv.http_config(), drain_ms: 200 })?
+        defer handle.release()
+        let port = bound.port()
+        let client_err: str = scope {
+            let task = fork {
+                defer handle.shutdown()
+                let res = live_client(port, probe)
+                // Leave the handler time to see the second call cancelled before shutting down.
+                if res is .Ok(()) {
+                    for _ in 0..500 {
+                        let done = std.sync.Shared.with<LiveProbe, bool>(probe) { p => p.cancelled.load(std.sync.Ordering.Acquire) != 0 }
+                        if done { break }
+                        std.sync.Shared.with<LiveProbe, ()>(probe) { p => let _ = p.never.wait_timeout(10_000_000) }
+                    }
+                }
+                res
+            }
+            let served: Option<()> = try { provide { LiveProbeTools(probe) } { run(move bound, move srv)? } }
+            let client = task.join_ok()
+            if served is .None { "server failed" } else if client is .Err(msg) { msg } else { "" }
+        }
+        if !client_err.is_empty() { std.test.fail_msg(client_err) }
+        let (streamed, cancelled) = std.sync.Shared.with<LiveProbe, (u64, u64)>(probe) { p =>
+            (p.streamed.load(std.sync.Ordering.Acquire), p.cancelled.load(std.sync.Ordering.Acquire))
+        }
+        assert streamed == 1
+        assert cancelled == 1
+    }
+}
+
+
+priv layer NoHandler: Handler {
+    fn on_event(_call: Call, move _event: mcp.Event) {}
+}
+
+test "closed legacy listen streams leave nothing behind in the endpoint's bookkeeping" {
+    let srv = Server.new(Server.Config { session: mcp.Session.Config.new("t", "1.0") }, make_catalog()?)?
+    let l = Live {
+        server: move srv,
+        running: std.BTreeSet.new(),
+        gone: std.BTreeSet.new(),
+        initial: std.BTreeMap.new(),
+        flights: std.BTreeMap.new(),
+        legacy_calls: [],
+    }
+    let meta = http.RequestMeta {}
+    let queued: Option<Job> = .None
+    provide { NoHandler } {
+        for round in 0..8 {
+            let sid = "sess-$round"
+            let init = l.server.handle(
+                Request { method: .Post, headers: base_post_headers(), body: legacy_init_body() },
+                round,
+                .Some(sid.clone()),
+            )?
+            let _ = answer_outcome(mut l, meta, move init, mut queued)
+            let listen = l.server.handle(
+                Request {
+                    method: .Get,
+                    headers: [
+                        Header { name: "Accept", value: "text/event-stream" },
+                        Header { name: "Mcp-Session-Id", value: sid.clone() },
+                    ],
+                    body: [],
+                },
+                round,
+            )?
+            assert listen.stream_id is .Some
+            let _ = answer_outcome(mut l, meta, move listen, mut queued)
+            let closed = l.server.handle(
+                Request { method: .Delete, headers: [Header { name: "Mcp-Session-Id", value: sid.clone() }], body: [] },
+                round,
+            )?
+            assert closed.closed_streams.len() == 1
+            let _ = answer_outcome(mut l, meta, move closed, mut queued)
+        }
+    }
+    assert queued is .None
+    assert l.gone.is_empty() && l.running.is_empty() && l.legacy_calls.is_empty()
+}
+
+priv struct CancelProbe {
+    priv never: std.sync.WaitFlag
+    /// 1 when a call saw itself cancelled, 2 when it gave up waiting.
+    priv modern: std.sync.Atomic<u64>
+    priv legacy: std.sync.Atomic<u64>
+}
+
+priv layer CancelProbeTools(probe: std.sync.Shared<CancelProbe>): Handler {
+    fn on_event(call: Call, move event: mcp.Event) {
+        let .CallTool { call: tool } = move event else { return }
+        let waited: u64 = 0
+        while !call.cancelled() && waited < 500 {
+            std.sync.Shared.with<CancelProbe, ()>(probe) { p => let _ = p.never.wait_timeout(10_000_000) }
+            waited += 1
+        }
+        let seen: u64 = if call.cancelled() { 1 } else { 2 }
+        std.sync.Shared.with<CancelProbe, ()>(probe) { p =>
+            if tool.name == "mhang" { p.modern.store(seen, std.sync.Ordering.Release) } else { p.legacy.store(seen, std.sync.Ordering.Release) }
+        }
+        let _ = call.reply_tool(mcp.Tool.Result.text("too late"))
+    }
+}
+
+priv fn legacy_post(port: u16, session: str, body: str) -> str {
+    let req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\n"
+    req.push("Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-11-25\r\n")
+    if !session.is_empty() { req.push("Mcp-Session-Id: $session\r\n") }
+    req.push("Content-Length: ${body.len()}\r\n\r\n")
+    req.push(body)
+    req
+}
+
+/// Sends `request` on a new connection and reads until `want` arrives, then closes it.
+priv fn send_read(addr: std.sys.SocketAddr, request: str, want: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let cli = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close(move cli) ?? () }
+    std.sys.Net.send(cli, std.bytes.of_str(request).view_of())?
+    live_read_until(cli, want)?
+}
+
+priv fn wait_probe(probe: std.sync.Shared<CancelProbe>, modern: bool) -> u64 {
+    for _ in 0..500 {
+        let v = std.sync.Shared.with<CancelProbe, u64>(probe) { p =>
+            if modern { p.modern.load(std.sync.Ordering.Acquire) } else { p.legacy.load(std.sync.Ordering.Acquire) }
+        }
+        if v != 0 { return v }
+        std.sync.Shared.with<CancelProbe, ()>(probe) { p => let _ = p.never.wait_timeout(10_000_000) }
+    }
+    0
+}
+
+/// A legacy cancel for its session's first call while a modern call (whose `CallId` is also the
+/// first of its own session) is in flight.
+priv fn cancel_client(port: u16, probe: std.sync.Shared<CancelProbe>) -> Result<(), str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let modern = std.sys.Net.connect(addr, .None) catch { _ => return .Err("connect failed") }
+    let res: Result<(), str> = try {
+        std.sys.Net.send(modern, std.bytes.of_str(live_call_request(port, 1, "mhang")).view_of())?
+        let _ = live_read_until(modern, "\r\n\r\n")?
+        let init = send_read(addr, legacy_post(port, "", std.text.from_utf8_lossy(legacy_init_body())), "\"serverInfo\"")?
+        let at = std.text.find(init, "Mcp-Session-Id: ") ?? 0
+        if at == 0 { fail std.sys.io(.Invalid, "no session id") }
+        let rest = init[at + 16..init.len()].clone()
+        let session = rest[0..(std.text.find(rest, "\r\n") ?? 0)].clone()
+        let _ = send_read(addr, legacy_post(port, session, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), "\r\n\r\n")?
+        let call_body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"lhang","arguments":{}}}"#
+        let legacy_call = std.sys.Net.connect(addr, .None)?
+        defer { std.sys.Net.close(move legacy_call) ?? () }
+        std.sys.Net.send(legacy_call, std.bytes.of_str(legacy_post(port, session, call_body)).view_of())?
+        let _ = live_read_until(legacy_call, "\r\n\r\n")?
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}}"#
+        let _ = send_read(addr, legacy_post(port, session, cancel), "\r\n\r\n")?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err("socket: $path: $kind"),
+    }
+    if res is .Err(_) {
+        std.sys.Net.close(move modern) ?? ()
+        return res
+    }
+    let legacy_seen = wait_probe(probe, false)
+    let modern_now = std.sync.Shared.with<CancelProbe, u64>(probe) { p => p.modern.load(std.sync.Ordering.Acquire) }
+    std.sys.Net.close(move modern) ?? ()
+    if legacy_seen != 1 { return .Err("legacy call didn't see its notifications/cancelled") }
+    if modern_now != 0 { return .Err("the legacy cancel reached the modern call") }
+    if wait_probe(probe, true) != 1 { return .Err("closing the modern stream didn't cancel it") }
+    .Ok(())
+}
+
+test "a legacy notifications/cancelled cancels only its own session's call" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new("mhang", "Waits on a 2026-07-28 stream.", mcp.Schema.empty_object()),
+                mcp.Tool.new("lhang", "Waits on a legacy session.", mcp.Schema.empty_object()),
+            ],
+        })?
+        let srv = Server.new(Server.Config { session: mcp.Session.Config.new("cancel", "1.0") }, move catalog)?
+        let probe = std.sync.Shared.new<CancelProbe>(CancelProbe {
+            never: std.sync.WaitFlag.new(),
+            modern: std.sync.Atomic.new<u64>(0),
+            legacy: std.sync.Atomic.new<u64>(0),
+        })
+        defer std.sync.Shared.release<CancelProbe>(move probe)
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { config: srv.http_config(), drain_ms: 200 })?
+        defer handle.release()
+        let port = bound.port()
+        let client_err: str = scope {
+            let task = fork {
+                defer handle.shutdown()
+                cancel_client(port, probe)
+            }
+            let served: Option<()> = try { provide { CancelProbeTools(probe) } { run(move bound, move srv)? } }
+            let client = task.join_ok()
+            if served is .None { "server failed" } else if client is .Err(msg) { msg } else { "" }
+        }
+        if !client_err.is_empty() { std.test.fail_msg(client_err) }
+    }
+}
+
+test "a response whose SSE head can't be built answers 500 and doesn't run its handler" {
+    let srv = Server.new(Server.Config { session: mcp.Session.Config.new("t", "1.0") }, make_catalog()?)?
+    let l = Live {
+        server: move srv,
+        running: std.BTreeSet.new(),
+        gone: std.BTreeSet.new(),
+        initial: std.BTreeMap.new(),
+        flights: std.BTreeMap.new(),
+        legacy_calls: [],
+    }
+    let out = l.server.handle(Request {
+        method: .Post,
+        headers: modern_headers("tools/call", .Some("echo")),
+        body: modern_call_body(1, "echo", r#"{"msg":"hi"}"#),
+    })?
+    assert out.stream_id is .Some && out.event is .Some
+    assert l.server.stream_count() == 1
+    // A header value pkg/http won't put on the wire makes the head fail to build.
+    out.response.headers.push(Header { name: "X-Bad", value: "a\r\nb" })
+    let queued: Option<Job> = .None
+    let step = provide { NoHandler } { answer_outcome(mut l, http.RequestMeta {}, move out, mut queued) }
+    assert queued is .None
+    let .Answer { outcome } = move step else { assert false; return }
+    let .Reply(resp) = move outcome else { assert false; return }
+    assert resp.status == 500
+    assert l.running.is_empty() && l.flights.is_empty() && l.initial.is_empty()
+    assert l.server.stream_count() == 0
+}
+
+/// Starts a call that waits for its cancellation, then shuts the server down with the call's
+/// stream still open.
+priv fn shutdown_client(port: u16, probe: std.sync.Shared<LiveProbe>, handle: http.ServerHandle) -> Result<(), str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let cli = std.sys.Net.connect(addr, .None) catch { _ => return .Err("connect failed") }
+    defer { std.sys.Net.close(move cli) ?? () }
+    let sent: Option<str> = try {
+        std.sys.Net.send(cli, std.bytes.of_str(live_call_request(port, 1, "hang")).view_of())?
+        live_read_until(cli, "\r\n\r\n")?
+    }
+    if sent is .None { return .Err("hang call: socket failed") }
+    handle.shutdown()
+    for _ in 0..500 {
+        let done = std.sync.Shared.with<LiveProbe, bool>(probe) { p => p.cancelled.load(std.sync.Ordering.Acquire) != 0 }
+        if done { return .Ok(()) }
+        std.sync.Shared.with<LiveProbe, ()>(probe) { p => let _ = p.never.wait_timeout(10_000_000) }
+    }
+    .Err("the running handler never saw the shutdown")
+}
+
+test "run cancels a running handler when the server shuts down" {
+    provide {
+        std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+    } {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [mcp.Tool.new("hang", "Waits for its call to be cancelled.", mcp.Schema.empty_object())],
+        })?
+        let srv = Server.new(Server.Config { session: mcp.Session.Config.new("drain", "1.0") }, move catalog)?
+        let probe = std.sync.Shared.new<LiveProbe>(LiveProbe {
+            saw_progress: std.sync.WaitFlag.new(),
+            never: std.sync.WaitFlag.new(),
+            streamed: std.sync.Atomic.new<u64>(0),
+            cancelled: std.sync.Atomic.new<u64>(0),
+        })
+        defer std.sync.Shared.release<LiveProbe>(move probe)
+        let (bound, handle) = http.BoundServer.bind(http.ServerConfig { config: srv.http_config(), drain_ms: 100 })?
+        defer handle.release()
+        let port = bound.port()
+        let client_err: str = scope {
+            let task = fork { shutdown_client(port, probe, handle) }
+            let served: Option<()> = try { provide { LiveProbeTools(probe) } { run(move bound, move srv)? } }
+            let client = task.join_ok()
+            if served is .None { "server failed" } else if client is .Err(msg) { msg } else { "" }
+        }
+        if !client_err.is_empty() { std.test.fail_msg(client_err) }
+        let cancelled = std.sync.Shared.with<LiveProbe, u64>(probe) { p => p.cancelled.load(std.sync.Ordering.Acquire) }
+        assert cancelled == 1
+    }
+}
