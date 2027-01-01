@@ -1,0 +1,98 @@
+/// Typed device buffers: `Buf<T>` holds `len` elements of a plain little-endian scalar `T`.
+namespace gpu
+
+/// Private seal token: only this package implements `Elem`, so every element type has a fixed
+/// width, no padding and the same bytes on the host and the device.
+@derive(Copy)
+priv struct ElemSeal {}
+
+/// Element types a `Buf` can hold: `f32`, `u32` and `i32`, stored little-endian.
+pub trait Elem {
+    priv fn _seal(seal: ElemSeal) -> ElemSeal
+    /// Reads the element whose first byte is `bytes[at]`.
+    fn load(bytes: [u8], at: u64) -> Self from {}
+    /// Writes `x` so its first byte is `bytes[at]`.
+    fn store(x: Self, mut bytes: [u8], at: u64)
+}
+
+priv fn load_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn store_u32(v: u32, mut bytes: [u8], at: u64) {
+    bytes[at] = (v & 0xFFu32).to_u8()
+    bytes[at + 1] = ((v >> 8) & 0xFFu32).to_u8()
+    bytes[at + 2] = ((v >> 16) & 0xFFu32).to_u8()
+    bytes[at + 3] = (v >> 24).to_u8()
+}
+
+impl Elem for u32 {
+    fn _seal(seal: ElemSeal) -> ElemSeal { seal }
+    @inline fn load(bytes: [u8], at: u64) -> u32 { load_u32(bytes, at) }
+    @inline fn store(x: u32, mut bytes: [u8], at: u64) { store_u32(x, mut bytes, at) }
+}
+
+impl Elem for i32 {
+    fn _seal(seal: ElemSeal) -> ElemSeal { seal }
+    @inline fn load(bytes: [u8], at: u64) -> i32 { load_u32(bytes, at).to_i32() }
+    @inline fn store(x: i32, mut bytes: [u8], at: u64) { store_u32(x.to_u32(), mut bytes, at) }
+}
+
+impl Elem for f32 {
+    fn _seal(seal: ElemSeal) -> ElemSeal { seal }
+    @inline fn load(bytes: [u8], at: u64) -> f32 { std.f32.from_bits(load_u32(bytes, at)) }
+    @inline fn store(x: f32, mut bytes: [u8], at: u64) { store_u32(std.f32.to_bits(x), mut bytes, at) }
+}
+
+/// A device buffer of `len` elements of `T`. Free it with `Buf.free`.
+pub linear struct Buf<T> {
+    priv raw: Buffer
+    priv len: u64
+}
+
+priv const BUF_KERNEL_USAGE: u32 = BUF_STORAGE | BUF_COPY_SRC | BUF_COPY_DST
+
+/// Byte size of `len` elements of `T`, or `.None` on overflow. A zero-length buffer still takes
+/// `WEBGPU_COPY_ALIGN` bytes, since devices refuse empty allocations.
+priv fn buf_bytes<T: Elem>(len: u64) -> Option<u64> {
+    let width = std.mem.size_of<T>()
+    if len > std.u64.MAX / width { return .None }
+    .Some(std.num.max<u64>(len * width, WEBGPU_COPY_ALIGN))
+}
+
+/// A zero-filled buffer of `len` elements.
+pub fn Buf.zeroed<T: Elem>(len: u64) -> Buf<T> needs { Gpu } fails { Error } {
+    let .Some(size) = buf_bytes<T>(len) else { fail .OutOfMemory }
+    let raw = Gpu.create_buffer(BufferDesc { size, usage: BufferUsage.from_bits(BUF_KERNEL_USAGE) })?
+    Buf { raw, len }
+}
+
+/// A buffer holding a copy of `xs`.
+pub fn Buf.upload<T: Elem + std.Copy>(xs: [T]) -> Buf<T> needs { Gpu } fails { Error } {
+    let b = Buf.zeroed<T>(xs.len())?
+    if xs.len() == 0 { return b }
+    let width = std.mem.size_of<T>()
+    let bytes = Vec.filled(xs.len() * width, 0u8)
+    for i in 0..xs.len() { Elem.store(xs[i], mut bytes, i * width) }
+    let wrote = try { Gpu.write_buffer(mut b.raw, 0, bytes.view_of())?; Option<Error>.None } catch { e => Option.Some(e) }
+    if wrote is .Some(e) { b.free(); fail e }
+    b
+}
+
+/// The buffer's elements, read back to the host.
+pub fn Buf.download<T: Elem>(b: Buf<T>) -> Vec<T> needs { Gpu } fails { Error } {
+    let width = std.mem.size_of<T>()
+    let bytes = Vec.filled(b.len * width, 0u8)
+    if b.len > 0 { let _ = Gpu.read_buffer(b.raw, 0, mut bytes)? }
+    let out: Vec<T> = Vec.with_capacity(b.len)
+    for i in 0..b.len { out.push(Elem.load(bytes.view_of(), i * width)) }
+    out
+}
+
+@inline pub fn Buf.len<T>(b: Buf<T>) -> u64 { b.len }
+
+/// Destroys the buffer. If a pending submission uses it, its memory goes when that completes.
+pub fn Buf.free<T>(move b: Buf<T>) needs { Gpu } {
+    let Buf { raw, .. } = move b
+    Gpu.destroy_buffer(move raw)
+}

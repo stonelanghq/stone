@@ -25,6 +25,8 @@ hardware last mile.
 | `cache.blood` | `CacheKey` (streaming domain-separated 128-bit BLAKE3), bounded `LruIndex` with optional byte budget, and 48-byte `CacheHeader` binary-cache envelope. |
 | `handles.blood` | Linear handles (`Buffer`, `Texture`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `CommandBuffer`), usage masks, descriptors, and `Error`. |
 | `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions and explicit `Fence` submission. |
+| `buf.blood` | `Buf<T>`: typed device buffers of `f32`, `u32` or `i32` (`Elem`), with `zeroed`, `upload`, `download` and `free`. |
+| `kernel.blood` | Kernels written in Blood: `Thread`, 1-D `Grid`, `PerThread` outputs, `Kernel2`, and the `launch2` / `Launch2.wait` pair that lends buffers to a kernel until its fence. |
 | `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, and canonical `SimOp` tracing. |
 
 ## Conventions
@@ -44,3 +46,24 @@ hardware last mile.
   key never displaces an existing entry), then loop on `next_evict`, retire the underlying GPU
   resource (destroying it only after `LeaseTracker.reclaim` confirms no fence still holds it),
   call `remove`, and call `insert`.
+
+## Kernels
+
+A kernel is a plain Blood function that reads two buffers and sets one output element per thread:
+
+```blood
+fn vadd(t: gpu.Thread, a: [f32], b: [f32], mut out: gpu.PerThread<f32>) {
+    let i = t.global_x()
+    if i < out.len() { out.set(t, a[i] + b[i]) }
+}
+```
+
+`launch2(k, grid, a, b, move out)` lends `a` and `b` and takes `out` until `Launch2.wait` hands it
+back. Until then, freeing `a` or `b` is `live_view`, touching `out` is `use_after_move`, and
+dropping the launch is `linear_not_consumed`. On failure (`.InvalidDesc` for a grid whose group
+size isn't the kernel's, `.DeviceLost` at `wait`), `Failed.into_buf` returns `out`.
+
+The compiler doesn't lower kernels to device code yet, so `launch2` runs every thread on the host
+and delivers the result through the queue: one host copy of each buffer, and one queued copy into
+`out` from a staging buffer freed when its fence completes. Fences and device loss behave as on a
+device. A thread that traps, such as one setting an element past the end, traps the program.

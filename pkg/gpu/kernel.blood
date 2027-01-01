@@ -1,0 +1,162 @@
+/// Kernels written in Blood, their grids, and the typed launch that lends buffers to them.
+///
+/// Until the compiler lowers kernels to device code, `launch2` runs every thread on the CPU and
+/// delivers the result through the `Gpu` queue. Fences, device loss and pending-buffer rules
+/// behave as they will on a device; only the arithmetic runs on the host.
+namespace gpu
+
+/// Most threads one group may have here: Metal's limit and most desktop Vulkan devices'. Vulkan
+/// guarantees only 128 and WebGPU 256 by default, and both allow 65,535 groups per dimension; a
+/// native provider will take its limits from the device.
+pub const MAX_GROUP_THREADS: u32 = 1024u32
+
+/// The thread a kernel invocation runs as, in a 1-D grid. Only `launch2` makes one.
+@derive(Copy, Eq, Show)
+pub struct Thread {
+    priv global: u64
+    priv local: u32
+    priv group: u32
+}
+
+/// This thread's index across the whole grid.
+@inline pub fn Thread.global_x(t: Thread) -> u64 { t.global }
+/// This thread's index inside its group.
+@inline pub fn Thread.local_x(t: Thread) -> u32 { t.local }
+/// This thread's group's index in the grid.
+@inline pub fn Thread.group_x(t: Thread) -> u32 { t.group }
+
+/// A 1-D grid: `groups` groups of `group` threads each.
+@derive(Copy, Eq, Show)
+pub struct Grid {
+    priv groups: u32
+    priv group: u32
+}
+
+/// The smallest grid of `group`-thread groups with at least `n` threads. `.None` when `group` is
+/// 0 or over `MAX_GROUP_THREADS`, or the group count doesn't fit a `u32`.
+pub fn Grid.cover(n: u64, group: u32) -> Option<Grid> {
+    if group == 0u32 || group > MAX_GROUP_THREADS { return .None }
+    let size = group.to_u64()
+    let groups = n / size + (if n % size == 0 { 0u64 } else { 1u64 })
+    if groups > std.u32.MAX.to_u64() { return .None }
+    .Some(Grid { groups: groups.to_u32(), group })
+}
+
+@inline pub fn Grid.groups(g: Grid) -> u32 { g.groups }
+@inline pub fn Grid.group_threads(g: Grid) -> u32 { g.group }
+/// Threads the grid launches, including any past the end of the data.
+@inline pub fn Grid.threads(g: Grid) -> u64 { g.groups.to_u64() * g.group.to_u64() }
+
+/// Output a kernel writes one element per thread: thread `t` sets only element `t.global_x()`,
+/// so no two threads write the same element.
+pub struct PerThread<T> {
+    priv items: Vec<T>
+}
+
+@inline pub fn PerThread.len<T>(p: PerThread<T>) -> u64 { p.items.len() }
+/// Sets this thread's element. A thread past the end traps, like any out-of-range index.
+@inline pub fn PerThread.set<T>(mut p: PerThread<T>, t: Thread, move v: T) { p.items[t.global] = v }
+
+/// A kernel that reads two buffers and writes one element per thread, and its group size.
+/// A kernel is a plain function, with no captures, `needs` or `fails`. The `2` is its input count:
+/// Blood has no variadic generics, so the general form waits for the compiler to bind kernels.
+@derive(Copy)
+pub struct Kernel2<A, B, O> {
+    priv run: fn(Thread, [A], [B], mut PerThread<O>) -> ()
+    priv group: u32
+}
+
+/// `run` as a kernel of `group`-thread groups. `.None` when `group` is 0 or over
+/// `MAX_GROUP_THREADS`.
+pub fn Kernel2.new<A, B, O>(run: fn(Thread, [A], [B], mut PerThread<O>) -> (), group: u32) -> Option<Kernel2<A, B, O>> {
+    if group == 0u32 || group > MAX_GROUP_THREADS { return .None }
+    .Some(Kernel2 { run, group })
+}
+
+@inline pub fn Kernel2.group_threads<A, B, O>(k: Kernel2<A, B, O>) -> u32 { k.group }
+
+/// The smallest grid of `k`'s groups with at least `n` threads, or `.None` when the group count
+/// doesn't fit a `u32`.
+pub fn Kernel2.cover<A, B, O>(k: Kernel2<A, B, O>, n: u64) -> Option<Grid> { Grid.cover(n, k.group) }
+
+/// A running kernel. It lends `a` and `b` and holds `out` until `wait`: until then the host can't
+/// free `a` or `b` (`live_view`) or touch `out` (`use_after_move`), and dropping the launch is
+/// `linear_not_consumed`.
+pub linear struct Launch2<A, B, O> {
+    priv a: view Buf<A>
+    priv b: view Buf<B>
+    priv out: Buf<O>
+    priv fence: Fence
+}
+
+/// A launch that didn't finish, with its output buffer handed back. The buffer's contents are
+/// unspecified.
+pub linear struct Failed<O> {
+    priv error: Error
+    priv out: Buf<O>
+}
+
+@inline pub fn Failed.error<O>(f: Failed<O>) -> Error { f.error }
+
+/// The output buffer, to reuse or `Buf.free`.
+pub fn Failed.into_buf<O>(move f: Failed<O>) -> Buf<O> {
+    let Failed { out, .. } = move f
+    out
+}
+
+/// Runs `k` over `grid` with inputs `a` and `b`, writing `out`. Fails with `out` handed back when
+/// `grid`'s group size isn't `k`'s (`.InvalidDesc`) or the device refuses a step.
+pub fn launch2<A: Elem + std.Copy + std.Storable, B: Elem + std.Copy + std.Storable, O: Elem + std.Copy + std.Storable>(
+    k: Kernel2<A, B, O>, grid: Grid, a: view Buf<A>, b: view Buf<B>, move out: Buf<O>,
+) -> Result<Launch2<A, B, O>, Failed<O>> needs { Gpu } {
+    let started: Result<Fence, Error> = try { Result.Ok(run_on_host(k, grid, a, b, out)?) } catch { e => Result.Err(e) }
+    match started {
+        .Ok(fence) => .Ok(Launch2 { a, b, out, fence })
+        .Err(error) => .Err(Failed { error, out })
+    }
+}
+
+/// Waits for the launch to complete and hands `out` back, or fails with it on device loss.
+pub fn Launch2.wait<A, B, O>(move l: Launch2<A, B, O>) -> Result<Buf<O>, Failed<O>> needs { Gpu } {
+    let Launch2 { out, fence, .. } = move l
+    let waited: Option<Error> = try { Gpu.wait_fence(fence)?; Option<Error>.None } catch { e => Option.Some(e) }
+    match waited {
+        .None => .Ok(out)
+        .Some(error) => .Err(Failed { error, out })
+    }
+}
+
+/// Runs every thread of `grid` on the host, then queues the copy of the results into `out`.
+/// Costs one host copy of each buffer plus one queued copy of `out`.
+priv fn run_on_host<A: Elem + std.Copy + std.Storable, B: Elem + std.Copy + std.Storable, O: Elem + std.Copy + std.Storable>(
+    k: Kernel2<A, B, O>, grid: Grid, a: Buf<A>, b: Buf<B>, out: Buf<O>,
+) -> Fence needs { Gpu } fails { Error } {
+    if grid.group != k.group { fail .InvalidDesc }
+    let xs = a.download()?
+    let ys = b.download()?
+    // Start from out's contents: elements no thread sets keep their values, as on a device.
+    let res = PerThread { items: out.download()? }
+    let run = k.run
+    for g in 0..grid.groups {
+        for l in 0..grid.group {
+            let t = Thread { global: g.to_u64() * grid.group.to_u64() + l.to_u64(), local: l, group: g }
+            run(t, xs.view_of(), ys.view_of(), mut res)
+        }
+    }
+    deliver(res.items.view_of(), out)?
+}
+
+/// Queues a copy of `items` into `out` and returns its fence. The staging buffer is destroyed at
+/// once; its memory goes when the copy completes.
+priv fn deliver<O: Elem + std.Copy + std.Storable>(items: [O], out: Buf<O>) -> Fence needs { Gpu } fails { Error } {
+    let staging = Buf.upload(items)?
+    let fence: Result<Fence, Error> = try {
+        let enc = Gpu.begin_encoder()?
+        let copied = try { Gpu.copy_buffer(mut enc, staging.raw, 0, out.raw, 0, items.len() * std.mem.size_of<O>())?; Option<Error>.None } catch { e => Option.Some(e) }
+        if copied is .Some(e) { Gpu.discard_encoder(move enc); fail e }
+        let cmd = Gpu.finish(move enc)?
+        Result.Ok(Gpu.submit(move cmd)?)
+    } catch { e => Result.Err(e) }
+    staging.free()
+    fence?
+}
