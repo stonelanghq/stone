@@ -97,7 +97,7 @@ priv const CHAN_WAIT_DRAIN_NS: u64 = 20_000u64;
 /// inside a critical section, so whichever side reaches the lock second sees the other's prior write.
 /// - Receivers: `recv` pops optimistically and touches `wake_pending` only on its slow path
 ///   (load `not_empty` seq, `fetch_add` `CHAN_WAKE_PARK_INC` SeqCst, re-check, park, and `defer`
-///   `fetch_sub` `CHAN_WAKE_PARK_INC`). A send loads `wake_pending` (`Acquire`) after pushing; `0`
+///   `fetch_sub` `CHAN_WAKE_PARK_INC`). A send loads `wake_pending` (`SeqCst`) after pushing; `0`
 ///   skips the slow path, while a non-zero count bumps `not_empty` and calls `wake_one_u32` (or
 ///   `wake_all_u32` on close) instead of waking every idle receiver.
 /// - Senders: `full_wake_pending` (`fwp`) uses the exact same packed word (starts at `0`, idle;
@@ -105,8 +105,8 @@ priv const CHAN_WAIT_DRAIN_NS: u64 = 20_000u64;
 ///   optimistically and touches `fwp` only on its slow path, after its brief spin: it loads
 ///   `not_full` seq (`Acquire`), increments `fwp` (`CHAN_WAKE_PARK_INC`, `SeqCst`), re-checks room
 ///   and `closed`, parks on `not_full`, and decrements `fwp` on exit (or unwind via `ChanParkNode`).
-///   A single-item receive loads `fwp` (`Acquire`) after releasing the lock (or after a lock-free
-///   ring pop + `SeqCst` fence); `0` skips the slow path, while a non-zero count bumps `not_full`
+///   A single-item receive loads `fwp` (`SeqCst`) after releasing the lock (or after a lock-free
+///   ring pop); `0` skips the slow path, while a non-zero count bumps `not_full`
 ///   and calls `wake_one_u32` (and `chan_drain` wakes up to the number of freed slots, capped at
 ///   the parked-sender count, broadcasting `wake_all_u32` when draining all of them). Close clears
 ///   the spinner bit without zeroing either waiter count and broadcasts `wake_all_u32` on both words.
@@ -115,9 +115,12 @@ priv const CHAN_WAIT_DRAIN_NS: u64 = 20_000u64;
 ///   `CHAN_WAKE_IDLE` (`0`) and avoiding extra RMWs on spin hits). This preserves no-lost-wakeup
 ///   safety because a spinner never parks without first publishing itself with `SeqCst` (`fetch_add`
 ///   `CHAN_WAKE_PARK_INC` on `wp` for receivers or `fwp` for senders), issuing a `SeqCst` fence,
-///   and re-checking the ring (paired with each producer/consumer's `Release` slot-seq store,
-///   `SeqCst` fence, and `Acquire` load of `wp`/`fwp`). Only the sequence-word spin fallback sets
-///   `CHAN_WAKE_SPIN` on `wp` (locked fallback on `ne`) or `fwp` (spinning on `nf`).
+///   and re-checking the ring. Only the sequence-word spin fallback sets `CHAN_WAKE_SPIN` on `wp`
+///   (locked fallback on `ne`) or `fwp` (spinning on `nf`).
+/// - Ring sends and receives need no fence of their own. Each claims its slot with a `SeqCst` CAS on
+///   `tail` or `head`, then loads `wp` or `fwp` with `SeqCst`. If that load misses a waiter, the
+///   waiter's fence comes later, so its re-check sees the claim. A slot claimed but not yet
+///   published counts as in flight, never as empty or full, so the waiter doesn't park on it.
 /// Bit 62 of the Vyukov ring's `tail` word: set permanently on close, `wait_any` registration,
 /// `Receiver` creation, or `into_vec`, sealing the lock-free ring while existing items
 /// drain in FIFO order into `ChanQueue`.
@@ -531,9 +534,9 @@ priv fn chan_wait_clear_spin(word: u64) -> u32 {
 
 @inline
 priv fn chan_signal_not_empty(a: ChanAddrs) {
-    // Read-only fast path: the mutex unlock->lock edge (or caller's `SeqCst` fence after a lock-free
-    // ring push) orders a receiver's `wp` increment before this load; `0` skips the slow path.
-    if std.rt.atomic_load_at<u32>(a.wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+    // Read-only fast path: the mutex unlock->lock edge (or the `SeqCst` CAS of a lock-free ring
+    // push) orders a receiver's `wp` increment before this load; `0` skips the slow path.
+    if std.rt.atomic_load_at<u32>(a.wp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
         chan_signal_not_empty_slow(a)
     }
 }
@@ -636,7 +639,7 @@ priv fn chan_with_park_slot<R: ?Discard>(a: ChanAddrs, body: |u32| -> R from {})
 /// Bumps `not_full` and wakes one parked sender (single-slot release).
 @inline
 priv fn chan_signal_room(a: ChanAddrs) {
-    if std.rt.atomic_load_at<u32>(a.fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+    if std.rt.atomic_load_at<u32>(a.fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
         chan_signal_room_slow(a)
     }
 }
@@ -658,7 +661,7 @@ priv fn chan_signal_room_slow(a: ChanAddrs) {
 @inline
 priv fn chan_signal_room_many(a: ChanAddrs, freed: u64) {
     if freed == 0u64 { return }
-    if std.rt.atomic_load_at<u32>(a.fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+    if std.rt.atomic_load_at<u32>(a.fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
         if freed == 1u64 { chan_signal_room_slow(a) } else { chan_signal_room_many_slow(a, freed) }
     }
 }
@@ -1581,7 +1584,6 @@ priv fn chan_try_send<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move it
     if rp != 0 {
         match ring_try_send_fast<T>(a.sa, rp, move item) {
             RingSendRes.Ok => {
-                std.sync.fence(Ordering.SeqCst);
                 chan_signal_not_empty(a);
                 return std.Result<(), SendError<T>>.Ok { value: () }
             }
@@ -1953,7 +1955,6 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
         loop {
             let target: RingRetry = match ring_try_recv_fast<T>(a.sa, rp, .Return) {
                 .Ok { value } => {
-                    std.sync.fence(.SeqCst)
                     chan_signal_room(a)
                     return (.Ok(.Some(value)), cur_wait)
                 }
@@ -2020,7 +2021,6 @@ priv fn chan_try_recv_core<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, ma
     if rp != 0 && !partial_demote {
         match ring_try_recv<T>(a, rp) {
             RingRecvRes.Ok { value } => {
-                std.sync.fence(Ordering.SeqCst);
                 chan_signal_room(a);
                 return (std.Result<T, TryRecvError>.Ok { value }, 0, false, false, 0)
             }
@@ -2079,7 +2079,6 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T 
         if check_first {
             match ring_try_recv_fast<T>(a.sa, rp, .Wait) {
                 RingRecvRes.Ok { value } => {
-                    std.sync.fence(Ordering.SeqCst);
                     chan_signal_room(a);
                     return value
                 }
@@ -2096,7 +2095,6 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T 
                     RingSpin.Sealed => break true,
                     .Ready => match ring_try_recv_fast<T>(a.sa, rp, .Wait) {
                         RingRecvRes.Ok { value } => {
-                            std.sync.fence(Ordering.SeqCst);
                             chan_signal_room(a);
                             chan_ring_spin_record(rp, RING_RECV_SPIN_OFF, spin_p, true);
                             return value
@@ -2423,8 +2421,7 @@ priv fn chan_send_ptr<T: ?Discard + std.Portable>(ptr: u64, move item: T) -> std
     if rp != 0 {
         match ring_try_send_fast<T>(sa, rp, move item) {
             RingSendRes.Ok => {
-                std.sync.fence(Ordering.SeqCst);
-                if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+                if std.rt.atomic_load_at<u32>(wp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
                     chan_signal_not_empty_slow(chan_addrs<T>(ptr))
                 }
                 return std.Result<(), SendError<T>>.Ok { value: () }
@@ -2443,8 +2440,7 @@ priv fn chan_try_send_ptr<T: ?Discard + std.Portable>(ptr: u64, move item: T) ->
     if rp != 0 {
         match ring_try_send_fast<T>(sa, rp, move item) {
             RingSendRes.Ok => {
-                std.sync.fence(Ordering.SeqCst);
-                if std.rt.atomic_load_at<u32>(wp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+                if std.rt.atomic_load_at<u32>(wp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
                     chan_signal_not_empty_slow(chan_addrs<T>(ptr))
                 }
                 return std.Result<(), SendError<T>>.Ok { value: () }
@@ -2463,8 +2459,7 @@ priv fn chan_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> T fails { Channel
     if rp != 0 {
         match ring_try_recv_fast<T>(sa, rp, .Wait) {
             RingRecvRes.Ok { value } => {
-                std.sync.fence(Ordering.SeqCst);
-                if std.rt.atomic_load_at<u32>(fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+                if std.rt.atomic_load_at<u32>(fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
                     chan_signal_room_slow(chan_addrs<T>(ptr))
                 }
                 return value
@@ -2484,8 +2479,7 @@ priv fn chan_try_recv_ptr<T: ?Discard + std.Portable>(ptr: u64) -> std.Result<T,
     if rp != 0 {
         match ring_try_recv_fast<T>(sa, rp, .Wait) {
             RingRecvRes.Ok { value } => {
-                std.sync.fence(Ordering.SeqCst);
-                if std.rt.atomic_load_at<u32>(fwp, Ordering.Acquire) != CHAN_WAKE_IDLE {
+                if std.rt.atomic_load_at<u32>(fwp, Ordering.SeqCst) != CHAN_WAKE_IDLE {
                     chan_signal_room_slow(chan_addrs<T>(ptr))
                 }
                 return std.Result<T, TryRecvError>.Ok { value }
