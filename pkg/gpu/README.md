@@ -34,8 +34,8 @@ hardware last mile.
   with `.None` / `false` rather than wrapping or trapping. `RowLayout` and `DeviceBox` keep their
   fields private so invariants hold on every value.
 - While a submission that uses a buffer is pending, `write_buffer` and `read_buffer` on it fail
-  `.InvalidUsage`, and `destroy_buffer` releases its memory only when the last such submission
-  completes or the device is lost. `Gpu.Sim` enforces this with `set_auto_complete(false)`.
+  `.InvalidUsage`, and `destroy_buffer` (or `destroy_texture`, for a texture) releases its memory
+  only when the last such submission completes or the device is lost. `Gpu.Sim` enforces this with `set_auto_complete(false)`.
 - Pass a fresh monotonic `epoch` whenever creating a new `LeaseTracker` so delayed callbacks from
   a prior incarnation sharing `device_gen` cannot retire or release new leases.
 - `LeaseTracker` and `FrameRing` never assume GPU completions arrive in submission order; callers
