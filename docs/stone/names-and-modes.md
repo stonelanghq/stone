@@ -2,7 +2,7 @@
 
 What `blood`, `blood stone` and `stone` each do, and which names can stand in for each other.
 
-Status: the modes, the pin rule and the refusals are built. `--proof` still has to move into Stone's flags, and the [later phase](#later-phase-settings-and-source-files) is design only. "Today" means `main` on December 28, 2026. Counts leave out tests and comments.
+Status: the modes, the pin rule and the refusals are built. `--proof` still has to move into Stone's flags, `.stone` source files are built, and the [`STONE_*` settings](#later-phase-settings) are design only. "Today" means `main` on December 28, 2026. Counts leave out tests and comments.
 
 ## Three modes
 
@@ -170,8 +170,8 @@ A Blood project has nothing to rename, and builds with Stone as it is.
 | Name | Stone spelling |
 |---|---|
 | Commands, `blood check` | `stone check` |
-| Settings, `BLOOD_JOBS` | `STONE_JOBS`, in a [later phase](#later-phase-settings-and-source-files) |
-| Source files, `foo.blood` | `foo.stone`, in a [later phase](#later-phase-settings-and-source-files) |
+| Settings, `BLOOD_JOBS` | `STONE_JOBS`, in a [later phase](#later-phase-settings) |
+| Source files, `foo.blood` | `foo.stone` as well, in every mode: see [`.stone` source files](#stone-source-files) |
 | `package.blood`, `workspace.blood`, `package.lock` | None |
 | `.blood/`, `~/.cache/blood` | None: shared |
 | `blood.` and `std.` in code | None |
@@ -232,9 +232,18 @@ Anomaly's tests are the main guard on `blood` mode. A pull request that changes 
 2. `--proof`, moved into Stone's flags. It needs #30 first.
 3. The comparison with Anomaly's release in CI.
 
-## Later phase: settings and source files
+## `.stone` source files
 
-Not part of the first version. The design is kept here so nothing above gets in its way. Both work the same in every mode, so the command you type never changes which files or settings are found.
+`x.stone` is the same module as `x.blood`, in every mode. `check`, `test`, `run`, `lint`, `stone-ci` and the editor files all find both. The endings are `BLOOD_SOURCE_EXTS` in `compiler/host/source_ext.blood`, beside Anomaly's blood drop ending (U+1FA78).
+
+- A folder can't hold both spellings of one module. The load stops with `duplicate source file: both 'src/x.blood' and 'src/x.stone' exist; keep one`.
+- Manifests stay `.blood`: `package.stone` and `workspace.stone` are refused with "rename to package.blood".
+- This repository's own files stay `.blood`, so syncs with Anomaly keep merging, and `blood-dev kaizen` refuses a `.stone` file here as it does the drop ending. Anomaly's Blood skips `.stone` files, so a package meant for both should use `.blood`.
+- A Blood project that keeps unrelated `.stone` files beside its source would have them read as code. It's the one case where a Blood project could need a change.
+
+## Later phase: settings
+
+Not part of the first version. The design is kept here so nothing above gets in its way. It works the same in every mode, so the command you type never changes which settings are found.
 
 ### `STONE_*` settings
 
@@ -245,11 +254,3 @@ The first thing `main` does is move each `STONE_X` to `BLOOD_X`: it sets one and
 - An empty value counts as set, because Blood gives some empty settings a meaning.
 - When both are set and differ, the command stops with exit code 2: `BLOOD_JOBS is 1 and STONE_JOBS is 2. Unset one.`
 - **There's no `STONE_RT_*`.** Finished programs read `BLOOD_RT_*` themselves. A move in the compiler would reach programs started by `stone run` or `stone test`, but not the same program started by hand, and a setting that works only sometimes is worse than none.
-
-### `.stone` source files
-
-Anomaly's branch already accepts a second ending, a blood drop character (U+1FA78). The list is in `compiler/host/source_ext.blood`, and having `foo` under both endings is refused. `.stone` becomes the third entry. Two messages in `compiler/drive_core/workspace/manifest.blood` assume there's only one extra ending.
-
-- `package.stone` and `workspace.stone` are refused with "rename to `package.blood`", as the drop ending is today.
-- Anomaly's Blood skips `.stone` files, so a package meant for both should use `.blood`.
-- A Blood project that keeps unrelated `.stone` files beside its source would have them read as code. That's a small risk, but it's the one case where a Blood project could need a change.
