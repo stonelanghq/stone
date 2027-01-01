@@ -831,12 +831,16 @@ test "a deque with one stack in use becomes a slice without allocating" {
 
 test "a deque that keeps becoming a slice reuses its storage" {
     let d = split_deque<str>(20, 20, { i => make_label(i) })
+    // Each round moves the last 20 to the front.
+    let start = [make_label(i) for i in 0..40u64]
+    let turned = [make_label((i + 20) % 40) for i in 0..40u64]
     let before: u64 = 0
     // The two stacks trade places each time, so both have grown after two rounds.
     for round in 0..5u64 {
         if round == 2 { before = std.perf.heap_allocs() }
         for _ in 0..20u64 { if d.pop_back() is .Some(x) { d.push_front(move x) } }
-        assert d.view_of_mut().len == 40
+        let want = if round % 2 == 0 { turned.view_of() } else { start.view_of() }
+        assert d.view_of_mut() == want
     }
     assert std.perf.heap_allocs() == before
 }
@@ -879,4 +883,109 @@ test "reading a whole deque of empty items counts them" {
     let n: u64 = 0
     d.for_each { _ => n += 1 }
     assert n == 7 && d.view_of_mut().len == 7 && d.to_vec_cloned().len() == 7 && d.into_vec().len() == 7
+}
+
+/// Every change to one place of a deque agrees with the same change to a list, wherever the items are.
+priv fn check_changes<T: std.Clone + std.Eq + std.Show + std.Storable>(item: |u64| -> T) needs { std.r#test.Asserts } {
+    for front in [0u64, 1, 2, 5, 9] {
+        for back in [0u64, 1, 2, 5, 9] {
+            let n = front + back
+            let list: Vec<T> = [item(i) for i in 0..n]
+            let deque = split_deque<T>(front, back, item)
+            for i in 0..n + 2 {
+                let want = list.clone()
+                let d = deque.clone()
+                assert (try want.set(i, item(50))).is_ok() == (try d.set(i, item(50))).is_ok()
+                assert d.to_vec_cloned() == want
+                assert (try want.replace(i, item(51))) == (try d.replace(i, item(51)))
+                assert d.to_vec_cloned() == want
+                assert (try want.insert(i, item(52))).is_ok() == (try d.insert(i, item(52))).is_ok()
+                assert d.to_vec_cloned() == want && d.len() <= d.capacity()
+                assert (try want.remove(i)) == (try d.remove(i))
+                assert d.to_vec_cloned() == want
+                want.truncate(i)
+                d.truncate(i)
+                assert d.to_vec_cloned() == want
+                // It's still a deque: both ends take and give.
+                d.push_front(item(60))
+                d.push_back(item(61))
+                assert d.pop_back() == Option.Some(item(61)) && d.pop_front() == Option.Some(item(60))
+                for x in want { assert d.pop_front() == Option.Some(x.clone()) }
+                assert d.is_empty()
+                // Above, `remove` finds the item that `insert` just put in its place. Here nothing has moved.
+                let rest = list.clone()
+                let whole = deque.clone()
+                assert (try rest.remove(i)) == (try whole.remove(i))
+                assert whole.to_vec_cloned() == rest
+            }
+            for i in 0..n {
+                for j in 0..n {
+                    let want = list.clone()
+                    let d = deque.clone()
+                    want.swap(i, j)
+                    d.swap(i, j)
+                    assert d.to_vec_cloned() == want
+                }
+            }
+            assert deque.to_vec_cloned() == list
+        }
+    }
+}
+
+test "changing one place of a deque does what it does to a list" {
+    check_changes<u64>({ i => i })
+    check_changes<str>({ i => make_label(i) })
+    check_changes<(u8, u64)>({ i => (i.to_u8(), i) })
+}
+
+test "retain keeps the accepted items in order, asking about each once" {
+    for (front, back) in [(0u64, 0u64), (0, 7), (7, 0), (1, 1), (6, 5)] {
+        let n = front + back
+        for mask in [0u64, 0b1, 0b10_0000_0000, 0b101_0101_0101, 0b010_1010_1010, 0b111_1000_0111, 0b111_1111_1111] {
+            let d = split_deque<str>(front, back, { i => make_label(i) })
+            let asked: u64 = 0
+            let in_order = true
+            d.retain { x => {
+                in_order = in_order && x == make_label(asked)
+                asked += 1
+                (mask >> (asked - 1)) & 1 == 1
+            } }
+            assert asked == n && in_order
+            assert d.to_vec_cloned() == [make_label(i) for i in 0..n if (mask >> i) & 1 == 1]
+        }
+    }
+}
+
+priv fn drop_even_until(mut d: std.VecDeque<u64>, stop: u64) fails { StopHere } {
+    d.retain { x => {
+        if x == stop { fail StopHere {} }
+        x % 2 == 1
+    } }?
+}
+
+test "retain that fails keeps the failing item and those behind it" {
+    for (front, back) in [(6u64, 5u64), (11, 0), (0, 11)] {
+        for stop in 0..11u64 {
+            let d = split_deque<u64>(front, back, { i => i })
+            assert (try drop_even_until(mut d, stop)) is Result.Err
+            assert d.to_vec_cloned() == [i for i in 0..11u64 if i >= stop || i % 2 == 1]
+        }
+    }
+}
+
+test "changing places in a deque allocates nothing" {
+    let d = split_deque<str>(20, 20, { i => make_label(i) })
+    let spare = make_label(99)
+    let before: u64 = std.perf.heap_allocs()
+    for i in 0..40u64 { d.swap(i, 39 - i) }
+    for i in 0..40u64 { spare = d.replace(i, move spare) ?? "" }
+    d.retain { x => x.len() > 0 }
+    d.truncate(25)
+    assert std.perf.heap_allocs() == before && d.len() == 25
+
+    // With room on the front stack and none on the back one, an item for the front stack goes straight there.
+    let f = split_deque<u64>(5, 0, { i => i })
+    let start: u64 = std.perf.heap_allocs()
+    f.insert(2, 9) ?? ()
+    assert std.perf.heap_allocs() == start && f.to_vec_cloned() == [0u64, 1, 9, 2, 3, 4]
 }
