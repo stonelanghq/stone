@@ -25,7 +25,7 @@ priv fn j_value_node(mut doc: JDoc, v: Val, buf: Buf, inf_spell: JInfSpell) -> u
         let raw: Vec<u8> = out.into_vec()
         return j_doc_new(mut doc, JKind.RawNumber(raw))?
     }
-    if class_rank(v) == 3 { fail Error.Sql { at: 0 } }
+    if class_rank(v) == 3 { fail j_blob_error(val_bytes(v, buf)) }
     let raw_bytes: [u8] = val_bytes(v, buf)
     let enc_len = j_encoded_len(raw_bytes)?
     j_charge(mut doc, j_cap_add(J_NODE_BYTES, enc_len))?
@@ -262,7 +262,253 @@ priv fn j_arg_owned(v: Val, buf: Buf) -> Vec<u8> {
     out
 }
 
+/// A JSONB header at `at` read the way SQLite's jsonbPayloadSize reads it:
+/// (type, header length, payload size), or None when it runs past `end`.
+priv fn j_jsonb_head(b: [u8], at: u64, end: u64) -> Option<(u8, u64, u64)> {
+    if at >= end { return .None }
+    let code: u64 = (b[at] >> 4).to_u64()
+    let need: u64 = if code <= 11 { 1 } else if code == 12 { 2 } else if code == 13 { 3 } else if code == 14 { 5 } else { 9 }
+    if end - at < need { return .None }
+    if code == 15 && (b[at + 1] | b[at + 2] | b[at + 3] | b[at + 4]) != 0 { return .None }
+    let size: u64 = if code <= 11 { code }
+        else if code == 12 { b[at + 1].to_u64() }
+        else if code == 13 { (b[at + 1].to_u64() << 8) | b[at + 2].to_u64() }
+        else if code == 14 { std.bytes.load_u32_be(b, at + 1).to_u64() }
+        else { std.bytes.load_u32_be(b, at + 5).to_u64() }
+    if size > end - at - need { return .None }
+    .Some((b[at] & 0x0f, need, size))
+}
+
+/// The byte at `i`, or 0 past the end (SQLite reads one byte ahead in places).
+priv fn j_byte(b: [u8], i: u64) -> u8 {
+    if i < b.len() { b[i] } else { 0 }
+}
+
+priv fn j_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn j_hex(c: u8) -> bool { j_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+/// SQLite's jsonHexToInt, which does not check its input.
+priv fn j_hex_val(c: u8) -> u32 {
+    let h: u32 = c.to_u32()
+    (h + 9 * (1 & (h >> 6))) & 0xf
+}
+
+priv fn j_hex4_val(z: [u8], at: u64) -> u32 {
+    (j_hex_val(z[at]) << 12) | (j_hex_val(z[at + 1]) << 8) | (j_hex_val(z[at + 2]) << 4) | j_hex_val(z[at + 3])
+}
+
+/// Bytes of escaped line breaks at the front of `z` (SQLite's jsonBytesToBypass).
+priv fn j_line_skip(z: [u8]) -> u64 {
+    let n: u64 = z.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if z[i] != '\\' { return i }
+        let c = z[i + 1]
+        if c == '\n' { i += 2; continue }
+        if c == '\r' {
+            i += if i + 2 < n && z[i + 2] == '\n' { 3 } else { 2 }
+            continue
+        }
+        if c == 0xe2 && i + 3 < n && z[i + 2] == 0x80 && (z[i + 3] == 0xa8 || z[i + 3] == 0xa9) { i += 4; continue }
+        break
+    }
+    i
+}
+
+/// Length of the JSON5 escape at the front of `z` (SQLite's
+/// jsonUnescapeOneChar), or None when it decodes to no character.
+priv fn j_json5_escape(z: [u8]) -> Option<u64> {
+    let n: u64 = z.len()
+    if n < 2 { return .None }
+    let e = z[1]
+    if e == 'u' {
+        if n < 6 { return .None }
+        let pair: bool = (j_hex4_val(z, 2) & 0xfc00) == 0xd800 && n >= 12 && z[6] == '\\' && z[7] == 'u'
+            && (j_hex4_val(z, 8) & 0xfc00) == 0xdc00
+        return .Some(if pair { 12 } else { 6 })
+    }
+    if e == '0' { return if n > 2 && j_digit(z[2]) { .None } else { .Some(2) } }
+    if e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' || e == 'v' || e == '\'' || e == '"' || e == '/' || e == '\\' {
+        return .Some(2)
+    }
+    if e == 'x' { return if n < 4 { .None } else { .Some(4) } }
+    if e == 0xe2 || e == '\r' || e == '\n' {
+        let skip = j_line_skip(z)
+        if skip == 0 { return .None }
+        if skip == n { return .Some(n) }
+        if z[skip] == '\\' {
+            let .Some(m) = j_json5_escape(z[skip..]) else { return .None }
+            return .Some(skip + m)
+        }
+        let len: u64 = 1
+        if z[skip] >= 0xc0 {
+            let lim: u64 = if n - skip > 4 { 4 } else { n - skip }
+            while len < lim && (z[skip + len] & 0xc0) == 0x80 { len += 1 }
+        }
+        return .Some(skip + len)
+    }
+    .None
+}
+
+/// Whether the JSONB element spanning `at..end` is well formed, a port of
+/// SQLite's jsonbValidityCheck.
+priv fn j_jsonb_valid(b: [u8], at: u64, end: u64, depth: u64) -> bool {
+    if depth > 1000 { return false }
+    let .Some((x, n, sz)) = j_jsonb_head(b, at, end) else { return false }
+    if at + n + sz != end { return false }
+    let j: u64 = at + n
+    let k: u64 = j + sz
+    if x <= 2 { return n + sz == 1 }
+    if x == 3 {
+        if sz < 1 { return false }
+        if b[j] == '-' {
+            j += 1
+            if sz < 2 { return false }
+        }
+        if b[j] == '0' && j < k - 1 { return false }
+        while j < k {
+            if !j_digit(b[j]) { return false }
+            j += 1
+        }
+        return true
+    }
+    if x == 4 {
+        if sz < 3 { return false }
+        if b[j] == '-' {
+            if sz < 4 { return false }
+            j += 1
+        }
+        if b[j] != '0' { return false }
+        if b[j + 1] != 'x' && b[j + 1] != 'X' { return false }
+        j += 2
+        while j < k {
+            if !j_hex(b[j]) { return false }
+            j += 1
+        }
+        return true
+    }
+    if x == 5 || x == 6 {
+        // seen: 0 at the start, 1 after '.', 2 after an exponent
+        let seen: u8 = 0
+        if sz < 2 { return false }
+        if b[j] == '-' {
+            j += 1
+            if sz < 3 { return false }
+        }
+        if b[j] == '.' {
+            if x == 5 { return false }
+            if !j_digit(j_byte(b, j + 1)) { return false }
+            j += 2
+            seen = 1
+        } else if b[j] == '0' {
+            if x == 5 {
+                if j + 3 > k { return false }
+                if b[j + 1] != '.' && b[j + 1] != 'e' && b[j + 1] != 'E' { return false }
+                j += 1
+            } else if j_digit(j_byte(b, j + 1)) {
+                return false
+            }
+        }
+        while j < k {
+            let c = b[j]
+            if j_digit(c) { j += 1; continue }
+            if c == '.' {
+                if seen > 0 { return false }
+                if x == 5 && (j == k - 1 || !j_digit(b[j + 1])) { return false }
+                seen = 1
+                j += 1
+                continue
+            }
+            if c == 'e' || c == 'E' {
+                if seen == 2 || j == at + n || (j == at + n + 1 && b[at + n] == '-') { return false }
+                if j == k - 1 { return false }
+                if b[j + 1] == '+' || b[j + 1] == '-' {
+                    j += 1
+                    if j == k - 1 { return false }
+                }
+                seen = 2
+                j += 1
+                continue
+            }
+            return false
+        }
+        return seen != 0
+    }
+    if x == 7 {
+        while j < k {
+            if b[j] < 0x20 || b[j] == '"' || b[j] == '\\' { return false }
+            j += 1
+        }
+        return true
+    }
+    if x == 8 || x == 9 {
+        while j < k {
+            let c = b[j]
+            if c >= 0x20 && c != '"' && c != '\\' {
+                j += 1
+                continue
+            }
+            if c == '"' || c < 0x20 {
+                if x == 8 { return false }
+            } else if j + 1 >= k {
+                return false
+            } else {
+                // SQLite tests the escape with strchr, which also matches a NUL
+                let e = b[j + 1]
+                if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' || e == 0 {
+                    j += 1
+                } else if e == 'u' {
+                    if j + 5 >= k { return false }
+                    if !(j_hex(b[j + 2]) && j_hex(b[j + 3]) && j_hex(b[j + 4]) && j_hex(b[j + 5])) { return false }
+                    j += 1
+                } else if x != 9 {
+                    return false
+                } else {
+                    let .Some(m) = j_json5_escape(b[j..k]) else { return false }
+                    j += m - 1
+                }
+            }
+            j += 1
+        }
+        return true
+    }
+    if x == 10 { return true }
+    if x == 11 || x == 12 {
+        let count: u64 = 0
+        while j < k {
+            let .Some((kind, hn, hs)) = j_jsonb_head(b, j, k) else { return false }
+            if x == 12 && count % 2 == 0 && (kind < 7 || kind > 10) { return false }
+            if !j_jsonb_valid(b, j, j + hn + hs, depth + 1) { return false }
+            count += 1
+            j += hn + hs
+        }
+        return x == 11 || count % 2 == 0
+    }
+    false
+}
+
+/// Whether SQLite reads this BLOB as JSONB rather than as JSON text, a port of
+/// jsonArgIsJsonb: a header that spans the whole blob, plus a full check when
+/// the blob is short enough to also be JSON text.
+priv fn j_jsonb_like(b: [u8]) -> bool {
+    if b.len() == 0 { return false }
+    let c = b[0]
+    let .Some((x, n, sz)) = j_jsonb_head(b, 0, b.len()) else { return false }
+    if x > 12 || n + sz != b.len() { return false }
+    if x <= 2 && sz != 0 { return false }
+    sz > 7 || (c != '{' && c != '[' && !j_digit(c)) || j_jsonb_valid(b, 0, b.len(), 1)
+}
+
+/// SQLite takes a JSONB blob as a value and refuses any other BLOB; bsqlite has
+/// no JSONB, so it says that instead of reporting a malformed argument.
+priv fn j_blob_error(b: [u8]) -> Error {
+    if j_jsonb_like(b) { Error.Unsupported } else { Error.Sql { at: 0 } }
+}
+
 priv fn j_parse_arg(v: Val, buf: Buf) -> JDoc fails { Error } {
+    // SQLite reads a JSONB-shaped BLOB as JSONB before trying JSON text.
+    if class_rank(v) == 3 && j_jsonb_like(val_bytes(v, buf)) { fail Error.Unsupported }
     let src: Vec<u8> = j_arg_owned(v, buf)
     j_parse_input(src.view_of())?
 }
@@ -343,7 +589,7 @@ priv fn eval_json(q: Query, row: RowView, f: JsonFn, args: [ExprId], mut tmp: st
             out.push_str("null")
             return computed_json(out.view_of(), mut tmp)?
         }
-        if class_rank(x) == 3 { fail Error.Sql { at: 0 } }
+        if class_rank(x) == 3 { fail j_blob_error(val_bytes(x, buf)) }
         if is_json_text(x) {
             let raw: Vec<u8> = j_arg_owned(x, buf)
             if raw.len() > MAX_BUFFERED_RECORD { fail Error.ResourceLimit }
