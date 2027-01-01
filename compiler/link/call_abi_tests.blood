@@ -94,6 +94,115 @@ test "call ABI: a closure and a fn pointer fill each other's parameter only with
     }
 }
 
+test "call ABI: a closure or fn never fills a parameter of its own kind with another signature" {
+    let m = abi_case()
+    let one: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: 2, convention: .Read }]
+    let narrow: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: 1, convention: .Read }]
+    let two = one.clone()
+    two.push(compiler.BirFnParam { ty: 2, convention: .Read })
+    // The parameter's type, the same type listed a second time, then each way a signature can differ.
+    m.types.append_move([
+        .Closure { params: one.clone(), ret: 2 }, .Closure { params: one.clone(), ret: 2 },
+        .Closure { params: one.clone(), ret: 1 }, .Closure { params: narrow.clone(), ret: 2 },
+        .Closure { params: two.clone(), ret: 2 },
+        .Closure { params: one.clone(), ret: 2, forwards_fails: true },
+        .Fn { params: one.clone(), ret: 2 }, .Fn { params: one.clone(), ret: 2 },
+        .Fn { params: one, ret: 1 }, .Fn { params: narrow, ret: 2 }, .Fn { params: two, ret: 2 },
+    ])
+    let memo = compiler.abi_memo(m)
+    let f = m.functions[0].function.clone()
+    f.reg_types = [t.to_u32() for t in 0..m.types.len()]
+    f.slots = [compiler.BirSlot { id: t, name: "g", ty: t, kind: .Local } for t in f.reg_types]
+    let cases: [(u32, u32, Vec<u32>); 2] = [(3, 4, [5, 6, 7, 8]), (9, 10, [11, 12, 13])]
+    for (want, same, others) in cases {
+        let wanted = compiler.param_abi(m, mut memo, want, .Read)
+        assert call_param_matches(m, mut memo, f, abi_test_read_val(same), want, wanted)
+        assert call_param_matches(m, mut memo, f, abi_test_read_place(same), want, wanted)
+        for t in others {
+            assert !call_param_matches(m, mut memo, f, abi_test_read_val(t), want, wanted)
+            assert !call_param_matches(m, mut memo, f, abi_test_read_place(t), want, wanted)
+        }
+    }
+}
+
+test "call ABI: only a callable fills a callable's parameter, however it's passed" {
+    let m = abi_case()
+    let takes_u64: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: 2, convention: .Read }]
+    // 3: two words, the size of a `fn`. 4: a `fn`. 5: a closure.
+    m.types.append_move([.Tuple { items: [2, 2] }, .Fn { params: takes_u64.clone(), ret: 2 }, .Closure { params: takes_u64, ret: 2 }])
+    let memo = compiler.abi_memo(m)
+    let f = m.functions[0].function.clone()
+    f.reg_types = [t.to_u32() for t in 0..m.types.len()]
+    f.slots = [compiler.BirSlot { id: t, name: "g", ty: t, kind: .Local } for t in f.reg_types]
+    for convention in [compiler.ParamConvention.Read, .Inout, .Move] {
+        for (have, want) in [(3u32, 4u32), (4, 3), (3, 5), (5, 3), (4, 4), (5, 5), (3, 3)] {
+            let wanted = compiler.param_abi(m, mut memo, want, convention)
+            let place: compiler.BirCallArg = .ByPlace { place: compiler.BirPlace { root: have, projections: [] }, convention }
+            let value: compiler.BirCallArg = .ByValue { reg: have, convention }
+            // A move comes from a register, and a `mut` loan names a place.
+            if !(convention is .Move) { assert call_param_matches(m, mut memo, f, place, want, wanted) == (have == want) }
+            if !(convention is .Inout) { assert call_param_matches(m, mut memo, f, value, want, wanted) == (have == want) }
+        }
+    }
+}
+
+/// The parameters of a callable that takes one `ty`.
+priv fn abi_takes(ty: u32, convention: compiler.ParamConvention) -> Vec<compiler.BirFnParam> { [compiler.BirFnParam { ty, convention }] }
+
+test "call ABI: a callable result only goes to a register of its own type" {
+    let m = abi_case()
+    // 3 and 4: closures that return different things. 5: a `fn` like 3. 6: two words. 7: 3 again.
+    m.types.append_move([
+        .Closure { params: abi_takes(2, .Read), ret: 2 }, .Closure { params: abi_takes(2, .Read), ret: 1 },
+        .Fn { params: abi_takes(2, .Read), ret: 2 }, .Tuple { items: [2, 2] }, .Closure { params: abi_takes(2, .Read), ret: 2 },
+    ])
+    let memo = compiler.abi_memo(m)
+    for (result, register, same) in [(3u32, 3u32, true), (3, 7, true), (3, 4, false), (4, 3, false), (3, 5, false), (5, 6, false), (6, 5, false)] {
+        assert call_return_matches(m, mut memo, register, result) == same
+    }
+}
+
+test "call ABI: a callable's own parameters have to match in full" {
+    let m = abi_case()
+    // 3 and 4: closures that return different things. The callables after them take each other's
+    // arguments: a `mut` word for a read one, and the closure 4 for the closure 3.
+    m.types.append_move([.Closure { params: abi_takes(2, .Read), ret: 2 }, .Closure { params: abi_takes(2, .Read), ret: 1 }])
+    m.types.append_move([
+        .Closure { params: abi_takes(2, .Read), ret: 2 }, .Closure { params: abi_takes(2, .Inout), ret: 2 },
+        .Fn { params: abi_takes(2, .Read), ret: 2 }, .Fn { params: abi_takes(2, .Inout), ret: 2 },
+        .Closure { params: abi_takes(3, .Read), ret: 2 }, .Closure { params: abi_takes(4, .Read), ret: 2 },
+        .Fn { params: abi_takes(3, .Read), ret: 2 }, .Fn { params: abi_takes(4, .Read), ret: 2 },
+    ])
+    let memo = compiler.abi_memo(m)
+    let f = m.functions[0].function.clone()
+    f.reg_types = [t.to_u32() for t in 0..m.types.len()]
+    f.slots = [compiler.BirSlot { id: t, name: "g", ty: t, kind: .Local } for t in f.reg_types]
+    for (want, other) in [(5u32, 6u32), (7, 8), (9, 10), (11, 12)] {
+        let wanted = compiler.param_abi(m, mut memo, want, .Read)
+        assert call_param_matches(m, mut memo, f, abi_test_read_place(want), want, wanted)
+        assert !call_param_matches(m, mut memo, f, abi_test_read_place(other), want, wanted)
+        assert !call_param_matches(m, mut memo, f, abi_test_read_val(other), want, wanted)
+    }
+}
+
+/// `abi_case` with a thin view (3), a thin view of a thin view (4) and their word (2), so one
+/// register can hold each depth of the same pointee.
+priv fn abi_view_case() -> compiler.BirModule {
+    let m = abi_case()
+    m.types.push(compiler.BirTypeNode.View { elem: 2 })
+    m.types.push(compiler.BirTypeNode.View { elem: 3 })
+    m
+}
+
+/// The caller whose slots and registers a view case reads: slot 0 is a `view (view u64)` place,
+/// registers hold `view (view u64)`, `view u64` and `u64`.
+priv fn abi_view_caller(m: compiler.BirModule) -> compiler.BirFunction {
+    let f = m.functions[0].function.clone()
+    f.reg_types = [4, 3, 2]
+    f.slots = [compiler.BirSlot { id: 0, name: "v", ty: 4, kind: compiler.BirSlotKind.ParamValue }]
+    f
+}
+
 test "call ABI: a by-value view crosses one thin depth and a place peels every level" {
     // 3: view u64, 4: view (view u64); regs: [deep, one, word], slot 0: view (view u64).
     let m = abi_test_module([.View { elem: 2 }, .View { elem: 3 }])

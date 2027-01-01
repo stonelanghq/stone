@@ -3959,3 +3959,67 @@ test "dev_lock and dev_unlock route lock and close through ambient std.sys.Fs" {
         }
     }
 }
+
+/// A function that takes one `ty`, runs `inst` and returns nothing.
+priv fn dev_takes_one(def: u32, ty: u32, move inst: compiler.BirInst) -> compiler.BirFunctionEntry {
+    let f = compiler.ir_probe_fn(
+        def, [compiler.BirParam { name: "x", slot: 0, ty, convention: .Read }],
+        [compiler.BirSlot { id: 0, name: "x", ty, kind: .ParamBorrow }], 0, [0], [inst], 0,
+    )
+    if std.mem.take(mut f.counted) is .Some(counted) {
+        counted.blocks[0].entry = [.Init]
+        f.counted = .Some(counted)
+    }
+    compiler.BirFunctionEntry { def, function: f }
+}
+
+/// `None`, or one `ty`.
+priv fn dev_option_of(def: u32, ty: u32) -> compiler.BirEnumDef {
+    let none = compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] }
+    let some = compiler.BirVariantDef { name: "Some", fields: [compiler.BirField { name: "it", ty }], field_ranges: [.None] }
+    compiler.BirEnumDef { def, variants: [none, some], group: [] }
+}
+
+/// A function that passes its one parameter, a `have`, to one that takes a `want`.
+priv fn dev_call_unit(m0: compiler.BirModule, have: u32, want: u32) -> compiler.UnitInput fails { std.Malformed, compiler.BodyGap } {
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let call = compiler.ir_probe_inst(.Call { dst: 0, callee: 1, args: [.ByPlace { place, convention: .Read }] })
+    let m = m0.clone()
+    m.functions = [dev_takes_one(0, have, call), dev_takes_one(1, want, compiler.ir_probe_const(0, .Unit))]
+    let wire = compiler.BirWire {
+        target: "aarch64-apple-darwin", entry_abi: .Program, arena_capacity_bytes: 0
+        unchecked_bounds: false, module: m, library: .None
+    }
+    compiler.fixture_unit_input(wire, 0, .Off, false)?
+}
+
+test "a dev build refuses an argument whose callables differ inside a tuple, struct, array or enum" {
+    let m = compiler.empty_module()
+    m.refs = [compiler.tcallee(1), compiler.tcallee(2), compiler.tlayout(3), compiler.tlayout(4), compiler.tlayout(5)]
+    let word: Vec<compiler.BirFnParam> = [compiler.BirFnParam { ty: 2, convention: .Read }]
+    // 3 and 4: closures that return a `u64` and a `u8`. 5: a `fn` like 3.
+    m.types = [
+        .Unit, .Scalar(.U8), .Scalar(.U64), .Closure { params: word.clone(), ret: 2 }, .Closure { params: word.clone(), ret: 1 },
+        .Fn { params: word, ret: 2 }, .Tuple { items: [2, 2, 2] }, .Tuple { items: [3, 2] }, .Tuple { items: [4, 2] },
+        .Struct(2), .Tuple { items: [2, 2] }, .Array { elem: 3, len: 2 }, .Array { elem: 4, len: 2 }, .Enum(3), .Enum(4),
+    ]
+    m.structs = [compiler.BirStructDef { def: 2, fields: [compiler.BirField { name: "f", ty: 5 }], field_ranges: [.None] }]
+    m.struct_order = [2]
+    m.enums = [dev_option_of(3, 3), dev_option_of(4, 4)]
+    m.enum_order = [3, 4]
+    let cases: [(str, u32, u32); 5] = [
+        ("words into a tuple with a closure", 6, 7), ("a tuple with another closure", 7, 8),
+        ("a struct with a fn into two words", 9, 10), ("an array of other closures", 11, 12), ("an Option of another closure", 13, 14),
+    ]
+    let pool = GluePool {}
+    let seen = Set.new<str>()
+    for (what, have, want) in cases {
+        // The same call with matching types gets past the prover, so it's the types that are refused.
+        let _ = dev_lower_input(dev_call_unit(m, want, want)?, "t.same", false, mut pool, mut seen)?
+        let refused = try { let _ = dev_lower_input(dev_call_unit(m, have, want)?, "t.differs", false, mut pool, mut seen)?; "nothing" } catch {
+            EmitFault.BodyGap { reason, .. } => if reason.starts_with("invalid BIR (rule ") { "the prover" } else { reason }
+            _ => ?
+        }
+        assert "$what: refused by $refused" == "$what: refused by the prover"
+    }
+}
