@@ -19,7 +19,7 @@ The rest of this page is for working on the grammars.
 | --- | --- |
 | `editors/tree-sitter/` | Tree-sitter grammar (`grammar.js`), hand-written external scanner (`src/scanner.c`), and queries (`queries/*.scm`). Generated parser artifacts (`src/parser.c`, ABI 15) live in [`anomalyco/tree-sitter-blood`](https://github.com/anomalyco/tree-sitter-blood). |
 | `editors/textmate/` | TextMate grammar (`source.blood` in `blood.tmLanguage.json`), `language-configuration.json`, VS Code extension manifest (`package.json`), `README.md`, and `LICENSE`. |
-| `editors/sublime/` | Sublime Text XML plist grammar (`blood.tmLanguage`, generated from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood"]`) and `README.md`. |
+| `editors/sublime/` | Sublime Text XML plist grammar (`blood.tmLanguage`, generated from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood", "stone"]`) and `README.md`. |
 | `editors/zed/` | Zed extension (`extension.toml`) and language configuration (`languages/blood/`). The `*.scm` query files are plain byte-identical copies of `editors/tree-sitter/queries/`. |
 | `editors/nvim/` | Neovim filetype detection (`ftdetect/blood.lua`), settings (`ftplugin/blood.lua`), indentation (`indent/blood.lua`, `lua/blood/indent.lua`), queries (`queries/blood/`), and `nvim-treesitter` and `blood lsp` setup instructions (`README.md`). |
 
@@ -61,7 +61,7 @@ See [editors/textmate/README.md](./textmate/README.md) for how to package it as 
 
 ## Sublime Text
 
-`editors/sublime/blood.tmLanguage` is a legacy `.tmLanguage` XML plist derived from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood"]` (checked for drift by `compiler/syntax/editor_drift_tests.blood`). See [editors/sublime/README.md](./sublime/README.md) for installation and regeneration steps.
+`editors/sublime/blood.tmLanguage` is a legacy `.tmLanguage` XML plist derived from `editors/textmate/blood.tmLanguage.json` with `fileTypes: ["blood", "stone"]` (checked for drift by `compiler/syntax/editor_drift_tests.blood`). See [editors/sublime/README.md](./sublime/README.md) for installation and regeneration steps.
 
 ## Zed
 
