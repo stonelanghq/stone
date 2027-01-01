@@ -46,28 +46,81 @@ pub fn byte_to_line_col(source: str, offset: u64) -> LineCol {
     byte_to_line_col_raw(source, offset, true)
 }
 
-/// Where each line of a source text starts, so that finding a place in it doesn't count from the top.
-pub struct LineStarts { at: Vec<u64> = [] }
+/// The longest line a diagnostic prints whole, in bytes.
+pub const MAX_SHOWN_LINE: u64 = 240
+
+/// How much of a longer line comes before the place the diagnostic is about.
+priv const SHOWN_BEFORE: u64 = 40
+
+/// The part of a source line a diagnostic prints.
+@derive(Copy)
+pub struct ShownLine {
+    lo: u64
+    hi: u64
+    cut_before: bool
+    cut_after: bool
+}
+
+/// Line `[lo, hi)` of `source`, or [[MAX_SHOWN_LINE]] bytes of it around `at` when it's longer. Generated
+/// code can have thousands of errors on one line, and each of them would print all of it.
+pub fn shown_line(source: str, lo: u64, hi: u64, at: u64) -> ShownLine {
+    if hi <= lo + MAX_SHOWN_LINE { return ShownLine { lo, hi, cut_before: false, cut_after: false } }
+    let start = if at > lo + SHOWN_BEFORE { char_start(source, std.num.min(at - SHOWN_BEFORE, hi - MAX_SHOWN_LINE)) } else { lo }
+    let end = if hi - start > MAX_SHOWN_LINE { char_start(source, start + MAX_SHOWN_LINE) } else { hi }
+    ShownLine { lo: start, hi: end, cut_before: start > lo, cut_after: end < hi }
+}
+
+/// `text`, which is the shown part of a line, with `mark` where the line was cut.
+pub fn ShownLine.mark_cuts(part: ShownLine, text: str, mark: str) -> str {
+    let before = if part.cut_before { mark } else { "" }
+    let after = if part.cut_after { mark } else { "" }
+    "$before$text$after"
+}
+
+/// Where the scalar that holds byte `at` starts.
+pub fn char_start(source: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && i < source.len() && (source.byte(i) & 0xC0u8) == 0x80u8 { i -= 1 }
+    i
+}
+
+@derive(Copy)
+pub struct LineMark { at: u64, place: LineCol }
+
+/// The place of every line start in a source text, and of every few KB within a long line, so that
+/// finding a place in it doesn't count from the top.
+pub struct LineStarts { marks: Vec<LineMark> = [] }
+
+priv const LINE_MARK_GAP: u64 = 4096
 
 pub fn LineStarts.of(source: str) -> LineStarts {
-    let at: Vec<u64> = [0]
-    for i in 0..source.len() { if source.byte(i) == '\n' { at.push(i + 1) } }
-    LineStarts { at }
+    let last: u64 = if has_leading_utf8_bom(source) { 3 } else { 0 }
+    let place = LineCol { line: 1, col: 1 }
+    let marks: Vec<LineMark> = [LineMark { at: last, place }]
+    for i in last..source.len() {
+        place = advance_line_col(source, i, i + 1, place)
+        let next = i + 1
+        let far = next - last >= LINE_MARK_GAP && next < source.len() && (source.byte(next) & 0xC0u8) != 0x80u8
+        if source.byte(i) == '\n' || far {
+            marks.push(LineMark { at: next, place })
+            last = next
+        }
+    }
+    LineStarts { marks }
 }
 
 /// [[byte_to_line_col]] with the line looked up in `starts`. Without line starts it counts.
 pub fn LineStarts.line_col(starts: LineStarts, source: str, offset: u64) -> LineCol {
-    if starts.at.is_empty() { return byte_to_line_col(source, offset) }
+    if starts.marks.is_empty() { return byte_to_line_col(source, offset) }
     let limit = std.num.min(offset, source.len())
     let lo: u64 = 0
-    let hi = starts.at.len()
+    let hi = starts.marks.len()
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2
-        if starts.at[mid] <= limit { lo = mid } else { hi = mid }
+        if starts.marks[mid].at <= limit { lo = mid } else { hi = mid }
     }
-    let base = LineCol { line: lo + 1, col: 1 }
-    let from: u64 = if lo == 0 && has_leading_utf8_bom(source) { 3 } else { starts.at[lo] }
-    if limit > from { advance_line_col(source, from, limit, base) } else { base }
+    let near = starts.marks[lo]
+    if limit > near.at { advance_line_col(source, near.at, limit, near.place) } else { near.place }
 }
 
 /// Resolve every byte offset in `offsets` with `byte_to_line_col` semantics in one forward scan
