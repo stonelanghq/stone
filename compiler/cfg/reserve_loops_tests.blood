@@ -1,0 +1,138 @@
+namespace blood.cfg;
+
+/// How many loops of `src`'s function `.f` get room, and how many the checker had already given some
+/// (`blood.check.lower_vec_comp_cap_cfg`, for loops whose body can't stop the program). Checks that the
+/// changed graph still holds its shape, passes ownership and plans with one grow for each of both,
+/// and one truncate for each of the first.
+priv fn rlt_rooms(src: str) -> (u64, u64) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = blood.own.compile_probe_closed_home(src, ".f")?
+    assert p.verdict == "accepted"
+    let g = p.cfg.clone()
+    let checked_in: u64 = 0
+    for op in g.ops.rows { if op is .Intrinsic { row: .BufGrowU8, .. } { checked_in += 1 } }
+    let changed = reserve_push_loops(mut g, p.env)
+    g.validate()?
+    let checked = blood.own.check_body_full(g, p.env.clone(), p.callees.clone(), Option<u32>.None)?
+    let f = blood.link.plan_unit(checked, [], p.env.clone())?.function
+    let grows: u64 = 0
+    let cuts: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                .BufGrowU8 => { grows += 1 }
+                .BufTruncate => { cuts += 1 }
+                _ => {}
+            }
+        }
+    }
+    assert grows == changed + checked_in && cuts == changed
+    (changed, checked_in)
+}
+
+/// The loops of `src` that `reserve_push_loops` gives room.
+priv fn rlt_changed(src: str) -> u64 fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } { rlt_rooms(src)?.0 }
+
+/// `fn f` over a `Vec`, whose body makes a list `v` and runs `loops`.
+priv fn rlt_fn(loops: str) -> str {
+    "fn f(xs: std.Vec<u64>, s: [u64], n: u64) -> std.Vec<u64> { let v = std.Vec.new<u64>(); $loops; v }"
+}
+
+/// `rlt_changed` of `rlt_fn` with each of `loops`, as `[1, 0]`.
+priv fn rlt_each(loops: Vec<str>) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    "${[rlt_changed(rlt_fn(l))? for l in loops]}"
+}
+
+test "a loop that pushes once per item of a list or slice reserves its length" {
+    assert rlt_each([
+        "for x in xs { std.Vec.push<u64>(mut v, x * 3u64) }",
+        "for x in s { std.Vec.push<u64>(mut v, x + 1u64) }",
+        "for x in xs { let y = if x > 4u64 { 1u64 } else { x }; std.Vec.push<u64>(mut v, y + 1u64) }",
+        "for x in xs { let t = 0u64; for y in s { t = t + y }; std.Vec.push<u64>(mut v, t + x) }",
+        // A pass that traps stops the program, so no list is left with room to spare.
+        "for x in xs { std.Vec.push<u64>(mut v, 100u64 / x) }",
+        // A loop counted by hand, from 0 by ones.
+        "let i = 0u64; let end = std.buf_len<u64>(xs.items); while i < end { std.Vec.push<u64>(mut v, i); i = i + 1u64 }",
+    ])? == "[1, 1, 1, 1, 1, 1]"
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> std.Vec<u64> { let v: std.Vec<u64> = []; for x in xs { std.Vec.push<u64>(mut v, x) }; v }")? == 1
+    assert rlt_changed("fn f(xs: std.Vec<u8>) -> std.Vec<u8> { let v = std.Vec.new<u8>(); for x in xs { std.Vec.push<u8>(mut v, x) }; v }")? == 1
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> u64 { let a = std.Vec.new<u64>(); for x in xs { std.Vec.push<u64>(mut a, x + 1u64) }; let b = std.Vec.new<u64>(); for x in xs { std.Vec.push<u64>(mut b, x + 1u64) }; std.Vec.len<u64>(a) + std.Vec.len<u64>(b) }")? == 2
+}
+
+test "a comprehension reserves its source's length unless a filter or a failure can cut it short" {
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> std.Vec<u64> { [x * 3u64 for x in xs] }")? == 1
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> std.Vec<u64> { [x for x in xs if x > 4u64] }")? == 0
+    assert rlt_changed("fn f(n: u64) -> std.Vec<u64> { [i for i in 0u64..n] }")? == 0
+    assert rlt_changed("fn g(x: u64) -> u64 fails { std.NotFound } { if x > 4u64 { fail std.NotFound {} } else { x } }\nfn f(xs: std.Vec<u64>) -> std.Vec<u64> fails { std.NotFound } { [g(x)? for x in xs] }")? == 0
+}
+
+test "a list the checker already made room for is left alone" {
+    assert rlt_rooms(rlt_fn("for x in xs { std.Vec.push<u64>(mut v, x) }"))? == (0, 1)
+    assert rlt_rooms(rlt_fn("for x in s { std.Vec.push<u64>(mut v, x) }; std.Vec.push<u64>(mut v, 1u64)"))? == (0, 1)
+}
+
+test "a loop that may push fewer or more items than its source has reserves nothing" {
+    assert rlt_each([
+        // A push some passes skip, one on each side of a choice, and a loop left early.
+        "for x in xs { if x > 4u64 { std.Vec.push<u64>(mut v, x) } }",
+        "for x in xs { if x > 4u64 { std.Vec.push<u64>(mut v, x) } else { std.Vec.push<u64>(mut v, 1u64) } }",
+        "for x in xs { if x > 4u64 { break }; std.Vec.push<u64>(mut v, x) }",
+        "for x in xs { std.Vec.push<u64>(mut v, x); if x > 4u64 { return v } }",
+        // A push that runs on every pass, but maybe many times.
+        "for x in xs { let k = x; loop { std.Vec.push<u64>(mut v, k); if k > 4u64 { break }; k = k + 1u64 } }",
+        // A range has no items to measure it by, so its length could be far past what fits.
+        "for i in 0u64..n { std.Vec.push<u64>(mut v, i + 1u64) }",
+    ])? == "[0, 0, 0, 0, 0, 0]"
+}
+
+test "a loop that doesn't count from 0 by ones reserves nothing" {
+    let end = "let end = std.buf_len<u64>(xs.items)"
+    assert rlt_each([
+        "let i = 5u64; $end; while i < end { std.Vec.push<u64>(mut v, i); i = i + 1u64 }",
+        "let i = 0u64; $end; while i < end { std.Vec.push<u64>(mut v, i); i = i + 2u64 }",
+        "let i = 0u64; $end; while i < end { std.Vec.push<u64>(mut v, i); if i > n { i = 0u64 }; i = i + 1u64 }",
+        "let i = 0u64; $end; while i < end { std.Vec.push<u64>(mut v, i); i = i + n }",
+        "let i = 0u64; $end; while i < end { std.Vec.push<u64>(mut v, i); loop { i = i + 1u64; if i > n { break } } }",
+    ])? == "[0, 0, 0, 0, 0]"
+    // A call that borrows the counter or the bound could change either.
+    let bump = "fn bump(mut x: u64) { x = x + 1u64 }"
+    assert rlt_changed("$bump\n${rlt_fn("let i = 0u64; $end; while i < end { std.Vec.push<u64>(mut v, i); bump(mut i); i = i + 1u64 }")}")? == 0
+    assert rlt_changed("$bump\n${rlt_fn("let i = 0u64; $end; bump(mut end); while i < end { std.Vec.push<u64>(mut v, i); i = i + 1u64 }")}")? == 0
+    assert rlt_changed("$bump\n${rlt_fn("let i = 0u64; $end; while i < end { std.Vec.push<u64>(mut v, i); bump(mut end); i = i + 1u64 }")}")? == 0
+}
+
+test "a counter's block that can run again without the header reserves nothing" {
+    // The choice after the push puts the counter's step in a block of its own.
+    let p = blood.own.compile_probe_closed_home(rlt_fn("let i = 0u64; let k = 0u64; let end = std.buf_len<u64>(xs.items); while i < end { std.Vec.push<u64>(mut v, i); if i > n { k = k + 1u64 }; i = i + 1u64 }"), ".f")?
+    let plain = p.cfg.clone()
+    assert reserve_push_loops(mut plain, p.env) == 1
+    // Joining the end of an inner loop with the block that goes back to the header leaves this shape,
+    // which the lowering doesn't write today.
+    let g = p.cfg.clone()
+    let head = for b in 0..g.blocks.rows.len() { if g.blocks.rows[b].loop_head is .Some { break b } } else { 0 }
+    let .Branch { cond, .. } = g.blocks.rows[head].term else { fail NotFound {} }
+    let back = for b in head + 1..g.blocks.rows.len() { if g.blocks.rows[b].term is .Goto { to } && blood.Ordinal.index(to) == head { break b } } else { 0 }
+    assert back > head
+    let block = g.blocks.rows[back].clone()
+    block.term = .Branch { cond, yes: blood.Ordinal.of(head), no: blood.Ordinal.of(back) }
+    cfg_set_row(mut g.blocks, blood.Ordinal.of(back), block)
+    assert reserve_push_loops(mut g, p.env) == 0
+}
+
+test "a loop whose list isn't new and untouched reserves nothing" {
+    assert rlt_each([
+        // An exact length here would copy the list on every pass of the outer loop.
+        "for x in xs { for y in s { std.Vec.push<u64>(mut v, x + y) } }",
+        "std.Vec.push<u64>(mut v, 1u64); for x in xs { std.Vec.push<u64>(mut v, x) }",
+        "let k = std.Vec.len<u64>(v); for x in xs { std.Vec.push<u64>(mut v, x + k) }",
+        "for x in xs { std.Vec.push<u64>(mut v, x + std.Vec.len<u64>(v)) }",
+        "for x in xs { std.Vec.push<u64>(mut v, x); v = std.Vec.new<u64>() }",
+    ])? == "[0, 0, 0, 0, 0]"
+    assert rlt_changed("fn f(xs: std.Vec<u64>) -> std.Vec<u64> { let v: std.Vec<u64> = [9u64]; for x in xs { std.Vec.push<u64>(mut v, x) }; v }")? == 0
+    assert rlt_changed("fn f(mut v: std.Vec<u64>, xs: std.Vec<u64>) { for x in xs { std.Vec.push<u64>(mut v, x) } }")? == 0
+    assert rlt_changed("fn make() -> std.Vec<u64> { let v = std.Vec.new<u64>(); std.Vec.push<u64>(mut v, 9u64); v }\nfn f(xs: std.Vec<u64>) -> std.Vec<u64> { let v = make(); for x in xs { std.Vec.push<u64>(mut v, x) }; v }")? == 0
+    assert rlt_changed("fn add(mut v: std.Vec<u64>, x: u64) { std.Vec.push<u64>(mut v, x) }\nfn f(xs: std.Vec<u64>) -> std.Vec<u64> { let v = std.Vec.new<u64>(); for x in xs { std.Vec.push<u64>(mut v, x); add(mut v, x) }; v }")? == 0
+}
+
+test "a budgeted function keeps the allocations it was written with" {
+    assert rlt_changed("@budget(max_heap_allocs: 9)\n${rlt_fn("for x in xs { std.Vec.push<u64>(mut v, x) }")}")? == 0
+}
