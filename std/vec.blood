@@ -796,6 +796,65 @@ pub fn std.Vec.sort_unstable_by<T>(mut v: std.Vec<T>, cmp: |T, T| -> std.Orderin
     s.sort_unstable_by(cmp)?
 }
 
+/// The place of the first item equal to the one before it, or the length when there's none, for
+/// integers. It compares a cache line of them at a time with the line that starts one item earlier.
+/// Collecting the answers in one flag, over two slices of a fixed length, leaves nothing to branch on,
+/// so LLVM turns each line into a few vector compares.
+@inline(never) @overflow(wrap)
+priv fn first_repeat_long<T: std.Eq>(s: [T]) -> u64 {
+    let line: u64 = 64 / std.mem.size_of<T>()
+    let i: u64 = 1
+    while i + line <= s.len() {
+        let before = s[i - 1..i - 1 + line]
+        let here = s[i..i + line]
+        let repeat: u8 = 0
+        for k in 0..line { repeat = repeat | (if std.Eq.eq(before[k], here[k]) { 1u8 } else { 0u8 }) }
+        if repeat != 0 { break }
+        i += line
+    }
+    while i < s.len() && !std.Eq.eq(s[i], s[i - 1]) { i += 1 }
+    i
+}
+
+/// Drops the repeats from a list that starts with one and returns how many items are left. With the
+/// slice's own length in the loop and a fixed start, the compiler can prove that both reads are inside
+/// it and drops their checks.
+@inline(never) @overflow(wrap)
+priv fn compact_from_repeat<T: std.Eq>(mut s: [T]) -> u64 {
+    let n = s.len()
+    let kept: u64 = 1
+    let i: u64 = 2
+    while i < n {
+        if !std.Eq.eq(s[i], s[kept - 1]) {
+            s.swap(kept, i)
+            kept += 1
+        }
+        i += 1
+    }
+    kept
+}
+
+/// The shortest list of integers worth the calls in [[dedup_long]].
+priv const DEDUP_LONG_MIN: u64 = 100
+
+/// [[std.Vec.dedup]] for a list of integers that's too short to hold a repeat, or long. Marked cold so that the
+/// others don't have to jump over the call.
+@cold @overflow(wrap)
+priv fn dedup_short_or_long<T: std.Eq>(mut v: std.Vec<T>) {
+    let n = v.len()
+    if n <= 1 { return }
+    let r = v.items.slice(0, n)
+    // A sorted list that ends as it starts holds one value, and the plain loop is the quicker way to drop a run of
+    // repeats.
+    let first: u64 = 1
+    if std.Eq.eq(r[0], r[n - 1]) {
+        while first < n && !std.Eq.eq(r[first], r[first - 1]) { first += 1 }
+    } else { first = first_repeat_long<T>(r) }
+    if first >= n { return }
+    let kept = compact_from_repeat<T>(mut std.buf.slice_mut<T>(mut v.items, first - 1, n))
+    v.items.truncate(first - 1 + kept)
+}
+
 /// Drops each item equal to the one just before it, in place: `[1, 1, 2, 1].dedup()` is
 /// `[1, 2, 1]`, and `v.sort(); v.dedup()` keeps one of each value.
 @inline @overflow(wrap)
@@ -815,7 +874,16 @@ priv fn dedup_compact<T: std.Eq>(mut s: [T], first: u64, n: u64) -> u64 {
 @overflow(wrap)
 pub fn std.Vec.dedup<T: std.Eq>(mut v: std.Vec<T>) {
     let n: u64 = v.len();
-    if n <= 1 { return };
+    // Written out instead of calling `sl_is_eq_int`: the compiler copies only so many small functions into
+    // one unit, and past that a call would be left here for every list, short ones too.
+    let is_int = std.mem.same_type<T, u8>() || std.mem.same_type<T, i8>() || std.mem.same_type<T, bool>()
+        || std.mem.same_type<T, u16>() || std.mem.same_type<T, i16>()
+        || std.mem.same_type<T, u32>() || std.mem.same_type<T, i32>()
+        || std.mem.same_type<T, u64>() || std.mem.same_type<T, i64>()
+    if is_int {
+        // One question for both, so that it costs the others no more than asking for the first did.
+        if n.wrapping_sub(2) >= DEDUP_LONG_MIN - 2 { return dedup_short_or_long<T>(mut v) }
+    } else if n <= 1 { return };
     let first: u64 = 1;
     {
         let r: [T] = v.items.slice(0, n);
