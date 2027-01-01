@@ -1,0 +1,157 @@
+/// The scoreboard's rows, and the programs they run. A comparison of two commits takes each side's from its own.
+namespace stone_bench
+
+priv const PROGRAMS_FOLDER: str = "tools/stone/bench-vs-blood"
+
+/// The program that also writes the files `{inputs}` stands for.
+priv const INPUTS_ENTRY: str = "workloads.main"
+
+/// The package folders a program builds from.
+priv struct Program {
+    priv packages: Vec<str>,
+    priv entry: str,
+    /// The commit its files come from; `None` for the working folder.
+    priv commit: Option<str>,
+}
+
+/// One row of the scoreboard: a program and its arguments.
+priv struct Workload {
+    priv id: str,
+    /// What each side builds. It's the same one twice, unless both commits have the row.
+    priv base: Program,
+    priv candidate: Program,
+    /// Stands for `{repeats}` in `args`; `None` when the program works through its input once.
+    priv repeats: Option<u64>,
+    priv args: Vec<str>,
+}
+
+/// The rows a comparison can run, and the ones it should have been able to.
+priv struct RowList {
+    priv rows: Vec<Workload>,
+    /// The commit to compare with has them, and the later one doesn't any more.
+    priv dropped: Vec<str>,
+}
+
+/// What `program` is called in the comparison's own folder, where one of the same name may come from each commit.
+priv fn program_name(program: Program) -> str {
+    match program.commit { .Some(commit) => "${program.entry}@${commit}", .None => program.entry.clone() }
+}
+
+priv fn parse_repeats(text: str) -> Option<u64> fails { Error } {
+    if text == "-" { return .None }
+    .Some(std.num.parse_u64(text) catch {
+        std.Malformed { .. } | std.Overflow => fail Error { code: 2, message: "workloads.tsv has repeats that aren't a number: ${text}" },
+    })
+}
+
+/// Reads the tab-separated workload table of `commit`, or of the working folder: id, comma-separated package folders,
+/// entry, repeats, then the arguments.
+priv fn parse_workloads(text: str, commit: Option<str>) -> Vec<Workload> fails { Error } {
+    let workloads: Vec<Workload> = []
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let columns = line.split("\t")
+        if columns.len() < 4 { fail Error { code: 2, message: "workloads.tsv needs an id, packages, an entry and repeats: ${line}" } }
+        let program = Program { packages: columns[1].split(","), entry: columns[2].clone(), commit: commit.clone() }
+        // They share one build.
+        if workloads.any({ other => other.base.entry == program.entry && other.base.packages != program.packages }) {
+            fail Error { code: 2, message: "workloads.tsv gives ${program.entry} different packages in different rows: ${line}" }
+        }
+        workloads.push(Workload {
+            id: columns[0].clone(),
+            base: program.clone(),
+            candidate: program,
+            repeats: parse_repeats(columns[3])?,
+            args: columns.slice(4, columns.len()),
+        })
+    }
+    workloads
+}
+
+/// The rows `commit` has, or `None` for one from before there was a list.
+priv fn rows_at(repo: str, commit: str) -> Option<Vec<Workload>> needs { std.sys.Process } fails { Error } {
+    let list = "$PROGRAMS_FOLDER/workloads.tsv"
+    if git(repo, ["ls-tree", "--name-only", commit.clone(), list.clone()])?.is_empty() { return .None }
+    .Some(parse_workloads(git(repo, ["show", "${commit}:${list}"])?, .Some(commit.clone()))?)
+}
+
+/// The rows of the later commit. One that `before` has too runs with the arguments it had there, and each side builds the
+/// program as its own commit has it. A new row can only run the later commit's program, on both sides.
+priv fn rows_between(repo: str, before: str, after: str) -> RowList needs { std.sys.Process } fails { Error } {
+    let .Some(rows) = rows_at(repo, after)? else { fail usage_error("${after} has no ${PROGRAMS_FOLDER}/workloads.tsv") }
+    let .Some(earlier) = rows_at(repo, before)? else { return RowList { rows, dropped: [] } }
+    for row in mut rows {
+        if earlier.find({ other => other.id == row.id }) is .Some(known) {
+            row.base = known.base.clone()
+            row.repeats = known.repeats
+            row.args = known.args.clone()
+        }
+    }
+    let dropped = [row.id.clone() for row in earlier if !rows.any({ other => other.id == row.id })]
+    RowList { rows, dropped }
+}
+
+/// The rows of `sides`: the working folder's, for compilers from elsewhere.
+priv fn list_rows(repo: str, sides: Sides) -> RowList needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    match sides {
+        .Commits { before, after } => rows_between(repo, before, after)?,
+        .Folders { .. } => {
+            let rows = parse_workloads(read_text(std.path.join(repo, "$PROGRAMS_FOLDER/workloads.tsv"))?, .None)?
+            RowList { rows, dropped: [] }
+        },
+    }
+}
+
+/// Leaves the rows named in `ids`, or all of them. A row that was dropped only counts if it's asked for.
+priv fn select_rows(move every: RowList, ids: Option<str>) -> RowList fails { Error } {
+    let .Some(named) = ids else { return every }
+    let wanted = named.split(",")
+    check_known(every, wanted)?
+    every.rows.retain { row => wanted.contains(row.id) }
+    every.dropped.retain { id => wanted.contains(id) }
+    every
+}
+
+/// Refuses ids that no row has, or had.
+priv fn check_known(every: RowList, ids: Vec<str>) fails { Error } {
+    for id in ids {
+        if !every.rows.any({ row => row.id == id }) && !every.dropped.contains(id) { fail usage_error("no workload called ${id}") }
+    }
+}
+
+/// Copies `program`'s packages into a workspace of their own. It has no `std` member, so each compiler links
+/// the program with its own, and only packages an older Blood can still read have to build.
+priv fn stage_program(repo: str, folder: str, program: Program) needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    make_folder(folder)?
+    if program.commit is .Some(commit) {
+        let archive = "$folder.tar"
+        let packed: Vec<str> = ["archive", "--output", archive.clone(), commit.clone(), "--"]
+        packed.append_cloned(program.packages)
+        let _ = git(repo, packed)?
+        let _ = run_checked(command_of(["tar", "-x", "-f", archive, "-C", folder.clone()]))?
+    } else {
+        for package in program.packages {
+            let target = std.path.join(folder, package)
+            make_folder(std.path.parent(target) ?? folder)?
+            let _ = run_checked(command_of(["cp", "-R", std.path.join(repo, package), target]))?
+        }
+    }
+    let members = ["\"$package\"" for package in program.packages]
+    write_file(std.path.join(folder, "workspace.blood"), "Workspace { members: [${std.text.join(members, ", ")}] }\n")?
+}
+
+/// The packages that differ between the two commits of `sides`, among the ones either side of a row builds from. Their
+/// rows compare more than the compiler and std. A new row doesn't: it builds the same program twice.
+priv fn changed_packages(repo: str, sides: Sides, rows: Vec<Workload>) -> Vec<str> needs { std.sys.Process } fails { Error } {
+    let .Commits { before, after } = sides else { return [] }
+    let packages: Vec<str> = []
+    for row in rows {
+        if row.base.commit == row.candidate.commit { continue }
+        for program in [row.base.clone(), row.candidate.clone()] {
+            for package in program.packages { if !packages.contains(package) { packages.push(package.clone()) } }
+        }
+    }
+    let files = git(repo, ["diff", "--name-only", before.clone(), after.clone()])?.lines()
+    packages.retain { package => files.any({ file => file.starts_with("$package/") }) }
+    packages
+}

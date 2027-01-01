@@ -1,19 +1,19 @@
 <div align="center">
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="/docs/vial/brand/vial-logo-dark.svg">
-  <img src="/docs/vial/brand/vial-logo.svg" alt="Vial" width="280">
+  <source media="(prefers-color-scheme: dark)" srcset="/docs/stone/brand/vial-logo-dark.svg">
+  <img src="/docs/stone/brand/vial-logo.svg" alt="Stone" width="280">
 </picture>
 
 **Code nobody has to read.**
 
-[Install Vial](/docs/vial/install.md)
+[Install Stone](/docs/stone/install.md)
 
 </div>
 
-AI agents write code faster than anyone can review it. Vial's answer: every function will carry a proof that it can't crash, can't touch freed memory and can't reach past its permissions, and a checker small enough to read in an afternoon will verify all of it, in milliseconds, on every build.
+AI agents write code faster than anyone can review it. Stone's answer: every function will carry a proof that it can't crash, can't touch freed memory and can't reach past its permissions, and a checker small enough to read in an afternoon will verify all of it, in milliseconds, on every build.
 
-Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's programming language. It's up to date with Blood 0.0.28, keeps merging Anomaly's work and builds this on top:
+Stone is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's programming language. It's up to date with Blood 0.0.28, keeps merging Anomaly's work and builds this on top:
 
 ## The plan
 
@@ -28,7 +28,7 @@ Vial is a fork of [Blood](https://github.com/anomalyco/blood), Anomaly's program
 
 ## Proofs for safety, numbers for speed
 
-Speed claims come with benchmarks anyone can rerun, raw data included. Every comparison with Rust gets three columns: Rust as it was, Vial, and Vial's design ported back to Rust. If Vial only wins because of a redesign, that table will say so. Once the benchmark gate is in place, a change that makes any of these numbers worse won't merge.
+Speed claims come with benchmarks anyone can rerun, raw data included. Every comparison with Rust gets three columns: Rust as it was, Stone, and Stone's design ported back to Rust. If Stone only wins because of a redesign, that table will say so. Once the benchmark gate is in place, a change that makes any of these numbers worse won't merge.
 
 ## Roadmap
 
@@ -42,14 +42,14 @@ Speed claims come with benchmarks anyone can rerun, raw data included. Every com
 
 ## Working with Blood
 
-- Vial is an independent project built on Blood, which Anomaly releases under the MIT license. Vial keeps that license and its notices.
-- Anomaly's branch is `dev`, kept as they publish it. Vial's work happens on `main`.
+- Stone is an independent project built on Blood, which Anomaly releases under the MIT license. Stone keeps that license and its notices.
+- Anomaly's branch is `dev`, kept as they publish it. Stone's work happens on `main`.
 - The language will keep changing freely until 1.0.
 - Pull requests are welcome.
 
 ## Security
 
-Report security problems in Vial privately, through this repository's Security tab. Report problems in Blood itself to [Anomaly](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md).
+Report security problems in Stone privately, through this repository's Security tab. Report problems in Blood itself to [Anomaly](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md).
 
 ## License
 

@@ -1,0 +1,120 @@
+namespace stone_ci;
+
+/// The names of the suites a change to `path` runs whole, in the order of [[SUITES]].
+priv fn suites_for(path: str) -> Vec<str> {
+    let chosen = select([path.clone()])
+    [s.name.clone() for s in SUITES if chosen.suites.contains(s.name)]
+}
+
+/// The folders and files a change to `path` runs the tests of, apart from whole suites.
+priv fn targets_for(path: str) -> Vec<str> { select([path.clone()]).targets.items() }
+
+test "code runs the tests in its folder" {
+    for (path, folder) in [
+        ("compiler/check/flow.blood", "compiler/check/"),
+        ("compiler/drive_core/host.blood", "compiler/drive_core/"),
+        ("pkg/http/h3/conn.blood", "pkg/http/"),
+        ("pkg/ui/widgets/list.blood", "pkg/ui/"),
+        ("docs/guide/loops.md", "docs/guide/"),
+    ] {
+        assert targets_for(path) == [folder.clone()]
+        assert suites_for(path).is_empty()
+    }
+}
+
+test "std and the driver run whole, because their tests aren't beside what they test" {
+    assert suites_for("std/vec.blood") == ["std"]
+    assert suites_for("std/json/parse.blood") == ["std"]
+    assert suites_for("compiler/drive/build/plan.blood") == ["driver"]
+}
+
+test "a file directly in a suite's top folder runs that suite" {
+    assert suites_for("compiler/def.blood") == ["compiler"]
+    assert suites_for("bench/manifest.json") == ["apps"]
+}
+
+test "a path nobody thought of runs every suite, and so does an empty change" {
+    assert suites_for("workspace.blood").len() == SUITES.len()
+    assert suites_for("tools/bootstrap-members.txt").len() == SUITES.len()
+    assert select([]).suites.len() == SUITES.len()
+}
+
+test "a change to CI itself runs one job through it" {
+    assert suites_for("tools/stone/ci/src/verdict_tests.blood") == ["std"]
+    assert suites_for(".github/workflows/stone-ci.yml") == ["std"]
+}
+
+test "docs and other tools run no suite" {
+    let chosen = select(["docs/stone/ci.md", "tools/stone/bench/src/main.blood"])
+    assert chosen.suites.is_empty()
+    assert chosen.targets.is_empty()
+}
+
+test "a change only to tests runs just the folder they're in" {
+    let chosen = select(["std/json/a_tests.blood", "std/json/b_tests.blood", "compiler/drive/cli_tests.blood"])
+    assert chosen.suites.is_empty()
+    assert chosen.targets.items() == ["std/json/", "compiler/drive/cli_tests.blood"]
+}
+
+test "every test folder belongs to exactly one suite" {
+    for target in ["std/json/", "pkg/kv/", "apps/bjq/", "bench/ui/", "docs/a_tests.blood", "compiler/check/", "compiler/drive/cli_tests.blood", "compiler/drive_core/"] {
+        assert [s.name.clone() for s in SUITES if holds(s, target)].len() == 1
+    }
+}
+
+/// A repository with one test file in each of `folders`.
+priv fn commit_tests(repo: str, folders: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    commit(repo, [("workspace.blood", "Workspace { members: [\"std\", \"pkg/**\"] }"), ("std/package.blood", "")])?
+    for folder in folders { commit(repo, [("$folder/package.blood", ""), ("$folder/a_tests.blood", "test \"a\" {}")])? }
+}
+
+test "part of a suite takes its share of the suite's jobs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            commit_tests(repo, ["pkg/kv", "pkg/csv", "pkg/ini"])?
+            let times = parse_times("pkg/kv/\t40\npkg/csv/\t20\npkg/ini/\t40\n")?
+            let shards = suite_shards(repo, SUITES[2], select(["pkg/kv/a_tests.blood", "pkg/csv/a_tests.blood"]), times)?
+            assert shards.len() == 2
+            assert shards[1] == Shard { name: "pkg", folders: "pkg/kv/ pkg/csv/", without: "", index: 1, total: 2, jobs: "" }
+        }?
+    }
+}
+
+test "one slow file gets one job, however large its share, and every job gets tests" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            commit(repo, [
+                ("workspace.blood", "Workspace { members: [\"compiler\"] }"),
+                ("compiler/package.blood", ""),
+                ("compiler/drive/build_tests.blood", "test \"a\" {}"),
+                ("compiler/drive/cli_tests.blood", "test \"a\" {}"),
+                ("compiler/drive/run_tests.blood", "test \"a\" {}"),
+            ])?
+            let times = parse_times("compiler/drive/build_tests.blood\t90\ncompiler/drive/cli_tests.blood\t5\ncompiler/drive/run_tests.blood\t5\n")?
+            for (changed, jobs) in [("build", 1u64), ("build cli", 2)] {
+                let shards = suite_shards(repo, SUITES[0], select(["compiler/drive/${c}_tests.blood" for c in changed.split(" ")]), times)?
+                assert shards.len() == jobs
+                for s in shards {
+                    assert !shard_targets(test_files(repo, s.folders.split(" "), .None)?, times, s.index, s.total)?.is_empty()
+                }
+            }
+        }?
+    }
+}
+
+test "tests that are gone need no job" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        with_repo { repo =>
+            commit_tests(repo, ["pkg/kv"])?
+            assert suite_shards(repo, SUITES[2], select(["pkg/gone/a_tests.blood"]), Map.new())?.is_empty()
+        }?
+    }
+}
+
+test "all tests take every job of every suite" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let shards = std.json.decode<Vec<Shard>>(plan(".", every_suite(), Map.new())?)?
+        assert shards.len() == 15
+        assert shards[7] == Shard { name: "compiler", folders: "compiler", without: "compiler/drive", index: 0, total: 3, jobs: "" }
+    }
+}

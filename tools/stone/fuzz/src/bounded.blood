@@ -1,0 +1,153 @@
+/// Runs a command that can't be trusted to stop, or to leave this machine any memory.
+namespace stone_fuzz;
+
+@derive(Copy)
+priv struct Limits {
+    priv seconds: u64,
+    priv megabytes: u64,
+}
+
+@derive(Copy, Eq)
+priv enum End {
+    Exited { code: u8 },
+    Signalled { number: u8 },
+    /// Still running at the time limit.
+    TimedOut,
+    /// Its own processes together went over the memory limit.
+    OutOfMemory,
+    /// The processes it started outside its group went over it. `blood test` runs programs that way.
+    ProgramOutOfMemory,
+    /// It printed more than [[std.sys.MAX_CAPTURE_BYTES]].
+    TooMuchOutput,
+}
+
+priv struct Run {
+    priv end: End,
+    /// Both streams. Empty for a run that was stopped.
+    priv output: str,
+}
+
+/// Someone asked this tool to stop.
+@derive(Copy)
+priv struct Stopped {}
+
+/// How long a run goes between looks at its memory.
+priv const LOOK_EVERY_NS: u64 = 200_000_000
+
+/// What one run is using, in megabytes: in its own process group, and in processes it started that left
+/// the group.
+priv struct Usage {
+    priv own: u64,
+    priv outside: u64,
+    priv outside_pids: Vec<u32>,
+}
+
+@derive(Copy)
+priv struct Process {
+    priv pid: u32,
+    priv parent: u32,
+    priv group: u32,
+    priv kibibytes: u64,
+}
+
+/// The processes in the output of `ps -axo pid=,ppid=,pgid=,rss=`, which counts memory in kibibytes.
+priv fn parse_processes(listing: str) -> Vec<Process> {
+    let processes: Vec<Process> = []
+    for line in listing.lines() {
+        let numbers: Vec<u64> = []
+        for column in std.text.split_whitespace(line) { numbers.push(std.num.parse_u64(column) ?? break) }
+        if numbers.len() != 4 { continue }
+        processes.push(Process { pid: numbers[0].to_u32(), parent: numbers[1].to_u32(), group: numbers[2].to_u32(), kibibytes: numbers[3] })
+    }
+    processes
+}
+
+/// Whether `pid` can be a process a run started. 0 and 1 are the system's, and everything descends from
+/// them. To `kill`, 0 also means the caller's own group, and group 1 every process there is.
+priv fn can_be_ours(pid: u32) -> bool { pid > 1 }
+
+/// What process `root` and everything it started, in whatever group, use. Nothing for a `root` that has
+/// ended.
+priv fn usage_of(processes: Vec<Process>, root: u32) -> Usage {
+    let own: u64 = 0
+    let outside: u64 = 0
+    let outside_pids: Vec<u32> = []
+    let family = [p for p in processes if p.pid == root && can_be_ours(root)]
+    while family.try_pop() is .Some(member) {
+        if member.group == root { own += member.kibibytes } else { outside += member.kibibytes; outside_pids.push(member.pid) }
+        for p in processes { if p.parent == member.pid { family.push(p) } }
+    }
+    Usage { own: own / 1024, outside: outside / 1024, outside_pids }
+}
+
+priv fn measure(root: u32) -> Usage needs { std.sys.Process } fails { std.sys.IoError } {
+    let ps = std.sys.command("ps")
+    for a in ["-axo", "pid=,ppid=,pgid=,rss="] { std.sys.arg(mut ps, a) }
+    usage_of(parse_processes(std.sys.Process.run_status(ps)?.stdout), root)
+}
+
+/// Kills `target`: a pid, or a whole group with a `-` in front. One that's gone already is fine.
+priv fn kill(target: str) needs { std.sys.Process } {
+    let kill = std.sys.command("kill")
+    for a in ["-KILL", "--", target.clone()] { std.sys.arg(mut kill, a) }
+    let _ = std.sys.Process.run_status(kill) catch { std.sys.IoError { .. } => return }
+}
+
+/// Waits for `child` to exit by itself. Answers which limit it reached if it went over one instead.
+priv fn watch(mut child: std.sys.IoChild, limits: Limits, stop: Option<view std.sys.SignalWatcher>) -> Option<End>
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError, Stopped }
+{
+    let deadline = std.sys.Clock.now() + limits.seconds * 1_000_000_000
+    loop {
+        let ended = child.wait_within(LOOK_EVERY_NS)? is .Some
+        // Asked even when the run has ended, or a row of short ones would never hear it.
+        if stop is .Some(w) && std.sys.Signals.try_recv(w)? is .Some { fail Stopped {} }
+        if ended { return .None }
+        if std.sys.Clock.now() >= deadline { return .Some(.TimedOut) }
+        if over_memory(measure(child.pid())?, limits) is .Some(end) { return .Some(end) }
+    }
+}
+
+/// Whose memory went over the limit, if any did.
+priv fn over_memory(usage: Usage, limits: Limits) -> Option<End> {
+    if usage.own > limits.megabytes { return .Some(.OutOfMemory) }
+    if usage.outside > limits.megabytes { .Some(.ProgramOutOfMemory) } else { .None }
+}
+
+/// Kills `child`, its group, and what it started outside the group.
+priv fn kill_all(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let last = (try measure(child.pid())).ok()
+    child.abort()
+    if last is .Some(usage) { for pid in usage.outside_pids { if can_be_ours(pid) { kill("$pid") } } }
+}
+
+/// Runs `command` in a process group of its own. Kills everything it started at either limit, and what
+/// it leaves behind when it ends by itself.
+priv fn run_bounded(command: std.sys.Command, limits: Limits, stop: Option<view std.sys.SignalWatcher>) -> Run
+    needs { std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { std.sys.IoError, Stopped }
+{
+    let options = std.sys.SpawnOptions { stdin: .Null, stderr: .MergeStdout, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(command, options)?
+    // It reads as 0 once the child has been waited for.
+    let pid = child.pid()
+    let stopped = try { watch(mut child, limits, stop)? } catch {
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.EFBIG => .Some(End.TooMuchOutput),
+        std.sys.IoError { kind, path } => { kill_all(move child); fail std.sys.IoError { kind, path } },
+        Stopped {} => { kill_all(move child); fail Stopped {} },
+    }
+    if stopped is .Some(end) {
+        kill_all(move child)
+        return Run { end, output: "" }
+    }
+    // Something it left running could hold its output open for good.
+    if can_be_ours(pid) { kill("-$pid") }
+    let out = child.close()?
+    let end: End = match out.status {
+        .Code { code } => .Exited { code },
+        .Signal { number } => .Signalled { number },
+        .Unknown => .Signalled { number: 0 },
+    }
+    Run { end, output: out.stdout }
+}

@@ -58,7 +58,7 @@ BLOOD=/path/to/blood node bench/wasm/hot-box/run.mjs
 ```
 
 The same claims run natively as the `box_*` and `shared_box_*` rows of
-[the scoreboard](../../docs/vial/performance.md).
+[the scoreboard](../../docs/stone/performance.md).
 
 ## Lists
 

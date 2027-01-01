@@ -1,0 +1,168 @@
+namespace stone_ci;
+
+/// What GitHub gets told when a benchmark of `head` ends with `exit_code`, and the error if there's one.
+priv fn speed_run(repo: str, head: str, exit_code: u64, checks: str = "") -> (Vec<str>, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let problem = provide { FakeGitHub([pull_answer(SyncPull { checks: checks.clone(), ..test_pull("h") })]) } {
+        try { post_speed(repo, head, exit_code, "| fib | 1.00 |")?; "" } catch {
+            Error { message } => message,
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        }
+    }
+    (gh_changes(repo)?, problem)
+}
+
+test "level speed posts the table, and queues exactly the measured commit first if its checks have passed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        let comment = "pr comment 7 --body <!-- stone-speed h level --> | fib | 1.00 |"
+        with_repo { repo => assert speed_run(repo, "h", 0, "PENDING")? == ([comment.clone()], "") }?
+        with_repo { repo => assert speed_run(repo, "h", 0, "SUCCESS")? == ([comment.clone(), queued_first("h")], "") }?
+    }
+}
+
+test "a slower row posts the table and merges nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            assert speed_run(repo, "h", 1, "SUCCESS")? == (["pr comment 7 --body <!-- stone-speed h slower --> | fib | 1.00 |"], "")
+        }?
+    }
+}
+
+test "a benchmark that couldn't judge, or judged another commit, is no verdict" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            assert speed_run(repo, "h", 2)? == ([], "stone-bench ended with 2, so it didn't judge the speed")
+            assert speed_run(repo, "h", 3)? == ([], "stone-bench ended with 3, so it didn't judge the speed")
+            assert speed_run(repo, "older", 0)? == ([], "#7 ends in h now, not older")
+        }?
+    }
+}
+
+test "the last verdict on the head counts, and only at the start of a comment" {
+    let cases: [(Vec<str>, Option<Speed>); 5] = [
+        ([speed_mark("h", .Slower), speed_mark("h", .Level)], .Some(.Level)),
+        ([speed_mark("h", .Level), speed_mark("h", .Slower)], .Some(.Slower)),
+        ([speed_mark("older", .Level)], .None),
+        (["quoting ${speed_mark("h", .Level)}"], .None),
+        ([], .None),
+    ]
+    for (notes, speed) in cases { assert speed_of("h", notes) == speed }
+}
+
+/// Stands in for the machine that measures: prints `printed`, ends with `code`, and writes the words it was
+/// started with to the file `log`.
+priv layer FakeBench(printed: str, code: u8, log: str): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "env" { return std.sys.Process.run_status(cmd)? }
+        std.sys.write_text(log, std.text.join(cmd.args, "\n"))?
+        std.sys.Output { status: .Code(code), stdout: printed.clone(), stderr: "" }
+    }
+    ..
+}
+
+/// What came of `run_gate` on the open pull request `pull`.
+priv struct GateRun {
+    priv problems: Vec<str>,
+    priv changes: Vec<str>,
+    /// What the machine was given, or `""` if it wasn't asked.
+    priv asked: str,
+    priv error: str,
+}
+
+priv fn gate_run(repo: str, pull: SyncPull, printed: str, code: u8 = 0) -> GateRun
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let log = std.path.join(repo, ".git/bench-log")
+    let result = GateRun { problems: [], changes: [], asked: "", error: "" }
+    provide { FakeBench(printed, code, log), FakeGitHub([pull_answer(pull)]) } {
+        try { result.problems = run_gate(repo, "main", "bench now")? } catch {
+            Error { message } => result.error = message,
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path),
+        }
+    }
+    result.changes = gh_changes(repo)?
+    if std.sys.Fs.exists(log)? { result.asked = std.sys.Fs.read_text(log)? }
+    result
+}
+
+test "the machine takes the benchmark from main, and calls main before and the sync after" {
+    assert gate_line("MAIN", "SYNC") == std.text.join([
+        "set -e; [ -d stone-gate ] || git clone --quiet https://github.com/stonelanghq/stone.git stone-gate; cd stone-gate; ",
+        "git fetch --quiet origin MAIN SYNC; git checkout --quiet --detach MAIN; ",
+        "(cd tools/stone/bench && blood build stone_bench.main -o ../../../target/stone-bench) >&2; ",
+        "code=0; target/stone-bench --before MAIN --after SYNC --runs 3 --markdown-out target/speed.md >&2 || code=$$?; echo $$code; cat target/speed.md",
+    ], "")
+}
+
+test "the gate has another machine compare main with the sync, without our tokens, and posts what it says" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let main = commit(repo, [])?
+            let _ = git(repo, ["checkout", "--quiet", "-b", "sync/open"])?
+            let head = commit(repo, [])?
+            let level = gate_run(repo, SyncPull { checks: "SUCCESS", ..test_pull(head) }, "0\n| fib | 1.00 |\n")?
+            assert level.error == "" && level.problems == []
+            assert level.changes == [
+                "pr comment 7 --body ${speed_mark(head, .Level)} | fib | 1.00 | ",
+                queued_first(head),
+            ]
+            assert level.asked == "-u\nGH_TOKEN\n-u\nGITHUB_TOKEN\nbench\nnow\n${gate_line(main, head)}"
+        }?
+        with_repo { repo =>
+            let head = commit(repo, [])?
+            let slower = gate_run(repo, test_pull(head), "1\n| fib | 1.20 |\n")?
+            assert slower.problems == ["#7 makes a benchmark slower"]
+            assert slower.changes == ["pr comment 7 --body ${speed_mark(head, .Slower)} | fib | 1.20 | "]
+        }?
+    }
+}
+
+test "the gate leaves a pull request alone that has a verdict, failed its checks or is in the queue" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let head = commit(repo, [])?
+            let settled: Vec<SyncPull> = [
+                SyncPull { notes: [speed_mark(head, .Slower)], ..test_pull(head) },
+                SyncPull { checks: "FAILURE", ..test_pull(head) },
+                SyncPull { queued: true, ..test_pull(head) },
+            ]
+            for pull in settled {
+                let out = gate_run(repo, pull, "0\ntable\n")?
+                assert out.error == "" && out.asked == "" && out.changes == []
+            }
+        }?
+    }
+}
+
+test "a machine that fails or answers something else is an error, never a verdict" {
+    let cases: [(str, u8, str); 4] = [
+        ("0\ntable\n", 255, "`bench now` couldn't measure the speed"),
+        ("", 0, "`bench now` printed no result"),
+        ("fine\ntable\n", 0, "`bench now` printed `fine`, not an exit code"),
+        ("2\ntable\n", 0, "stone-bench ended with 2, so it didn't judge the speed"),
+    ]
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let head = commit(repo, [])?
+            for (printed, code, error) in cases {
+                let out = gate_run(repo, test_pull(head), printed, code)?
+                assert out.error == error && out.changes == []
+            }
+        }?
+    }
+}
+
+test "only a full commit ID reaches the other machine's shell" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null } {
+        with_repo { repo =>
+            let real = commit(repo, [])?
+            for head in ["${real[..39]};", real[..39].clone(), "${real}0", "${real[..39]}G", ""] {
+                let out = gate_run(repo, test_pull(head), "0\ntable\n")?
+                assert out.error.starts_with("expected full commit IDs") && out.asked == ""
+            }
+        }?
+    }
+}

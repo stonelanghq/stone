@@ -1,0 +1,131 @@
+/// What a change may do to the lint settings. `lint` compares findings, so by itself it wouldn't notice a rule that
+/// stopped looking.
+namespace stone_ci;
+
+/// The settings that decide which lint rules apply to the workspace they're in.
+priv const LINT_SETTINGS: str = "blood-lint.json"
+
+/// How a commit says that it turns a rule off on purpose: `Lint-off: RULE REASON`, among the last lines of its message.
+priv const LINT_OFF: str = "Lint-off"
+
+/// One thing that settings no longer look for.
+@derive(std.Eq, std.Show)
+priv struct Loosening {
+    /// The rule, or the name that a list spares.
+    priv name: str,
+    priv what: str,
+}
+
+priv fn parse_settings(text: str) -> std.json.Value fails { Error } {
+    let value = std.json.decode<std.json.Value>(if text == "" { "{}" } else { text }) ?? fail Error { message: "$LINT_SETTINGS isn't JSON" }
+    if !(value is .Object { .. }) { fail Error { message: "$LINT_SETTINGS isn't a JSON object" } }
+    value
+}
+
+priv fn setting_names(settings: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if settings is .Object { keys, .. } { for i in 0..keys.len() { names.push(keys[i].clone()) } }
+    names
+}
+
+/// The strings in a list, or `.None` for anything else. A list that isn't there spares nothing.
+priv fn spared(value: Option<std.json.Value>) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    match value {
+        .None => (),
+        .Some(.List { items }) => for i in 0..items.len() {
+            if items[i] is .Str { value: name } { found.push(name.clone()) } else { return .None }
+        },
+        .Some(_) => return .None,
+    }
+    .Some(found)
+}
+
+/// Everything that the settings `before` looked for and `after` doesn't, where `""` is no file at all. A switch
+/// that isn't there is off. A change that this can't read counts too.
+priv fn loosened(before: str, after: str) -> Vec<Loosening> fails { Error } {
+    let old = parse_settings(before)?
+    let new = parse_settings(after)?
+    let names = setting_names(old)
+    for name in setting_names(new) { if !names.contains(name) { names.push(name.clone()) } }
+    let found: Vec<Loosening> = []
+    for name in names {
+        let was = (try old.get(name)).ok()
+        let now = (try new.get(name)).ok()
+        if was == now { continue }
+        let was_on = was is .Some(.Bool { value: true })
+        if was is .Some(.Bool { .. }) || now is .Some(.Bool { .. }) {
+            if was_on && !(now is .Some(.Bool { value: true })) { found.push(Loosening { name: name.clone(), what: "turns `$name` off" }) }
+        } else if spared(was) is .Some(old_names) && spared(now) is .Some(new_names) {
+            for spare in new_names {
+                if !old_names.contains(spare) { found.push(Loosening { name: spare.clone(), what: "adds `$spare` to `$name`" }) }
+            }
+        } else {
+            found.push(Loosening { name: name.clone(), what: "changes `$name`, which stone-ci can't judge" })
+        }
+    }
+    found
+}
+
+/// The names that the commits of `change` turn off on purpose, each with its reason. A commit that was on `main`
+/// already explained some other change.
+priv fn explained(repo: str, change: Change) -> Vec<(str, str)> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let found: Vec<(str, str)> = []
+    for line in git(repo, ["log", "--format=%(trailers:key=$LINT_OFF,valueonly,unfold)", change.head.clone(), "^${change.base}"])?.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() > 1 { found.push((words[0].clone(), std.text.join(words.slice(1, words.len()), " "))) }
+    }
+    found
+}
+
+/// The text of the settings at `path` in `commit`, or `""` if there are none.
+priv fn settings_in(repo: str, commit: str, path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let mode = git(repo, ["ls-tree", "--format=%(objectmode)", commit.clone(), "--", path.clone()])?.trim()
+    if mode == "" { return "" }
+    // Blood refuses a link, whose text here would be the path it leads to.
+    if !mode.starts_with("100") { fail Error { message: "$path isn't an ordinary file" } }
+    git(repo, ["show", "$commit:$path"])?
+}
+
+/// Fails if `HEAD`, which merges `change`, brings settings that the compiler `blood` doesn't accept, or that turn a
+/// rule off without saying why. It compares with what's on `main`, so a sync has to say it for Anomaly.
+/// Returns a line of Markdown for each reason it accepted, because only a person can judge those.
+priv fn check_settings(repo: str, change: Change, blood: str, scratch: str) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Error }
+{
+    let problems: Vec<str> = []
+    let accepted: Vec<str> = []
+    for path in changed_paths(repo, change.base, "HEAD")? {
+        if (std.path.file_name(path) ?? "") != LINT_SETTINGS { continue }
+        let settings = settings_in(repo, "HEAD", path)?
+        if settings != "" { try_settings(blood, std.path.join(scratch, "settings"), settings)? }
+        let on_purpose = explained(repo, change)?
+        for l in loosened(settings_in(repo, change.base, path)?, settings)? {
+            let is_explained = false
+            for (name, reason) in on_purpose {
+                if name != l.name { continue }
+                is_explained = true
+                accepted.push("- ${code_span(path)} no longer looks for ${code_span(name)}, on purpose: ${code_span(reason)}")
+            }
+            if !is_explained { problems.push("$path ${l.what}. If that's on purpose, end a commit message with `$LINT_OFF: ${l.name} REASON`") }
+        }
+    }
+    if !problems.is_empty() { fail Error { message: std.text.join(problems, "\n") } }
+    accepted
+}
+
+/// Fails unless the compiler `blood` accepts `settings`, the text of a [[LINT_SETTINGS]]. It lints an empty package in
+/// `folder` by them.
+priv fn try_settings(blood: str, folder: str, settings: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Error } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(std.path.join(folder, "workspace.blood"), "Workspace { members: [\".\"] }\n")?
+    std.sys.write_text(std.path.join(folder, "package.blood"), "Package { name: \"settings\" }\n")?
+    std.sys.write_text(std.path.join(folder, "empty.blood"), "namespace settings;\n")?
+    std.sys.write_text(std.path.join(folder, LINT_SETTINGS), settings)?
+    let cmd = std.sys.command(blood)
+    std.sys.in_dir(mut cmd, folder)
+    std.sys.arg(mut cmd, "lint")
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != .Code(0) { fail Error { message: "$LINT_SETTINGS doesn't work: ${out.stderr.trim()} ${out.stdout.trim()}" } }
+}

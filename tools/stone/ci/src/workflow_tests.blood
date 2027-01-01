@@ -1,0 +1,264 @@
+/// The rules in our workflows that nothing else would notice breaking, read from the real files. Branch
+/// protection requires only `stone-ci ok`, so a mistake in `stone-ci.yml` can let a failed run merge.
+/// `stone-sync.yml` can get a token that writes to this repository.
+namespace stone_ci;
+
+/// Relative to this tool's folder, where its tests run.
+priv const WORKFLOWS: str = "../../../.github/workflows"
+
+priv fn real_workflow(name: str = "stone-ci.yml") -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$WORKFLOWS/$name")?
+}
+
+/// The lines of `job`.
+priv fn job_lines(workflow: str, job: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let inside = false
+    for line in workflow.lines() {
+        if line.starts_with("  ") && !line.starts_with("   ") { inside = line == "  $job:" }
+        if inside { lines.push(line.clone()) }
+    }
+    lines
+}
+
+test "the final job runs even when another failed, because GitHub counts a skipped check as passed" {
+    provide { std.sys.SystemFs } { assert job_lines(real_workflow()?, GATE_JOB).contains("    if: always()") }
+}
+
+test "the final job keeps the name branch protection requires" {
+    provide { std.sys.SystemFs } { assert job_lines(real_workflow()?, GATE_JOB).contains("    name: stone-ci ok") }
+}
+
+test "the final job waits for every other job" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow()?
+        let others = workflow_jobs(workflow)?.filter { job => job != GATE_JOB }
+        assert job_lines(workflow, GATE_JOB).contains("    needs: [${std.text.join(others, ", ")}]")
+    }
+}
+
+test "only these jobs may be skipped, and only for these reasons" {
+    provide { std.sys.SystemFs } {
+        let lines = job_lines(real_workflow()?, GATE_JOB)
+        let start = lines.index_of("          MAY_SKIP: >-") ?? lines.len()
+        assert std.text.join(lines.slice(start, lines.len()), "\n") == """
+                      MAY_SKIP: >-
+                        $${{ github.event_name == 'pull_request' && 'apt-cache self-build speed' || '' }}
+                        $${{ github.event_name == 'merge_group' && 'apt-cache' || '' }}
+                        $${{ github.event_name == 'push' && 'lint commits speed tests' || '' }}
+                        $${{ github.event_name == 'schedule' && 'lint commits speed apt-cache' || '' }}
+                        $${{ github.event_name == 'workflow_dispatch' && 'lint commits speed apt-cache' || '' }}
+                        $${{ needs.tool.outputs.tests == '[]' && 'tests' || '' }}
+                        $${{ contains(fromJSON('["docs", "tools"]'), needs.tool.outputs.scope) && 'compiler self-build tests commits' || '' }}
+                    run: |
+                      chmod +x "$$RUNNER_TEMP/bin/stone-ci"
+                      read -ra may_skip <<< "$$MAY_SKIP"
+                      "$$RUNNER_TEMP/bin/stone-ci" jobs .github/workflows/stone-ci.yml "$$RESULTS" "$${may_skip[@]}"
+            """
+    }
+}
+
+test "no job or step may fail without failing the run" {
+    provide { std.sys.SystemFs } { assert !real_workflow()?.contains("continue-on-error") }
+}
+
+test "only a sync's own pull request goes without tests, so the merge queue still runs them all" {
+    provide { std.sys.SystemFs } {
+        let lines = [l.trim() for l in job_lines(real_workflow()?, "tool")]
+        let at = lines.index_of("IS_SYNC: >-")?
+        // GitHub sets head_ref for pull requests alone.
+        assert lines.slice(at + 1, at + 5) == [
+            "$${{ startsWith(github.head_ref, 'sync/')",
+            "&& github.event.pull_request.head.repo.id == github.repository_id",
+            "&& (github.event.pull_request.user.login == 'stonelangbot[bot]' || contains(github.event.pull_request.labels.*.name, 'sync'))",
+            "&& 'true' || '' }}",
+        ]
+        let skipping = lines.filter { l => l.contains("tests='[]'") }
+        assert skipping == ["if [ -n \"$$IS_SYNC\" ]; then tests='[]'; fi"]
+    }
+}
+
+test "stone-ci is built with the seed's std, never with the one it judges" {
+    provide { std.sys.SystemFs } {
+        for (file, job) in [("stone-ci.yml", "tool"), ("stone-sync.yml", "build")] {
+            let builds: u64 = 0
+            let pinned = false
+            for line in job_lines(real_workflow(file)?, job) {
+                if line.starts_with("      - ") { pinned = false }
+                if line == "          BLOOD_STD_STORE: $${{ runner.temp }}/seed/std-store" { pinned = true }
+                if line.contains(" build -o \"$$RUNNER_TEMP/stone-ci\"") {
+                    builds += 1
+                    assert pinned
+                }
+            }
+            assert builds == 1
+        }
+        // Blood takes std/ from the workspace it's in, so this folder has to be one of its own.
+        assert std.sys.Fs.read_text("workspace.blood")?.contains("Workspace { members: [\".\"] }")
+        assert !std.sys.Fs.exists("std")?
+    }
+}
+
+test "the merge queue always looks for a sync's benchmark, in Anomaly's own history" {
+    provide { std.sys.SystemFs } {
+        let lines = job_lines(real_workflow()?, "speed")
+        assert lines.slice(1, 3) == ["    if: github.event_name == 'merge_group'", "    needs: tool"]
+        let run = lines.index_of("        run: |") ?? fail Error { message: "no commands" }
+        assert [l.trim() for l in lines.slice(run + 1, lines.len()) if !l.is_empty()] == [
+            "chmod +x \"$$RUNNER_TEMP/bin/stone-ci\"",
+            "git fetch --quiet --no-tags origin refs/mirror/dev:refs/mirror/dev",
+            "\"$$RUNNER_TEMP/bin/stone-ci\" landing \"$$GITHUB_REF\" refs/mirror/dev --live https://github.com/anomalyco/blood.git",
+        ]
+    }
+}
+
+test "no job fetches from Anomaly unless stone-ci finds that it has to" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow()?
+        for (job, command) in [("lint", "lint-range refs/mirror/dev"), ("commits", "names --blood"), ("speed", "landing \"$$GITHUB_REF\" refs/mirror/dev")] {
+            let lines = job_lines(workflow, job)
+            let mirrored = lines.index_of("          git fetch --quiet --no-tags origin refs/mirror/dev:refs/mirror/dev")?
+            let next = lines[mirrored + 1]
+            assert next.contains("\"$$RUNNER_TEMP/bin/stone-ci\" $command") && next.contains("--live https://github.com/anomalyco/blood.git")
+            assert job != "lint" || next.contains(" --blood \"$$SEED\")")
+            assert job != "lint" || lines[mirrored + 3] == "          tail -n +2 <<< \"$$range\" >> \"$$GITHUB_STEP_SUMMARY\""
+        }
+        for line in workflow.lines() { assert !(line.contains("git fetch") && line.contains("anomalyco")) }
+    }
+}
+
+test "every check of what a change adds leaves out what a sync inherits from Anomaly" {
+    provide { std.sys.SystemFs } {
+        let lines = [l.trim() for l in job_lines(real_workflow()?, "lint")]
+        let checks = [l.clone() for l in lines if l.contains("ci ratchet-diff")]
+        assert checks.len() == 2
+        for check in checks { assert check.contains(" --base \"$$base\" --head \"$$head\" ") }
+        // Exit code 1 only says that there are findings. What `main` already had is left out of those.
+        let theirs = lines.index_of("lint --base-blood \"$$theirs\" --json > \"$$RUNNER_TEMP/new-findings.json\" || [ $$? = 1 ]")?
+        assert lines[theirs + 1] == "\"$$RUNNER_TEMP/bin/stone-ci\" lint-new \"$$RUNNER_TEMP/new-findings.json\""
+    }
+}
+
+test "lint uses the compiler built from the change, and the seed when a change builds none" {
+    provide { std.sys.SystemFs } {
+        let lines = job_lines(real_workflow()?, "lint")
+        assert lines.contains("    needs: [tool, compiler]") && lines.contains("      - if: needs.compiler.result == 'success'")
+        // Without `!failure()` in it, GitHub would skip this whenever `compiler` was skipped.
+        assert lines.any { l => l.starts_with("    if: ") && l.contains("!failure() && !cancelled()") }
+        assert lines.contains("          [ -f \"$$blood\" ] || blood=$$SEED")
+        assert lines.any { l => l.contains("--ratchet lint --blood \"$$blood\" ") }
+    }
+}
+
+test "a night's run that was started on main raises the alarm like a scheduled one, and so does a sync that fails" {
+    provide { std.sys.SystemFs } {
+        let lines = [l.trim() for l in job_lines(real_workflow("stone-nightly-alert.yml")?, "judge")]
+        assert lines.slice(1, 7) == [
+            "if: >-",
+            "github.event.workflow_run.name == 'stone-sync'",
+            "&& contains(fromJSON('[\"failure\", \"timed_out\"]'), github.event.workflow_run.conclusion) && github.event.workflow_run.head_branch == 'main'",
+            "|| github.event.workflow_run.name != 'stone-sync'",
+            "&& github.event.workflow_run.conclusion != 'success' && (github.event.workflow_run.event == 'schedule'",
+            "|| (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))",
+        ]
+    }
+}
+
+test "the week's numbers are only written on Mondays or when somebody asks for them" {
+    provide { std.sys.SystemFs } {
+        let sync = job_lines(real_workflow("stone-sync.yml")?, "sync")
+        let at = sync.index_of("        id: pace")?
+        assert sync[at + 1].trim() == "if: $${{ !cancelled() && steps.mirror.outcome == 'success' && (github.event.schedule == '37 12 * * 1' || inputs.week) }}"
+    }
+}
+
+test "only the job that syncs can get the app's token, and it neither downloads nor runs a compiler" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow("stone-sync.yml")?
+        let sync = job_lines(workflow, "sync")
+        let granting = [l.clone() for l in workflow.lines() if l.contains("id-token:") || l.contains("write-all")]
+        assert granting == ["      id-token: write"]
+        assert sync.contains("      id-token: write") && sync.contains("    needs: build")
+        assert !sync.any { l => l.contains("seed") || l.contains("curl") }
+        assert workflow_jobs(workflow)? == ["build", "sync"]
+    }
+}
+
+test "the workflows we turn off are exactly Anomaly's, and none of ours" {
+    provide { std.sys.SystemFs } {
+        let lines = real_workflow("stone-sync.yml")?.lines()
+        let start = lines.index_of("          THEIRS: >-") ?? fail Error { message: "no list" }
+        let listed: Vec<str> = []
+        for line in lines.slice(start + 1, lines.len()) {
+            if !line.starts_with("            ") { break }
+            for name in line.split_whitespace() { listed.push(name.clone()) }
+        }
+        let theirs = [f.name.clone() for f in std.sys.Fs.list(WORKFLOWS)? if !f.name.starts_with("stone-")]
+        theirs.sort()
+        assert listed == theirs
+    }
+}
+
+test "only a pull request's first compiler build reuses object files" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow()?
+        let build = job_lines(workflow, "compiler")
+        let step = build.index_of("      - name: Restore main's object files") ?? fail Error { message: "no such step" }
+        assert build[step + 1] == "        if: steps.cache.outputs.cache-hit != 'true' && github.event_name == 'pull_request'"
+        let reusing = [l.clone() for l in workflow.lines() if l.contains("cache/objs")]
+        assert reusing.len() == [l.clone() for l in build if l.contains("cache/objs")].len()
+        assert !job_lines(workflow, "self-build").any { l => l.contains("actions/cache") || l.contains("BLOOD_CACHE_DIR") }
+    }
+}
+
+test "only a newer build of the same pull request cancels one in the merge queue" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow()?
+        assert workflow.contains("\n  group: stone-ci-$${{ github.event_name }}-$${{ github.event_name == 'merge_group' && toJSON(github.event.merge_group.head_commit.message) || github.ref }}\n")
+        assert workflow.contains("\n  cancel-in-progress: $${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}\n")
+    }
+}
+
+test "only the job that drafts a release can write, and it runs nothing that was built" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow("stone-release.yml")?
+        assert workflow_jobs(workflow)? == ["plan", "build", "verify", "draft"]
+        assert workflow.contains("\npermissions: {}\n") && !workflow.contains("secrets.") && !workflow.contains("write-all")
+        for job in ["plan", "build", "verify"] { assert !job_lines(workflow, job).any { l => l.contains(": write") } }
+        let draft = job_lines(workflow, "draft")
+        assert draft.contains("    needs: [plan, build, verify]") && draft.contains("      contents: write")
+        assert !draft.any { l => l.contains("actions/checkout") || l.contains("blood ") || l.contains("stone-ci") || l.contains("tools/") }
+        assert draft.any { l => l.contains("gh release create") && l.contains(" --draft --prerelease --target ") }
+        // A tag that's there already would keep its own commit, so that's looked at before anything is attested.
+        let steps = draft.filter { l => l.contains("matching-refs/tags/$$TAG") || l.contains("actions/attest@") }
+        assert steps.len() == 2 && steps[0].contains("matching-refs")
+    }
+}
+
+test "a release is built from the commit that GitHub attests, and only main's workflow can start one" {
+    provide { std.sys.SystemFs } {
+        let workflow = real_workflow("stone-release.yml")?
+        for job in ["plan", "build", "verify"] {
+            let refs = [l.trim() for l in job_lines(workflow, job) if l.contains(" ref: ")]
+            assert refs == ["ref: $${{ github.sha }}"]
+        }
+        assert job_lines(workflow, "plan").contains("    if: github.ref == 'refs/heads/main'")
+        assert job_lines(workflow, "build").contains("    needs: plan") && job_lines(workflow, "verify").contains("    needs: build")
+    }
+}
+
+test "the release scripts start the containers that Anomaly's workflow pins" {
+    provide { std.sys.SystemFs } {
+        let theirs = real_workflow("compiler-release.yml")?
+        let count: u64 = 0
+        for script in ["linux.sh", "verify.sh"] {
+            let text = std.sys.Fs.read_text("../release/$script")?.replace("'", " ").replace("builder=", "")
+            for word in std.text.split_whitespace(text) {
+                if !word.contains("@sha256:") { continue }
+                count += 1
+                assert theirs.contains(word)
+            }
+        }
+        assert count == 9
+    }
+}

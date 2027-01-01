@@ -1,0 +1,406 @@
+/// How Stone reads its own command line.
+namespace blood.drive
+
+test "the name the program was started under picks stone, wherever it lives" {
+    for name in ["stone", "./stone", "/opt/blood/bin/stone", "stone-0.1"] {
+        let line = read_words(name, ["check"])
+        assert line.mode == .Stone && line.args == ["check"]
+    }
+    // A folder called stone says nothing about the program in it, and neither does a renamed blood.
+    for name in ["blood", "/opt/stone/blood", "blood-stone", "/tmp/blood-new", ".stone-wrapped", ""] {
+        assert read_words(name, ["check"]).mode == .Blood
+    }
+}
+
+test "case never matters in the program's name" {
+    for name in ["STONE", "Stone", "/usr/local/bin/STONE", "C:\\tools\\STONE.EXE", "Stone.exe"] {
+        assert read_words(name, ["check"]).mode == .Stone
+    }
+    for name in ["C:\\stone\\blood.exe", "/opt/Stone/BLOOD"] { assert read_words(name, ["check"]).mode == .Blood }
+}
+
+test "blood stone VERB reaches the parser as VERB" {
+    let line = read_words("/usr/bin/blood", ["stone", "check", "a.blood"])
+    assert line.mode == .BloodStone && line.args == ["check", "a.blood"]
+    let bare = read_words("blood", ["stone"])
+    assert bare.mode == .BloodStone && bare.args.is_empty()
+}
+
+test "only the first word can be the stone in blood stone" {
+    let kept: Vec<Vec<str>> = [["check", "stone"], ["--json", "stone", "check"], ["run", "app", "--", "stone"], ["stone.blood"], []]
+    for args in kept {
+        let line = read_words("blood", args)
+        assert line.mode == .Blood && line.args == args
+    }
+}
+
+test "stone stone and stone blood stay unknown commands" {
+    for word in ["stone", "blood"] {
+        let line = read_words("stone", [word.clone(), "check"])
+        assert line.args == [word.clone(), "check"]
+        assert try { let _ = parse_args(line.args, DRIVE_DEFAULT_DB, .Compact)?; false } catch {
+            e => e is CliError.UnknownCommand { verb } && verb == word
+        }
+    }
+}
+
+/// The process environment of `blood stone lsp --stdio`, or of `stone lsp --stdio`.
+priv layer StoneLspEnv(started_as: str, words: Vec<str>): std.sys.Env {
+    fn var(_name: str) -> Option<str> { .None }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(i: u64) -> Option<str> { words.get_cloned(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(started_as)
+        .Some(move raw)
+    }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> {
+        let .Some(word) = words.get_cloned(i) else { return .None }
+        let raw = std.bytes.Bytes.new()
+        raw.push_str(word)
+        .Some(move raw)
+    }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+test "command_line reads both the program's name and its arguments" {
+    provide { StoneLspEnv("blood", ["stone", "lsp", "--stdio"]) } {
+        assert command_line().mode == .BloodStone
+        assert command_args() == ["lsp", "--stdio"]
+        // Taking `stone` for the verb would print cache warnings into an editor's log.
+        assert !auto_prune_warnings_allowed(command_args())
+    }
+    provide { StoneLspEnv("/usr/local/bin/stone", ["lsp", "--stdio"]) } {
+        assert command_line().mode == .Stone
+        assert command_args() == ["lsp", "--stdio"]
+    }
+}
+
+/// Stands in for a Stone flag: records its value as the store branch, which any test can read back.
+priv fn record_goal(mut inv: CliInvocation, flag: str, value: Option<str>) -> bool {
+    if flag != "--goal" || value == .Some("0") { return false }
+    let goal = value.clone() ?? "none"
+    inv.branch = "goal $goal"
+    true
+}
+
+priv const SAMPLE_FLAGS: [StoneFlag; 1] = [StoneFlag { verb: "check", flag: "--goal", want: "a goal above 0" }]
+
+priv fn parse_sample(mode: StoneMode, args: Vec<str>) -> CliInvocation fails { CliError } {
+    parse_with_flags(mode, args, DRIVE_DEFAULT_DB, .Compact, SAMPLE_FLAGS, record_goal)?
+}
+
+/// What parsing `args` in `mode` prints when it's refused.
+priv fn sample_refusal(mode: StoneMode, args: Vec<str>) -> str {
+    try { let _ = parse_sample(mode, args)?; "accepted" } catch { e => cli_error_message(e) }
+}
+
+test "a Stone flag works in stone and blood stone, and Blood refuses it" {
+    for mode in [StoneMode.BloodStone, StoneMode.Stone] {
+        let lines: Vec<Vec<str>> = [["check", "--goal=90", "a.blood"], ["check", "a.blood", "--goal=90"], ["--json", "check", "a.blood", "--goal=90"]]
+        for args in lines {
+            let inv = parse_sample(mode, args)?
+            assert inv.branch == "goal 90"
+            assert inv.cmd is .Check { names } && names == ["a.blood"]
+            assert inv.argv == args
+        }
+        assert parse_sample(mode, ["check", "--goal"])?.branch == "goal none"
+        assert parse_sample(mode, ["check"])?.branch == DRIVE_DEFAULT_BRANCH
+    }
+    assert sample_refusal(.Blood, ["check", "--goal=90"]).starts_with("unknown flag '--goal=90'")
+}
+
+test "a Stone flag is refused twice, with a bad value, and on a verb that doesn't have it" {
+    assert sample_refusal(.Stone, ["check", "--goal=1", "--goal=2"]) == "check: only one --goal flag (cannot repeat)"
+    assert sample_refusal(.Stone, ["check", "--goal=0"]) == "check wants a goal above 0, not '0'"
+    assert sample_refusal(.Stone, ["lint", "--goal=90"]).starts_with("unknown flag '--goal=90'")
+}
+
+test "a Stone flag that belongs to someone else stays where it is" {
+    let kept: Vec<Vec<str>> = [
+        // The program being run gets everything after `--`, and a script gets all its arguments.
+        ["check", "--", "--goal=90"],
+        ["tool.blood", "check", "--goal=90"],
+        // Here it's the value of Blood's own flag.
+        ["--db", "check", "--goal=90"],
+    ]
+    for args in kept {
+        let (words, taken) = take_stone_flags(args, SAMPLE_FLAGS)
+        assert words == args && taken.is_empty()
+    }
+    let (words, taken) = take_stone_flags(["--db", "store", "check", "--goal=90", "--", "--goal=1"], SAMPLE_FLAGS)
+    assert words == ["--db", "store", "check", "--", "--goal=1"] && taken.len() == 1
+}
+
+test "Blood's error for a Stone flag says how to use it" {
+    let hint = stone_flag_hint("--goal=90", SAMPLE_FLAGS)
+    assert hint == "\n`--goal` is a Stone feature: run `stone check --goal` or `blood stone check --goal`"
+    assert stone_flag_hint("--gaol", SAMPLE_FLAGS) == ""
+    assert cli_error_message(.UnknownFlag { flag: "--gaol" }) == "unknown flag '--gaol'"
+}
+
+test "a flag in the table that nothing applies is refused, never ignored" {
+    for f in STONE_FLAGS {
+        let inv = parse_args(["check"], DRIVE_DEFAULT_DB, .Compact)?
+        assert apply_stone_flag(mut inv, f.flag, .None)
+    }
+    assert try {
+        let _ = parse_with_flags(.Stone, ["check", "--goal=90"], DRIVE_DEFAULT_DB, .Compact, SAMPLE_FLAGS, apply_stone_flag)?
+        false
+    } catch { e => e is CliError.BadOperand { arg: "90", .. } }
+}
+
+/// Everything the three modes must agree on: the request, and the options around it.
+priv fn parsed_text(mode: StoneMode, args: Vec<str>) -> str {
+    try {
+        let inv = stone_parse_args(mode, args, DRIVE_DEFAULT_DB, .Compact)?
+        "${inv.verb} ${std.text.join(inv.argv, " ")} ${inv.db} ${inv.branch} ${inv.frozen} ${inv.offline} ${inv.format is .Json}"
+    } catch { e => "refused: ${cli_error_message(e)}" }
+}
+
+test "every verb parses the same in all three modes" {
+    for spec in VERB_SPECS {
+        let args = base_argv_for_verb(spec.verb)
+        let blood = parsed_text(.Blood, args)
+        assert !blood.starts_with("refused")
+        // The same words reach the same parser, so the request is the same too.
+        assert take_stone_flags(args, STONE_FLAGS).0 == args
+        assert parsed_text(.BloodStone, args) == blood
+        assert parsed_text(.Stone, args) == blood
+    }
+    let lines: Vec<Vec<str>> = [["chekc"], ["check", "--nope"], ["--db"], []]
+    for args in lines {
+        let blood = parsed_text(.Blood, args)
+        assert blood.starts_with("refused")
+        assert parsed_text(.BloodStone, args) == blood && parsed_text(.Stone, args) == blood
+    }
+}
+
+/// What `args` is refused with in `mode` for wanting a release, or `""`.
+priv fn release_text(mode: StoneMode, args: Vec<str>) -> str {
+    if refuse_release_command(CommandLine { mode, args: args.clone() }, .Compact) is .Some((text, _)) { text } else { "" }
+}
+
+test "update is refused in every mode" {
+    for mode in [StoneMode.Blood, StoneMode.BloodStone, StoneMode.Stone] {
+        let lines: Vec<Vec<str>> = [["update"], ["update", "--check"], ["update", "--offline"]]
+        for args in lines {
+            assert release_text(mode, args) == "blood: Stone has no releases yet, and `update` would install Anomaly's Blood\n"
+        }
+        assert release_text(mode, ["update", "--help"]) == ""
+        assert release_text(mode, ["pkg", "update"]) == ""
+    }
+}
+
+test "only blood manages Anomaly's toolchains" {
+    let lines: Vec<Vec<str>> = [["toolchain", "install", "0.0.24"], ["toolchain", "default", "0.0.24"]]
+    for args in lines {
+        assert release_text(.Blood, args) == ""
+        for mode in [StoneMode.BloodStone, StoneMode.Stone] {
+            assert release_text(mode, args).contains("`blood toolchain ${args[1]}` manages Anomaly's")
+        }
+    }
+    let lines: Vec<Vec<str>> = [["toolchain", "list"], ["toolchain", "use", "0.0.24"], ["toolchain"]]
+    for args in lines {
+        assert release_text(.Stone, args) == ""
+    }
+}
+
+test "a refused update answers --json on stdout" {
+    let .Some((text, to_stdout)) = refuse_release_command(CommandLine { mode: .Blood, args: ["update", "--json"] }, .Compact) else { assert false; return }
+    let row = std.json.decode<CommandOutputProbe>(text)?
+    assert to_stdout && !row.ok && row.verb == "update" && row.code == 2
+}
+
+/// What `args` prints in `mode`, on a terminal or not.
+priv fn printed(mode: StoneMode, args: Vec<str>, format: blood.diag.RenderFormat) -> str needs { std.os.Libc } {
+    let disk = blood.drive_core.mem_files()
+    let line = CommandLine { mode, args: args.clone() }
+    let out = drive_route_with_db_origin(mut disk, line.args, "never_opened", .None, format, false, mode)
+    label_stone(line, mut out)
+    if format is .Tty && out.rendered.doc is .Some(doc) {
+        blood.diag.render_styled_lines(blood.diag.render_human_doc(doc, 100, .Mono, mode.program()), .Mono)
+    } else {
+        out.rendered.text.clone()
+    }
+}
+
+test "blood X.Y.Z stays in front unless stone was typed" {
+    let vintage = "store vintage ${blood.drive_core.short_hash(blood.drive_core.store_vintage())}"
+    provide { std.os.Libc } {
+        let llvm = blood.emit.release_llvm_version()
+        let ending = match llvm { .Some(v) => ", LLVM $v", .None => "" }
+        for flag in ["--version", "-V", "version"] {
+            for mode in [StoneMode.Blood, StoneMode.BloodStone] {
+                assert printed(mode, [flag.clone()], .Compact) == "blood ${blood.BLOOD_VERSION} ($vintage) stone $STONE_VERSION$ending\n"
+            }
+            assert printed(.Stone, [flag.clone()], .Compact) == "stone $STONE_VERSION (blood ${blood.BLOOD_VERSION}, $vintage)$ending\n"
+        }
+        assert printed(.Stone, ["--version"], .Tty).starts_with("stone $STONE_VERSION (blood ${blood.BLOOD_VERSION})")
+        assert printed(.Blood, ["--version"], .Tty).starts_with("blood ${blood.BLOOD_VERSION} (stone $STONE_VERSION)")
+        for mode in [StoneMode.Blood, StoneMode.BloodStone, StoneMode.Stone] {
+            let row = std.json.decode<StoneVersionJson>(printed(mode, ["--version", "--json"], .Compact))?
+            assert row.ok && row.version == blood.BLOOD_VERSION && row.stone == STONE_VERSION && row.llvm == llvm
+            assert row.store_vintage == blood.drive_core.store_vintage().hex()
+        }
+    }
+}
+
+test "the compiler's hash stays where scripts read it" {
+    let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0xab, b: 0xcd, c: 0xef, d: 0x01 }, "")?
+    let hash = blood.drive_core.short_hash(id.image)
+    let shown = render_version(.Some(id), .Compact)
+    for mode in [StoneMode.Blood, StoneMode.BloodStone] {
+        // `bench/tui-stack/run.sh` takes the hash right after the bracket.
+        assert stone_version(mode, shown, .Compact, .None).text.starts_with("blood ${blood.BLOOD_VERSION} ($hash, store vintage #")
+    }
+    assert stone_version(.Stone, shown, .Compact, .None).text.starts_with("stone $STONE_VERSION (blood ${blood.BLOOD_VERSION}, $hash, ")
+}
+
+test "the version names the LLVM release builds use" {
+    let shown = render_version(.None, .Tty)
+    for mode in [StoneMode.Blood, StoneMode.BloodStone, StoneMode.Stone] {
+        let named = stone_version(mode, shown, .Tty, .Some("20.1.2"))
+        let unnamed = stone_version(mode, shown, .Tty, .None)
+        assert named.text == "${unnamed.text.trim()}, LLVM 20.1.2\n"
+        assert named.doc is .Some(.Version { version: with, .. }) && unnamed.doc is .Some(.Version { version: without, .. }) && with == "$without, LLVM 20.1.2"
+    }
+}
+
+test "stone's help names the version that stone --version does" {
+    provide { std.os.Libc } {
+        let title = "stone $STONE_VERSION (blood ${blood.BLOOD_VERSION})"
+        for flag in ["--version", "--help", "--help-all"] { assert printed(.Stone, [flag.clone()], .Tty).starts_with(title) }
+        assert printed(.BloodStone, ["--help"], .Tty).starts_with("blood ${blood.BLOOD_VERSION} ")
+    }
+}
+
+test "help is Blood's own in blood and blood stone" {
+    provide { std.os.Libc } {
+        for mode in [StoneMode.Blood, StoneMode.BloodStone] {
+            assert printed(mode, ["--help"], .Compact) == "${cli_usage()}\n"
+            assert printed(mode, ["check", "--help"], .Compact) == "${verb_help("check")}\n"
+            assert !printed(mode, ["--help"], .Tty).contains("stone")
+        }
+    }
+}
+
+test "help calls the command stone once stone was typed" {
+    provide { std.os.Libc } {
+        assert printed(.Stone, ["--help"], .Compact).starts_with("usage: stone [options] <verb> [args]\n")
+        assert printed(.Stone, ["--help"], .Compact).contains("more:  stone <verb> -h · stone --help-all")
+        assert printed(.Stone, ["--help-all"], .Compact).contains("  stone check ")
+        assert printed(.Stone, ["check", "--help"], .Compact).starts_with("usage: stone check ")
+        assert printed(.Stone, ["check", "--nope"], .Compact).starts_with("unknown flag '--nope'\nusage: stone check ")
+        let lines: Vec<Vec<str>> = [["--help"], ["--help-all"], ["check", "--help"]]
+        for args in lines {
+            let screen = printed(.Stone, args, .Tty)
+            assert screen.starts_with("stone ") && !screen.contains("blood --help") && !screen.contains("blood <verb>")
+        }
+    }
+}
+
+/// What `new` prints for a project in `blood-box`, a name that has to come out as it went in, with
+/// the folder above it left out.
+priv fn new_printed(mode: StoneMode, flags: Vec<str>, format: blood.diag.RenderFormat) -> str {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(sse_tmp(), "made-by-new") ?? return "no temporary folder"
+        defer { std.os.remove_all(dir) ?? () }
+        let args: Vec<str> = ["new", "$dir/blood-box"]
+        for flag in flags { args.push(flag.clone()) }
+        printed(mode, args, format).replace(dir, "DIR")
+    }
+}
+
+test "new is Blood's own in blood" {
+    assert new_printed(.Blood, [], .Compact) == "created Blood package 'blood_box' in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  blood check\n  blood test\n  blood run\n"
+    assert new_printed(.Blood, ["--lib"], .Compact) == "created Blood library 'blood_box' in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  blood check\n  blood test\n"
+    assert new_printed(.Blood, ["--workspace"], .Compact) == "created Blood workspace in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  blood new app\n  # add \"app\" to members in workspace.blood\n  blood check\n  blood test\n"
+}
+
+test "new says Stone and suggests stone once stone was typed" {
+    assert new_printed(.Stone, [], .Compact) == "created Stone package 'blood_box' in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  stone check\n  stone test\n  stone run\n"
+    assert new_printed(.Stone, ["--lib"], .Compact) == "created Stone library 'blood_box' in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  stone check\n  stone test\n"
+    assert new_printed(.Stone, ["--workspace"], .Compact) == "created Stone workspace in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  stone new app\n  # add \"app\" to members in workspace.blood\n  stone check\n  stone test\n"
+}
+
+test "new says Stone and suggests blood stone once blood stone was typed" {
+    assert new_printed(.BloodStone, [], .Compact) == "created Stone package 'blood_box' in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  blood stone check\n  blood stone test\n  blood stone run\n"
+    assert new_printed(.BloodStone, ["--lib"], .Compact) == "created Stone library 'blood_box' in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  blood stone check\n  blood stone test\n"
+    assert new_printed(.BloodStone, ["--workspace"], .Compact) == "created Stone workspace in DIR/blood-box\n\nNext steps:\n  cd DIR/blood-box\n  blood stone new app\n  # add \"app\" to members in workspace.blood\n  blood stone check\n  blood stone test\n"
+}
+
+test "new's steps in a terminal use the command that was typed" {
+    for verb in ["check", "test", "run"] {
+        let blood_screen = new_printed(.Blood, [], .Tty)
+        assert blood_screen.contains("blood $verb") && !blood_screen.contains("stone")
+        assert new_printed(.BloodStone, [], .Tty).contains("blood stone $verb")
+        let stone_screen = new_printed(.Stone, [], .Tty)
+        assert stone_screen.contains("stone $verb") && !stone_screen.contains("blood stone") && !stone_screen.contains("blood $verb")
+    }
+}
+
+/// How much `args` cares about a pin, typed after `stone`.
+priv fn request_of(args: Vec<str>) -> blood.drive_core.PinRequest { pin_request(CommandLine { mode: .Stone, args: args.clone() }) }
+
+test "help, the version and the editor server answer whatever the pin" {
+    let answers: Vec<Vec<str>> = [
+        [], ["--help"], ["-h"], ["--help-all"], ["help"], ["help", "check"], ["check", "--help"], ["run", "-h"],
+        ["--version"], ["-V"], ["version"], ["--json", "--version"], ["lsp", "--stdio"],
+    ]
+    for args in answers { assert request_of(args) == .Answer }
+}
+
+test "work waits for the pin, also when a program gets --help" {
+    let work: Vec<Vec<str>> = [["check"], ["run", "app", "--", "--help"], ["tool.blood", "--help"], ["check", "--nope"], ["chekc"]]
+    for args in work { assert request_of(args) == .Work }
+    let ignored: Vec<Vec<str>> = [["toolchain", "list"], ["update"]]
+    for args in ignored { assert request_of(args) == .Ignored }
+}
+
+/// `line` without what's inside its string literals, which hold code for people to write.
+priv fn outside_strings(line: str) -> str {
+    let parts = line.split("\"")
+    std.text.join([parts[i].clone() for i in 0..parts.len() if i % 2 == 0], "\"")
+}
+
+/// Every source under `dir`, tests aside, with code that holds one of `needles`.
+priv fn find_sources(dir: str, needles: Vec<str>, mut found: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if entry.kind is .Dir {
+            find_sources(path, needles, mut found)?
+            continue
+        }
+        if !path.ends_with(".blood") || path.ends_with("_tests.blood") { continue }
+        for line in std.sys.Fs.read_text(path)?.lines() {
+            if line.trim().starts_with("//") { continue }
+            let code = outside_strings(line)
+            if for n in needles { if code.contains(n) { break true } } else { false } {
+                found.push(path.clone())
+                break
+            }
+        }
+    }
+}
+
+test "only names.blood reads the command line" {
+    provide { std.sys.SystemFs } {
+        let found: Vec<str> = []
+        let readers: Vec<str> = ["std.os.args(", "std.os.args_bytes(", "std.os.arg_bytes(", "std.os.argv0_bytes(", "std.os.Argv.", "Env.arg(", "Env.arg_bytes(", "Env.arg0_bytes("]
+        find_sources("compiler", readers, mut found)?
+        found.sort()
+        // `rewrite` only checks that the raw bytes are text, so the extra word does no harm there.
+        assert found == ["compiler/drive/cli/rewrite.blood", "compiler/stone/names.blood"]
+    }
+}
+
+test "only the command line knows the mode" {
+    provide { std.sys.SystemFs } {
+        let found: Vec<str> = []
+        for dir in ["compiler", "std"] { find_sources(dir, ["StoneMode", "command_line()", "takes_flags"], mut found)? }
+        found.sort()
+        assert found == ["compiler/drive/cli.blood", "compiler/stone/names.blood"]
+    }
+}

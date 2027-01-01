@@ -1,0 +1,236 @@
+/// Reads `bench-run`'s reports and comparison table, and renders them as pull request Markdown.
+/// Reports come from files anyone may have edited, so their text reaches Markdown only through
+/// [[code_span]].
+namespace stone_bench
+
+/// Longer comparisons fold their full table away unless every row is asked for.
+priv const MAX_UNFOLDED_ROWS: u64 = 12
+
+/// The parts of a `bench-run` report that say what was measured, and where.
+@derive(std.Json)
+priv struct Report {
+    priv git: Report.Git,
+    priv machine: Report.Machine,
+    priv runner: Report.Runner,
+}
+
+@derive(std.Json)
+priv struct Report.Git {
+    priv sha: str,
+    priv dirty: bool,
+}
+
+/// `cpu` and `load_1m_end` are missing from reports written before `bench-run` recorded them.
+@derive(std.Json)
+priv struct Report.Machine {
+    priv os: str,
+    priv arch: str,
+    priv cpu: Option<str>,
+    priv load_1m: Option<f64>,
+    priv load_1m_end: Option<f64>,
+}
+
+@derive(Copy, std.Json)
+priv struct Report.Runner {
+    priv check_quiet: bool,
+    priv max_load: f64,
+}
+
+/// The suites a baseline report holds.
+@derive(std.Json)
+priv struct Baseline {
+    priv suites: Vec<Baseline.Suite>,
+}
+
+/// `status` is `ok` for a suite that ran cleanly.
+@derive(std.Json)
+priv struct Baseline.Suite {
+    priv id: str,
+    priv status: Option<str>,
+}
+
+/// One row of `bench-run --compare`, as printed.
+priv struct Comparison.Row {
+    priv suite: str,
+    priv item: str,
+    priv metric: str,
+    priv base: str,
+    priv candidate: str,
+    priv delta: str,
+    priv limit: str,
+    priv verdict: str,
+}
+
+priv struct Comparison {
+    priv rows: Vec<Comparison.Row>,
+    priv summary: str,
+}
+
+/// Whether Markdown shows a long comparison's full table folded.
+@derive(Copy, Eq)
+priv enum Detail {
+    Folded,
+    Every,
+}
+
+/// Splits one table line; the item is the only column that may hold spaces (`zstd -3 text`).
+priv fn parse_row(line: str) -> Option<Comparison.Row> {
+    let columns = std.text.split_whitespace(line)
+    if columns.len() < 8 { return .None }
+    let metric = columns.len() - 6
+    .Some(Comparison.Row {
+        suite: columns[0].clone(),
+        item: std.text.join(columns.slice(1, metric), " "),
+        metric: columns[metric].clone(),
+        base: columns[metric + 1].clone(),
+        candidate: columns[metric + 2].clone(),
+        delta: columns[metric + 3].clone(),
+        limit: columns[metric + 4].clone(),
+        verdict: columns[metric + 5].clone(),
+    })
+}
+
+/// Reads `bench-run --compare`'s output: a heading, its rows, then `compare:` summary lines.
+priv fn parse_comparison(text: str) -> Comparison fails { Error } {
+    let rows: Vec<Comparison.Row> = []
+    let summary: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("compare: ") {
+            summary.push(line["compare: ".len()..].clone())
+        } else if parse_row(line) is .Some(row) && row.verdict != "VERDICT" {
+            rows.push(row)
+        }
+    }
+    if summary.is_empty() { fail Error { code: 2, message: "bench-run printed no comparison" } }
+    Comparison { rows, summary: std.text.join(summary, "; ") }
+}
+
+/// Fails unless every gated suite in `suites` was compared: `bench-run` skips one that either
+/// report lacks. New suites, which the baseline lacks, are left out by the caller.
+priv fn check_compared(rows: [Comparison.Row], suites: Vec<str>) fails { Error } {
+    for suite in suites {
+        if !rows.any({ row => row.suite == suite }) {
+            fail Error { code: 1, message: "gated suite ${suite} wasn't compared: a report has no result for it" }
+        }
+    }
+}
+
+/// `text` as a code span no text can end early or use to break a table: anything but printable
+/// ASCII, and every backtick, pipe and backslash, becomes `?`.
+priv fn code_span(text: str) -> str {
+    if text.is_empty() { return "-" }
+    let span = std.bytes.Bytes.with_capacity(text.len() + 2)
+    span.push_byte('`')
+    let bytes: [u8] = text
+    for b in bytes {
+        let plain = b >= ' ' && b <= '~' && b != '`' && b != '|' && b != '\\'
+        span.push_byte(if plain { b } else { '?' })
+    }
+    span.push_byte('`')
+    std.text.from_utf8_lossy(span.view_of())
+}
+
+/// The first 12 characters of a commit's name.
+priv fn short_commit(commit: str) -> str { code_span(commit[..commit.floor_char_boundary(12)]) }
+
+/// The commit, and whether files had changed since.
+priv fn commit_text(commit: str, dirty: bool) -> str { "${short_commit(commit)}${if dirty { " with uncommitted changes" } else { "" }}" }
+
+priv fn load_text(load: Option<f64>) -> str {
+    match load {
+        .Some(value) => "${value}",
+        .None => "unknown",
+    }
+}
+
+priv fn push_host_table(mut out: str, report: Report) {
+    let machine = code_span("${report.machine.cpu ?? "unknown CPU"}, ${report.machine.os} ${report.machine.arch}")
+    let load = "${load_text(report.machine.load_1m)} to ${load_text(report.machine.load_1m_end)}"
+    let limit = if report.runner.check_quiet { "${report.runner.max_load}" } else { "none" }
+    out.push("| Commit | Machine | 1-minute load | Load limit at start |\n")
+    out.push("| --- | --- | --- | --- |\n")
+    out.push("| ${commit_text(report.git.sha, report.git.dirty)} | ${machine} | ${load} | ${limit} |\n\n")
+}
+
+priv fn suite_names(rows: [Comparison.Row]) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in rows {
+        if !names.contains(row.suite) { names.push(row.suite.clone()) }
+    }
+    names
+}
+
+/// The largest increase in `rows`, or `-` when none has a delta.
+priv fn worst_delta(rows: [Comparison.Row]) -> str {
+    let worst: Option<f64> = .None
+    let text: str = "-"
+    for row in rows {
+        let delta = std.num.parse_f64(std.text.replace(row.delta, "+", "")) catch { std.Malformed { .. } => continue }
+        if worst is .Some(largest) && delta <= largest { continue }
+        worst = .Some(delta)
+        text = row.delta.clone()
+    }
+    text
+}
+
+priv fn count_verdict(rows: [Comparison.Row], verdict: str) -> u64 {
+    let count: u64 = 0
+    for row in rows {
+        if row.verdict == verdict { count += 1 }
+    }
+    count
+}
+
+priv fn push_suite_table(mut out: str, rows: Vec<Comparison.Row>) {
+    out.push("| Suite | Items | Faster | OK | Regressions | Parity failures | Missing | Count changed | Worst delta % |\n")
+    out.push("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+    for suite in suite_names(rows) {
+        let own = rows.filter { row => row.suite == suite }
+        out.push("| ${code_span(suite)} | ${own.len()} ")
+        for verdict in ["FASTER", "OK", "REGRESSION", "PARITY_FAIL", "MISSING", "COUNT_CHANGED"] {
+            out.push("| ${count_verdict(own, verdict)} ")
+        }
+        out.push("| ${code_span(worst_delta(own))} |\n")
+    }
+    out.push("\n")
+}
+
+priv fn push_row_table(mut out: str, rows: [Comparison.Row]) {
+    out.push("| Suite | Item | Metric | Base | Candidate | Delta % | Limit % | Verdict |\n")
+    out.push("| --- | --- | --- | ---: | ---: | ---: | ---: | --- |\n")
+    for row in rows {
+        out.push("| ${code_span(row.suite)} | ${code_span(row.item)} | ${code_span(row.metric)} | ${code_span(row.base)} | ${code_span(row.candidate)} | ${code_span(row.delta)} | ${code_span(row.limit)} | ${code_span(row.verdict)} |\n")
+    }
+}
+
+/// The pull request comment. It says PASS only for the exit code the gate itself returns as success.
+priv fn render_markdown(comparison: Comparison, report: Report, exit_code: u8, detail: Detail) -> str {
+    render_markdown_with(comparison, report, exit_code, detail, [])
+}
+
+/// [[render_markdown]], plus a line naming each gated suite in `fresh`: new, so not compared.
+priv fn render_markdown_with(comparison: Comparison, report: Report, exit_code: u8, detail: Detail, fresh: Vec<str>) -> str {
+    let rows = comparison.rows
+    let out: str = "### Stone benchmark gate: ${if exit_code == 0 { "PASS" } else { "FAIL" }}\n\n"
+    out.push("${code_span(comparison.summary)}\n\n")
+    if !fresh.is_empty() {
+        let names: Vec<str> = []
+        for suite in fresh { names.push(code_span(suite)) }
+        out.push("**New, not compared:** ${std.text.join(names, ", ")}. The baseline has no result for ${if fresh.len() == 1 { "it" } else { "them" }}, so ${if fresh.len() == 1 { "it's" } else { "each is" }} gated from the first baseline that has ${if fresh.len() == 1 { "it" } else { "them" }}.\n\n")
+    }
+    push_host_table(mut out, report)
+    push_suite_table(mut out, rows)
+    if detail == .Every || rows.len() <= MAX_UNFOLDED_ROWS {
+        push_row_table(mut out, rows)
+        return out
+    }
+    let notable = rows.filter { row => row.verdict != "OK" }
+    if !notable.is_empty() {
+        push_row_table(mut out, notable)
+        out.push("\n")
+    }
+    out.push("<details>\n<summary>All ${rows.len()} compared items</summary>\n\n")
+    push_row_table(mut out, rows)
+    out.push("\n</details>\n")
+    out
+}
