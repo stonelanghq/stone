@@ -32,6 +32,7 @@ unaudited too.
 
 [`pkg/tls/README.md`](../../pkg/tls/README.md#ci-verification-coverage) has the exact counts and gaps.
 
+- **AES-GCM-SIV** is in `ctgrind` (sealing, with the key and plaintext marked) and Wycheproof, not BINSEC/Rel.
 - **Argon2** is in none of these checks. It has unit tests, including the RFC 9106 vectors.
 - **PBKDF2 and scrypt** (`pbkdf2_hmac_sha{1,256,512}`, `pbkdf2_hmac_sha{1,256,512}_into`,
   `scrypt`, `scrypt_into`) are in none of BINSEC/Rel, `ctgrind`, or Wycheproof CI checks yet. They

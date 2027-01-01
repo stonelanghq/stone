@@ -8,7 +8,7 @@ Standalone pure-Blood verifier running pinned [C2SP/wycheproof](https://github.c
 [BLAKE3-team/BLAKE3](https://github.com/BLAKE3-team/BLAKE3) `test_vectors/test_vectors.json` suite
 (`src/runners_blake3.blood`) against `std.hash`.
 
-It sits outside the root bootstrap workspace (`Workspace { members: ["."] }`). Each of the 52 files in `src/manifest.blood` is pinned at commit
+It sits outside the root bootstrap workspace (`Workspace { members: ["."] }`). Each of the 53 files in `src/manifest.blood` is pinned at commit
 `cb2308fa39a7451e03405ef4796d62dc9924d82d` with its SHA-256 digest, `expected_tests`, and
 `expected_skipped`. The SHA-256 digest is verified before decoding; `numberOfTests`, observed test
 case count, and `expected_skipped` are verified after decoding and traversal. The embedded
@@ -61,6 +61,7 @@ Explicit contract rules:
 | Suite | Contract | Skipped groups |
 | --- | --- | --- |
 | `aes_gcm` | Valid: both `aes_gcm_open` and `aes_gcm_seal` verified. Invalid: 96-bit IVs must fail `BadTag` without altering a pre-populated sentinel output; non-96-bit invalid IVs must fail `InvalidNonceLength` on both `open` and `seal` without altering sentinel output | `keySize == 192`, `tagSize != 128`, non-96-bit non-invalid IVs |
+| `aes_gcm_siv` | Valid: both `aes_gcm_siv_open` and `aes_gcm_siv_seal` verified. Invalid: must fail `BadTag` without altering a pre-populated sentinel output | `tagSize != 128`, `ivSize != 96` (the pinned file has neither) |
 | `chacha20_poly1305` | Valid: both `open` and `seal` verified. Invalid: 96-bit IVs must fail `AeadOpenError.BadTag` without altering a pre-populated sentinel output; non-96-bit invalid RFC 8439 IVs are statically rejected by the `[u8; 12]` nonce parameter (verified via `to_arr12`) | `keySize != 256`, `tagSize != 128`, non-96-bit non-invalid IVs |
 | `chacha20_counter` | Valid: `chacha20_xor` and `chacha20_xor_into` must both match `ct`, and `chacha20_xor` must decrypt `ct` back to `msg`; invalid `CounterOverflow` must fail `AeadError.InputTooLong` (via `chacha20_xor`) and `AeadSealError.InputTooLong` (via `chacha20_xor_into`) without altering output buffers | `algorithm == "XChaCha20"` (192-bit nonce, 64-bit counter) |
 | `x25519` | Raw `x25519` checked on every case; `acceptable` flags restricted to the RFC 7748 allowlist; `x25519_shared` must fail `LowOrderPoint` iff the output is all zero (`ZeroSharedSecret`) and match otherwise | None |
