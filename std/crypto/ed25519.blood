@@ -167,6 +167,123 @@ pub fn ed25519_sign(seed: [u8; 32], message: Vec<u8>) -> Vec<u8> {
     for b in sig { out.push(b) }
     out
 }
+/// An Ed25519 signing key (RFC 8032 §5.1.5) expanded once from its 32-byte seed: the clamped
+/// secret scalar, the nonce prefix (the second half of `SHA-512(seed)`) and the public key.
+/// [[Ed25519SigningKey.sign]] then runs one constant-time base-point multiplication per signature,
+/// where [[ed25519_sign_bytes]] runs two because it derives the public key again each time.
+/// Signatures are byte-identical to [[ed25519_sign_bytes]] with the same seed. Wipe the key with
+/// [[Ed25519SigningKey.wipe]], or hold it in a [[Secret]] through its [[Wipe]] impl.
+pub struct Ed25519SigningKey {
+    priv scalar: [u8; 32]
+    priv prefix: [u8; 32]
+    priv public: [u8; 32]
+    priv live: bool
+}
+
+priv fn Ed25519SigningKey.blank() -> Ed25519SigningKey {
+    Ed25519SigningKey { scalar: [0u8; 32], prefix: [0u8; 32], public: [0u8; 32], live: false }
+}
+
+/// Expands `seed` into a signing key: `SHA-512(seed)`, its clamped first half as the scalar, its
+/// second half as the nonce prefix, and the public key `[scalar]B` (constant time). The hash, the
+/// point and its inverse are wiped before returning.
+pub fn Ed25519SigningKey.from_seed(seed: [u8; 32]) -> Ed25519SigningKey {
+    let k = Ed25519SigningKey.blank()
+    let hst = Sha512.new()
+    hst.update(seed[0..32])
+    let h: [u8; 64] = [0u8; 64]
+    hst.finish_into_wipe(mut h)
+    ed_clamp_scalar(h, mut k.scalar)
+    let _ = std.slice.copy_bytes(mut k.prefix, h[32..64])
+    std.mem.volatile_zero(mut h)
+    let p = EdP2 { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO }
+    ed_scale_base_ct(k.scalar, mut p)
+    let z_inv = fe_invert(p.z)
+    k.public = ed_encode_with_inv(p, z_inv)
+    ed_zero_p2(mut p)
+    std.mem.volatile_zero_slice(mut z_inv)
+    k.live = true
+    k
+}
+
+/// The public key, as [[ed25519_public]] computes it from the same seed.
+pub fn Ed25519SigningKey.public_key(k: Ed25519SigningKey) -> [u8; 32] requires k.live {
+    k.public
+}
+
+/// RFC 8032 deterministic signature `R || S` over `message`, byte-identical to
+/// [[ed25519_sign_bytes]] with the seed `k` came from. The nonce hash, the nonce, the point `R`
+/// before encoding, and the challenge hash are wiped before returning.
+pub fn Ed25519SigningKey.sign(k: Ed25519SigningKey, message: [u8]) -> [u8; 64] requires k.live {
+    let rst = Sha512.new()
+    rst.update(k.prefix[0..32])
+    rst.update(message)
+    let r_hash: [u8; 64] = [0u8; 64]
+    rst.finish_into_wipe(mut r_hash)
+    let r: [u8; 32] = [0u8; 32]
+    ed_reduce_64(r_hash, mut r)
+    std.mem.volatile_zero(mut r_hash)
+    let p_r = EdP2 { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO }
+    ed_scale_base_ct(r, mut p_r)
+    let r_inv = fe_invert(p_r.z)
+    let r_enc = ed_encode_with_inv(p_r, r_inv)
+    ed_zero_p2(mut p_r)
+    std.mem.volatile_zero_slice(mut r_inv)
+    let kst = Sha512.new()
+    kst.update(r_enc)
+    kst.update(k.public)
+    kst.update(message)
+    let k_hash: [u8; 64] = [0u8; 64]
+    kst.finish_into_wipe(mut k_hash)
+    let c: [u8; 32] = [0u8; 32]
+    ed_reduce_64(k_hash, mut c)
+    std.mem.volatile_zero(mut k_hash)
+    let s: [u8; 32] = [0u8; 32]
+    ed_mul_add_mod_l(r, c, k.scalar, mut s)
+    std.mem.volatile_zero(mut r)
+    std.mem.volatile_zero(mut c)
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        out[i] = r_enc[i]
+        out[32 + i] = s[i]
+    }
+    std.mem.volatile_zero(mut s)
+    out
+}
+
+/// Zeroes the scalar, the nonce prefix and the public key, after which the key can't sign.
+pub fn Ed25519SigningKey.wipe(mut k: Ed25519SigningKey) {
+    std.mem.volatile_zero(mut k.scalar)
+    std.mem.volatile_zero(mut k.prefix)
+    std.mem.volatile_zero(mut k.public)
+    k.live = false
+}
+
+/// Whether `k` is wiped: it can't sign, and every byte it held is zero.
+pub fn Ed25519SigningKey.is_wiped(k: Ed25519SigningKey) -> bool {
+    let acc: u8 = 0u8
+    for i in 0..32 { acc = acc | k.scalar[i] | k.prefix[i] | k.public[i] }
+    !k.live && acc == 0u8
+}
+
+impl Wipe for Ed25519SigningKey {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self { Ed25519SigningKey.blank() }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        let _ = std.slice.copy_bytes(mut dst.scalar, src.scalar)
+        let _ = std.slice.copy_bytes(mut dst.prefix, src.prefix)
+        let _ = std.slice.copy_bytes(mut dst.public, src.public)
+        dst.live = src.live
+        src.wipe()
+    }
+}
+
+/// Always appends `"<REDACTED>"`, never inspecting or formatting key material.
+impl std.Show for Ed25519SigningKey {
+    fn show(x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
 
 /// Generate a fresh 32-byte Ed25519 seed from OS entropy (`std.sys.Random` / `getentropy`).
 pub fn ed25519_keygen() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
