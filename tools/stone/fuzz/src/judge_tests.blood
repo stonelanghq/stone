@@ -1,0 +1,86 @@
+namespace stone_fuzz;
+
+priv fn ended(end: End, output: str) -> Run { Run { end, output: output.clone() } }
+priv fn exited(code: u8, output: str) -> Run { ended(.Exited { code }, output) }
+priv fn problem_in(run: Run, verb: str) -> Option<Problem> { match judge(run, verb) { .Some(f) => .Some(f.problem), .None => .None } }
+
+test "refusing a program isn't a problem, whatever the program says" {
+    assert judge(exited(0, "ok: check\n"), "check") is .None
+    assert judge(exited(1, "[check] rejected type_mismatch: expected `u64`, found `str` (t.f)\n3 | let internal_error = \"blood trap\"\n"), "check") is .None
+    assert judge(exited(1, "[load] rejected unbound_name: `invalid_bir` is not bound\n"), "check") is .None
+    assert judge(exited(2, "refused request: no test matched\n"), "test") is .None
+}
+
+test "a compiler that blames itself is a problem even with an ordinary exit code" {
+    for line in [
+        "[check] rejected internal_error: 3 (t.f) at main.blood:1:1\n",
+        "refused t.a: [lower] unsupported construct: invalid_bir (rule 33)\n",
+        "t.f: internal_error: no layout\n",
+        "  fail cases=1: internal_error: no layout\n",
+    ] {
+        assert problem_in(exited(1, line), "test") == .Some(.Internal)
+    }
+}
+
+test "a run that didn't end by itself is a problem" {
+    assert problem_in(ended(.Signalled { number: 11 }, ""), "check") == .Some(.Crash)
+    assert problem_in(exited(134, ""), "check") == .Some(.Crash)
+    assert problem_in(ended(.TimedOut, ""), "check") == .Some(.Hang)
+    assert problem_in(ended(.OutOfMemory, ""), "test") == .Some(.Memory)
+    assert problem_in(ended(.TooMuchOutput, ""), "check") == .Some(.Output)
+}
+
+test "a built program that crashes is a problem, one that fails, loops or grows by itself isn't" {
+    assert problem_in(exited(1, "t.a (depth 0, Direct) native\n  crash cases=1: signal 11: blood crash: SIGSEGV\n"), "test") == .Some(.Crash)
+    assert judge(exited(1, "  crash cases=1: signal 11: blood crash: SIGSEGV (signal 11) addr=0x16b3cbff0 (possible stack overflow)\n"), "test") is .None
+    assert judge(exited(1, "  fail cases=1: blood trap: bounds_check in t.a\n"), "test") is .None
+    assert judge(exited(1, "  timeout cases=1: case timed out after 30000 ms\n"), "test") is .None
+    assert judge(ended(.ProgramOutOfMemory, ""), "test") is .None
+    assert judge(ended(.TooMuchOutput, ""), "test") is .None
+}
+
+test "what a failed test printed isn't Blood blaming itself" {
+    let output = "t.a (depth 0, Direct) native\n  fail cases=1: blood failure: assert failed in t.a (main.blood:3)\ninternal_error\n  crash cases=1: signal 11\n\n  rerun: blood test 't.a' --engine native\n"
+    assert judge(exited(1, output), "test") is .None
+    // The next test's report is Blood's own again.
+    assert problem_in(exited(1, "${output}refused t.b: [lower] unsupported construct: invalid_bir (rule 33)\n"), "test") == .Some(.Internal)
+}
+
+/// What a compiler that was loaded at `base` prints as it crashes `depth` bytes before `main`.
+priv fn crash_at(base: u64, depth: u64) -> Run {
+    ended(.Signalled { number: 11 }, "blood crash: SIGSEGV (signal 11) addr=${at(base + 7)}\nbacktrace:\n  #0 ${at(base - depth)}\n  #1 ${at(base - 64)}\n  #2 main (${at(base)})\n")
+}
+
+priv fn at(address: u64) -> str { "0x${std.text.fmt_hex_u64(address, 9)}" }
+
+test "crashes are told apart by their stack, wherever the compiler was loaded" {
+    let first = judge(crash_at(0x100000000, 512), "check") ?? fail std.NotFound {}
+    let again = judge(crash_at(0x104c00000, 512), "check") ?? fail std.NotFound {}
+    let other = judge(crash_at(0x100000000, 1024), "check") ?? fail std.NotFound {}
+    assert first.signature == again.signature && first.signature != other.signature
+    let named = "blood crash: SIGSEGV (signal 11) addr=0x0\nbacktrace:\n  #0 blood.own.f (own.blood:3)\n"
+    let by_name = judge(ended(.Signalled { number: 11 }, named), "check") ?? fail std.NotFound {}
+    assert by_name.signature.contains("blood.own.f")
+}
+
+test "a built program's crash is the same one at any address" {
+    let finds = [
+        judge(exited(1, "  crash cases=1: signal 11: blood crash: SIGSEGV (signal 11) addr=$place\n"), "test") ?? fail std.NotFound {}
+        for place in ["0x0", "0x16b3cbff0"]
+    ]
+    assert finds[0].signature == finds[1].signature
+}
+
+test "a signature keeps what went wrong and leaves out where" {
+    let first = judge(exited(1, "[check] rejected internal_error: no `T` in slot 3 (t:t.f) at main.blood:1:1 (expr 7)\n"), "check") ?? fail std.NotFound {}
+    let moved = judge(exited(1, "[check] rejected internal_error: no `Pair` in slot 3 (q:q.g) at main.blood:9:20 (expr 41)\n"), "check") ?? fail std.NotFound {}
+    let other = judge(exited(1, "[lower] invalid_bir (rule 33) (t:t.f)\n"), "check") ?? fail std.NotFound {}
+    let rule = judge(exited(1, "[lower] invalid_bir (rule 34) (t:t.f)\n"), "check") ?? fail std.NotFound {}
+    assert first.signature == moved.signature
+    assert first.signature != other.signature && other.signature != rule.signature
+}
+
+test "a refusal is counted under the stage that made it" {
+    assert refused_by("note\n[access] rejected live_view: borrow_expr\n[check] rejected x\n") == "access"
+    assert refused_by("error: nothing to check\n") == "other"
+}

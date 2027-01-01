@@ -1,0 +1,76 @@
+/// Which functions can fill an arena. What's taken from one is only freed when it closes, so a loop that asks
+/// again before then takes any amount, however little it asks for at a time.
+namespace blood.stone
+
+/// What can happen after an instruction took memory from an arena, and before that arena closes.
+@derive(Copy, Eq)
+priv struct Kept {
+    /// The same instruction can run again.
+    again: bool = false
+    /// The function can return. Then the arena is its caller's, and so is the memory.
+    returned: bool = false
+}
+
+priv fn Kept.add(mut k: Kept, more: Kept) {
+    k.again = k.again || more.again
+    k.returned = k.returned || more.returned
+}
+
+/// What can happen while memory taken by the instruction at (`block`, `inst`) is kept.
+priv fn kept_after(f: compiler.BirFunction, block: u64, inst: u64) -> Kept {
+    let out = Kept {}
+    // The blocks it got to, and how many of the arenas opened since were still open there.
+    let entered: Map<u32, u64> = Map.new()
+    // Where to go on from, with the same number.
+    let todo: Vec<(u64, u64, u64)> = [(block, inst + 1, 0)]
+    loop {
+        let (b, i, inner) = todo.pop() ?? return out
+        if (b, i) == (block, inst) { out.again = true; continue }
+        if i < f.blocks[b].insts.len() {
+            match f.blocks[b].insts[i].op {
+                .ArenaSave => todo.push((b, i + 1, inner + 1))
+                .ArenaRestore => if inner > 0 { todo.push((b, i + 1, inner - 1)) }
+                _ => todo.push((b, i + 1, inner))
+            }
+            continue
+        }
+        if f.blocks[b].term is .Return { out.returned = true }
+        for next in compiler.successors(f.blocks[b].term) {
+            // Blood opens and closes arenas evenly but doesn't check it. Where they aren't, assume the worst.
+            if entered.lookup(next) is .Some(open) { out.again = out.again || open != inner; continue }
+            entered.insert(next, inner)
+            todo.push((next.to_u64(), 0, inner))
+        }
+    }
+}
+
+/// Whether the function that `s` knows as `def` leaves memory in its caller's arena.
+priv fn leaves(s: Subject, def: u32, program: Vec<Kept>) -> bool { s.callees.lookup(def) is .Some(at) && program[at].returned }
+
+/// What can happen while memory that `s` took from an arena is kept, given the same for every function it calls.
+priv fn kept_in(s: Subject, program: Vec<Kept>) -> Kept {
+    let out = Kept {}
+    for b in 0..s.function.blocks.len() {
+        let insts = s.function.blocks[b].insts
+        for i in 0..insts.len() {
+            match insts[i].op {
+                .ArenaAllocSlice => out.add(kept_after(s.function, b, i))
+                .Call { callee, .. } => if leaves(s, callee, program) { out.add(kept_after(s.function, b, i)) }
+                // Whoever gets a function as a value can run it any number of times.
+                .MakeFn { code, .. } | .MakeStackFn { code, .. } => if leaves(s, code, program) { out.again = true }
+                _ => ()
+            }
+        }
+    }
+    out
+}
+
+/// Whether each function can take any amount from one arena.
+priv fn filling_in(program: Vec<Subject>) -> Vec<bool> {
+    let kept = [Kept {} for _ in program]
+    loop {
+        let next = [kept_in(s, kept) for s in program]
+        if next == kept { return [k.again for k in kept] }
+        kept = next
+    }
+}

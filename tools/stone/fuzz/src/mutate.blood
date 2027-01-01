@@ -1,0 +1,170 @@
+/// Turns a working program into one the compiler hasn't seen.
+namespace stone_fuzz;
+
+/// Words that can stand in for each other. Swapping one for another in its row often still parses.
+priv const LIKE: [str; 6] = [
+    "0 1 2 63 64 255 256 4294967295 9223372036854775807 18446744073709551615 0.5",
+    "u8 u16 u32 u64 i8 i32 i64 f64 bool str () Self",
+    "+ - * / % & | ^ ??",
+    "== != <= >= && ||",
+    "Vec Option Box Map Set std.Shared std.Result",
+    "if while match return break continue fail defer try let mut move view",
+]
+
+/// Words that are neither names nor in `LIKE`.
+priv const FIXED_WORDS: str = "namespace pub priv struct enum test fn for in"
+
+/// Repeating or nesting a piece more often than this only makes the run slower.
+priv const MAX_TOKENS: u64 = 60_000
+
+/// `from..to` in a list of tokens.
+@derive(Copy)
+priv struct Piece {
+    priv from: u64,
+    priv to: u64,
+}
+
+priv fn Piece.len(p: Piece) -> u64 { p.to - p.from }
+
+/// A short run of tokens, or a whole bracketed group if it lands on one. `tokens` can't be empty.
+priv fn pick_piece(tokens: Vec<str>, mut rng: std.rand.Rng) -> Piece {
+    let from = rng.below(tokens.len())
+    if group_end(tokens, from) is .Some(to) { return Piece { from, to } }
+    Piece { from, to: std.num.min(from + 1 + rng.below(12), tokens.len()) }
+}
+
+/// The first token from a random place on that `fits`, going round once, or nothing if none does.
+priv fn pick_token(tokens: Vec<str>, mut rng: std.rand.Rng, fits: str -> bool) -> Option<u64> {
+    let from = rng.below(tokens.len())
+    for step in 0..tokens.len() {
+        let at = (from + step) % tokens.len()
+        if fits(tokens[at]) { return .Some(at) }
+    }
+    .None
+}
+
+priv fn has_word(words: str, token: str) -> bool {
+    for word in words.split(" ") { if word == token { return true } }
+    false
+}
+
+/// The row of `LIKE` that `token` belongs to. Any number belongs with the numbers.
+priv fn row_of_like(token: str) -> Option<u64> {
+    if token.byte(0) >= '0' && token.byte(0) <= '9' { return .Some(0) }
+    for i in 0..LIKE.len() { if has_word(LIKE[i], token) { return .Some(i) } }
+    .None
+}
+
+/// Whether `token` looks like a name someone chose: a lowercase word Blood gives no meaning to.
+priv fn is_name(token: str) -> bool {
+    let first = token.byte(0)
+    is_word_byte(first) && !(first >= 'A' && first <= 'Z') && row_of_like(token) is .None && !has_word(FIXED_WORDS, token)
+}
+
+/// Just past the line that starts at `from`, with the whole of any group it opens.
+priv fn line_end(tokens: Vec<str>, from: u64) -> u64 {
+    let at = from
+    while at < tokens.len() {
+        at = group_end(tokens, at) ?? at + 1
+        if tokens[at - 1].contains("\n") { return at }
+    }
+    at
+}
+
+/// A line that isn't just the end of a group, or nothing if there's no such line.
+priv fn pick_line(tokens: Vec<str>, mut rng: std.rand.Rng) -> Option<Piece> {
+    let starts = [i for i in 0..tokens.len() if (i == 0 || tokens[i - 1].contains("\n")) && !has_word("} ) ]", tokens[i])]
+    if starts.is_empty() { return .None }
+    let from = starts[rng.below(starts.len())]
+    .Some(Piece { from, to: line_end(tokens, from) })
+}
+
+/// A name near `at` other than the one there. Names far away are rarely in scope.
+priv fn pick_name_near(tokens: Vec<str>, at: u64, mut rng: std.rand.Rng) -> Option<str> {
+    let near = tokens.slice(at.saturating_sub(80), std.num.min(at + 80, tokens.len()))
+    let found = pick_token(near, mut rng) { t => is_name(t) && t != tokens[at] }?
+    .Some(near[found].clone())
+}
+
+/// Up to 2,048 copies, small numbers as often as large ones, within what's left of `MAX_TOKENS`.
+priv fn pick_copies(tokens: Vec<str>, piece: u64, mut rng: std.rand.Rng) -> u64 {
+    let room = MAX_TOKENS.saturating_sub(tokens.len()) / std.num.max(piece, 1)
+    std.num.min(1u64 << rng.below(12), room)
+}
+
+/// `tokens` with `with` in place of `piece`.
+priv fn replace_piece(tokens: Vec<str>, piece: Piece, with: Vec<str>) -> Vec<str> {
+    let out = tokens.slice(0, piece.from)
+    out.append_cloned(with)
+    out.append_cloned(tokens.slice(piece.to, tokens.len()))
+    out
+}
+
+priv fn repeat_tokens(tokens: Vec<str>, copies: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..copies { out.append_cloned(tokens) }
+    out
+}
+
+/// Puts a group inside itself over and over: `a(b(c))` around its `(c)` becomes `a(b(b(b(c))))`.
+priv fn nest_group(tokens: Vec<str>, mut rng: std.rand.Rng) -> Vec<str> {
+    let outer = pick_piece(tokens, mut rng)
+    if outer.len() < 3 { return tokens.clone() }
+    let inside = tokens.slice(outer.from + 1, outer.to - 1)
+    let inner = pick_piece(inside, mut rng)
+    let copies = pick_copies(tokens, outer.len(), mut rng)
+    let nested = repeat_tokens(tokens.slice(outer.from, outer.from + 1 + inner.from), copies)
+    nested.append_cloned(inside.slice(inner.from, inner.to))
+    nested.append_move(repeat_tokens(tokens.slice(outer.from + 1 + inner.to, outer.to), copies))
+    replace_piece(tokens, outer, nested)
+}
+
+/// A change small enough that the program often still parses and gets as far as the checkers.
+priv fn mutate_gently(tokens: Vec<str>, mut rng: std.rand.Rng) -> Vec<str> {
+    match rng.below(4) {
+        0 | 1 => {
+            let at = pick_token(tokens, mut rng) { t => row_of_like(t) is .Some } ?? return tokens.clone()
+            let row = [word.clone() for word in LIKE[row_of_like(tokens[at]) ?? 0].split(" ") if word != tokens[at]]
+            replace_piece(tokens, Piece { from: at, to: at + 1 }, [row[rng.below(row.len())].clone()])
+        },
+        2 => {
+            let at = pick_token(tokens, mut rng) { t => is_name(t) } ?? return tokens.clone()
+            let name = pick_name_near(tokens, at, mut rng) ?? return tokens.clone()
+            replace_piece(tokens, Piece { from: at, to: at + 1 }, [name])
+        },
+        _ => {
+            let line = pick_line(tokens, mut rng) ?? return tokens.clone()
+            let copies = if rng.below(2) == 0 { 0 } else { 1 + pick_copies(tokens, line.len(), mut rng) }
+            replace_piece(tokens, line, repeat_tokens(tokens.slice(line.from, line.to), copies))
+        },
+    }
+}
+
+priv fn mutate_roughly(tokens: Vec<str>, donor: Vec<str>, mut rng: std.rand.Rng) -> Vec<str> {
+    let piece = pick_piece(tokens, mut rng)
+    match rng.below(4) {
+        0 => replace_piece(tokens, piece, []),
+        1 => {
+            let copies = 1 + pick_copies(tokens, piece.len(), mut rng)
+            replace_piece(tokens, piece, repeat_tokens(tokens.slice(piece.from, piece.to), copies))
+        },
+        2 => {
+            let graft = pick_piece(donor, mut rng)
+            replace_piece(tokens, piece, donor.slice(graft.from, graft.to))
+        },
+        _ => nest_group(tokens, mut rng),
+    }
+}
+
+/// `source` after one or two gentle changes, or in one program out of four after up to four rough ones.
+/// The rough ones test the parser and borrow pieces of `donor`. Neither may be empty.
+priv fn mutate(source: str, donor: str, mut rng: std.rand.Rng) -> str {
+    let tokens = split_tokens(source)
+    let spare = split_tokens(donor)
+    let rough = rng.below(4) == 0
+    for _ in 0..1 + rng.below(if rough { 4 } else { 2 }) {
+        tokens = if rough { mutate_roughly(tokens, spare, mut rng) } else { mutate_gently(tokens, mut rng) }
+        if tokens.is_empty() { return "" }
+    }
+    std.text.join(tokens, "")
+}

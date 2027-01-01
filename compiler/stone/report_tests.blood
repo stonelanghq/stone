@@ -1,0 +1,156 @@
+/// `proof_report` over small programs built by hand.
+namespace blood.stone
+
+priv fn report_add(op: compiler.BirBinOp) -> compiler.BirOp { .Binary { dst: 1, operand_ty: 0, op, lhs: 2, rhs: 3 } }
+
+/// A source where every check comes from expression 40, which is an operator and names an index.
+priv fn report_source() -> Written {
+    let only: Set<u32> = Set.new()
+    let _ = only.insert(40)
+    Written { operators: only.clone(), indexes: move only }
+}
+
+priv fn report_subject(name: str, ops: Vec<compiler.BirOp>, callees: Vec<(u32, u64)>) -> Subject {
+    let table = Map.new<u32, u64>()
+    for (def, at) in callees { table.insert(def, at) }
+    let rooms: Vec<Room> = [Room { bytes: 8, align: 8 }]
+    Subject { name: name.clone(), function: sites_body(ops, .Return { value: 0, origin: .None }), written: report_source(), callees: move table, rooms }
+}
+
+priv fn report_call(callee: u32) -> compiler.BirOp { .Call { dst: 1, callee, args: [] } }
+
+/// Reports on `program`, with its first function named.
+priv fn report_on(move program: Vec<Subject>) -> ProofReport {
+    program[0].named = true
+    proof_report(program, { i, p => ("f$i.blood", p.inst.to_u64() + 1, 1) })
+}
+
+test "a promise in a function that is only reached counts, and one in a function never reached doesn't" {
+    let r = report_on([
+        report_subject("app.top", [report_call(9)], [(9, 1)]),
+        report_subject("std.mid", [report_add(.IntAddChecked)], []),
+        report_subject("std.other", [report_add(.IntAddChecked)], []),
+    ])
+    assert (r.named_promises, r.promises, r.proven) == (0u64, 1u64, 0u64)
+    assert r.reached == [ReachedFunction { name: "std.mid", left: 1 }]
+}
+
+test "the code you named is counted apart from what it calls" {
+    let r = report_on([
+        report_subject("app.top", [report_add(.IntAddNoWrap), report_add(.IntAddChecked), report_add(.IntAddChecked), report_call(9)], [(9, 1)]),
+        report_subject("std.mid", [report_add(.IntAddNoWrap)], []),
+    ])
+    assert r.render(.None, .Compact).text.contains("1 of 3 in the code you named, 1 of 1 in what it calls")
+}
+
+test "a closure counts as part of the function it's written in" {
+    let closure = Subject { part_of: .Some(0), ..report_subject("app.top", [report_add(.IntAddChecked)], []) }
+    let r = report_on([report_subject("app.top", [report_add(.IntAddChecked), report_call(9)], [(9, 1)]), closure])
+    // The person named the function, and so the closure. It's still its own body, at index 1.
+    assert [(p.file.clone(), p.function.clone()) for p in r.open] == [("f0.blood", "app.top"), ("f1.blood", "app.top")]
+    assert (r.open_functions, r.reached) == (1u64, [])
+}
+
+test "the runtime stays out of the count, with everything only it calls" {
+    let r = report_on([
+        report_subject("app.top", [report_call(9)], [(9, 1)]),
+        report_subject("std.rt.alloc", [report_add(.IntAddChecked), report_call(9)], [(9, 2)]),
+        report_subject("std.helper", [report_add(.IntAddChecked)], []),
+    ])
+    assert r.promises == 0
+}
+
+test "a call to code nothing is known about is an open promise" {
+    let r = report_on([report_subject("app.top", [report_call(9)], [])])
+    assert r.open == [OpenPromise { file: "f0.blood", line: 1, col: 1, kind: "call", function: "app.top" }]
+}
+
+test "a caller owes the requires clause its callee states" {
+    let strict = report_subject("app.strict", [], [])
+    strict.function.blocks[0].term = .Trap { kind: .RequiresViolation, origin: .Some(1) }
+    let r = report_on([report_subject("app.top", [report_call(9), report_call(9)], [(9, 1)]), move strict])
+    assert (r.named_promises, r.promises) == (2u64, 2u64)
+}
+
+test "the share rounds down, so one open promise in 2,000 never reads as complete" {
+    let ops: Vec<compiler.BirOp> = [report_add(if i == 0 { .IntAddChecked } else { .IntAddNoWrap }) for i in 0..2000]
+    let r = report_on([report_subject("app.top", ops, [])])
+    assert r.by_blood == 1999
+    assert r.render(.None, .Compact).text.contains("1999 of 2000 promises proven (99.9%), 1 left in 1 function")
+}
+
+test "a goal of 100 is met only when nothing reached is taken on trust" {
+    let clean = report_on([report_subject("app.top", [report_add(.IntAddNoWrap)], [])])
+    assert clean.meets(100)
+    let raw = report_on([
+        report_subject("app.top", [report_add(.IntAddNoWrap), report_call(9)], [(9, 1)]),
+        report_subject("std.peek", [.RtLoadU8 { dst: 1, base: 2, off: 3 }], []),
+    ])
+    assert raw.trusted == ["std.peek"]
+    assert !raw.meets(100)
+    assert raw.meets(99)
+}
+
+test "a goal of 100 isn't met while recursion or memory has no limit, and both are named" {
+    let forever = report_on([report_subject("app.forever", [report_add(.IntAddNoWrap), report_call(9)], [(9, 0)])])
+    assert (forever.proven, forever.promises, forever.meets(99), forever.meets(100)) == (1u64, 1u64, true, false)
+    assert forever.render(.None, .Compact).text.contains("\nno limit on recursion, so 100% isn't met: app.forever\n")
+    // Two instances of one generic function are named once.
+    let join = report_subject("std.join", [.StrConcat { dst: 1, lhs: 2, rhs: 3 }], [])
+    let list = report_on([report_subject("app.top", [report_add(.IntAddNoWrap), report_call(9), report_call(8)], [(9, 1), (8, 2)]), join.clone(), join])
+    assert (list.proven, list.promises, list.meets(99), list.meets(100)) == (1u64, 1u64, true, false)
+    assert list.render(.None, .Compact).text.contains("\nno limit on memory, so 100% isn't met: std.join\n")
+}
+
+test "a goal of 100 isn't met by a function that keeps too much on the stack, which is named" {
+    let heavy = report_subject("app.top", [report_add(.IntAddNoWrap)], [])
+    heavy.rooms = [Room { bytes: 1 << 20, align: 8 }]
+    let r = report_on([heavy])
+    assert (r.proven, r.promises, r.meets(99), r.meets(100)) == (1u64, 1u64, true, false)
+    assert r.render(.None, .Compact).text.contains("\ncan need more than 4 MB of stack, so 100% isn't met: app.top\n")
+}
+
+test "a function that calls C is taken on trust, and the call itself is an open promise" {
+    let sig = compiler.CSignature { symbol: "getpid", kind: .Plain, params: [], ret: .Void, errno: false, variadic_from: .None, callbacks: [] }
+    let r = report_on([report_subject("app.top", [report_add(.IntAddNoWrap), .CCall { dst: 1, errno: .None, sig, args: [] }], [])])
+    // Either one alone keeps a goal of 100 from being met.
+    assert r.trusted == ["app.top"]
+    assert (r.proven, r.promises) == (1u64, 2u64)
+    assert !r.meets(100)
+}
+
+test "no goal is met while a named function isn't counted, however much of the rest is proven" {
+    let whole = report_on([report_subject("app.top", [report_add(.IntAddNoWrap)], [])])
+    assert whole.meets(100)
+    let part = ProofReport { not_counted: ["app.generic"], ..whole }
+    assert !part.meets(1)
+    let text = part.render(.None, .Compact).text
+    assert text.contains("(99.9%)")
+    assert text.contains("not counted, so no goal is met: app.generic ")
+}
+
+test "with nothing to count there's no percentage, and no goal is met" {
+    let none = report_on([report_subject("app.top", [], [])])
+    assert !none.meets(1)
+    assert none.render(.None, .Compact).text == "proof: nothing to count, so no goal is met\n"
+}
+
+test "a proven check that nobody asked for isn't in the total" {
+    let looped = report_subject("app.top", [report_add(.IntAddNoWrap), report_add(.IntAddChecked)], [])
+    // Nothing in the source is an operator, as when a loop steps its own counter.
+    let r = report_on([Subject { written: Written {}, ..looped }])
+    assert (r.promises, r.proven, r.named_promises) == (1u64, 0u64, 1u64)
+}
+
+test "tests are left out without failing a goal" {
+    let whole = report_on([report_subject("app.top", [report_add(.IntAddNoWrap)], [])])
+    let tested = ProofReport { tests: 2, ..whole }
+    assert tested.meets(100)
+    assert tested.render(.None, .Compact).text.ends_with("2 tests left out, since tests don't ship\n")
+}
+
+test "missing the goal fails the command" {
+    let half = report_on([report_subject("app.top", [report_add(.IntAddNoWrap), report_add(.IntAddChecked)], [])])
+    assert half.meets(50)
+    assert half.render(.Some(51), .Compact).code == 1
+}

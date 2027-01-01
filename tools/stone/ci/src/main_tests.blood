@@ -1,0 +1,123 @@
+/// The exit codes, because CI goes green on 0 whatever else was printed.
+namespace stone_ci;
+
+/// The exit code of `stone-ci commits` when the change's only commit edits `file`.
+priv fn commits_code(repo: str, file: str) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Error }
+{
+    let base = commit_workspace(repo)?
+    let head = commit(repo, [(file.clone(), "")])?
+    run(repo, .Commits { base, head, blood: "blood", seed: "seed" })
+}
+
+test "a commit that doesn't type-check fails the job" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeCompilers } {
+        with_repo { repo => assert commits_code(repo, "pkg/bad/a.blood")? == 1 }?
+    }
+}
+
+test "commits that type-check pass the job" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeCompilers } {
+        with_repo { repo => assert commits_code(repo, "pkg/http/a.blood")? == 0 }?
+    }
+}
+
+/// A compiler that answers every one of [[name_cases]] as it should, except that `broken` crashes. `git`
+/// is the real one.
+priv layer FakeNames(broken: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let name = std.path.file_name(cmd.program) ?? ""
+        if name != "blood" && name != "stone" && name != "vial" { return std.sys.Process.run_status(cmd)? }
+        let words = "$name ${std.text.join(cmd.args, " ")}"
+        let place: Place = if cmd.cwd.ends_with("/newer") { .NewerPin } else if cmd.cwd.ends_with("/own") { .OwnPin } else { .Checkout }
+        for c in name_cases(false) {
+            if std.text.join(c.words, " ") != words || c.place != place { continue }
+            return answer(if words == broken { 101 } else { c.exit.to_u8() }, c.stdout_start, c.stderr_part)
+        }
+        fail std.sys.io(.NotFound, words)
+    }
+    ..
+}
+
+/// The exit code of `stone-ci names` for the compiler that the caller fakes, on a change of ours. The checkout says
+/// `is_release` of the Blood underneath.
+priv fn names_code(repo: str, is_release: bool = false) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, Error }
+{
+    let blood = std.path.join(repo, "built")
+    std.sys.write_text(blood, "")?
+    queue_ours(repo, "c")?
+    let pins = std.path.join(repo, PINS_FILE)
+    std.sys.Fs.make_dir_all(std.path.parent(pins) ?? repo)?
+    std.sys.write_text(pins, "priv const STONE_BASE: BloodBase = BloodBase { is_release: $is_release }\n")?
+    run(repo, .Names { blood, dir: std.path.join(repo, "names"), mirror: "dev", live: "/no/such/repository" })
+}
+
+test "a compiler that answers to a name wrongly fails the job" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeNames("stone update") } {
+        with_repo { repo => assert names_code(repo)? == 1 }?
+    }
+}
+
+test "a compiler that says something else about its release than the checkout fails the job, also when nobody asks Git" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeNames("") } {
+        with_repo { repo => assert names_code(repo, true)? == 1 }?
+    }
+}
+
+test "a compiler that no longer answers to vial fails the job" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeNames("vial --version") } {
+        with_repo { repo => assert names_code(repo)? == 1 }?
+    }
+}
+
+test "a compiler that answers to every name passes the job" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Null, FakeNames("") } {
+        with_repo { repo => assert names_code(repo)? == 0 }?
+    }
+}
+
+/// The exit code of `stone-ci verdict` when one run reported `run_report`.
+priv fn verdict_code(run_report: TestRun) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.write_text("/known.tsv", "")?
+    std.sys.write_text("/0.json", std.json.encode(run_report))?
+    run("/", .Verdict { known: "/known.tsv", reports: ["/0.json"] })
+}
+
+test "a refused test fails the job" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null } {
+        assert verdict_code(run_with([refused("a", "type error")]))? == 1
+    }
+}
+
+test "passed tests pass the job" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null } { assert verdict_code(run_with([]))? == 0 }
+}
+
+test "a verdict without a readable report fails the job" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null } {
+        std.sys.write_text("/known.tsv", "")?
+        assert run("/", .Verdict { known: "/known.tsv", reports: [] }) == 2
+        assert run("/", .Verdict { known: "/known.tsv", reports: ["/missing.json"] }) == 2
+        std.sys.Fs.write("/latin1.json", [0xff])?
+        assert run("/", .Verdict { known: "/known.tsv", reports: ["/latin1.json"] }) == 2
+    }
+}
+
+/// The exit code of `stone-ci jobs` when the workflow's only job ended as `result`.
+priv fn jobs_code(result: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.write_text("/ci.yml", "jobs:\n  tool:\n")?
+    let results: Map<str, JobResult> = Map.new()
+    results.insert("tool", JobResult { result: result.clone() })
+    run("/", .Jobs { workflow: "/ci.yml", results: std.json.encode(results), may_skip: [] })
+}
+
+test "a failed job fails the gate" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null } { assert jobs_code("failure")? == 1 }
+}
+
+test "passed jobs pass the gate" {
+    provide { std.sys.SystemEnv, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null } { assert jobs_code("success")? == 0 }
+}

@@ -1,0 +1,123 @@
+/// Type-checks each commit of a pull request on its own. Checking the whole workspace takes too long
+/// to repeat for every commit, and checking only the changed files misses the callers a commit broke.
+namespace stone_ci;
+
+/// Stone's tools, each a workspace of its own. Anomaly's tools need setup only its workflows have.
+priv const TOOL_FOLDER: str = "tools/stone/"
+
+/// `seed` is a released compiler with a standard library beside it, which a tool's workspace needs
+/// because it has no `std/`. `blood` checks everything in the root workspace.
+priv struct Compilers {
+    priv blood: str,
+    priv seed: str,
+}
+
+/// What to check for one commit: packages of the root workspace, and folders of tools.
+priv struct CheckPlan {
+    priv packages: Vec<str>,
+    priv tools: Vec<str>,
+}
+
+/// The commits only `head` has, oldest first. `--first-parent` leaves out the ones that arrive by
+/// merging Anomaly's work: they aren't ours. The list can still name commits that `base` has, as [[is_ancestor]] says.
+priv fn added_commits(repo: str, base: str, head: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let added: Vec<str> = []
+    for commit in git(repo, ["rev-list", "--first-parent", "--reverse", "--end-of-options", "$base..$head"])?.lines() {
+        if !is_ancestor(repo, commit, base)? { added.push(commit.clone()) }
+    }
+    added
+}
+
+/// The full id of the commit `rev` names now.
+priv fn commit_id(repo: str, rev: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    git(repo, ["rev-parse", "--verify", "--end-of-options", "$rev^{commit}"])?.trim()
+}
+
+/// The Blood files the checked-out commit changes.
+priv fn commit_files(repo: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    split_nul(git(repo, ["diff", "--name-only", "-z", "--no-renames", "HEAD^1", "HEAD", "--", "*.blood"])?)
+}
+
+/// The packages `files` belong to. A change to anything the compiler is built from also checks the
+/// compiler, so every commit leaves one that can be built.
+priv fn plan_of(repo: str, files: Vec<str>) -> CheckPlan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Error } {
+    let members = read_members(repo)?
+    let bootstrap = read_bootstrap(repo)?
+    let packages: Set<str> = Set.new()
+    let tools: Set<str> = Set.new()
+    for file in files {
+        let .Some(package) = package_of(repo, file)? else { continue }
+        if is_member(package, members) {
+            if bootstrap.contains(package) { packages.insert("compiler/") }
+            packages.insert("$package/")
+        } else if package.starts_with(TOOL_FOLDER) { tools.insert(package) }
+    }
+    CheckPlan { packages: packages.items(), tools: tools.items() }
+}
+
+/// Runs `blood check` in `dir`, on the whole workspace when `packages` is empty.
+priv fn type_checks(blood: str, dir: str, packages: Vec<str>) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(blood)
+    std.sys.in_dir(mut cmd, dir)
+    std.sys.arg(mut cmd, "check")
+    for p in packages { std.sys.arg(mut cmd, p) }
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    std.sys.Process.run_status(cmd)?.status == .Code(0)
+}
+
+priv fn check_plan(repo: str, plan: CheckPlan, compilers: Compilers) -> bool
+    needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let ok = true
+    if !plan.packages.is_empty() {
+        std.sys.Stdio.write_out("${std.text.join(plan.packages, " ")}\n")?
+        ok = type_checks(compilers.blood, repo, plan.packages)?
+    }
+    for tool in plan.tools {
+        std.sys.Stdio.write_out("$tool\n")?
+        if !type_checks(compilers.seed, std.path.join(repo, tool), [])? { ok = false }
+    }
+    ok
+}
+
+/// Checks out `commit` with `base` merged into it, or answers `false` when it can't be: `base` is in it already, or one
+/// side deleted what the other changed. Where both changed the same lines, `commit` wins, as the change's last commit
+/// shows how they really go together.
+priv fn checkout_on_base(repo: str, commit: str, base: str) -> bool needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if is_ancestor(repo, base, commit)? { return false }
+    let merged = std.sys.Process.run_status(git_command(repo, ["merge-tree", "--write-tree", "-X", "ours", commit.clone(), base.clone()]))?
+    if merged.status != .Code(0) { return false }
+    let together = commit_tree(repo, merged.stdout.trim(), commit)?
+    let _ = git(repo, ["checkout", "--quiet", "--detach", together])?
+    true
+}
+
+/// Checks out and checks each commit in turn, and returns the ones that don't type-check. A commit from before a sync
+/// may not on its own, because the compiler that the sync brought needs its new standard library. Such a commit is
+/// checked again with `base` merged into it. `base` and `head` may name commits relative to `HEAD`, as CI's
+/// `HEAD^1` and `HEAD^2` do, so both are pinned before the first checkout moves `HEAD`.
+priv fn check_commits(repo: str, base: str, head: str, compilers: Compilers) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, Error }
+{
+    let base_id = commit_id(repo, base)?
+    let head_id = commit_id(repo, head)?
+    let broken: Vec<str> = []
+    for commit in added_commits(repo, base_id, head_id)? {
+        let _ = git(repo, ["checkout", "--quiet", "--detach", commit.clone()])?
+        std.sys.Stdio.write_out("::group::${git(repo, ["log", "-1", "--format=%h %s"])?}")?
+        let plan = plan_of(repo, commit_files(repo)?)?
+        if !check_plan(repo, plan, compilers)? {
+            if checkout_on_base(repo, commit, base_id)? && check_plan(repo, plan, compilers)? {
+                std.sys.Stdio.write_out("$commit type-checks with $base_id merged into it\n")?
+            } else {
+                std.sys.Stdio.write_out("::error::$commit doesn't type-check\n")?
+                broken.push(commit.clone())
+            }
+        }
+        std.sys.Stdio.write_out("::endgroup::\n")?
+    }
+    broken
+}

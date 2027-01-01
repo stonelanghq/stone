@@ -1,0 +1,114 @@
+/// Chooses the tests a run needs and splits them into jobs: the matrix of the workflow's `tests` job.
+namespace stone_ci;
+
+/// Tests that share jobs. `folders` is separated by spaces, and `total` is how many jobs all of them take.
+priv struct Suite {
+    priv name: str,
+    priv folders: str,
+    priv without: str,
+    priv total: u64,
+    /// How many tests a job runs at once, or empty for Blood's default.
+    priv jobs: str,
+    /// Whether changing any of its code runs all of it, because its tests aren't beside what they test.
+    priv whole: bool,
+}
+
+/// Most of the driver's tests run a compiler of their own, so four at once swamp a free runner. The other
+/// totals keep a job no longer than the driver's, since each job costs about two minutes besides its tests.
+priv const SUITES: [Suite; 5] = [
+    Suite { name: "driver", folders: "compiler/drive", without: "", total: 7, jobs: "2", whole: true },
+    Suite { name: "compiler", folders: "compiler", without: "compiler/drive", total: 3, jobs: "", whole: false },
+    Suite { name: "pkg", folders: "pkg", without: "", total: 3, jobs: "", whole: false },
+    Suite { name: "std", folders: "std", without: "", total: 1, jobs: "", whole: true },
+    Suite { name: "apps", folders: "apps bench docs", without: "", total: 1, jobs: "", whole: false },
+]
+
+/// One job of the matrix.
+@derive(Eq, std.Json)
+priv struct Shard {
+    priv name: str,
+    priv folders: str,
+    priv without: str,
+    priv index: u64,
+    priv total: u64,
+    priv jobs: str,
+}
+
+/// What to run: whole suites by name, and single folders or files of the others.
+priv struct Selection {
+    priv suites: Set<str>,
+    priv targets: Set<str>,
+}
+
+priv fn every_suite() -> Selection {
+    let chosen = Selection { suites: Set.new(), targets: Set.new() }
+    for suite in SUITES { chosen.suites.insert(suite.name.clone()) }
+    chosen
+}
+
+/// Adds the tests near a change to `path`: the ones in its folder, or all of a suite that can't be split.
+/// What only the code's users would notice waits for the merge queue. A path outside the suites' folders
+/// could affect anything.
+priv fn add_near(path: str, mut chosen: Selection) {
+    if path.starts_with(JUDGE_FOLDER) || path.starts_with(".github/workflows/stone-") {
+        chosen.suites.insert("std")
+        return
+    }
+    let folder = folder_at(path, 2)
+    for suite in SUITES {
+        if !holds(suite, path) { continue }
+        if path.ends_with("_tests.blood") { chosen.targets.insert(group_of(path)) }
+        else if suite.whole || !folder.ends_with("/") { chosen.suites.insert(suite.name.clone()) }
+        else { chosen.targets.insert(folder) }
+        return
+    }
+    chosen.suites = every_suite().suites
+}
+
+/// What a pull request that changes `paths` should run before it joins the merge queue.
+priv fn select(paths: Vec<str>) -> Selection {
+    if paths.is_empty() { return every_suite() }
+    let chosen = Selection { suites: Set.new(), targets: Set.new() }
+    for path in paths { if scope_of_path(path) == .Everything { add_near(path, mut chosen) } }
+    chosen
+}
+
+priv fn holds(suite: Suite, target: str) -> bool {
+    if !suite.without.is_empty() && target.starts_with("${suite.without}/") { return false }
+    suite.folders.split(" ").any({ folder => target.starts_with("$folder/") })
+}
+
+priv fn shards(suite: Suite, folders: str, without: str, total: u64) -> Vec<Shard> {
+    [Shard {
+        name: suite.name.clone(), folders: folders.clone(), without: without.clone(),
+        index, total, jobs: suite.jobs.clone(),
+    } for index in 0..total]
+}
+
+/// The jobs for `suite`, or none when `chosen` has nothing in it. Part of a suite gets its share of the
+/// jobs, by time, so targets whose tests are all gone get none. It never gets more jobs than it has groups: a
+/// job can't take part of one, so another would have nothing to run.
+priv fn suite_shards(repo: str, suite: Suite, chosen: Selection, times: Map<str, u64>) -> Vec<Shard>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Error }
+{
+    if chosen.suites.contains(suite.name) { return shards(suite, suite.folders, suite.without, suite.total) }
+    let targets = chosen.targets.items().filter { t => holds(suite, t) }
+    if targets.is_empty() { return [] }
+    let files = test_files(repo, targets, .None)?
+    let part = seconds_of(files, times)
+    let without: Option<str> = if suite.without.is_empty() { .None } else { .Some(suite.without.clone()) }
+    let all = seconds_of(test_files(repo, suite.folders.split(" "), without)?, times)
+    let share = (suite.total * part + all - 1) / all
+    shards(suite, std.text.join(targets, " "), "", std.num.min(share, group_files(files, times).len()))
+}
+
+/// The whole matrix, as JSON.
+priv fn plan(repo: str, chosen: Selection, times: Map<str, u64>) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed, Error }
+{
+    let matrix: Vec<Shard> = []
+    for suite in SUITES { matrix.append_cloned(suite_shards(repo, suite, chosen, times)?) }
+    std.json.encode(matrix)
+}

@@ -1,0 +1,266 @@
+/// The gated suites, what one call does with them, and its `blood-dev bench-run` commands.
+namespace stone_bench
+
+priv const GATE_SUITES: [str; 7] = ["blood-test", "ui", "compress", "hash", "bsqlite", "cli-bgrep", "cli-bjq"]
+/// Gated suites a baseline may still lack because they were added after it was made. Each one the
+/// baseline lacks is reported as new and not compared; any other missing gated suite is refused.
+/// Empty this once the baselines in use all have these suites.
+priv const NEW_SUITES: [str; 1] = ["hash"]
+
+/// The highest 1-minute load average that counts as quiet; `bench-run` has the same default.
+priv const QUIET_LOAD: f64 = 0.5
+
+/// `bbench`, which times the `cli-suite` benchmarks, gives no verdict on fewer paired runs.
+priv const MIN_PAIRED_RUNS: u64 = 6
+
+/// A stop: the process exit code and the message that explains it.
+priv struct Error {
+    priv code: u8,
+    priv message: str,
+}
+
+priv fn usage_error(message: str) -> Error {
+    Error { code: 2, message: message.clone() }
+}
+
+@derive(Copy, Eq, std.Name, cli.Value)
+priv enum BloodTestProfile {
+    Quick,
+    Default,
+    Full,
+}
+
+/// What a comparison on the scoreboard's programs ends with when a row is slower.
+priv const SLOWER: u8 = 1
+
+/// When something didn't build or run, or the two sides print different answers: the row has no numbers.
+priv const BROKEN: u8 = 3
+
+/// When the machine is busier than the load limit.
+priv const BUSY: u8 = 4
+
+/// Where the scoreboard's two compilers come from.
+priv enum Sides {
+    /// Folders laid out as a release is.
+    Folders { blood: str, stone: str },
+    /// Commits of this repository, built the same way.
+    Commits { before: str, after: str },
+}
+
+priv struct Contest {
+    priv sides: Sides,
+    /// The load above which nothing runs; `None` when a busy machine is fine too.
+    priv max_load: Option<f64>,
+    /// Whether a slower row fails the run.
+    priv gates: bool,
+}
+
+priv enum Mode {
+    DryRun,
+    Run { base: Option<str> },
+    Compare { base: str, candidate: str },
+    Contest { contest: Contest },
+    BuildToolchains { folder: str, commit: str },
+}
+
+/// The first flag marked as given.
+priv fn first_given(flags: Vec<(str, bool)>) -> Option<str> {
+    for (flag, given) in flags { if given { return .Some(flag.clone()) } }
+    .None
+}
+
+/// The first option given that only the gate uses, so the other modes never ignore one.
+priv fn gate_only_option(options: Options) -> Option<str> {
+    first_given([
+        ("--dry-run", options.dry_run),
+        ("--suites", options.suites.is_some()),
+        ("--blood-test-profile", options.blood_test_profile.is_some()),
+        ("--pin-core", options.pin_core.is_some()),
+        ("--collect-counters", options.collect_counters),
+        ("--blood", options.blood.is_some()),
+        ("--blood-dev", options.blood_dev.is_some()),
+        ("--corpus", options.corpus.is_some()),
+        ("--out", options.out.is_some()),
+        ("--compare", options.compare.is_some()),
+        ("--candidate", options.candidate.is_some()),
+        ("--all-rows", options.all_rows),
+    ])
+}
+
+/// The first option given that only makes sense when something is timed.
+priv fn timing_option(options: Options) -> Option<str> {
+    first_given([
+        ("--versus", options.versus.is_some()),
+        ("--stone", options.stone.is_some()),
+        ("--before", options.before.is_some()),
+        ("--after", options.after.is_some()),
+        ("--allow", options.allow.is_some()),
+        ("--fail-on-regression", options.fail_on_regression),
+        ("--rows", options.rows.is_some()),
+        ("--runs", options.runs.is_some()),
+        ("--max-load", options.max_load.is_some()),
+        ("--no-check-quiet", options.no_check_quiet),
+        ("--markdown", options.markdown),
+        ("--markdown-out", options.markdown_out.is_some()),
+    ])
+}
+
+/// The load the scoreboard may start at, or `None` for any.
+priv fn load_limit(options: Options) -> Option<f64> fails { Error } {
+    let .Some(text) = options.max_load else { return if options.no_check_quiet { .None } else { .Some(QUIET_LOAD) } }
+    if options.no_check_quiet { fail usage_error("--max-load and --no-check-quiet contradict each other") }
+    let limit = std.num.parse_f64(text) ?? -1.0
+    if !(limit >= 0.0) { fail usage_error("--max-load must be a load average (got ${text})") }
+    .Some(limit)
+}
+
+/// The scoreboard's mode, or `None` when `options` don't ask for it.
+priv fn contest_mode(options: Options) -> Option<Mode> fails { Error } {
+    let .Some(sides) = contest_sides(options)? else { return .None }
+    if gate_only_option(options) is .Some(flag) { fail usage_error("--versus and --before can't be combined with ${flag}") }
+    let fewest = match sides { .Folders { .. } => MIN_ROUNDS, .Commits { .. } => MIN_COUNTED_ROUNDS }
+    if options.runs is .Some(runs) && runs < fewest { fail usage_error("--runs must be at least ${fewest} here (got ${runs})") }
+    // Instructions decide between two commits, and a busy machine doesn't change those.
+    let any_load = sides is .Commits { .. } && options.max_load is .None
+    let gates = sides is .Commits { .. } || options.fail_on_regression
+    if !gates && options.allow is .Some(_) { fail usage_error("--allow needs --before REV or --fail-on-regression") }
+    .Some(.Contest { contest: Contest { sides, max_load: if any_load { .None } else { load_limit(options)? }, gates } })
+}
+
+/// The two compilers `options` ask to compare, or `None` when they don't ask for that.
+priv fn contest_sides(options: Options) -> Option<Sides> fails { Error } {
+    match (options.versus, options.before) {
+        (.Some(_), .Some(_)) => fail usage_error("--versus can't be combined with --before"),
+        (.Some(blood), .None) => {
+            if options.after is .Some(_) { fail usage_error("--after needs --before REV") }
+            let .Some(stone) = options.stone else { fail usage_error("--versus needs --stone DIR") }
+            .Some(.Folders { blood: blood.clone(), stone: stone.clone() })
+        },
+        (.None, .Some(before)) => {
+            if options.stone is .Some(_) { fail usage_error("--stone needs --versus DIR") }
+            .Some(.Commits { before: before.clone(), after: options.after.clone() ?? "HEAD" })
+        },
+        (.None, .None) => {
+            let alone = first_given([
+                ("--stone", options.stone.is_some()),
+                ("--rows", options.rows.is_some()),
+                ("--after", options.after.is_some()),
+                ("--allow", options.allow.is_some()),
+                ("--fail-on-regression", options.fail_on_regression),
+            ])
+            if alone is .Some(flag) { fail usage_error("${flag} needs --versus DIR or --before REV") }
+            .None
+        },
+    }
+}
+
+/// The mode that builds the scoreboard's compilers, or `None` when `options` don't ask for it.
+priv fn build_mode(options: Options) -> Option<Mode> fails { Error } {
+    let .Some(folder) = options.build_toolchains else {
+        if options.commit is .Some(_) { fail usage_error("--commit needs --build-toolchains DIR") }
+        return .None
+    }
+    for other in [gate_only_option(options), timing_option(options)] {
+        if other is .Some(flag) { fail usage_error("--build-toolchains can't be combined with ${flag}") }
+    }
+    .Some(.BuildToolchains { folder: folder.clone(), commit: options.commit.clone() ?? "HEAD" })
+}
+
+/// The mode `options` ask for, refusing combinations that contradict each other.
+priv fn mode_of(options: Options) -> Mode fails { Error } {
+    if build_mode(options)? is .Some(mode) { return mode }
+    if contest_mode(options)? is .Some(mode) { return mode }
+    if options.compare is .None && (options.markdown || options.markdown_out is .Some(_)) {
+        fail usage_error("--markdown and --markdown-out need --compare BASE")
+    }
+    if options.dry_run {
+        if options.compare is .Some(_) || options.candidate is .Some(_) {
+            fail usage_error("--dry-run can't be combined with --compare or --candidate")
+        }
+        return .DryRun
+    }
+    match (options.compare, options.candidate) {
+        (.Some(base), .Some(candidate)) => .Compare { base: base.clone(), candidate: candidate.clone() },
+        (.None, .Some(_)) => fail usage_error("--candidate needs --compare BASE"),
+        (base, .None) => .Run { base: base.clone() },
+    }
+}
+
+/// The suites to gate; `bench-run` itself refuses malformed, unknown and planned ids.
+priv fn selected_suites(options: Options) -> Vec<str> {
+    let .Some(ids) = options.suites else { return GATE_SUITES.to_vec() }
+    std.text.split(ids, ",")
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    priv suites: Vec<Manifest.Suite>,
+}
+
+@derive(std.Json)
+priv struct Manifest.Suite {
+    priv id: str,
+    priv kind: str,
+}
+
+/// Refuses a `--runs` too low for a verdict on the paired suites in `suites`.
+priv fn check_paired_runs(manifest: Manifest, suites: Vec<str>, runs: u64) fails { Error } {
+    if runs >= MIN_PAIRED_RUNS { return }
+    for suite in manifest.suites {
+        if suite.kind == "cli-suite" && suites.contains(suite.id) {
+            fail usage_error("--runs must be at least ${MIN_PAIRED_RUNS} for ${suite.id} (got ${runs})")
+        }
+    }
+}
+
+priv fn push_option(mut argv: Vec<str>, flag: str, value: Option<str>) {
+    if value is .Some(text) {
+        argv.push(flag.clone())
+        argv.push(text.clone())
+    }
+}
+
+/// Where the gate writes its report.
+priv fn report_path(options: Options) -> str { options.out.clone() ?? "bench/out/stone-gate.json" }
+
+priv fn bench_run_argv(options: Options) -> Vec<str> {
+    [options.blood_dev.clone() ?? "blood-dev", "bench-run", "--repo", options.repo.clone()]
+}
+
+/// Selects `suites` and how to run them, for a real run and for `--dry-run`.
+priv fn suite_argv(options: Options, suites: Vec<str>) -> Vec<str> {
+    let argv = bench_run_argv(options)
+    push_option(mut argv, "--suite", .Some(std.text.join(suites, ",")))
+    if options.runs is .Some(runs) { push_option(mut argv, "--runs", .Some("${runs}")) }
+    push_option(mut argv, "--pin-core", options.pin_core)
+    if options.collect_counters { argv.push("--collect-counters") }
+    push_option(mut argv, "--blood", options.blood)
+    push_option(mut argv, "--corpus", options.corpus)
+    argv
+}
+
+priv fn dry_run_argv(options: Options, suites: Vec<str>) -> Vec<str> {
+    let argv = suite_argv(options, suites)
+    argv.push("--dry-run")
+    argv
+}
+
+/// A real run, compared with `base` when there is one.
+priv fn run_argv(options: Options, suites: Vec<str>, base: Option<str>) -> Vec<str> {
+    let argv = suite_argv(options, suites)
+    if !options.no_check_quiet { argv.push("--check-quiet") }
+    push_option(mut argv, "--max-load", options.max_load)
+    argv.push("--redact")
+    push_option(mut argv, "--out", .Some(report_path(options)))
+    push_option(mut argv, "--compare", base)
+    if base is .Some(_) { argv.push("--fail-on-regression") }
+    argv
+}
+
+priv fn compare_argv(options: Options, base: str, candidate: str) -> Vec<str> {
+    let argv = bench_run_argv(options)
+    push_option(mut argv, "--compare", .Some(base.clone()))
+    push_option(mut argv, "--in", .Some(candidate.clone()))
+    argv.push("--fail-on-regression")
+    argv
+}

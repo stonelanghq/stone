@@ -1,0 +1,121 @@
+/// Which commits are Anomaly's. Our mirror nearly always knows. Their server is only asked when it can't, so that
+/// our own changes land while the server is down.
+namespace stone_ci;
+
+/// Whose commits are Anomaly's.
+priv struct Anomaly {
+    /// Our mirror of their branch. It keeps what they rewrite, but can lack an hour of their newest commits.
+    priv mirror: str,
+    /// Their repository, for what the mirror lacks.
+    priv url: str,
+}
+
+/// One pull request, and what it's merged into.
+priv struct Change {
+    priv base: str,
+    priv head: str,
+}
+
+/// The change that `HEAD` merges. GitHub checks out such a merge for a pull request and for the merge queue.
+priv fn merged_change(repo: str) -> Change needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let commits = git(repo, ["rev-list", "--parents", "--max-count=1", "HEAD"])?.trim().split(" ")
+    if commits.len() != 3 { fail Error { message: "expected a merge of one pull request, which is how the queue has to land them" } }
+    Change { base: commits[1].clone(), head: commits[2].clone() }
+}
+
+/// Who commits what GitHub makes itself. Anomaly squashes every pull request there, so all of theirs are its. Of ours
+/// it's merges and edits on the website, suggestions applied there, and branches updated with its button.
+priv const GITHUB_COMMITTER: str = "noreply@github.com"
+
+/// Where Anomaly's own branch goes when we fetch it.
+priv const LIVE_BRANCH: str = "refs/remotes/anomaly/dev"
+
+/// Whether `change` brings commits of `upstream`'s that its base lacks. The history says so. A label or a
+/// branch's name would say what somebody typed.
+priv fn brings_commits_of(repo: str, upstream: str, change: Change) -> bool needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    // Everything both have is in the history of one of these.
+    for shared in git(repo, ["merge-base", "--all", change.head.clone(), upstream.clone()])?.lines() {
+        if !is_ancestor(repo, shared, change.base)? { return true }
+    }
+    false
+}
+
+/// Whether `change` has commits that may be Anomaly's though the mirror lacks them.
+priv fn may_outrun_mirror(repo: str, anomaly: Anomaly, change: Change) -> bool needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    git(repo, ["log", "--format=%ce", change.head.clone(), "^${change.base}", "^${anomaly.mirror}"])?.lines().contains(GITHUB_COMMITTER)
+}
+
+/// Fetches `refspecs` from Anomaly's server. When that fails, so does the check that needed them.
+priv fn ask_anomaly(repo: str, anomaly: Anomaly, refspecs: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let args: Vec<str> = ["fetch", "--quiet", "--no-tags", anomaly.url.clone()]
+    for r in refspecs { args.push(r.clone()) }
+    let _ = git(repo, args)?
+}
+
+/// A copy of Anomaly's branch that has all of theirs in `change`: the mirror if it does, or else their own.
+priv fn anomalys_branch(repo: str, anomaly: Anomaly, change: Change) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if !may_outrun_mirror(repo, anomaly, change)? { return anomaly.mirror.clone() }
+    ask_anomaly(repo, anomaly, ["+dev:$LIVE_BRANCH"])?
+    LIVE_BRANCH.clone()
+}
+
+/// Whether `change` brings commits of Anomaly's.
+priv fn brings_anomalys(repo: str, anomaly: Anomaly, change: Change) -> bool needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    if brings_commits_of(repo, anomaly.mirror, change)? { return true }
+    brings_commits_of(repo, anomalys_branch(repo, anomaly, change)?, change)?
+}
+
+/// The commit whose lint findings `change` inherits. A sync brings what Anomaly's new commits have, so that's the
+/// last of those, and [[new_findings]] then leaves out what `main` has. For any other change it's the base.
+priv fn lint_base(repo: str, anomaly: Anomaly, change: Change) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    let theirs = git(repo, ["merge-base", change.head.clone(), anomalys_branch(repo, anomaly, change)?])?.trim()
+    if is_ancestor(repo, theirs, change.base)? { change.base.clone() } else { theirs }
+}
+
+priv struct LintRange {
+    priv base: str,
+    priv head: str,
+    /// What [[check_settings]] accepted.
+    priv accepted: Vec<str>,
+}
+
+/// What `stone-ci lint-range` prints: the two commits on the first line, and then Markdown for the job's summary.
+priv fn render_range_for_lint(range: LintRange) -> str {
+    let commits = "${range.base} ${range.head}\n"
+    if range.accepted.is_empty() { return commits }
+    "$commits### Lint rules turned off on purpose\n\n${std.text.join(range.accepted, "\n")}\n"
+}
+
+/// The two commits whose lint findings to compare. When `HEAD` brings other settings, the older one gets them too.
+/// Otherwise a rule that they turn on would report everything it finds in old code as new.
+///
+/// `blood-dev` skips linting when neither the settings nor a source file differ, and then it never reads the
+/// settings. So [[check_settings]] looks at them first.
+priv fn lint_range(repo: str, anomaly: Anomaly, change: Change, blood: str) -> LintRange
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Error }
+{
+    let scratch = std.path.join(std.sys.Fs.resolve(repo)?, git(repo, ["rev-parse", "--git-path", "stone-ci-lint"])?.trim())
+    std.sys.Fs.make_dir_all(scratch)?
+    let accepted = check_settings(repo, change, blood, scratch)?
+    let base = lint_base(repo, anomaly, change)?
+    let head = git(repo, ["rev-parse", "HEAD"])?.trim()
+    if !changed_paths(repo, base, head)?.any({ p => p == LINT_SETTINGS }) { return LintRange { base, head, accepted } }
+    let settings = git(repo, ["ls-tree", "--format=%(objectmode),%(objectname),%(path)", head.clone(), "--", LINT_SETTINGS.clone()])?.trim()
+    // An index of its own, so the checkout's stays as it is.
+    let index = std.path.join(scratch, "index")
+    let _ = git_on_index(repo, index, ["read-tree", base.clone()])?
+    if settings.is_empty() {
+        let _ = git_on_index(repo, index, ["rm", "--quiet", "--cached", LINT_SETTINGS.clone()])?
+    } else {
+        let _ = git_on_index(repo, index, ["update-index", "--add", "--cacheinfo", settings])?
+    }
+    let older = commit_tree(repo, git_on_index(repo, index, ["write-tree"])?.trim(), base)?
+    // On top of the other one, because `blood-dev` compares with the commit where the two part.
+    LintRange { base: older.clone(), head: commit_tree(repo, "$head^{tree}", older)?, accepted }
+}
+
+/// Makes a commit of `tree` that no branch has.
+priv fn commit_tree(repo: str, tree: str, parent: str) -> str needs { std.sys.Process } fails { std.sys.IoError, Error } {
+    git(repo, ["-c", "user.name=stone-ci", "-c", "user.email=stone-ci@example.invalid", "commit-tree", tree.clone(), "-p", parent.clone(), "-m", "lint"])?.trim()
+}
